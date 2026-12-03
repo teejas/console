@@ -1,0 +1,24 @@
+# Optional merge overlay: --config=otelcol.yaml --config=otelcol-tailnet.yaml
+# CONSOLE_OTLP_TAILNET_IP must be the Mini's actual 100.64.0.0/10 address.
+# Never use a wildcard bind. Tailscale encrypts this hop; restrict its ACL too.
+receivers:
+  otlp/tailnet:
+    protocols:
+      http:
+        endpoint: ${env:CONSOLE_OTLP_TAILNET_IP}:4318
+        max_request_body_size: 1048576
+        auth:
+          authenticator: bearertokenauth/tailnet
+extensions:
+  bearertokenauth/tailnet:
+    filename: ${env:CONSOLE_OTLP_TOKEN_FILE}
+service:
+  extensions: [file_storage, bearertokenauth/tailnet]
+  pipelines:
+    logs:
+      receivers: [otlp, otlp/tailnet]
+      processors: [memory_limiter, transform/blank_log_bodies, redaction, batch]
+    traces:
+      receivers: [otlp, otlp/tailnet]
+    metrics:
+      receivers: [otlp, otlp/tailnet]

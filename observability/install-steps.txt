@@ -1,0 +1,70 @@
+# REVIEW ONLY: printed by make install-dryrun; nothing here has been executed.
+# Run from this repository's observability/ directory AFTER approval.
+# Native macOS ARM64 OSS binaries; no Docker, no Homebrew, no telemetry setup.
+set -eu
+umask 077
+obs_config="$HOME/.config/console-observability"
+obs_state="$HOME/.local/state/console-observability"
+obs_lib="$HOME/.local/lib/console-observability"
+obs_download="$(mktemp -d)"
+mkdir -p "$obs_config" "$obs_state/collector/queue" "$obs_state/openobserve" \
+  "$obs_lib/otelcol-contrib-0.166.0" "$obs_lib/openobserve-1.2.0" "$HOME/Library/LaunchAgents"
+chmod 700 "$obs_config" "$obs_state" "$obs_state/collector" "$obs_state/collector/queue" "$obs_state/openobserve"
+
+# Verify BOTH the published checksum text and the pinned digest, before extraction.
+curl --fail --location --proto '=https' --tlsv1.2 \
+  https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v0.166.0/otelcol-contrib_0.166.0_darwin_arm64.tar.gz \
+  -o "$obs_download/otelcol.tar.gz"
+curl --fail --location --proto '=https' --tlsv1.2 \
+  https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v0.166.0/otelcol-contrib_0.166.0_darwin_arm64.tar.gz.sha256 \
+  -o "$obs_download/otelcol.sha256"
+test "$(awk '{print $1; exit}' "$obs_download/otelcol.sha256")" = b7d9e47c0a09572eebc314ddebcea8773608bd3910d06164c57eb46bbc09adad
+printf '%s  %s\n' b7d9e47c0a09572eebc314ddebcea8773608bd3910d06164c57eb46bbc09adad "$obs_download/otelcol.tar.gz" | shasum -a 256 -c -
+tar -xzf "$obs_download/otelcol.tar.gz" -C "$obs_lib/otelcol-contrib-0.166.0"
+
+# /openobserve/ is OSS; do not substitute /o2-enterprise/ or an openobserve-ee archive.
+curl --fail --location --proto '=https' --tlsv1.2 \
+  https://downloads.openobserve.ai/releases/openobserve/v1.2.0/openobserve-v1.2.0-darwin-arm64.tar.gz \
+  -o "$obs_download/openobserve.tar.gz"
+curl --fail --location --proto '=https' --tlsv1.2 \
+  https://downloads.openobserve.ai/releases/openobserve/v1.2.0/openobserve-v1.2.0-darwin-arm64.tar.gz.sha256sum \
+  -o "$obs_download/openobserve.sha256"
+test "$(awk '{print $1; exit}' "$obs_download/openobserve.sha256")" = be508411b50430e237ade7bc7ace6628dc9b6b0f73ea03d49a5eae696a3f21d1
+printf '%s  %s\n' be508411b50430e237ade7bc7ace6628dc9b6b0f73ea03d49a5eae696a3f21d1 "$obs_download/openobserve.tar.gz" | shasum -a 256 -c -
+tar -xzf "$obs_download/openobserve.tar.gz" -C "$obs_lib/openobserve-1.2.0"
+
+cp -n openobserve.env.example "$obs_config/openobserve.env"
+cp -n collector.env.example "$obs_config/collector.env"
+cp otelcol.yaml otelcol-tailnet.yaml "$obs_config/"
+chmod 600 "$obs_config"/*.env "$obs_config"/*.yaml
+# STOP HERE: replace BOTH env files' placeholders with local credentials.
+# OPENOBSERVE_AUTHORIZATION is Basic + base64(email:password), matching openobserve.env.
+# Keep secrets out of shell history. The optional tailnet listener is NOT enabled.
+
+# Validate the real config and storage path before loading either job.
+(set -a; . "$obs_config/collector.env"; set +a; \
+  "$obs_lib/otelcol-contrib-0.166.0/otelcol-contrib" validate --config="$obs_config/otelcol.yaml")
+python3 - <<'PY'
+from pathlib import Path
+import plistlib
+home = Path.home()
+for source in Path('launchd').glob('*.plist.in'):
+    # Parse first and replace in strings so special characters in HOME stay valid XML.
+    def render(value):
+        if isinstance(value, str): return value.replace('__HOME__', str(home))
+        if isinstance(value, list): return [render(item) for item in value]
+        if isinstance(value, dict): return {key: render(item) for key, item in value.items()}
+        return value
+    target = home / 'Library/LaunchAgents' / source.name.removesuffix('.in')
+    target.write_bytes(plistlib.dumps(render(plistlib.loads(source.read_bytes()))))
+    target.chmod(0o600)
+PY
+plutil -lint "$HOME/Library/LaunchAgents/local.console.openobserve.plist"
+plutil -lint "$HOME/Library/LaunchAgents/local.console.otelcol.plist"
+launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/local.console.openobserve.plist"
+launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/local.console.otelcol.plist"
+launchctl print "gui/$(id -u)/local.console.openobserve"
+launchctl print "gui/$(id -u)/local.console.otelcol"
+# Stop commands (preserve data):
+# launchctl bootout "gui/$(id -u)/local.console.otelcol"
+# launchctl bootout "gui/$(id -u)/local.console.openobserve"

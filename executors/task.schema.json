@@ -45,6 +45,14 @@
       "maxLength": 1048576,
       "description": "UTF-8 encoding must also be <= 1 MiB; enforced by TaskSpec."
     },
+    "traceparent": {
+      "type": "string",
+      "pattern": "^00-(?!0{32}-)[0-9a-f]{32}-(?!0{16}-)[0-9a-f]{16}-[0-9a-f]{2}(?![\\s\\S])"
+    },
+    "correlation_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}(?![\\s\\S])"
+    },
     "timeout_s": {
       "type": "integer",
       "minimum": 1,

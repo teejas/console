@@ -4,6 +4,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import os
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
@@ -12,7 +13,8 @@ import time
 from .cloud_transport import CloudTransport
 from .contract import ExecutorTransport, RunHandle, RunState, StateStore
 from .exec_runner import (ExecutorError, GIT_FLAGS, Git, MAX_PATCH, MAX_REPORT, RunResult,
-                          TaskSpec, TERMINAL, atomic_json, clean_report, private_write, verify_trust, load_executor_settings, validate_executor_settings)
+                          TaskSpec, TERMINAL, atomic_json, clean_report, private_write, valid_traceparent,
+                          verify_trust, load_executor_settings, validate_executor_settings)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -286,12 +288,16 @@ class LaptopTransport(ExecutorTransport):
 
 
 class ExecutorRouter:
-    def __init__(self, repositories, laptop, cloud=None, command=subprocess.run, settings=None):
+    def __init__(self, repositories, laptop, cloud=None, command=subprocess.run, settings=None, *, environ=None):
         self.settings = validate_executor_settings(settings) if settings is not None else load_executor_settings()
         self.repositories = repositories; self.laptop = laptop; self.cloud = cloud or CloudTransport(); self.command = command
+        self.environ = os.environ if environ is None else environ
 
     def start(self, task):
         task = TaskSpec.from_dict(task.to_dict())
+        parent = self.environ.get('TRACEPARENT')
+        if valid_traceparent(parent):
+            task = dataclasses.replace(task, traceparent=parent, correlation_id=parent.split('-')[1])
         try:
             if task.repo not in self.repositories:
                 raise ExecutorError('UNTRUSTED_REF')

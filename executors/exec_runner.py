@@ -72,6 +72,11 @@ def hex_value(value, length):
     return isinstance(value, str) and re.fullmatch(r'[0-9a-f]{%d}' % length, value) is not None
 
 
+def valid_traceparent(value):
+    return (isinstance(value, str)
+            and re.fullmatch(r'00-(?!0{32}-)[0-9a-f]{32}-(?!0{16}-)[0-9a-f]{16}-[0-9a-f]{2}', value) is not None)
+
+
 def iso_now():
     return datetime.datetime.now(datetime.UTC).isoformat()
 
@@ -106,6 +111,8 @@ class TaskSpec:
     brief: str
     creds: tuple = ()
     timeout_s: int = 3600
+    traceparent: str | None = None
+    correlation_id: str | None = None
 
     def __post_init__(self):
         try:
@@ -132,18 +139,26 @@ class TaskSpec:
             raise ExecutorError('BRIEF_TOO_LARGE')
         if type(self.timeout_s) is not int or not 1 <= self.timeout_s <= 86400:
             raise ExecutorError('INVALID_TIMEOUT')
+        if self.traceparent is not None and not valid_traceparent(self.traceparent):
+            raise ExecutorError('INVALID_TRACEPARENT')
+        if self.correlation_id is not None and (not isinstance(self.correlation_id, str)
+                or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}', self.correlation_id)):
+            raise ExecutorError('INVALID_CORRELATION_ID')
 
     @classmethod
     def from_dict(cls, value):
         if not isinstance(value, dict) or set(value) - {field.name for field in dataclasses.fields(cls)}:
             raise ExecutorError('INVALID_TASK', 'Unknown task fields (including caller trust) are rejected')
+        if any(key in value and value[key] is None for key in ('traceparent', 'correlation_id')):
+            raise ExecutorError('INVALID_TASK')
         try:
             return cls(**value)
         except TypeError:
             raise ExecutorError('INVALID_TASK') from None
 
     def to_dict(self):
-        return {**dataclasses.asdict(self), 'creds': list(self.creds)}
+        value = {**dataclasses.asdict(self), 'creds': list(self.creds)}
+        return {key: item for key, item in value.items() if item is not None}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -260,7 +275,37 @@ def verify_trust(task: TaskSpec, git: Git, *, fresh=False, require_head=False, r
         raise ExecutorError('DIRTY_WORKTREE')
 
 
-def scrub_environment(source, *, home=None, cloud=False):
+TELEMETRY_FLAGS = ('CLAUDE_CODE_ENABLE_TELEMETRY', 'CLAUDE_CODE_ENHANCED_TELEMETRY_BETA')
+OTLP_ENDPOINTS = ('OTEL_EXPORTER_OTLP_ENDPOINT', 'OTEL_EXPORTER_OTLP_TRACES_ENDPOINT',
+                  'OTEL_EXPORTER_OTLP_METRICS_ENDPOINT', 'OTEL_EXPORTER_OTLP_LOGS_ENDPOINT')
+OTLP_PROTOCOLS = ('OTEL_EXPORTER_OTLP_PROTOCOL', 'OTEL_EXPORTER_OTLP_TRACES_PROTOCOL',
+                  'OTEL_EXPORTER_OTLP_METRICS_PROTOCOL', 'OTEL_EXPORTER_OTLP_LOGS_PROTOCOL')
+OTLP_EXPORTERS = ('OTEL_TRACES_EXPORTER', 'OTEL_METRICS_EXPORTER', 'OTEL_LOGS_EXPORTER')
+
+
+def local_telemetry_environment(source):
+    # No headers, resource attributes, proxies, file exporters or OTEL_LOG_* flags.
+    if not source.get('OTEL_EXPORTER_OTLP_ENDPOINT'):
+        return {}
+    for key in OTLP_ENDPOINTS:
+        if key not in source:
+            continue
+        try:
+            url = urlparse(source[key])
+            if (url.scheme not in {'http', 'https'} or url.hostname not in {'127.0.0.1', '::1', 'localhost'}
+                    or url.username or url.password or url.query or url.fragment or not url.port):
+                return {}
+        except (ValueError, TypeError):
+            return {}
+    rules = {**{key: {'1', '0', 'true', 'false'} for key in TELEMETRY_FLAGS},
+             **{key: {'http/protobuf', 'http/json'} for key in OTLP_PROTOCOLS},
+             **{key: {'otlp', 'none'} for key in OTLP_EXPORTERS}}
+    if any(key in source and source[key] not in values for key, values in rules.items()):
+        return {}
+    return {key: source[key] for key in (*OTLP_ENDPOINTS, *rules) if key in source}
+
+
+def scrub_environment(source, *, home=None, cloud=False, traceparent=None):
     home = home or source.get('HOME')
     if not home or not Path(home).is_absolute():
         raise ExecutorError('INVALID_HOME')
@@ -282,9 +327,13 @@ def scrub_environment(source, *, home=None, cloud=False):
         region = source.get('AWS_REGION')
         if not isinstance(region, str) or not re.fullmatch(r'[a-z]{2}(?:-[a-z]+)+-[0-9]+', region):
             raise ExecutorError('CLOUD_REGION_REQUIRED')
-        env.update(CLAUDE_CODE_USE_BEDROCK='1', AWS_REGION=region, AWS_DEFAULT_REGION=region,
+        env.update(DISABLE_ADOT_OBSERVABILITY='true', CLAUDE_CODE_USE_BEDROCK='1', AWS_REGION=region, AWS_DEFAULT_REGION=region,
                    ANTHROPIC_MODEL=CLOUD_MODEL, ANTHROPIC_DEFAULT_HAIKU_MODEL=CLOUD_MODEL,
                    ANTHROPIC_SMALL_FAST_MODEL=CLOUD_MODEL)
+    else:
+        env.update(local_telemetry_environment(source))
+        if valid_traceparent(traceparent):
+            env['TRACEPARENT'] = traceparent
     env.setdefault('LANG', 'en_US.UTF-8'); env.setdefault('TERM', 'dumb'); env.setdefault('TMPDIR', '/tmp')
     return env
 
@@ -394,7 +443,7 @@ class Runner:
         retry_after = None; rate_limited = False; head = task.base_sha; patch = b''
         guard_write = None
         try:
-            env = scrub_environment(self.environ, cloud=self.cloud)
+            env = scrub_environment(self.environ, cloud=self.cloud, traceparent=task.traceparent)
             original_gitfile = self.gitfile()
             match = re.fullmatch(rb'gitdir: ([^\r\n]+)\n?', original_gitfile[2])
             if not match:

@@ -1,0 +1,311 @@
+{
+  "version": 5,
+  "dashboardId": "",
+  "title": "Voice Latency & Spend",
+  "description": "Local Console milestone 1 template. Safe metadata only; requires producer wiring. See observability/README.md.",
+  "role": "",
+  "owner": "",
+  "created": "2026-12-02T00:00:00.000Z",
+  "tabs": [
+    {
+      "tabId": "default",
+      "name": "Overview",
+      "panels": [
+        {
+          "id": "Panel_console_0",
+          "type": "table",
+          "title": "Per-hop and session-create latency (ms)",
+          "description": "Requires the safe event fields described in observability/README.md.",
+          "config": {
+            "show_legends": false,
+            "legends_position": null,
+            "decimals": 2,
+            "wrap_table_cells": false
+          },
+          "queryType": "sql",
+          "queries": [
+            {
+              "query": "SELECT event_name, count(*) AS samples, avg(duration_ms) AS mean_ms, approx_percentile_cont(duration_ms, 0.95) AS p95_ms FROM console WHERE service_name = 'console-voice' AND duration_ms IS NOT NULL GROUP BY event_name",
+              "vrlFunctionQuery": "",
+              "customQuery": true,
+              "fields": {
+                "stream": "console",
+                "stream_type": "logs",
+                "x": [
+                  {
+                    "label": "event_name",
+                    "alias": "event_name",
+                    "column": "event_name",
+                    "color": null
+                  },
+                  {
+                    "label": "samples",
+                    "alias": "samples",
+                    "column": "samples",
+                    "color": null
+                  },
+                  {
+                    "label": "mean_ms",
+                    "alias": "mean_ms",
+                    "column": "mean_ms",
+                    "color": null
+                  },
+                  {
+                    "label": "p95_ms",
+                    "alias": "p95_ms",
+                    "column": "p95_ms",
+                    "color": null
+                  }
+                ],
+                "y": [],
+                "z": [],
+                "breakdown": [],
+                "filter": {
+                  "filterType": "group",
+                  "logicalOperator": "AND",
+                  "conditions": []
+                }
+              },
+              "config": {
+                "promql_legend": "",
+                "layer_type": "scatter",
+                "weight_fixed": 1,
+                "limit": 0,
+                "min": 0,
+                "max": 100
+              }
+            }
+          ],
+          "layout": {
+            "x": 0,
+            "y": 0,
+            "w": 24,
+            "h": 12,
+            "i": 0
+          },
+          "htmlContent": "",
+          "markdownContent": ""
+        },
+        {
+          "id": "Panel_console_1",
+          "type": "table",
+          "title": "Active voice seconds and estimated spend",
+          "description": "Requires the safe event fields described in observability/README.md.",
+          "config": {
+            "show_legends": false,
+            "legends_position": null,
+            "decimals": 2,
+            "wrap_table_cells": false
+          },
+          "queryType": "sql",
+          "queries": [
+            {
+              "query": "SELECT histogram(_timestamp, '5 minutes') AS time, sum(usage_seconds) AS active_seconds, sum(cost_usd) AS estimated_usd FROM console WHERE event_name = 'session.usage' GROUP BY time ORDER BY time",
+              "vrlFunctionQuery": "",
+              "customQuery": true,
+              "fields": {
+                "stream": "console",
+                "stream_type": "logs",
+                "x": [
+                  {
+                    "label": "time",
+                    "alias": "time",
+                    "column": "time",
+                    "color": null
+                  },
+                  {
+                    "label": "active_seconds",
+                    "alias": "active_seconds",
+                    "column": "active_seconds",
+                    "color": null
+                  },
+                  {
+                    "label": "estimated_usd",
+                    "alias": "estimated_usd",
+                    "column": "estimated_usd",
+                    "color": null
+                  }
+                ],
+                "y": [],
+                "z": [],
+                "breakdown": [],
+                "filter": {
+                  "filterType": "group",
+                  "logicalOperator": "AND",
+                  "conditions": []
+                }
+              },
+              "config": {
+                "promql_legend": "",
+                "layer_type": "scatter",
+                "weight_fixed": 1,
+                "limit": 0,
+                "min": 0,
+                "max": 100
+              }
+            }
+          ],
+          "layout": {
+            "x": 24,
+            "y": 0,
+            "w": 24,
+            "h": 12,
+            "i": 1
+          },
+          "htmlContent": "",
+          "markdownContent": ""
+        },
+        {
+          "id": "Panel_console_2",
+          "type": "table",
+          "title": "Busy, delivery, empty and superseded outcomes",
+          "description": "Requires the safe event fields described in observability/README.md.",
+          "config": {
+            "show_legends": false,
+            "legends_position": null,
+            "decimals": 2,
+            "wrap_table_cells": false
+          },
+          "queryType": "sql",
+          "queries": [
+            {
+              "query": "SELECT event_name, count(*) AS events FROM console WHERE service_name = 'console-voice' AND event_name IN ('busy', 'delivery_failed', 'empty_transcript', 'superseded', 'reply_dropped') GROUP BY event_name",
+              "vrlFunctionQuery": "",
+              "customQuery": true,
+              "fields": {
+                "stream": "console",
+                "stream_type": "logs",
+                "x": [
+                  {
+                    "label": "event_name",
+                    "alias": "event_name",
+                    "column": "event_name",
+                    "color": null
+                  },
+                  {
+                    "label": "events",
+                    "alias": "events",
+                    "column": "events",
+                    "color": null
+                  }
+                ],
+                "y": [],
+                "z": [],
+                "breakdown": [],
+                "filter": {
+                  "filterType": "group",
+                  "logicalOperator": "AND",
+                  "conditions": []
+                }
+              },
+              "config": {
+                "promql_legend": "",
+                "layer_type": "scatter",
+                "weight_fixed": 1,
+                "limit": 0,
+                "min": 0,
+                "max": 100
+              }
+            }
+          ],
+          "layout": {
+            "x": 0,
+            "y": 12,
+            "w": 24,
+            "h": 12,
+            "i": 2
+          },
+          "htmlContent": "",
+          "markdownContent": ""
+        },
+        {
+          "id": "Panel_console_3",
+          "type": "table",
+          "title": "Voice request to orchestrator join",
+          "description": "Requires the safe event fields described in observability/README.md.",
+          "config": {
+            "show_legends": false,
+            "legends_position": null,
+            "decimals": 2,
+            "wrap_table_cells": false
+          },
+          "queryType": "sql",
+          "queries": [
+            {
+              "query": "SELECT _timestamp, correlation_id, voice_request_id, orch_session_id, trace_id, span_id FROM console WHERE orch_session_id IS NOT NULL ORDER BY _timestamp DESC LIMIT 100",
+              "vrlFunctionQuery": "",
+              "customQuery": true,
+              "fields": {
+                "stream": "console",
+                "stream_type": "logs",
+                "x": [
+                  {
+                    "label": "_timestamp",
+                    "alias": "_timestamp",
+                    "column": "_timestamp",
+                    "color": null
+                  },
+                  {
+                    "label": "correlation_id",
+                    "alias": "correlation_id",
+                    "column": "correlation_id",
+                    "color": null
+                  },
+                  {
+                    "label": "voice_request_id",
+                    "alias": "voice_request_id",
+                    "column": "voice_request_id",
+                    "color": null
+                  },
+                  {
+                    "label": "orch_session_id",
+                    "alias": "orch_session_id",
+                    "column": "orch_session_id",
+                    "color": null
+                  },
+                  {
+                    "label": "trace_id",
+                    "alias": "trace_id",
+                    "column": "trace_id",
+                    "color": null
+                  },
+                  {
+                    "label": "span_id",
+                    "alias": "span_id",
+                    "column": "span_id",
+                    "color": null
+                  }
+                ],
+                "y": [],
+                "z": [],
+                "breakdown": [],
+                "filter": {
+                  "filterType": "group",
+                  "logicalOperator": "AND",
+                  "conditions": []
+                }
+              },
+              "config": {
+                "promql_legend": "",
+                "layer_type": "scatter",
+                "weight_fixed": 1,
+                "limit": 0,
+                "min": 0,
+                "max": 100
+              }
+            }
+          ],
+          "layout": {
+            "x": 24,
+            "y": 12,
+            "w": 24,
+            "h": 12,
+            "i": 3
+          },
+          "htmlContent": "",
+          "markdownContent": ""
+        }
+      ]
+    }
+  ]
+}

@@ -56,6 +56,22 @@ class FakeHC:
 
 
 class TransportTests(unittest.TestCase):
+    def test_router_derives_both_ids_from_bash_parent_for_laptop_and_cloud(self):
+        parent = '00-' + 'a' * 32 + '-' + 'b' * 16 + '-01'
+        laptop = Mock(); cloud = Mock()
+        spec = task(correlation_id='v-stale-1')
+        router = ExecutorRouter({'console': Repository(Path('/fake/console'), 'fake/console')},
+                                laptop, cloud, command=FakeGit(), settings=SETTINGS, environ={'TRACEPARENT': parent})
+        router.start(spec)
+        sent = laptop.start.call_args.args[0]
+        self.assertEqual(sent.traceparent, parent); self.assertEqual(sent.correlation_id, 'a' * 32)
+        router.start(task(repo='foreign/fork'))
+        sent = cloud.start.call_args.args[0]
+        self.assertEqual(sent.traceparent, parent); self.assertEqual(sent.correlation_id, 'a' * 32)
+        for inherited in ('', 'invalid', parent + '\n', parent.replace('a' * 32, '0' * 32)):
+            router.environ = {'TRACEPARENT': inherited}; router.start(spec)
+            self.assertEqual(laptop.start.call_args.args[0], spec)
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name); self.fake = FakeHC()
@@ -178,7 +194,7 @@ class TransportTests(unittest.TestCase):
                 self.assertFalse(any(argv[1] == 'run' for argv, _ in fake.calls))
 
     def test_router_derives_trust_and_parks_untrusted_without_laptop_fallback(self):
-        laptop = Mock(); router = ExecutorRouter(self.repos, laptop, command=self.fake, settings=SETTINGS)
+        laptop = Mock(); router = ExecutorRouter(self.repos, laptop, command=self.fake, settings=SETTINGS, environ={})
         spec = task(); router.start(spec); laptop.start.assert_called_once_with(spec)
         for foreign in (True, False):
             laptop.reset_mock(); self.fake.git.ancestor = not foreign

@@ -1,0 +1,311 @@
+{
+  "version": 5,
+  "dashboardId": "",
+  "title": "Executor Runs & Outcomes",
+  "description": "Local Console milestone 1 template. Safe metadata only; requires producer wiring. See observability/README.md.",
+  "role": "",
+  "owner": "",
+  "created": "2026-12-02T00:00:00.000Z",
+  "tabs": [
+    {
+      "tabId": "default",
+      "name": "Overview",
+      "panels": [
+        {
+          "id": "Panel_console_0",
+          "type": "table",
+          "title": "Terminal outcomes",
+          "description": "Requires the safe event fields described in observability/README.md.",
+          "config": {
+            "show_legends": false,
+            "legends_position": null,
+            "decimals": 2,
+            "wrap_table_cells": false
+          },
+          "queryType": "sql",
+          "queries": [
+            {
+              "query": "SELECT executor_transport, executor_status, count(*) AS runs FROM console WHERE event_name = 'executor.finished' GROUP BY executor_transport, executor_status",
+              "vrlFunctionQuery": "",
+              "customQuery": true,
+              "fields": {
+                "stream": "console",
+                "stream_type": "logs",
+                "x": [
+                  {
+                    "label": "executor_transport",
+                    "alias": "executor_transport",
+                    "column": "executor_transport",
+                    "color": null
+                  },
+                  {
+                    "label": "executor_status",
+                    "alias": "executor_status",
+                    "column": "executor_status",
+                    "color": null
+                  },
+                  {
+                    "label": "runs",
+                    "alias": "runs",
+                    "column": "runs",
+                    "color": null
+                  }
+                ],
+                "y": [],
+                "z": [],
+                "breakdown": [],
+                "filter": {
+                  "filterType": "group",
+                  "logicalOperator": "AND",
+                  "conditions": []
+                }
+              },
+              "config": {
+                "promql_legend": "",
+                "layer_type": "scatter",
+                "weight_fixed": 1,
+                "limit": 0,
+                "min": 0,
+                "max": 100
+              }
+            }
+          ],
+          "layout": {
+            "x": 0,
+            "y": 0,
+            "w": 24,
+            "h": 12,
+            "i": 0
+          },
+          "htmlContent": "",
+          "markdownContent": ""
+        },
+        {
+          "id": "Panel_console_1",
+          "type": "table",
+          "title": "Cold start and wall time (ms)",
+          "description": "Requires the safe event fields described in observability/README.md.",
+          "config": {
+            "show_legends": false,
+            "legends_position": null,
+            "decimals": 2,
+            "wrap_table_cells": false
+          },
+          "queryType": "sql",
+          "queries": [
+            {
+              "query": "SELECT event_name, executor_transport, avg(duration_ms) AS mean_ms, max(duration_ms) AS max_ms FROM console WHERE event_name IN ('executor.cold_start', 'executor.finished') GROUP BY event_name, executor_transport",
+              "vrlFunctionQuery": "",
+              "customQuery": true,
+              "fields": {
+                "stream": "console",
+                "stream_type": "logs",
+                "x": [
+                  {
+                    "label": "event_name",
+                    "alias": "event_name",
+                    "column": "event_name",
+                    "color": null
+                  },
+                  {
+                    "label": "executor_transport",
+                    "alias": "executor_transport",
+                    "column": "executor_transport",
+                    "color": null
+                  },
+                  {
+                    "label": "mean_ms",
+                    "alias": "mean_ms",
+                    "column": "mean_ms",
+                    "color": null
+                  },
+                  {
+                    "label": "max_ms",
+                    "alias": "max_ms",
+                    "column": "max_ms",
+                    "color": null
+                  }
+                ],
+                "y": [],
+                "z": [],
+                "breakdown": [],
+                "filter": {
+                  "filterType": "group",
+                  "logicalOperator": "AND",
+                  "conditions": []
+                }
+              },
+              "config": {
+                "promql_legend": "",
+                "layer_type": "scatter",
+                "weight_fixed": 1,
+                "limit": 0,
+                "min": 0,
+                "max": 100
+              }
+            }
+          ],
+          "layout": {
+            "x": 24,
+            "y": 0,
+            "w": 24,
+            "h": 12,
+            "i": 1
+          },
+          "htmlContent": "",
+          "markdownContent": ""
+        },
+        {
+          "id": "Panel_console_2",
+          "type": "table",
+          "title": "Tokens and estimated spend",
+          "description": "Requires the safe event fields described in observability/README.md.",
+          "config": {
+            "show_legends": false,
+            "legends_position": null,
+            "decimals": 2,
+            "wrap_table_cells": false
+          },
+          "queryType": "sql",
+          "queries": [
+            {
+              "query": "SELECT executor_harness, model, sum(input_tokens) AS input_tokens, sum(output_tokens) AS output_tokens, sum(cache_read_tokens) AS cache_read_tokens, sum(cost_usd) AS estimated_usd FROM console WHERE event_name = 'executor.finished' GROUP BY executor_harness, model",
+              "vrlFunctionQuery": "",
+              "customQuery": true,
+              "fields": {
+                "stream": "console",
+                "stream_type": "logs",
+                "x": [
+                  {
+                    "label": "executor_harness",
+                    "alias": "executor_harness",
+                    "column": "executor_harness",
+                    "color": null
+                  },
+                  {
+                    "label": "model",
+                    "alias": "model",
+                    "column": "model",
+                    "color": null
+                  },
+                  {
+                    "label": "input_tokens",
+                    "alias": "input_tokens",
+                    "column": "input_tokens",
+                    "color": null
+                  },
+                  {
+                    "label": "output_tokens",
+                    "alias": "output_tokens",
+                    "column": "output_tokens",
+                    "color": null
+                  },
+                  {
+                    "label": "cache_read_tokens",
+                    "alias": "cache_read_tokens",
+                    "column": "cache_read_tokens",
+                    "color": null
+                  },
+                  {
+                    "label": "estimated_usd",
+                    "alias": "estimated_usd",
+                    "column": "estimated_usd",
+                    "color": null
+                  }
+                ],
+                "y": [],
+                "z": [],
+                "breakdown": [],
+                "filter": {
+                  "filterType": "group",
+                  "logicalOperator": "AND",
+                  "conditions": []
+                }
+              },
+              "config": {
+                "promql_legend": "",
+                "layer_type": "scatter",
+                "weight_fixed": 1,
+                "limit": 0,
+                "min": 0,
+                "max": 100
+              }
+            }
+          ],
+          "layout": {
+            "x": 0,
+            "y": 12,
+            "w": 24,
+            "h": 12,
+            "i": 2
+          },
+          "htmlContent": "",
+          "markdownContent": ""
+        },
+        {
+          "id": "Panel_console_3",
+          "type": "table",
+          "title": "Quarantine rejections",
+          "description": "Requires the safe event fields described in observability/README.md.",
+          "config": {
+            "show_legends": false,
+            "legends_position": null,
+            "decimals": 2,
+            "wrap_table_cells": false
+          },
+          "queryType": "sql",
+          "queries": [
+            {
+              "query": "SELECT error_class, count(*) AS rejections FROM console WHERE event_name = 'executor.quarantine_rejected' GROUP BY error_class",
+              "vrlFunctionQuery": "",
+              "customQuery": true,
+              "fields": {
+                "stream": "console",
+                "stream_type": "logs",
+                "x": [
+                  {
+                    "label": "error_class",
+                    "alias": "error_class",
+                    "column": "error_class",
+                    "color": null
+                  },
+                  {
+                    "label": "rejections",
+                    "alias": "rejections",
+                    "column": "rejections",
+                    "color": null
+                  }
+                ],
+                "y": [],
+                "z": [],
+                "breakdown": [],
+                "filter": {
+                  "filterType": "group",
+                  "logicalOperator": "AND",
+                  "conditions": []
+                }
+              },
+              "config": {
+                "promql_legend": "",
+                "layer_type": "scatter",
+                "weight_fixed": 1,
+                "limit": 0,
+                "min": 0,
+                "max": 100
+              }
+            }
+          ],
+          "layout": {
+            "x": 24,
+            "y": 12,
+            "w": 24,
+            "h": 12,
+            "i": 3
+          },
+          "htmlContent": "",
+          "markdownContent": ""
+        }
+      ]
+    }
+  ]
+}

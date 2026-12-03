@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>local.console.otelcol</string>
+  <key>ProgramArguments</key><array>
+    <string>/bin/sh</string><string>-c</string>
+    <string>umask 077; set -a; . "$1/collector.env"; set +a; exec "$2/otelcol-contrib" --config="$1/otelcol.yaml"</string>
+    <string>otelcol</string>
+    <string>__HOME__/.config/console-observability</string>
+    <string>__HOME__/.local/lib/console-observability/otelcol-contrib-0.166.0</string>
+  </array>
+  <key>WorkingDirectory</key><string>__HOME__/.local/state/console-observability/collector</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>Umask</key><integer>63</integer>
+  <key>StandardOutPath</key><string>__HOME__/.local/state/console-observability/collector/stdout.log</string>
+  <key>StandardErrorPath</key><string>__HOME__/.local/state/console-observability/collector/stderr.log</string>
+</dict></plist>

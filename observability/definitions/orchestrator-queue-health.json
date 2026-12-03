@@ -1,0 +1,311 @@
+{
+  "version": 5,
+  "dashboardId": "",
+  "title": "Orchestrator & Queue Health",
+  "description": "Local Console milestone 1 template. Safe metadata only; requires producer wiring. See observability/README.md.",
+  "role": "",
+  "owner": "",
+  "created": "2026-12-02T00:00:00.000Z",
+  "tabs": [
+    {
+      "tabId": "default",
+      "name": "Overview",
+      "panels": [
+        {
+          "id": "Panel_console_0",
+          "type": "table",
+          "title": "Turn, LLM TTFT and tool latency (ms)",
+          "description": "Requires the safe event fields described in observability/README.md.",
+          "config": {
+            "show_legends": false,
+            "legends_position": null,
+            "decimals": 2,
+            "wrap_table_cells": false
+          },
+          "queryType": "sql",
+          "queries": [
+            {
+              "query": "SELECT event_name, model, tool_name_safe, avg(duration_ms) AS mean_ms, max(duration_ms) AS max_ms FROM console WHERE service_name = 'console-orch' AND duration_ms IS NOT NULL GROUP BY event_name, model, tool_name_safe",
+              "vrlFunctionQuery": "",
+              "customQuery": true,
+              "fields": {
+                "stream": "console",
+                "stream_type": "logs",
+                "x": [
+                  {
+                    "label": "event_name",
+                    "alias": "event_name",
+                    "column": "event_name",
+                    "color": null
+                  },
+                  {
+                    "label": "model",
+                    "alias": "model",
+                    "column": "model",
+                    "color": null
+                  },
+                  {
+                    "label": "tool_name_safe",
+                    "alias": "tool_name_safe",
+                    "column": "tool_name_safe",
+                    "color": null
+                  },
+                  {
+                    "label": "mean_ms",
+                    "alias": "mean_ms",
+                    "column": "mean_ms",
+                    "color": null
+                  },
+                  {
+                    "label": "max_ms",
+                    "alias": "max_ms",
+                    "column": "max_ms",
+                    "color": null
+                  }
+                ],
+                "y": [],
+                "z": [],
+                "breakdown": [],
+                "filter": {
+                  "filterType": "group",
+                  "logicalOperator": "AND",
+                  "conditions": []
+                }
+              },
+              "config": {
+                "promql_legend": "",
+                "layer_type": "scatter",
+                "weight_fixed": 1,
+                "limit": 0,
+                "min": 0,
+                "max": 100
+              }
+            }
+          ],
+          "layout": {
+            "x": 0,
+            "y": 0,
+            "w": 24,
+            "h": 12,
+            "i": 0
+          },
+          "htmlContent": "",
+          "markdownContent": ""
+        },
+        {
+          "id": "Panel_console_1",
+          "type": "table",
+          "title": "Queue depth, decisions and send spool",
+          "description": "Requires the safe event fields described in observability/README.md.",
+          "config": {
+            "show_legends": false,
+            "legends_position": null,
+            "decimals": 2,
+            "wrap_table_cells": false
+          },
+          "queryType": "sql",
+          "queries": [
+            {
+              "query": "SELECT event_name, max(queue_depth) AS peak_depth, max(spool_oldest_age_s) AS oldest_seconds FROM console WHERE event_name IN ('todoit.queue', 'todoit.decide', 'hc.spool') GROUP BY event_name",
+              "vrlFunctionQuery": "",
+              "customQuery": true,
+              "fields": {
+                "stream": "console",
+                "stream_type": "logs",
+                "x": [
+                  {
+                    "label": "event_name",
+                    "alias": "event_name",
+                    "column": "event_name",
+                    "color": null
+                  },
+                  {
+                    "label": "peak_depth",
+                    "alias": "peak_depth",
+                    "column": "peak_depth",
+                    "color": null
+                  },
+                  {
+                    "label": "oldest_seconds",
+                    "alias": "oldest_seconds",
+                    "column": "oldest_seconds",
+                    "color": null
+                  }
+                ],
+                "y": [],
+                "z": [],
+                "breakdown": [],
+                "filter": {
+                  "filterType": "group",
+                  "logicalOperator": "AND",
+                  "conditions": []
+                }
+              },
+              "config": {
+                "promql_legend": "",
+                "layer_type": "scatter",
+                "weight_fixed": 1,
+                "limit": 0,
+                "min": 0,
+                "max": 100
+              }
+            }
+          ],
+          "layout": {
+            "x": 24,
+            "y": 0,
+            "w": 24,
+            "h": 12,
+            "i": 1
+          },
+          "htmlContent": "",
+          "markdownContent": ""
+        },
+        {
+          "id": "Panel_console_2",
+          "type": "table",
+          "title": "Sweep, sync, asleep skips and orchestrator errors",
+          "description": "Requires the safe event fields described in observability/README.md.",
+          "config": {
+            "show_legends": false,
+            "legends_position": null,
+            "decimals": 2,
+            "wrap_table_cells": false
+          },
+          "queryType": "sql",
+          "queries": [
+            {
+              "query": "SELECT event_name, error_class, count(*) AS events FROM console WHERE event_name IN ('pr_sweep.finished', 'linear_sync.finished', 'laptop_asleep', 'orch.error') GROUP BY event_name, error_class",
+              "vrlFunctionQuery": "",
+              "customQuery": true,
+              "fields": {
+                "stream": "console",
+                "stream_type": "logs",
+                "x": [
+                  {
+                    "label": "event_name",
+                    "alias": "event_name",
+                    "column": "event_name",
+                    "color": null
+                  },
+                  {
+                    "label": "error_class",
+                    "alias": "error_class",
+                    "column": "error_class",
+                    "color": null
+                  },
+                  {
+                    "label": "events",
+                    "alias": "events",
+                    "column": "events",
+                    "color": null
+                  }
+                ],
+                "y": [],
+                "z": [],
+                "breakdown": [],
+                "filter": {
+                  "filterType": "group",
+                  "logicalOperator": "AND",
+                  "conditions": []
+                }
+              },
+              "config": {
+                "promql_legend": "",
+                "layer_type": "scatter",
+                "weight_fixed": 1,
+                "limit": 0,
+                "min": 0,
+                "max": 100
+              }
+            }
+          ],
+          "layout": {
+            "x": 0,
+            "y": 12,
+            "w": 24,
+            "h": 12,
+            "i": 2
+          },
+          "htmlContent": "",
+          "markdownContent": ""
+        },
+        {
+          "id": "Panel_console_3",
+          "type": "table",
+          "title": "Orchestrator token usage",
+          "description": "Requires the safe event fields described in observability/README.md.",
+          "config": {
+            "show_legends": false,
+            "legends_position": null,
+            "decimals": 2,
+            "wrap_table_cells": false
+          },
+          "queryType": "sql",
+          "queries": [
+            {
+              "query": "SELECT model, sum(input_tokens) AS input_tokens, sum(output_tokens) AS output_tokens, sum(cache_read_tokens) AS cache_read_tokens FROM console WHERE service_name = 'console-orch' GROUP BY model",
+              "vrlFunctionQuery": "",
+              "customQuery": true,
+              "fields": {
+                "stream": "console",
+                "stream_type": "logs",
+                "x": [
+                  {
+                    "label": "model",
+                    "alias": "model",
+                    "column": "model",
+                    "color": null
+                  },
+                  {
+                    "label": "input_tokens",
+                    "alias": "input_tokens",
+                    "column": "input_tokens",
+                    "color": null
+                  },
+                  {
+                    "label": "output_tokens",
+                    "alias": "output_tokens",
+                    "column": "output_tokens",
+                    "color": null
+                  },
+                  {
+                    "label": "cache_read_tokens",
+                    "alias": "cache_read_tokens",
+                    "column": "cache_read_tokens",
+                    "color": null
+                  }
+                ],
+                "y": [],
+                "z": [],
+                "breakdown": [],
+                "filter": {
+                  "filterType": "group",
+                  "logicalOperator": "AND",
+                  "conditions": []
+                }
+              },
+              "config": {
+                "promql_legend": "",
+                "layer_type": "scatter",
+                "weight_fixed": 1,
+                "limit": 0,
+                "min": 0,
+                "max": 100
+              }
+            }
+          ],
+          "layout": {
+            "x": 24,
+            "y": 12,
+            "w": 24,
+            "h": 12,
+            "i": 3
+          },
+          "htmlContent": "",
+          "markdownContent": ""
+        }
+      ]
+    }
+  ]
+}

@@ -17,8 +17,76 @@ from executors.exec_runner import (ExecutorError, Git, MAX_BRIEF, MAX_EVENTS, MA
                                   Runner, TaskSpec, clean_report, harness_argv, scrub_environment, verify_trust)
 from helpers import BASE, HEAD, FakeGit, FakeProcess, SETTINGS, task
 
+TRACEPARENT = '00-' + 'a' * 32 + '-' + 'b' * 16 + '-01'
+
 
 class ContractTests(unittest.TestCase):
+    def test_optional_trace_fields_roundtrip_and_reject_invalid_values_in_schema_and_runtime(self):
+        schema = json.loads(Path(__file__).parents[1].joinpath('task.schema.json').read_text())
+        self.assertFalse(schema['additionalProperties'])
+        self.assertNotIn('traceparent', schema['required'])
+        self.assertNotIn('traceparent', task().to_dict())
+        spec = task(traceparent=TRACEPARENT, correlation_id='v-fake-42')
+        self.assertEqual(TaskSpec.from_dict(spec.to_dict()), spec)
+        examples = {
+            'traceparent': [TRACEPARENT, TRACEPARENT[:-2] + '00'],
+            'correlation_id': ['v-fake-42', 'a' * 32],
+        }
+        invalid = {
+            'traceparent': ['', TRACEPARENT.upper(), TRACEPARENT + '\n', TRACEPARENT.replace('a' * 32, '0' * 32),
+                            TRACEPARENT.replace('b' * 16, '0' * 16), TRACEPARENT.replace('00-', '01-', 1)],
+            'correlation_id': ['', 'has space', '../escape', 'x\ny', 'value\n', 'x' * 129],
+        }
+        for key in examples:
+            pattern = schema['properties'][key]['pattern']
+            for value in examples[key]:
+                self.assertIsNotNone(re.search(pattern, value))
+            for value in invalid[key]:
+                with self.subTest(key=key, value=value):
+                    self.assertIsNone(re.search(pattern, value))
+                    with self.assertRaises(ExecutorError):
+                        TaskSpec.from_dict({**task().to_dict(), key: value})
+            with self.assertRaises(ExecutorError):
+                TaskSpec.from_dict({**task().to_dict(), key: None})
+
+    def test_only_validated_task_parent_and_local_telemetry_allowlist_reach_harness(self):
+        source = dict(HOME='/Users/mock', USER='mock', AWS_REGION='us-west-2', TRACEPARENT=TRACEPARENT.replace('a', 'c'),
+            CLAUDE_CODE_ENABLE_TELEMETRY='1', CLAUDE_CODE_ENHANCED_TELEMETRY_BETA='1',
+            OTEL_EXPORTER_OTLP_ENDPOINT='http://127.0.0.1:4318', OTEL_EXPORTER_OTLP_PROTOCOL='http/protobuf',
+            OTEL_TRACES_EXPORTER='otlp', OTEL_METRICS_EXPORTER='otlp', OTEL_LOGS_EXPORTER='otlp',
+            OTEL_LOG_USER_PROMPTS='1', OTEL_LOG_TOOL_DETAILS='1', OTEL_LOG_FUTURE_CONTENT='1',
+            OTEL_RESOURCE_ATTRIBUTES='user.email=private@example.invalid', OTEL_SERVICE_NAME='private-name',
+            OTEL_EXPORTER_OTLP_HEADERS='Authorization=Bearer fake', HTTPS_PROXY='http://example.invalid')
+        env = scrub_environment(source, traceparent=TRACEPARENT)
+        self.assertEqual(env['TRACEPARENT'], TRACEPARENT)
+        for key in ('CLAUDE_CODE_ENABLE_TELEMETRY', 'CLAUDE_CODE_ENHANCED_TELEMETRY_BETA',
+                    'OTEL_EXPORTER_OTLP_ENDPOINT', 'OTEL_EXPORTER_OTLP_PROTOCOL',
+                    'OTEL_TRACES_EXPORTER', 'OTEL_METRICS_EXPORTER', 'OTEL_LOGS_EXPORTER'):
+            self.assertEqual(env[key], source[key])
+        for key in ('OTEL_LOG_USER_PROMPTS', 'OTEL_LOG_TOOL_DETAILS', 'OTEL_LOG_FUTURE_CONTENT',
+                    'OTEL_RESOURCE_ATTRIBUTES', 'OTEL_SERVICE_NAME', 'OTEL_EXPORTER_OTLP_HEADERS', 'HTTPS_PROXY'):
+            self.assertNotIn(key, env)
+        self.assertIn('TRACEPARENT=' + TRACEPARENT, harness_argv(task(), env))
+        self.assertNotIn('TRACEPARENT', scrub_environment(source))
+        self.assertNotIn('TRACEPARENT', scrub_environment(source, traceparent='invalid'))
+        cloud = scrub_environment(source, cloud=True, traceparent=TRACEPARENT)
+        self.assertFalse(any(key.startswith(('OTEL_', 'TRACEPARENT', 'CLAUDE_CODE_ENABLE_TELEMETRY',
+                                             'CLAUDE_CODE_ENHANCED_TELEMETRY')) for key in cloud))
+        self.assertEqual(cloud['DISABLE_ADOT_OBSERVABILITY'], 'true')
+        self.assertEqual(cloud['AWS_REGION'], 'us-west-2')
+        self.assertEqual(cloud['AWS_DEFAULT_REGION'], 'us-west-2')
+        for override in [dict(OTEL_EXPORTER_OTLP_ENDPOINT='https://example.invalid:4318'),
+                         dict(OTEL_EXPORTER_OTLP_LOGS_ENDPOINT='https://example.invalid:4318/v1/logs'),
+                         dict(OTEL_EXPORTER_OTLP_ENDPOINT='http://fake@127.0.0.1:4318'),
+                         dict(OTEL_EXPORTER_OTLP_ENDPOINT='http://127.0.0.1:4318?token=fake'),
+                         dict(OTEL_EXPORTER_OTLP_ENDPOINT='http://127.0.0.1:invalid'),
+                         dict(OTEL_TRACES_EXPORTER='console'), dict(OTEL_EXPORTER_OTLP_PROTOCOL='grpc')]:
+            with self.subTest(override=override):
+                rejected = scrub_environment({**source, **override}, traceparent=TRACEPARENT)
+                self.assertFalse(any(key.startswith('OTEL_') or key in ('CLAUDE_CODE_ENABLE_TELEMETRY',
+                    'CLAUDE_CODE_ENHANCED_TELEMETRY_BETA') for key in rejected))
+                self.assertEqual(rejected['TRACEPARENT'], TRACEPARENT)
+
     def test_schema_rejects_caller_trust_refs_creds_and_unsupported_harnesses(self):
         data = task().to_dict()
         with self.assertRaisesRegex(ExecutorError, 'Unknown task'):
@@ -128,6 +196,14 @@ class RunnerTests(unittest.TestCase):
         argv, kwargs = self.calls[0]; self.assertTrue(kwargs['start_new_session']); self.assertNotIn('GH_TOKEN', kwargs['env'])
         self.assertTrue(any('format-patch' in argv and '--binary' in argv for argv, _ in self.git.calls))
         self.assertTrue(any('commit' in argv and '--no-verify' in argv for argv, _ in self.git.calls))
+
+    def test_runner_passes_task_trace_context_through_env_i_to_child(self):
+        self.env['TRACEPARENT'] = TRACEPARENT.replace('a', 'c')
+        result = self.runner(FakeProcess()).run(task(traceparent=TRACEPARENT))
+        self.assertEqual(result.status, 'succeeded')
+        argv, options = self.calls[0]
+        self.assertEqual(options['env']['TRACEPARENT'], TRACEPARENT)
+        self.assertIn('TRACEPARENT=' + TRACEPARENT, argv)
         self.assertTrue(all('core.hooksPath=/dev/null' in argv for argv, _ in self.git.calls))
 
     def test_wrapper_rechecks_trust_head_and_dirty_before_harness(self):

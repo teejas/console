@@ -22,6 +22,13 @@ processes. The standalone runner hash test executes only `--sha256` locally. `ma
   validates types, UTF-8 byte limits, the canonical UUID/`exec/<run_id>` branch,
   a full Claude model ID with or without a date suffix (aliases are rejected),
   and M1 harness/credential restrictions without dependencies.
+  Optional `traceparent` (W3C version 00) and `correlation_id` fields are strictly
+  validated; the router derives both from a valid Bash `TRACEPARENT` environment
+  variable. The laptop harness receives the validated task parent plus an
+  explicit allowlist of loopback OTLP settings through `env -i`; content flags
+  and telemetry headers never pass through. Cloud tasks retain IDs in JSON only.
+  See [local observability](../observability/README.md) for the env allowlist,
+  opt-in collector templates, dashboard definitions and held voice wiring.
 - `contract.py`: `ExecutorTransport.start/stream/status/cancel/collect/cleanup`,
   `RunHandle`, `RunState`, and an atomic, locked state store. Starting is persisted
   before remote mutation. A dropped starting/running run becomes outcome_unknown;

@@ -1,0 +1,146 @@
+[
+  {
+    "name": "voice_session_unconfirmed_or_long",
+    "org_id": "default",
+    "stream_type": "logs",
+    "stream_name": "console",
+    "is_real_time": false,
+    "query_condition": {
+      "type": "sql",
+      "conditions": null,
+      "sql": "SELECT correlation_id, event_name, duration_ms FROM (SELECT correlation_id, event_name, duration_ms, session_close_confirmed, row_number() OVER (PARTITION BY correlation_id ORDER BY _timestamp DESC) AS seq FROM console WHERE event_name IN ('session.open', 'session.heartbeat', 'session.close')) WHERE seq = 1 AND ((event_name = 'session.close' AND session_close_confirmed = false) OR (event_name <> 'session.close' AND duration_ms > 1800000))",
+      "promql": null,
+      "promql_condition": null,
+      "aggregation": null,
+      "vrl_function": null,
+      "search_event_type": null,
+      "multi_time_range": []
+    },
+    "trigger_condition": {
+      "period": 1440,
+      "operator": ">=",
+      "threshold": 1,
+      "frequency": 1,
+      "frequency_type": "minutes",
+      "cron": "",
+      "silence": 30,
+      "timezone": "UTC"
+    },
+    "destinations": [
+      "REPLACE_WITH_LOCAL_DESTINATION"
+    ],
+    "context_attributes": {},
+    "row_template": "",
+    "description": "Latest session heartbeat exceeds 30 minutes, or latest close is unconfirmed. Heartbeat every minute; correlation_id is the voice session ID for session.* events.",
+    "enabled": false,
+    "tz_offset": 0
+  },
+  {
+    "name": "sweep_or_sync_two_consecutive_failures",
+    "org_id": "default",
+    "stream_type": "logs",
+    "stream_name": "console",
+    "is_real_time": false,
+    "query_condition": {
+      "type": "sql",
+      "conditions": null,
+      "sql": "SELECT event_name FROM (SELECT event_name, error_class, row_number() OVER (PARTITION BY event_name ORDER BY _timestamp DESC) AS seq FROM console WHERE event_name IN ('pr_sweep.finished', 'linear_sync.finished')) WHERE seq <= 2 GROUP BY event_name HAVING count(*) = 2 AND count(error_class) = 2",
+      "promql": null,
+      "promql_condition": null,
+      "aggregation": null,
+      "vrl_function": null,
+      "search_event_type": null,
+      "multi_time_range": []
+    },
+    "trigger_condition": {
+      "period": 1440,
+      "operator": ">=",
+      "threshold": 1,
+      "frequency": 1,
+      "frequency_type": "minutes",
+      "cron": "",
+      "silence": 30,
+      "timezone": "UTC"
+    },
+    "destinations": [
+      "REPLACE_WITH_LOCAL_DESTINATION"
+    ],
+    "context_attributes": {},
+    "row_template": "",
+    "description": "The two latest completed runs of the same job both failed. Successful runs must omit error_class; emit exactly one finished event per run.",
+    "enabled": false,
+    "tz_offset": 0
+  },
+  {
+    "name": "send_spool_stuck_or_orch_error_spike",
+    "org_id": "default",
+    "stream_type": "logs",
+    "stream_name": "console",
+    "is_real_time": false,
+    "query_condition": {
+      "type": "sql",
+      "conditions": null,
+      "sql": "SELECT 'send_spool_stuck' AS reason, max(spool_oldest_age_s) AS value FROM console WHERE event_name = 'hc.spool' HAVING max(spool_oldest_age_s) > 1800 UNION ALL SELECT 'orch_error_spike' AS reason, count(*) AS value FROM console WHERE event_name = 'orch.error' HAVING count(*) >= 5",
+      "promql": null,
+      "promql_condition": null,
+      "aggregation": null,
+      "vrl_function": null,
+      "search_event_type": null,
+      "multi_time_range": []
+    },
+    "trigger_condition": {
+      "period": 5,
+      "operator": ">=",
+      "threshold": 1,
+      "frequency": 1,
+      "frequency_type": "minutes",
+      "cron": "",
+      "silence": 30,
+      "timezone": "UTC"
+    },
+    "destinations": [
+      "REPLACE_WITH_LOCAL_DESTINATION"
+    ],
+    "context_attributes": {},
+    "row_template": "",
+    "description": "Spool age over 30 minutes or at least 5 orchestrator errors in 5 minutes. Review the spike threshold before enabling.",
+    "enabled": false,
+    "tz_offset": 0
+  },
+  {
+    "name": "daily_estimated_voice_executor_spend",
+    "org_id": "default",
+    "stream_type": "logs",
+    "stream_name": "console",
+    "is_real_time": false,
+    "query_condition": {
+      "type": "sql",
+      "conditions": null,
+      "sql": "SELECT sum(cost_usd) AS estimated_usd FROM console WHERE event_name IN ('session.usage', 'executor.finished') AND date_format(_timestamp, '%Y-%m-%d', 'UTC') = to_char(now(), '%Y-%m-%d') HAVING sum(cost_usd) > 10.0",
+      "promql": null,
+      "promql_condition": null,
+      "aggregation": null,
+      "vrl_function": null,
+      "search_event_type": null,
+      "multi_time_range": []
+    },
+    "trigger_condition": {
+      "period": 1440,
+      "operator": ">=",
+      "threshold": 1,
+      "frequency": 1,
+      "frequency_type": "minutes",
+      "cron": "",
+      "silence": 30,
+      "timezone": "UTC"
+    },
+    "destinations": [
+      "REPLACE_WITH_LOCAL_DESTINATION"
+    ],
+    "context_attributes": {},
+    "row_template": "",
+    "description": "UTC calendar-day estimated voice plus executor spend exceeds the example USD 10 threshold. Replace the threshold before enabling; usage events must contain increments, not cumulative totals.",
+    "enabled": false,
+    "tz_offset": 0
+  }
+]
