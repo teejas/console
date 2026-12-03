@@ -23,6 +23,10 @@ services:
       ZO_CORS_ALLOWED_ORIGINS: http://127.0.0.1:5080,http://localhost:5080
       ZO_COMPACT_DATA_RETENTION_DAYS: "30"
       ZO_TELEMETRY: "false"
+      # Disable startup and periodic model-pricing syncs from GitHub (v1.2.0).
+      ZO_MODEL_PRICING_ENABLED: "false"
+      # Disable automatic MaxMind GeoIP database/checksum downloads (v1.2.0).
+      ZO_MMDB_DISABLE_DOWNLOAD: "true"
       ZO_KEYEVENT_TELEMETRY_URL: ""
       ZO_USAGE_REPORTING_ENABLED: "false"
       ZO_USAGE_REPORTING_ERRORS_ENABLED: "false"

@@ -10,7 +10,13 @@ umask 077
 #   mkdir -p "$HOME/.docker/cli-plugins"
 #   ln -sfn "$(brew --prefix)/opt/docker-compose/bin/docker-compose" \
 #     "$HOME/.docker/cli-plugins/docker-compose"
-#   brew services start colima
+#   # Run from observability/ BEFORE the first Colima start.
+#   obs_colima_home="${COLIMA_HOME:-$HOME/.colima}"
+#   mkdir -p "$obs_colima_home/_lima/_config"
+#   # If override.yaml exists, prepend the portForwards rule to it (see README).
+#   cp -n lima-override.yaml "$obs_colima_home/_lima/_config/override.yaml"
+#   colima start --runtime docker --port-forwarder ssh \
+#     --network-address=false --network-host-addresses=false
 #   # Wait for Colima VM to be ready: colima status
 #
 # Ubuntu (native Docker Engine + Compose plugin; see Docker Engine Ubuntu docs):

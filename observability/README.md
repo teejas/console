@@ -68,9 +68,23 @@ brew install colima docker docker-compose
 mkdir -p "$HOME/.docker/cli-plugins"
 ln -sfn "$(brew --prefix)/opt/docker-compose/bin/docker-compose" \
   "$HOME/.docker/cli-plugins/docker-compose"
-brew services start colima
+
+# Run from observability/ BEFORE the first Colima start.
+obs_colima_home="${COLIMA_HOME:-$HOME/.colima}"
+mkdir -p "$obs_colima_home/_lima/_config"
+cp -n lima-override.yaml "$obs_colima_home/_lima/_config/override.yaml"
+colima start --runtime docker --port-forwarder ssh \
+  --network-address=false --network-host-addresses=false
 colima status
 ```
+
+Install [lima-override.yaml](lima-override.yaml) before starting Colima so guest
+DNS port 53 is never published on the Mac; Compose publishes the stack's HTTP
+ports on `127.0.0.1` only. If `override.yaml` already exists, **prepend** this
+file's `portForwards` entry to its existing list instead of replacing the file
+or adding a duplicate top-level key. `cp -n` leaves existing files unchanged;
+verify the rule is present before starting. This override applies to **all
+Colima profiles** under the selected `COLIMA_HOME`.
 
 **Ubuntu (native Docker Engine + Compose plugin):** follow
 [Install Docker Engine on Ubuntu](https://docs.docker.com/engine/install/ubuntu/)
@@ -81,6 +95,54 @@ sudo apt-get update
 sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin
 sudo systemctl enable --now docker
 ```
+
+### Apply DNS forwarding hardening to an existing Mac VM
+
+The following commands are for a later maintenance window; they interrupt the
+stack while Colima restarts. They have **not** been run for this change. From
+`observability/` (merge the override first if it already exists, as above):
+
+```sh
+obs_colima_home="${COLIMA_HOME:-$HOME/.colima}"
+mkdir -p "$obs_colima_home/_lima/_config"
+cp -n lima-override.yaml "$obs_colima_home/_lima/_config/override.yaml"
+colima stop
+colima start --port-forwarder ssh \
+  --network-address=false --network-host-addresses=false
+
+# Expected: no TCP listener on port 53 (127.0.0.1 only is also acceptable).
+lsof -nP -iTCP:53 -sTCP:LISTEN
+# An empty lsof result exits 1; any *:53 / [::]:53 / 0.0.0.0:53 fails this check.
+
+# The stack's existing restart policy should bring it back; verify it.
+docker compose -f compose.yaml ps
+docker compose -f compose.yaml port openobserve 5080
+docker compose -f compose.yaml port otelcol 4318
+curl -fsS http://127.0.0.1:5080/healthz
+```
+
+**Why this rule:** In Lima 2.3.0, the macOS SSH forwarder handles privileged
+loopback ports with a wildcard listener, checking the client's source address
+only after accepting the TCP connection. That explains a successful remote TCP
+connect followed by unanswered DNS queries
+([pinned macOS forwarder source](https://github.com/lima-vm/lima/blob/v2.3.0/pkg/hostagent/port_darwin.go)).
+The rule skips forwarding guest port 53 for TCP and UDP on every guest address;
+`guestIPMustBeZero: false` also covers `127.0.0.1` and `::1`.
+Lima prepends global override rules and stops at the first matching rule
+([pinned merge logic](https://github.com/lima-vm/lima/blob/v2.3.0/pkg/limayaml/defaults.go),
+[matching logic](https://github.com/lima-vm/lima/blob/v2.3.0/pkg/hostagent/port.go),
+[override documentation](https://github.com/lima-vm/lima/blob/v2.3.0/templates/default.yaml#L674-L711)).
+Colima 0.10.3 regenerates broad forwarding rules, so editing its generated
+`lima.yaml` would not persist
+([pinned Colima generator](https://github.com/abiosoft/colima/blob/v0.10.3/environment/vm/lima/yaml.go)).
+Setting `network.dns` disables Lima's host resolver but still configures the
+guest's dnsmasq service, so it does not prevent this forwarding
+([pinned DNS setup](https://github.com/abiosoft/colima/blob/v0.10.3/environment/vm/lima/dns.go)).
+The override leaves guest DNS resolution and the Docker socket forwarding
+rules intact. Offline validation with Lima 2.3.0 and a copy of the VM config
+confirmed that the port-53 ignore rule comes first and all three existing
+Docker/containerd socket forwards remain. Post-restart listener removal and
+DNS/stack health remain **unverified** until the commands above are run.
 
 ### Private credentials and pre-start validation
 
@@ -175,6 +237,22 @@ docker compose -f compose.yaml down -v
 - **OpenObserve hardening:** [compose.yaml](compose.yaml) sets `ZO_TELEMETRY=false`
   and disables usage/error reporting, synthetics, profiling, RUM, and self
   tracing, with 30-day retention and local disk mode (`openobserve_data:/data`).
+  It also sets `ZO_MODEL_PRICING_ENABLED=false` and
+  `ZO_MMDB_DISABLE_DOWNLOAD=true`: these independent switches disable the
+  startup/periodic GitHub pricing sync and MaxMind GeoIP downloads, respectively.
+  Model costs must then come from ingested spans, and GeoIP enrichment needs
+  locally supplied databases. Verified against the pinned v1.2.0
+  [configuration declarations](https://github.com/openobserve/openobserve/blob/v1.2.0/src/config/src/config.rs)
+  and [job startup guards](https://github.com/openobserve/openobserve/blob/v1.2.0/src/jobs/src/job/mod.rs).
+  The [environment reference](https://openobserve.ai/docs/administration/configuration/environment-variables/#maxmind-geoip)
+  documents the MMDB switch; it does not currently list the model-pricing switch,
+  so the pinned source is authoritative for that setting. These flags take
+  effect when OpenObserve is next recreated with this Compose configuration;
+  suppression of the two outbound jobs is **unverified** in a running container
+  because this change does not recreate it. To apply them later, from
+  `observability/`, run `docker compose -f compose.yaml config --quiet` followed
+  by `docker compose -f compose.yaml up -d --no-deps openobserve`; this recreates
+  OpenObserve when its environment changes.
   [openobserve.env.example](openobserve.env.example) carries only the root login
   credentials.
 
