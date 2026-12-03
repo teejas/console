@@ -1,3 +1,4 @@
+import { redactSecrets } from './secret-redaction.mjs';
 import { execFile } from 'node:child_process';
 import { summarizeOrchestratorStatus } from './blocked-alerts.mjs';
 import { DEFAULT_SETTINGS } from './settings-schema.mjs';
@@ -15,6 +16,7 @@ export function sanitizeHcStderr(stderr, redactValues = [], { firstLine = false 
     .replace(/("(?:api_?key|token|authorization|password|secret)"\s*:\s*)"(?:\\.|[^"\\])*"/gi, '$1"[redacted]"')
     .replace(/\b((?:api[-_]?key|token|authorization|password|secret)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, '$1[redacted]')
     .replace(/\/(?:Users|home|private|tmp|var|etc|opt|usr)\/[^\s"'<>]*/g, '[path]');
+  text = redactSecrets(text);
   return (firstLine ? text.split(/\r?\n/, 1)[0] : text).replace(/[\x00-\x1f\x7f]/g, ' ').slice(0, 2048);
 }
 

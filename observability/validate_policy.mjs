@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { test } from 'node:test';
 import { parse } from 'yaml';
+import { SECRET_TOKEN_PATTERNS } from '../voice/src/secret-redaction.mjs';
 import { SAFE_ATTRIBUTE_KEYS } from '../voice/src/telemetry.mjs';
 
 const dir = path.dirname(fileURLToPath(import.meta.url));
@@ -136,6 +137,7 @@ test('collector pipelines, container endpoints, queue bounds, allowlist parity, 
 });
 
 test('collector blocked_values catches fake secrets including Slack and 40-char AWS-secret shapes without blocking safe IDs', () => {
+  assert.deepEqual(base.processors.redaction.blocked_values, SECRET_TOKEN_PATTERNS);
   const regexes = base.processors.redaction.blocked_values.map(compileRe2);
   const fakeSecrets = [
     'Bearer fake-token',
@@ -151,6 +153,8 @@ test('collector blocked_values catches fake secrets including Slack and 40-char 
     'xoxb-1234567890-FAKESECRET',
     'xoxp-1234567890-FAKESECRET',
     'xoxr-1234567890-FAKESECRET',
+    'xoxs-1234567890-FAKESECRET',
+    'ASIA' + 'A'.repeat(16),
     'AKIA1234567890123456', // trufflehog:ignore
     'wJalrXUtnFEMI/K7MDENG/bPxRfiCYFAKEKEY123',
     'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789+abc',

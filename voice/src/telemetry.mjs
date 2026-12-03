@@ -1,5 +1,6 @@
 // Best-effort, local OTLP/HTTP JSON via the lean OpenTelemetry JS SDK.
 // Lazy-loaded only when a valid loopback endpoint is configured; fail-open if absent.
+import { containsSecret } from './secret-redaction.mjs';
 import { randomBytes } from 'node:crypto';
 import http from 'node:http';
 import https from 'node:https';
@@ -18,7 +19,6 @@ export const SAFE_ATTRIBUTE_KEYS = Object.freeze([
   'speech_to_dispatch_ms', 'speech_to_first_audio_ms', 'speech_to_spoken_ms',
 ]);
 const allowed = new Set(SAFE_ATTRIBUTE_KEYS);
-const blocked = /(?:bearer\s+|sk-[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9]{8,}|github_pat_[a-z0-9_]{8,}|xox[abpr]-[a-z0-9-]{8,}|AKIA[A-Z0-9]{16}|(?:^|[^A-Za-z0-9/+])(?:[A-Za-z0-9/+]{40}|[A-Za-z0-9/+]{39}=|[A-Za-z0-9/+]{38}==)(?:$|[^A-Za-z0-9/+=])|eyJ[a-z0-9_-]+\.[a-z0-9_-]+\.[a-z0-9_-]+)/i;
 const identifier = /^[a-zA-Z0-9_.:/+-]{1,128}(?![\s\S])/;
 const signalName = /^[a-zA-Z][a-zA-Z0-9_.-]{0,63}(?![\s\S])/;
 const EXPORT_RESULT_SUCCESS = 0;
@@ -34,7 +34,7 @@ const DROP_CLASSES = new Set([
 export function safeAttributes(attributes = {}) {
   return Object.fromEntries(Object.entries(attributes).filter(([key, value]) => allowed.has(key) && (
     typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value) && value >= 0)
-    || (typeof value === 'string' && identifier.test(value) && !blocked.test(value))
+    || (typeof value === 'string' && identifier.test(value) && !containsSecret(value))
   )));
 }
 
@@ -162,7 +162,7 @@ export function createTelemetry({
 
   /** @param {string} name @param {{ parent?: string }} [options] */
   function noopSpan(name, { parent } = {}) {
-    if (!signalName.test(name) || blocked.test(name)) throw new TypeError('Use a static span name');
+    if (!signalName.test(name) || containsSecret(name)) throw new TypeError('Use a static span name');
     const parentContext = parseTraceparent(parent);
     const context = {
       traceId: parentContext?.traceId ?? randomBytes(16).toString('hex'),
@@ -330,7 +330,7 @@ export function createTelemetry({
   return Object.freeze({
     /** @param {string} name @param {{ parent?: string, attributes?: Record<string, any> }} [options] */
     startSpan(name, { parent, attributes: initial = {} } = {}) {
-      if (!signalName.test(name) || blocked.test(name)) throw new TypeError('Use a static span name');
+      if (!signalName.test(name) || containsSecret(name)) throw new TypeError('Use a static span name');
       const parentContext = parseTraceparent(parent);
       if (closed || (parentContext && !(parentContext.traceFlags & 1))) {
         return noopSpan(name, { parent });
@@ -362,7 +362,7 @@ export function createTelemetry({
     },
     /** @param {string} name @param {number} [value] @param {Record<string, any>} [attrs] */
     counter(name, value = 1, attrs = {}) {
-      if (!signalName.test(name) || blocked.test(name) || !Number.isFinite(value) || value < 0) return false;
+      if (!signalName.test(name) || containsSecret(name) || !Number.isFinite(value) || value < 0) return false;
       if (closed) return false;
       let instrument = counters.get(name);
       if (!instrument) {
@@ -375,7 +375,7 @@ export function createTelemetry({
     },
     /** @param {string} name @param {Record<string, any>} [attrs] @param {{ traceparent?: string }} [context] */
     log(name, attrs = {}, context = {}) {
-      if (!signalName.test(name) || blocked.test(name)) return false;
+      if (!signalName.test(name) || containsSecret(name)) return false;
       if (closed) return false;
       const parsed = parseTraceparent(context?.traceparent);
       const logCtx = parsed
