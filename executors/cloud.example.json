@@ -1,0 +1,12 @@
+{
+  "runtime_arn": "arn:aws:bedrock-agentcore:<AWS_REGION>:<AWS_ACCOUNT_ID>:runtime/<RUNTIME_ID>",
+  "sso_profile": "<SSO_PROFILE>",
+  "public_repo": "<GITHUB_OWNER>/<PUBLIC_FIXTURE_REPO>",
+  "account_id": "<AWS_ACCOUNT_ID>",
+  "expected_sso_user": "<SSO_USER>",
+  "expected_sso_role": "<SSO_PERMISSION_SET>",
+  "blocked_repo_owners": [
+    "<PRIVATE_ORG>"
+  ],
+  "region": "<AWS_REGION>"
+}

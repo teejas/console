@@ -1,0 +1,18 @@
+{
+  "laptop_machine": "<LAPTOP_HC_MACHINE>",
+  "trusted_repositories": {
+    "console": "<GITHUB_OWNER>/console",
+    "project": "<GITHUB_ORG>/<REPOSITORY>"
+  },
+  "git_hosts": [
+    "github.com"
+  ],
+  "repository_paths": {
+    "console": {
+      "mini_path": "~/src/console",
+      "laptop_path": "src/console"
+    }
+  },
+  "git_author_name": "<AUTHOR_NAME>",
+  "git_author_email": "user@example.com"
+}

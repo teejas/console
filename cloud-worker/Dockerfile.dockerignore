@@ -1,0 +1,8 @@
+**
+!executors/
+!executors/__init__.py
+!executors/exec_runner.py
+!executors/cloud_protocol.py
+!cloud-worker/
+!cloud-worker/server.py
+!cloud-worker/entrypoint.sh

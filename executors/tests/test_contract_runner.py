@@ -1,0 +1,351 @@
+import dataclasses
+import io
+import json
+import os
+import re
+from pathlib import Path
+import signal
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+import sys
+import time
+
+from executors.contract import CloudTransport, RunHandle, StateStore
+from executors.exec_runner import (ExecutorError, Git, MAX_BRIEF, MAX_EVENTS, MAX_PATCH, MAX_REPORT,
+                                  Runner, TaskSpec, clean_report, harness_argv, scrub_environment, verify_trust)
+from helpers import BASE, HEAD, FakeGit, FakeProcess, SETTINGS, task
+
+
+class ContractTests(unittest.TestCase):
+    def test_schema_rejects_caller_trust_refs_creds_and_unsupported_harnesses(self):
+        data = task().to_dict()
+        with self.assertRaisesRegex(ExecutorError, 'Unknown task'):
+            TaskSpec.from_dict({**data, 'trust': 'trusted'})
+        for override in [{'base_sha': 'refs/pull/9/head'}, {'creds': ['GH_TOKEN']},
+                         {'harness': 'codex'}, {'harness': 'opencode'}, {'brief': 'x' * (MAX_BRIEF + 1)}]:
+            with self.subTest(override=list(override)), self.assertRaises(ExecutorError):
+                TaskSpec.from_dict({**data, **override})
+        with self.assertRaises(ExecutorError):
+            RunHandle('../../escape')
+
+    def test_full_model_ids_with_or_without_date_suffix_are_accepted(self):
+        schema = json.loads(Path(__file__).parents[1].joinpath('task.schema.json').read_text())
+        for model in ('claude-opus-5-5', 'claude-sonnet-5-5', 'claude-sonnet-4-5-20250929'):
+            with self.subTest(model=model):
+                self.assertEqual(task(model=model).model, model)
+                self.assertIsNotNone(re.fullmatch(schema['properties']['model']['pattern'], model))
+
+    def test_model_aliases_and_incomplete_ids_are_rejected(self):
+        schema = json.loads(Path(__file__).parents[1].joinpath('task.schema.json').read_text())
+        for model in ('opusplan', 'best', 'opus', 'sonnet', 'haiku', 'default', 'auto', 'fable',
+                      'claude-opus', 'claude-sonnet-latest', 'pinned-test-model'):
+            with self.subTest(model=model):
+                with self.assertRaisesRegex(ExecutorError, 'INVALID_MODEL'):
+                    task(model=model)
+                self.assertIsNone(re.fullmatch(schema['properties']['model']['pattern'], model))
+
+    def test_starting_unknown_reconcile_running_terminal_is_final_and_start_is_cas(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StateStore(Path(tmp)); spec = task(); store.create(spec)
+            store.update(spec.run_id, 'starting', expected='queued')
+            with self.assertRaises(ExecutorError):
+                store.update(spec.run_id, 'starting', expected='queued')
+            store.update(spec.run_id, 'outcome_unknown'); store.update(spec.run_id, 'running')
+            store.update(spec.run_id, 'succeeded')
+            with self.assertRaises(ExecutorError):
+                store.update(spec.run_id, 'running')
+            self.assertEqual(store.read(spec.run_id)['state'], 'succeeded')
+            self.assertEqual(store.create(spec)['state'], 'succeeded')
+
+    def test_unconfigured_cloud_rejects_every_contract_method(self):
+        cloud = CloudTransport()
+        for method in ('start', 'stream', 'status', 'cancel', 'collect', 'cleanup'):
+            with self.subTest(method=method), self.assertRaisesRegex(ExecutorError, 'CLOUD_NOT_CONFIGURED'):
+                value = getattr(cloud, method)(None)
+                if method == 'stream': next(value)
+
+
+class TrustAndEnvironmentTests(unittest.TestCase):
+    def test_allowlisted_ancestor_trusted_and_pr_foreign_repo_dirty_rejected(self):
+        git = FakeGit(); spec = task()
+        verify_trust(spec, Git('/fake/repo', git), fresh=True, require_head=True, require_clean=True, settings=SETTINGS)
+        self.assertTrue(any('+refs/heads/main:refs/remotes/origin/main' in argv for argv, _ in git.calls))
+        for scenario in ('pr-head', 'foreign-origin', 'foreign-repo', 'dirty'):
+            fake = FakeGit(); value = spec
+            if scenario == 'pr-head': fake.ancestor = False
+            if scenario == 'foreign-origin': fake.origin = b'git@github.com:someone/fork.git'
+            if scenario == 'foreign-repo': value = task(repo='someone/fork')
+            if scenario == 'dirty': fake.dirty = True
+            with self.subTest(scenario=scenario), self.assertRaises(ExecutorError):
+                verify_trust(value, Git('/fake/repo', fake), require_head=True, require_clean=True, settings=SETTINGS)
+
+    def test_environment_has_only_minimal_identity_and_explicit_credential_nulls(self):
+        source = dict(HOME='/Users/mock', USER='mock', LOGNAME='mock', PATH='/evil', LANG='en_US.UTF-8',
+                      AWS_ACCESS_KEY_ID='obviously-fake', AWS_PROFILE='prod', GH_TOKEN='obviously-fake',
+                      GITHUB_TOKEN='obviously-fake', KUBECONFIG='/secret', SSH_AUTH_SOCK='/secret/socket', NODE_OPTIONS='evil')
+        env = scrub_environment(source)
+        for key in ('AWS_ACCESS_KEY_ID', 'AWS_PROFILE', 'GH_TOKEN', 'GITHUB_TOKEN', 'SSH_AUTH_SOCK', 'NODE_OPTIONS'):
+            self.assertNotIn(key, env)
+        self.assertEqual(env['AWS_CONFIG_FILE'], '/dev/null'); self.assertEqual(env['KUBECONFIG'], '/dev/null')
+        self.assertEqual(env['GIT_CONFIG_VALUE_0'], ''); self.assertEqual(env['GIT_CONFIG_VALUE_1'], 'no_push')
+        self.assertIn('/usr/bin', env['PATH'].split(':')); self.assertNotIn('/evil', env['PATH'])
+        self.assertEqual(env['HOME'], '/Users/mock'); self.assertEqual(env['LOGNAME'], 'mock')
+        argv = harness_argv(task(), env)
+        self.assertEqual(argv[:2], ['/usr/bin/env', '-i'])
+        for flag in ('--restricted', '--strict-mcp-config', 'Read,Edit,Write,Glob,Grep', '--no-session-persistence'):
+            self.assertIn(flag, argv)
+        self.assertNotIn('Bash', argv); self.assertNotIn('--bare', argv)
+
+
+class RunnerTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name); self.cwd = self.root / 'worktree'; self.cwd.mkdir()
+        self.gitdir = self.root / 'main.git' / 'worktrees' / 'exec'; self.gitdir.mkdir(parents=True)
+        (self.cwd / '.git').write_text(f'gitdir: {self.gitdir}\n')
+        self.out = self.root / 'out'; self.git = FakeGit(); self.calls = []
+        self.env = {'HOME': '/Users/mock', 'USER': 'mock', 'LOGNAME': 'mock', 'GH_TOKEN': 'obviously-fake'}
+
+    def runner(self, process, **options):
+        changed = options.pop('changed', False)
+        def popen(argv, **kwargs):
+            self.calls.append((argv, kwargs)); self.git.changed = changed
+            return process
+        return Runner(self.cwd, self.out, command=self.git, popen=popen, environ=self.env,
+                      stdout=io.StringIO(), settings=SETTINGS, **options)
+
+    def test_success_usage_private_artifacts_and_binary_patch(self):
+        process = FakeProcess([{'type': 'result', 'result': 'Report\x1b[31m clean',
+                                'usage': {'input_tokens': 5, 'output_tokens': 8, 'cache_read_input_tokens': 3}, 'total_cost_usd': .01}])
+        result = self.runner(process, changed=True).run(task())
+        self.assertEqual(result.status, 'succeeded'); self.assertEqual(result.usage['cache_read_tokens'], 3)
+        self.assertEqual(result.head_sha, HEAD); self.assertEqual((self.out / 'changes.patch').read_bytes(), self.git.patch)
+        self.assertEqual(json.loads((self.out / 'result.json').read_text())['status'], 'succeeded')
+        self.assertEqual((self.out / 'report.md').read_text(), 'Report clean')
+        self.assertEqual((self.out / 'result.json').stat().st_mode & 0o777, 0o600)
+        argv, kwargs = self.calls[0]; self.assertTrue(kwargs['start_new_session']); self.assertNotIn('GH_TOKEN', kwargs['env'])
+        self.assertTrue(any('format-patch' in argv and '--binary' in argv for argv, _ in self.git.calls))
+        self.assertTrue(any('commit' in argv and '--no-verify' in argv for argv, _ in self.git.calls))
+        self.assertTrue(all('core.hooksPath=/dev/null' in argv for argv, _ in self.git.calls))
+
+    def test_wrapper_rechecks_trust_head_and_dirty_before_harness(self):
+        for scenario in ('pr', 'foreign', 'dirty', 'head'):
+            with self.subTest(scenario=scenario):
+                self.out = self.root / ('out-' + scenario); self.git = FakeGit()
+                if scenario == 'pr': self.git.ancestor = False
+                if scenario == 'foreign': self.git.origin = b'git@github.com:fork/foreign.git'
+                if scenario == 'dirty': self.git.dirty = True
+                if scenario == 'head': self.git.committed = True
+                before = len(self.calls)
+                result = self.runner(FakeProcess()).run(task())
+                self.assertEqual(result.status, 'failed'); self.assertEqual(len(self.calls), before)
+                self.assertTrue((self.out / 'result.json').is_file())
+
+    def test_rate_limit_and_malformed_usage_handled(self):
+        process = FakeProcess([{'type': 'system', 'subtype': 'api_retry', 'error': 'rate_limit', 'retry_after_s': 12},
+                               {'type': 'result', 'is_error': True, 'result': 'Rate limited', 'usage': []}], exit_code=1)
+        result = self.runner(process).run(task())
+        self.assertEqual(result.status, 'rate_limited'); self.assertEqual(result.retry_after_s, 12)
+
+    def test_timeout_and_cancel_kill_the_harness_process_group(self):
+        for cancelled in (False, True):
+            self.out = self.root / ('cancel' if cancelled else 'timeout'); self.git = FakeGit()
+            process = FakeProcess(); kills = []
+            ticks = iter([0, 2, 3])
+            runner = self.runner(process, killpg=lambda pid, sig: kills.append((pid, sig)), monotonic=lambda: next(ticks))
+            if cancelled:
+                # Simulate the HUP/TERM handler after Popen, before the loop.
+                def popen(argv, **kwargs): runner.process = process; runner.cancel(); return process
+                runner.popen = popen
+            result = runner.run(dataclasses.replace(task(), timeout_s=1))
+            self.assertEqual(result.status, 'cancelled' if cancelled else 'timed_out')
+            self.assertEqual(kills[0], (process.pid, signal.SIGTERM))
+
+    def test_cancel_escalates_to_sigkill_after_process_group_grace(self):
+        process = FakeProcess(); process.wait = Mock(side_effect=[subprocess.TimeoutExpired('fake', 15), -9])
+        kills = []; runner = self.runner(process, killpg=lambda pid, sig: kills.append((pid, sig))); runner.process = process
+        runner.cancel()
+        self.assertEqual(kills, [(process.pid, signal.SIGTERM), (process.pid, signal.SIGKILL)])
+
+    def test_patch_and_report_limits(self):
+        self.git.patch = b'x' * (MAX_PATCH + 1)
+        result = self.runner(FakeProcess([{'type': 'result', 'result': 'x' * MAX_REPORT}]), changed=True).run(task())
+        self.assertEqual(result.error_code, 'PATCH_TOO_LARGE'); self.assertEqual(result.patch_bytes, 0)
+        self.assertLessEqual((self.out / 'report.md').stat().st_size, MAX_REPORT)
+
+    def test_no_reexecution_of_finished_result_and_output_must_be_outside_worktree(self):
+        spec = task(); self.runner(FakeProcess()).run(spec)
+        with self.assertRaises(ExecutorError): self.runner(FakeProcess()).run(spec)
+        with self.assertRaises(ExecutorError):
+            Runner(self.cwd, self.cwd / 'output', command=self.git).run(spec)
+
+    def test_gitfile_rewrite_symlink_or_directory_prevents_post_agent_git(self):
+        for kind in ('rewrite', 'symlink', 'directory'):
+            with self.subTest(kind=kind):
+                dotgit = self.cwd / '.git'
+                if dotgit.is_dir() and not dotgit.is_symlink(): dotgit.rmdir()
+                else: dotgit.unlink(missing_ok=True)
+                dotgit.write_text(f'gitdir: {self.gitdir}\n')
+                self.out = self.root / ('out-' + kind); self.git = FakeGit()
+                runner = self.runner(FakeProcess(), changed=True)
+                def mutate(argv, **kwargs):
+                    self.calls.append((argv, kwargs)); dotgit.unlink()
+                    if kind == 'rewrite': dotgit.write_text('gitdir: attacker\n')
+                    elif kind == 'symlink': dotgit.symlink_to(self.gitdir)
+                    else: dotgit.mkdir()
+                    return FakeProcess()
+                runner.popen = mutate
+                value = runner.run(task())
+                self.assertEqual(value.error_code, 'GIT_FILE_CHANGED')
+                self.assertFalse(any('add' in argv or 'format-patch' in argv for argv, _ in self.git.calls))
+
+    def test_post_agent_git_is_pinned_scrubbed_and_filters_disabled(self):
+        original = self.git.__call__
+        def config(argv, **kwargs):
+            if '--get-regexp' in argv:
+                from helpers import completed
+                self.git.calls.append((argv, kwargs))
+                return completed(argv, stdout=b'filter.test.clean\nfilter.test.process\nfilter.test.required\n')
+            return original(argv, **kwargs)
+        runner = self.runner(FakeProcess(), changed=True); runner.git.command = config
+        self.assertEqual(runner.run(task()).status, 'succeeded')
+        for argv, kwargs in self.git.calls:
+            self.assertIn('--git-dir=' + str(self.gitdir.resolve()), argv)
+            self.assertIn('--work-tree=' + str(self.cwd.resolve()), argv)
+            self.assertNotIn('GH_TOKEN', kwargs['env'])
+            self.assertIn('diff.external=', argv)
+        post = [argv for argv, _ in self.git.calls if 'add' in argv or 'format-patch' in argv]
+        for argv in post:
+            for flag in ('filter.test.clean=', 'filter.test.process=', 'filter.test.required=false'):
+                self.assertIn(flag, argv)
+        self.assertIn('--no-ext-diff', post[-1]); self.assertIn('--no-textconv', post[-1])
+
+    def test_report_escape_scrub(self):
+        self.assertEqual(clean_report('x\x1b]0;title\x07\x1b[31my'), 'xy')
+
+    def test_report_truncation_is_utf8_safe_and_event_log_is_tail_bounded(self):
+        value = self.runner(FakeProcess([{'type': 'result', 'result': 'é' * MAX_REPORT}])).run(task())
+        self.assertEqual(value.status, 'succeeded')
+        self.assertLessEqual((self.out / 'report.md').stat().st_size, MAX_REPORT)
+        (self.out / 'report.md').read_text('utf-8')
+        self.out = self.root / 'rotated'; self.git = FakeGit()
+        events = [{'type': 'assistant', 'message': 'progress' * 3}] * 10 + [{'type': 'result', 'result': 'done'}]
+        with patch('executors.exec_runner.MAX_EVENTS', 128):
+            self.assertEqual(self.runner(FakeProcess(events)).run(task()).status, 'succeeded')
+        self.assertLessEqual((self.out / 'events.jsonl').stat().st_size, 128)
+        self.assertIn('done', (self.out / 'events.jsonl').read_text())
+
+    def test_copied_runner_is_self_contained_and_hash_matches_without_a_harness_run(self):
+        import hashlib
+        import executors.exec_runner as module
+        source = Path(module.__file__).read_bytes(); standalone = self.root / 'exec-runner'
+        standalone.write_bytes(source)
+        checked = subprocess.run([sys.executable, str(standalone), '--sha256'], capture_output=True, timeout=5, check=True)
+        self.assertEqual(checked.stdout.decode().strip(), hashlib.sha256(source).hexdigest())
+
+    def test_crashed_harness_report_preserves_bounded_stderr_tail(self):
+        process = FakeProcess(exit_code=2); process.stdout = io.BytesIO(b'fake harness crashed\n')
+        value = self.runner(process).run(task())
+        self.assertEqual(value.status, 'failed'); self.assertEqual(value.exit_code, 2)
+        self.assertEqual(value.error_code, 'HARNESS_FAILED')
+        self.assertIn('fake harness crashed', (self.out / 'report.md').read_text())
+
+
+class RealGitRunnerTests(unittest.TestCase):
+    def test_post_agent_git_disables_new_filters_and_external_diff(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve(); repo = root / 'repo'; repo.mkdir()
+            git = Git(repo)
+            git.run('init'); git.run('remote', 'add', 'origin', 'git@github.com:example/console.git')
+            (repo / 'app.txt').write_text('base\n'); git.run('add', '--all')
+            git.run('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                    '-c', 'commit.gpgsign=false', 'commit', '-m', 'base')
+            base = git.run('rev-parse', 'HEAD').stdout.decode().strip()
+            git.run('update-ref', 'refs/remotes/origin/main', base)
+            spec = task(base_sha=base); worktree = root / 'worktree'
+            git.run('worktree', 'add', '-b', spec.branch, str(worktree), base)
+            marker = root / 'filter-executed'
+            def popen(argv, **kwargs):
+                (worktree / 'app.txt').write_text('changed\n')
+                (worktree / '.gitattributes').write_text('app.txt filter=fixture diff=fixture\n')
+                git.run('config', 'filter.fixture.clean', f'/usr/bin/touch {marker}')
+                git.run('config', 'filter.fixture.required', 'true')
+                git.run('config', 'diff.external', f'/usr/bin/touch {marker}')
+                git.run('config', 'diff.fixture.textconv', f'/usr/bin/touch {marker}')
+                return FakeProcess([{'type': 'result', 'result': 'done'}])
+            value = Runner(worktree, root / 'out', popen=popen, environ={'HOME': str(root), 'USER': 'fixture'},
+                           stdout=io.StringIO(), settings=SETTINGS).run(spec)
+            self.assertEqual(value.status, 'succeeded', value.error_code)
+            self.assertFalse(marker.exists())
+            self.assertIn(b'+changed', (root / 'out' / 'changes.patch').read_bytes())
+
+
+class LifetimeGuardTests(unittest.TestCase):
+    def run_guard(self, *, parent_dies):
+        import executors.exec_runner as module
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / 'ready'
+            # A local Python sleeper stands in for Claude. No harness/API call.
+            child = "import os,pathlib,signal,sys,time; signal.signal(signal.SIGTERM,lambda *_:(pathlib.Path(sys.argv[1]).write_text('stopped'),sys.exit(0))); pathlib.Path(sys.argv[1]+'.pid').write_text(str(os.getpid())); pathlib.Path(sys.argv[1]).write_text('ready'); time.sleep(60)"
+            parent = "import os,subprocess,sys,time; r,w=os.pipe(); p=subprocess.Popen([sys.executable,sys.argv[1],'--guard',str(r),sys.argv[2],sys.executable,'-c',sys.argv[3],sys.argv[4]],pass_fds=(r,),start_new_session=True); os.close(r); print(p.pid,flush=True); time.sleep(60)"
+            process = subprocess.Popen([sys.executable, '-c', parent, module.__file__, '60' if parent_dies else '1', child, str(marker)],
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            group = None
+            try:
+                group = int(process.stdout.readline())
+                deadline = time.monotonic() + 5
+                while not marker.exists() and time.monotonic() < deadline: time.sleep(.02)
+                self.assertEqual(marker.read_text(), 'ready')
+                if parent_dies:
+                    process.kill(); process.wait(timeout=3)
+                deadline = time.monotonic() + 5
+                while marker.read_text() != 'stopped' and time.monotonic() < deadline: time.sleep(.02)
+                self.assertEqual(marker.read_text(), 'stopped')
+            finally:
+                if marker.with_name(marker.name + '.pid').exists():
+                    try: os.killpg(int(marker.with_name(marker.name + '.pid').read_text()), signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError): pass
+                if group:
+                    try: os.killpg(group, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError): pass
+                if process.poll() is None: process.kill()
+                process.communicate(timeout=5)
+
+    def test_guard_stops_fake_child_when_runner_is_sigkilled(self):
+        self.run_guard(parent_dies=True)
+
+    def test_guard_enforces_timeout_independently_of_runner(self):
+        self.run_guard(parent_dies=False)
+
+    def test_guard_exits_early_after_cooperative_child_and_kills_stubborn_child(self):
+        from executors.exec_runner import guard_argv
+        for stubborn in (False, True):
+            with self.subTest(stubborn=stubborn), tempfile.TemporaryDirectory() as tmp:
+                marker = Path(tmp) / 'child.pid'
+                handler = 'signal.SIG_IGN' if stubborn else 'lambda *_: sys.exit(0)'
+                child = f"import os,pathlib,signal,sys,time; signal.signal(signal.SIGTERM,{handler}); pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(60)"
+                reader, writer = os.pipe()
+                process = subprocess.Popen(guard_argv(reader, 60, [sys.executable, '-c', child, str(marker)]),
+                                           pass_fds=(reader,), start_new_session=True,
+                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                os.close(reader)
+                try:
+                    deadline = time.monotonic() + 5
+                    while not marker.exists() and time.monotonic() < deadline: time.sleep(.02)
+                    self.assertTrue(marker.exists())
+                    started = time.monotonic(); os.close(writer); writer = None
+                    code = process.wait(timeout=4 if stubborn else 1)
+                    elapsed = time.monotonic() - started
+                    self.assertEqual(code, 256 - signal.SIGKILL if stubborn else 0)
+                    if stubborn: self.assertGreaterEqual(elapsed, 2)
+                    else: self.assertLess(elapsed, 1)
+                    with self.assertRaises(ProcessLookupError): os.killpg(int(marker.read_text()), 0)
+                finally:
+                    if writer is not None: os.close(writer)
+                    if marker.exists():
+                        try: os.killpg(int(marker.read_text()), signal.SIGKILL)
+                        except ProcessLookupError: pass
+                    if process.poll() is None: process.kill()
+                    process.communicate(timeout=5)

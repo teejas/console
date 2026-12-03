@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "executor-task-v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "run_id",
+    "repo",
+    "base_sha",
+    "branch",
+    "harness",
+    "model",
+    "brief"
+  ],
+  "properties": {
+    "run_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "repo": {
+      "type": "string"
+    },
+    "base_sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "branch": {
+      "type": "string",
+      "pattern": "^exec/[0-9a-f-]{36}$"
+    },
+    "harness": {
+      "const": "claude"
+    },
+    "model": {
+      "type": "string",
+      "pattern": "^claude-[a-z0-9]+(?:-[a-z0-9]+)*-[0-9]+$"
+    },
+    "creds": {
+      "type": "array",
+      "maxItems": 0,
+      "default": []
+    },
+    "brief": {
+      "type": "string",
+      "maxLength": 1048576,
+      "description": "UTF-8 encoding must also be <= 1 MiB; enforced by TaskSpec."
+    },
+    "timeout_s": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 86400,
+      "default": 3600
+    }
+  }
+}

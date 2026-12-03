@@ -1,0 +1,22 @@
+{
+  "execution_role_arn": "arn:aws:iam::<AWS_ACCOUNT_ID>:role/<EXECUTION_ROLE>",
+  "admin_profile": "<ADMIN_PROFILE>",
+  "budget_email": "user@example.com",
+  "cloud": {
+    "sso_profile": "<SSO_PROFILE>",
+    "public_repo": "<GITHUB_OWNER>/<PUBLIC_FIXTURE_REPO>",
+    "account_id": "<AWS_ACCOUNT_ID>",
+    "expected_sso_user": "<SSO_USER>",
+    "expected_sso_role": "<SSO_PERMISSION_SET>",
+    "blocked_repo_owners": [
+      "<PRIVATE_ORG>"
+    ],
+    "region": "<AWS_REGION>"
+  },
+  "runtime_name": "<RUNTIME_NAME>",
+  "ecr_repository": "<ECR_REPOSITORY>",
+  "budget_name": "<BUDGET_NAME>",
+  "image_tag": "v1",
+  "git_author_name": "<AUTHOR_NAME>",
+  "git_author_email": "user@example.com"
+}
