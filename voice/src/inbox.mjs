@@ -8,6 +8,7 @@ export const RETENTION_MS = 86_400_000;
 export const PENDING_TTL_MS = DEFAULT_SETTINGS.pendingTtlMs;
 export const DELIVERED_TTL_MS = 1_800_000;
 const liveStates = new Set(['pending', 'delivered', 'acked']);
+const unsurfacedExcludedReplyStates = new Set(['spoken', 'withdrawn', 'superseded', 'stale', 'surfaced_silent']);
 
 export function effectiveState(entry, now = Date.now(), { pendingTtlMs = PENDING_TTL_MS,
   deliveredTtlMs = DELIVERED_TTL_MS } = {}) {
@@ -43,7 +44,10 @@ export function sameSession(entry, identity) {
 
 export class VoiceInbox {
   constructor({ stateDir, now = Date.now, pendingTtlMs = PENDING_TTL_MS, deliveredTtlMs = DELIVERED_TTL_MS, initialize = true }) {
-    Object.assign(this, { stateDir, now, pendingTtlMs, deliveredTtlMs });
+    this.stateDir = stateDir;
+    this.now = now;
+    this.pendingTtlMs = pendingTtlMs;
+    this.deliveredTtlMs = deliveredTtlMs;
     ensureStateDirectory(stateDir);
     this.file = path.join(stateDir, 'inbox.jsonl');
     this.flag = path.join(stateDir, 'pending.flag');
@@ -107,7 +111,8 @@ export class VoiceInbox {
     return this.append({ op: 'create', id, seq: ++this.sequence, sessionId, createdAtMs: this.now(),
       state: 'pending', transcript, supersedesId, followUpTo, ...(settings ? { settings } : {}),
       ...(traceparent ? { traceparent, correlation_id } : {}), replyText: null, spokenText: null,
-      replySpoken: false, late: false, lateSurfacedAtMs: null, failed: false, error: null, reason: null });
+      replySpoken: false, replyState: null, replyPriority: null, replyQueuedAtMs: null, replySpokenAtMs: null,
+      late: false, lateSurfacedAtMs: null, failed: false, error: null, reason: null });
   }
 
   oldestPending() {
@@ -149,13 +154,62 @@ export class VoiceInbox {
     if (liveStates.has(this.state(entry))) this.transition(id, 'withdrawn', { reason });
   }
 
-  answer(id, fields) {
+  answer(id, fields = {}) {
     this.expire();
     const entry = this.entries.get(id);
     if (entry?.state === 'answered') return { accepted: false, duplicate: true };
     if (!['delivered', 'acked'].includes(this.state(entry))) return { accepted: false };
-    this.transition(id, 'answered', { answeredAtMs: this.now(), ...fields });
+    const ts = this.now();
+    const replyState = fields.replyState ?? (fields.replySpoken ? 'spoken' : 'queued');
+    const replyPriority = fields.replyPriority ?? (fields.failed ? 'urgent' : 'normal');
+    const replyQueuedAtMs = fields.replyQueuedAtMs ?? ts;
+    const replySpokenAtMs = fields.replySpoken ? (fields.replySpokenAtMs ?? ts) : (fields.replySpokenAtMs ?? null);
+    this.transition(id, 'answered', {
+      answeredAtMs: ts,
+      ...fields,
+      replyState,
+      replyPriority,
+      replyQueuedAtMs,
+      replySpokenAtMs,
+    });
     return { accepted: true };
+  }
+
+  markReplyState(id, replyState, fields = {}) {
+    const entry = this.entries.get(id);
+    if (!entry || entry.state !== 'answered') return null;
+    const ts = this.now();
+    /** @type {Record<string, unknown>} */
+    const extra = { ...fields, replyState };
+    if (replyState === 'spoken') {
+      extra.replySpoken = true;
+      if (extra.replySpokenAtMs === undefined) extra.replySpokenAtMs = ts;
+    } else if (replyState === 'surfaced_silent') {
+      if (extra.lateSurfacedAtMs === undefined) extra.lateSurfacedAtMs = ts;
+    }
+    return this.transition(id, 'answered', extra);
+  }
+
+  unspokenPriorReplies(sessionId, limit = 5) {
+    return this.history({ limit: 200 })
+      .filter(entry => entry.state === 'answered'
+        && entry.replySpoken !== true
+        && entry.lateSurfacedAtMs == null
+        && (sessionId == null || entry.sessionId !== sessionId)
+        && !unsurfacedExcludedReplyStates.has(entry.replyState)
+        && Boolean(entry.spokenText))
+      .slice(0, limit)
+      .reverse();
+  }
+
+  queuedReplies(sessionId) {
+    return this.history({ limit: 200 })
+      .filter(entry => entry.state === 'answered'
+        && entry.replySpoken !== true
+        && (!sessionId || entry.sessionId === sessionId)
+        && (entry.replyState == null || entry.replyState === 'queued' || entry.replyState === 'draining')
+        && Boolean(entry.spokenText))
+      .sort((a, b) => (a.replyPriority === 'urgent' ? 0 : 1) - (b.replyPriority === 'urgent' ? 0 : 1) || a.seq - b.seq);
   }
 
   history({ limit = 50, since = 0 } = {}) {

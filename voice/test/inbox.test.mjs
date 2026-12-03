@@ -501,7 +501,6 @@ test('inbox-check reads pending TTL from settings and falls back to defaults wit
   assert.equal(recent.find(entry => entry.id === 'v-captured').state, 'pending');
 });
 
-
 test('request trace context survives delivery requeue, disk recovery, compaction and acknowledgement', t => {
   const f = fixture(t);
   const context = { traceparent: `00-${'a'.repeat(32)}-${'b'.repeat(16)}-01`, correlation_id: 'v-1' };
@@ -518,4 +517,63 @@ test('request trace context survives delivery requeue, disk recovery, compaction
   recovered.ack('v-1', identity);
   assert.equal(readInbox(f.dir).get('v-1').traceparent, context.traceparent);
   assert.equal(readInbox(f.dir).get('v-1').orchSessionId, identity.sessionId);
+});
+
+test('reply outbox states survive compaction and restart while staying compatible with inbox-check', async t => {
+  const f = fixture(t);
+  f.create('v-spoken', { sessionId: 'sess-1' });
+  f.inbox.deliver('v-spoken', 'hc-send');
+  f.inbox.answer('v-spoken', { replyText: 'Spoken reply.', spokenText: 'Spoken reply.', replySpoken: false, late: false });
+  assert.equal(f.inbox.entries.get('v-spoken').replyState, 'queued');
+  assert.equal(f.inbox.entries.get('v-spoken').replyPriority, 'normal');
+  assert.equal(f.inbox.entries.get('v-spoken').replyQueuedAtMs, 1000);
+  f.inbox.markReplyState('v-spoken', 'draining');
+  f.time += 500;
+  f.inbox.markReplyState('v-spoken', 'spoken');
+  assert.equal(f.inbox.entries.get('v-spoken').replySpoken, true);
+  assert.equal(f.inbox.entries.get('v-spoken').replySpokenAtMs, 1500);
+
+  f.create('v-withdrawn', { sessionId: 'sess-1' });
+  f.inbox.deliver('v-withdrawn', 'hc-send');
+  f.inbox.answer('v-withdrawn', { replyText: 'Never speak.', spokenText: 'Never speak.', replySpoken: false, late: false });
+  f.inbox.markReplyState('v-withdrawn', 'withdrawn');
+
+  f.create('v-normal', { sessionId: 'sess-1' });
+  f.inbox.deliver('v-normal', 'hc-send');
+  f.inbox.answer('v-normal', { replyText: 'Normal unread.', spokenText: 'Normal unread.', replySpoken: false, late: false });
+
+  f.create('v-urgent', { sessionId: 'sess-1' });
+  f.inbox.deliver('v-urgent', 'hc-send');
+  f.inbox.answer('v-urgent', { replyText: 'Urgent error.', spokenText: 'Urgent error.', replySpoken: false, late: true, failed: true });
+
+  f.create('v-current', { sessionId: 'sess-2' });
+  f.inbox.deliver('v-current', 'hc-send');
+  f.inbox.answer('v-current', { replyText: 'Current session.', spokenText: 'Current session.', replySpoken: false, late: false });
+
+  // Non-answered entry ignores markReplyState.
+  f.create('v-pending', { sessionId: 'sess-2' });
+  assert.equal(f.inbox.markReplyState('v-pending', 'spoken'), null);
+  assert.equal(f.inbox.markReplyState('v-missing', 'spoken'), null);
+
+  f.inbox.compact();
+  const restored = new VoiceInbox({ stateDir: f.dir, now: () => f.time });
+  assert.equal(restored.entries.get('v-spoken').replyState, 'spoken');
+  assert.equal(restored.entries.get('v-spoken').replySpoken, true);
+  assert.equal(restored.entries.get('v-withdrawn').replyState, 'withdrawn');
+  assert.equal(restored.entries.get('v-urgent').replyPriority, 'urgent');
+
+  // queuedReplies orders urgent first, then FIFO, surviving restart.
+  assert.deepEqual(restored.queuedReplies('sess-1').map(e => e.id), ['v-urgent', 'v-normal']);
+  assert.deepEqual(restored.queuedReplies('sess-2').map(e => e.id), ['v-current']);
+
+  // unspokenPriorReplies returns both non-late and late unspoken replies from prior calls in chronological order.
+  const prior = restored.unspokenPriorReplies('sess-2', 5);
+  assert.deepEqual(prior.map(e => e.id), ['v-normal', 'v-urgent']);
+  restored.markReplyState('v-normal', 'surfaced_silent');
+  assert.equal(restored.entries.get('v-normal').lateSurfacedAtMs, f.time);
+  assert.deepEqual(restored.unspokenPriorReplies('sess-2', 5).map(e => e.id), ['v-urgent']);
+
+  // inbox-check remains backward compatible with state === 'answered'.
+  const status = await checkInbox(['v-normal'], { env: f.env, now: () => f.time });
+  assert.match(status.output, /^STATUS answered /);
 });
