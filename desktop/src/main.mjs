@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, nativeTheme, protocol, session, systemPreferences, Tray } from 'electron';
+import { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, nativeTheme, protocol, session, systemPreferences, Tray, View, WebContentsView } from 'electron';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -6,6 +6,8 @@ import { randomUUID } from 'node:crypto';
 import { appearanceMetrics, defaultConfigPath, loadConfig, mergeSettings, saveConfig } from './config.mjs';
 import { createDevReloader, isDevReloadEnabled, loadWindowBounds, saveWindowBounds } from './dev-reload.mjs';
 import { escapeHtml, installGuards, installSettingsSessionGuards, installSettingsWindowGuards, isAllowedUrl, isTrustedIpc, isTrustedSettingsIpc, OFFLINE_URL, SETTINGS_CSP, SETTINGS_URL } from './security.mjs';
+import { CANVAS_PARTITION } from './canvas-security.mjs';
+import { createCanvasClient, createCanvasViewController } from './canvas-view.mjs';
 import { initialState, shortcutWarning, transition, trayState } from './state.mjs';
 import { createShutdown } from './shutdown.mjs';
 import { createAvailabilityCheck } from './availability.mjs';
@@ -37,6 +39,8 @@ let pttHint = '';
 let pttHintTimer;
 let updatePendingNotice = '';
 let devReloader;
+let canvasController;
+let canvasClient;
 let saveQueue = Promise.resolve();
 
 function contents() { return window && !window.isDestroyed() ? window.webContents : null; }
@@ -125,10 +129,13 @@ async function reloadLocalWindows() {
   if (wc && !wc.isDestroyed()) wc.reloadIgnoringCache();
   const swc = settingsContents();
   if (swc && !swc.isDestroyed()) swc.reloadIgnoringCache();
+  await canvasController?.reloadAssets();
 }
 function relaunchForDevUpdate() {
   clearPttHint({ publish: false });
   clearInterval(availabilityTimer);
+  canvasClient?.stop();
+  canvasController?.destroy();
   ptt?.handle('cancel');
   ptt?.handle('up');
   ptt?.reset();
@@ -325,6 +332,8 @@ function requestClose() {
 }
 const shutdown = createShutdown({ disconnect: () => {
   devReloader?.stop();
+  canvasClient?.stop();
+  canvasController?.destroy();
   clearPttHint({ publish: false });
   ptt?.reset();
   stopHelper?.();
@@ -346,7 +355,7 @@ app.on('before-quit', event => {
     app.quit();
   });
 });
-app.on('will-quit', () => { devReloader?.stop(); clearTimeout(pttHintTimer); clearInterval(availabilityTimer); stopHelper?.(); globalShortcut.unregisterAll(); });
+app.on('will-quit', () => { devReloader?.stop(); canvasClient?.stop(); canvasController?.destroy(); clearTimeout(pttHintTimer); clearInterval(availabilityTimer); stopHelper?.(); globalShortcut.unregisterAll(); });
 app.on('activate', () => { if (window) show(); });
 
 if (!app.requestSingleInstanceLock()) {
@@ -472,6 +481,28 @@ if (!app.requestSingleInstanceLock()) {
       disconnect: requestClose, offline,
     });
     availabilityTimer = setInterval(() => { void checkAvailability().catch(() => {}); }, 5000);
+    const canvasSession = session.fromPartition(CANVAS_PARTITION);
+    canvasController = createCanvasViewController({
+      parentWindow: window,
+      canvasSession,
+      WebContentsViewClass: WebContentsView,
+      ViewClass: View,
+      preloadPath: fileURLToPath(new URL('./preload-canvas.cjs', import.meta.url)),
+      ipcMain,
+      getAppMetrics: () => app.getAppMetrics(),
+      onLog: entry => console.warn(`[canvas] ${entry}`),
+    });
+    await canvasController.init();
+    canvasClient = createCanvasClient({
+      origin: config.allowedOrigin,
+      fetchImpl: (...args) => voiceSession.fetch(...args),
+      onSnapshot: list => canvasController.applySnapshot(list),
+      onRender: (canvas, evicted) => canvasController.applyRender(canvas, evicted),
+      onSetData: payload => canvasController.applySetData(payload),
+      onClose: id => canvasController.applyClose(id),
+      onMissing: () => canvasController.applyMissing(),
+    });
+    canvasClient.start();
     await loadDashboard();
   }).catch(error => {
     dialog.showErrorBox('Console Desktop could not start', error.message);

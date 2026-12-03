@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Canvas</title>
+  <link rel="stylesheet" href="canvas-host.css">
+  <script src="canvas-host.js" defer></script>
+</head>
+<body>
+  <div id="collapsedRail" class="rail" hidden>
+    <button id="expandButton" class="rail-button" type="button" aria-label="Expand canvas panel" title="Expand canvas panel">
+      <span class="rail-arrow" aria-hidden="true">‹</span>
+      <span id="railCount" class="rail-count">0</span>
+    </button>
+  </div>
+  <section id="panel" class="panel" aria-label="Generated canvas panel">
+    <header class="chrome-header">
+      <span class="untrusted-badge" role="note">Generated view (untrusted)</span>
+      <div class="header-actions">
+        <button id="reloadButton" class="icon-button" type="button" aria-label="Reload active canvas" title="Reload canvas">↻</button>
+        <button id="collapseButton" class="icon-button" type="button" aria-label="Collapse canvas panel" title="Collapse panel">›</button>
+      </div>
+    </header>
+    <nav id="tabBar" class="tab-bar" role="tablist" aria-label="Open canvases"></nav>
+    <main id="stage" class="stage"></main>
+  </section>
+</body>
+</html>

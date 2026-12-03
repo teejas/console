@@ -139,6 +139,7 @@ Turn it off by setting `"devReload": false` (or removing the key) and omitting
 
 ```sh
 make test         # compile Swift, then node --test; pure modules and mocked preload
+make test-canvas  # canvas security, view, CLI and server-store unit tests
 make lint         # Node syntax checks, including the dashboard script
 make check        # syntax, Swift compile and tests
 make swift-helper  # compile only; never starts the listener
@@ -299,6 +300,30 @@ npx --no-install @electron/fuses read --app "$HOME/Applications/Console Desktop.
   microphone permission remains usable and the installed entitlements/fuses
   have the expected values.
 
+### Sandboxed Canvas (M3a)
+
+- [ ] Render a "Top 5 Todos" view via `voice/bin/canvas.mjs render` and update
+  its bound fields via `voice/bin/canvas.mjs set-data`; verify `[data-bind]`
+  nodes update via `textContent` without reloading the iframe and the trusted
+  host chrome displays the **Generated view (untrusted)** badge, tabs, Pin,
+  Close, and collapse controls.
+- [ ] Render hostile HTML testing `fetch()`, `new RTCPeerConnection()`,
+  `top.location`, `window.parent`, `eval()`, `require()`, `getUserMedia()`,
+  `<meta http-equiv="refresh">` self-navigation (both external URLs and
+  `app://canvas-frame/*`), loopback proxy bypass (`http://127.0.0.1:4791/` /
+  `http://localhost:4791/`), and DNS prefetch (`<link rel="dns-prefetch">`):
+  every hostile call fails inside the sandboxed `app://canvas-frame/<id>`
+  iframe while a live Voice call stays up.
+- [ ] Kill both the canvas host renderer process and the canvas iframe (OOPIF)
+  renderer process while a Voice call is active: the canvas recovers
+  automatically without waiting for the next render and the Voice call stays up
+  without dropping audio.
+- [ ] Verify the canvas panel shrinks the Voice view side-by-side (never
+  overlaying Voice controls), keeps the user's selected tab across snapshots,
+  and restores pinned canvases on reload from `GET /api/canvas` and SSE
+  `/api/canvas/events`. If the server does not yet expose `/api/canvas` (404),
+  the canvas panel remains hidden (0 px) and quiet.
+
 ## Security and API details
 
 The Voice session is dedicated to the dashboard. All three renderer navigation
@@ -321,8 +346,13 @@ raw IPC or filesystem API.
 
 The renderer remains the source of mic state. Quit commands receive a private
 internal acknowledgement through the same three-method bridge; they only claim
-closure when the existing disconnect path confirms it. The shell does not
-implement auto-updates or login items.
+closure when the existing disconnect path confirms it. Generated canvases render
+in a separate `WebContentsView` backed by the ephemeral `canvas-sandbox`
+partition (dead proxy `127.0.0.1:0`, `disable_non_proxied_udp`, deny-all
+permissions, `onBeforeRequest` external-URL block), serving trusted chrome from
+`app://canvas-host/` (`script-src 'self'`) and each canvas from
+`app://canvas-frame/<id>` (`sandbox allow-scripts`, `webrtc 'block'`). The shell
+does not implement auto-updates or login items.
 
 Primary API references: [Electron security](https://www.electronjs.org/docs/latest/tutorial/security),
 [permissions](https://www.electronjs.org/docs/latest/api/session),
