@@ -160,7 +160,7 @@ validate semantic-convention registries and live telemetry, including coverage;
 for unclosed spans and optional status/error checks. These tools do not directly
 enumerate this application's custom delivery and executor states.
 
-A credible counterargument is Alex Eagle's
+A credible counterargument appears in the
 [Google Testing article on change-detector tests](https://testing.googleblog.com/2015/01/testing-on-toilet-change-detector-tests.html):
 tests that restate implementation can fail on harmless refactors without proving
 behavior. Our static enumeration has that cost. Emission assertions therefore

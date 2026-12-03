@@ -450,18 +450,18 @@ test('a new question 800 ms after an unpunctuated turn is not suppressed', () =>
 
 test('a correction replaces the unsent follow-up and never dispatches its stale job', () => {
   const f = fixture(); const first = ask(f);
-  ask(f, "What about Stan's PR?", 'stan', 6000);
+  ask(f, "What about Alex's PR?", 'alex', 6000);
   const replacedId = f.bridge.followUps[0].requestId;
-  ask(f, "No, I meant Lat's PR.", 'lat', 9000);
+  ask(f, "No, I meant Jordan's PR.", 'jordan', 9000);
   assert.equal(f.requests.length, 1); assert.equal(f.bridge.followUps.length, 1);
-  assert.equal(f.bridge.followUps[0].delegationId, 'lat');
+  assert.equal(f.bridge.followUps[0].delegationId, 'jordan');
   assert.equal(f.bridge.retiredReasons.get(replacedId), 'superseded');
   f.bridge.onHookReply({ id: first.requestId, message: 'First answer.' }); f.time.advance(0);
   assert.equal(f.requests.length, 2);
   assert.match(f.requests[1].text, new RegExp(`Follow-up to ${first.requestId}`));
-  assert.match(f.requests[1].text, /No, I meant Lat's PR\.$/);
+  assert.match(f.requests[1].text, /No, I meant Jordan's PR\.$/);
   assert.ok(!f.requests.some(request => request.requestId === replacedId));
-  f.bridge.onHookReply({ id: f.requests[1].requestId, message: 'Lat answer.' }); f.time.advance(0);
+  f.bridge.onHookReply({ id: f.requests[1].requestId, message: 'Jordan answer.' }); f.time.advance(0);
   assert.equal(f.requests.length, 2); assert.equal(f.bridge.followUps.length, 0);
 });
 
@@ -603,8 +603,8 @@ test('a follow-up send gets the full deadline starting when it leaves the queue'
   assert.equal(f.bridge.onHookReply({ id: f.requests[1].requestId, message: 'Follow-up answer.' }).accepted, true);
 });
 
-for (const text of ['Cancel that deploy for Stan', 'cancel that merge',
-  'Never mind the PR, what is on my calendar', 'Scratch that deploy for Stan', 'Forget it deploy for Stan']) {
+for (const text of ['Cancel that deploy for Alex', 'cancel that merge',
+  'Never mind the PR, what is on my calendar', 'Scratch that deploy for Alex', 'Forget it deploy for Alex']) {
   for (const sent of [false, true]) {
     test(`withdrawal without a separating comma or period preserves the full instruction (${sent ? 'sent' : 'cold'}): ${text}`, () => {
       const f = fixture(); const first = sent ? ask(f) : null;
@@ -623,11 +623,11 @@ test('a period after the withdrawal phrase separates a new request', () => {
   assert.equal(f.requests.at(-1).text, `[voice:${f.requests.at(-1).requestId}] (Supersedes ${first.requestId}) User: What is on my calendar? (full utterance: "Cancel that. What is on my calendar?")`);
 });
 
-for (const phrase of ['cancel that, deploy for Stan', "never mind, what's on my calendar?"]) {
+for (const phrase of ['cancel that, deploy for Alex', "never mind, what's on my calendar?"]) {
   test(`split withdrawal keeps the complete utterance for orch: ${phrase}`, () => {
     const f = fixture(); ask(f, phrase);
     const text = f.requests[0].text;
-    assert.match(text, /User: (?:deploy for Stan|what's on my calendar\?)/);
+    assert.match(text, /User: (?:deploy for Alex|what's on my calendar\?)/);
     assert.ok(text.includes(`(full utterance: ${JSON.stringify(phrase)})`));
   });
 }
@@ -852,13 +852,13 @@ test('a stored follow-up contains the whole user turn when its tail crosses the 
 
 test('superseding a queued follow-up retains every undelivered request', () => {
   const f = fixture(); const first = ask(f);
-  ask(f, "Check Stan's PR.", 'stan', 6000);
+  ask(f, "Check Alex's PR.", 'alex', 6000);
   const replacedId = f.bridge.followUps[0].requestId;
-  ask(f, "Also check Lat's PR.", 'lat', 9000);
+  ask(f, "Also check Jordan's PR.", 'jordan', 9000);
   assert.equal(f.bridge.consumedThroughMs, 1000);
   assert.equal(f.bridge.retiredReasons.get(replacedId), 'superseded');
   f.bridge.onHookReply({ id: first.requestId, message: 'First answer.' }); f.time.advance(0);
-  const expected = "User: Check Stan's PR. User: Also check Lat's PR.";
+  const expected = "User: Check Alex's PR. User: Also check Jordan's PR.";
   assert.equal(f.storedRequests[1].transcript, expected);
   assert.ok(f.requests[1].text.endsWith(expected));
   assert.ok(!f.requests.some(request => request.requestId === replacedId));
@@ -873,11 +873,11 @@ test('superseding an unsent request retains its text behind the last delivered b
   const f = fixture({ transport: () => f.requests.length === 2 ? delivery.promise : { status: 'sent' } });
   const first = ask(f, 'Delivered request.');
   f.bridge.onHookReply({ id: first.requestId, message: 'Done.' });
-  const lost = ask(f, "Check Stan's PR.", 'stan', 6000);
-  const next = ask(f, "Also check Lat's PR.", 'lat', 9000);
+  const lost = ask(f, "Check Alex's PR.", 'alex', 6000);
+  const next = ask(f, "Also check Jordan's PR.", 'jordan', 9000);
   assert.equal(lost.signal.aborted, true);
   assert.equal(next.supersedesId, lost.requestId);
-  assert.equal(f.storedRequests[2].transcript, "User: Check Stan's PR. User: Also check Lat's PR.");
+  assert.equal(f.storedRequests[2].transcript, "User: Check Alex's PR. User: Also check Jordan's PR.");
 });
 
 for (const failure of ['result', 'throw', 'reject', 'pending-write']) {
