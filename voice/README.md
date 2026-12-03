@@ -25,13 +25,43 @@ UserPromptSubmit hook can acknowledge it. A refused status race restores pending
 the two-second idle poll. Pending requests can never be acknowledged.
 Unknown delivery outcomes are not retried blindly.
 
-The independent timers are:
+Voice timing and transcript limits live in `~/.config/console-voice/settings.json`.
+Override the path with `VOICE_SETTINGS_PATH`. The file must be owned by the
+server user with mode 0600, in a private owner-only directory. A missing file
+or missing keys uses these defaults:
 
-| Setting | Default | Purpose |
-| --- | --- | --- |
-| `VOICE_REPLY_TIMEOUT_MS` | 120000 | Stop waiting to speak on the original delegation |
-| `VOICE_INBOX_PENDING_TTL_MS` | 900000 | Expire unsent requests |
-| `VOICE_INBOX_DELIVERED_TTL_MS` | 1800000 | Expire delivered/acknowledged requests |
+| Key | Default | Allowed range | Purpose |
+| --- | --- | --- | --- |
+| `presendMs` | 5000 | 2000–20000 | Budget for status, screen, dialog and draft checks |
+| `sendMs` | 15000 | 5000–60000 | `hc send` budget |
+| `ackWaitMs` | 15000 | 5000–60000 | Hook acknowledgement wait after an unconfirmed send |
+| `settleMs` | 2000 | 500–10000 | Time since Stop before hook-idle delivery |
+| `stabilityGapMs` | 1000 | 300–5000 | Gap between the two screen reads |
+| `requestTimeoutMs` | 45000 | 15000–180000 | Transport attempt and post-delivery answer timeout |
+| `pendingTtlMs` | 900000 | 60000–3600000 | Lifetime of an undelivered request |
+| `transcriptWindowMs` | 600000 | 120000–1800000 | Transcript retention window |
+| `transcriptCapChars` | 4000 | 1000–20000 | Transcript character cap in the prompt |
+
+Times are milliseconds. Values must be whole numbers in the listed ranges.
+The entire edit is rejected if `presendMs + sendMs + ackWaitMs >= requestTimeoutMs`.
+The dashboard's collapsible **Settings** form shows ranges and defaults, reports
+validation errors inline, and saves changes without a restart. Unsaved settings
+and saves in progress defer dashboard hot reload until a successful save.
+
+`GET /api/settings` returns `{ values, defaults, ranges }`. `POST /api/settings`
+accepts a partial object such as `{ "sendMs": 20000 }`, merges it with the current
+values, and atomically writes a 0600 file before publishing the new snapshot.
+Both routes use the same Host, origin and loopback/Tailscale identity checks as
+other dashboard APIs. File edits reload after a short debounce, including atomic
+editor replacements; missing file keys reset to defaults. Bad JSON, unsafe files
+and invalid edits retain the previous values (defaults at startup) and log a
+rejection. Accepted changes log each changed key's old and new values.
+
+Each request captures its settings when delegated, including queued follow-ups.
+Reloads affect the next request; retries, acknowledgement waits, answer timers
+and pending expiry retain the captured values. Pending settings are persisted
+with the inbox entry across server restarts. Delivered/acknowledged requests
+still expire after `VOICE_INBOX_DELIVERED_TTL_MS` (default 1800000).
 
 A speech timeout or voice-session disconnect keeps inbox state. Late answers
 store the full reply, spoken summary, and delivery status. When the original

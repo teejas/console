@@ -77,6 +77,15 @@
     #todoitQueue .row-meta { order: 1; }
     #todoitQueue .state-pill { order: 2; }
     .panel-error { color: #f19a9a; }
+    #settingsPanel { margin-top: 16px; }
+    .settings-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; margin-top: 16px; }
+    .setting-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+    .setting-field label { color: var(--primary); font-weight: 500; }
+    .setting-field input { width: 100%; min-height: 40px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 4px; background: var(--control); color: var(--primary); }
+    .setting-field input[aria-invalid="true"] { border-color: #f19a9a; }
+    .setting-hint, .setting-error { font-size: 12px; }
+    .setting-error { color: #f19a9a; }
+    #settingsPanel .panel-tools { margin-bottom: 0; }
     #updateNotice { margin: 12px 0; padding: 10px 14px; border: 1px solid var(--border); border-radius: 4px; background: var(--highlight); color: var(--heading); font-size: 14px; }
     @media (max-width: 900px) { .dashboard-grid { flex-direction: column; } .dashboard-column { flex-basis: auto; } #todoitPanel { min-width: 0; } #todoitQueue { flex-basis: auto; max-height: 840px; } }
     @media (max-width: 720px) { body { padding: 20px 16px 32px; } .bubble { max-width: 92%; } }
@@ -119,6 +128,13 @@
       <ol id="todoitQueue" class="panel-list" aria-label="Todoit priority queue"></ol>
     </details>
   </div>
+  <details id="settingsPanel" class="panel dashboard-panel">
+    <summary class="panel-heading"><h2>Settings</h2><span class="muted">Voice timing and transcript limits</span><span class="panel-toggle" aria-hidden="true">⌄</span></summary>
+    <form id="settingsForm" novalidate>
+      <div id="settingsFields" class="settings-grid"></div>
+      <div class="panel-tools"><p id="settingsStatus" class="explanation" role="status" aria-live="polite">Loading settings…</p><button id="saveSettings" type="submit" disabled>Save</button></div>
+    </form>
+  </details>
 <script>
 'use strict';
 const $ = id => document.getElementById(id);
@@ -130,16 +146,17 @@ let healthReady = false;
 let serverMode = 'responses';
 let liveUsdPerMinute = null;
 let phase = 'idle';
+let settingsDirty = false, settingsSaving = false;
 
 let dashboardVersion = $('dashboardVersion')?.content || null;
 let dashboardUpdatePending = false, dashboardReloadTimer = null;
 let assetEvents = null, assetPollTimer = null, assetCheckPending = false;
 function maybeReloadDashboard() {
-  if (!dashboardUpdatePending || call || phase !== 'idle' || dashboardReloadTimer !== null) return;
+  if (!dashboardUpdatePending || call || phase !== 'idle' || settingsDirty || settingsSaving || dashboardReloadTimer !== null) return;
   // Let disconnect promises and desktop quit acknowledgements settle first.
   dashboardReloadTimer = setTimeout(() => {
     dashboardReloadTimer = null;
-    if (dashboardUpdatePending && !call && phase === 'idle') window.location?.reload?.();
+    if (dashboardUpdatePending && !call && phase === 'idle' && !settingsDirty && !settingsSaving) window.location?.reload?.();
   }, 0);
 }
 function acceptDashboardVersion(hash) {
@@ -150,7 +167,8 @@ function acceptDashboardVersion(hash) {
     clearTimeout(dashboardReloadTimer); dashboardReloadTimer = null; return;
   }
   dashboardUpdatePending = true;
-  $('updateNotice').textContent = 'Update available, reloads after you disconnect';
+  $('updateNotice').textContent = settingsDirty || settingsSaving
+    ? 'Update available, reloads after settings are saved' : 'Update available, reloads after you disconnect';
   $('updateNotice').hidden = false;
   maybeReloadDashboard();
 }
@@ -178,6 +196,100 @@ function startAssetUpdates() {
   } catch { startAssetPolling(); }
 }
 startAssetUpdates();
+
+const settingLabels = {
+  presendMs: 'Pre-send checks', sendMs: 'Send timeout', ackWaitMs: 'Hook acknowledgement',
+  settleMs: 'Stop settle time', stabilityGapMs: 'Screen read gap', requestTimeoutMs: 'Request / answer timeout',
+  pendingTtlMs: 'Queued request lifetime', transcriptWindowMs: 'Transcript window', transcriptCapChars: 'Prompt character cap',
+};
+const settingsControls = new Map();
+let settingsSchema = null, settingsLoading = false, settingsRevision = 0;
+function showSettingsErrors(errors = {}) {
+  for (const [key, { input, error }] of settingsControls) {
+    error.textContent = errors[key] || '';
+    input.setAttribute('aria-invalid', errors[key] ? 'true' : 'false');
+  }
+}
+function renderSettings(schema) {
+  for (const key of Object.keys(settingLabels)) {
+    if (!Number.isInteger(schema?.values?.[key]) || !Number.isInteger(schema?.defaults?.[key])
+        || !Number.isInteger(schema?.ranges?.[key]?.min) || !Number.isInteger(schema?.ranges?.[key]?.max)) throw new Error('Invalid settings');
+  }
+  settingsSchema = schema;
+  for (const [key, labelText] of Object.entries(settingLabels)) {
+    let control = settingsControls.get(key);
+    if (!control) {
+      const field = document.createElement('div'); field.className = 'setting-field';
+      const label = document.createElement('label'); label.htmlFor = `setting-${key}`; label.textContent = labelText;
+      const input = document.createElement('input'); input.id = label.htmlFor; input.type = 'number'; input.step = '1'; input.required = true;
+      const hint = document.createElement('span'); hint.id = `${input.id}-hint`; hint.className = 'setting-hint';
+      const error = document.createElement('span'); error.id = `${input.id}-error`; error.className = 'setting-error';
+      input.setAttribute('aria-describedby', `${hint.id} ${error.id}`);
+      input.addEventListener('input', () => {
+        settingsDirty = true; showSettingsErrors(); $('saveSettings').disabled = settingsSaving;
+        $('settingsStatus').textContent = 'Changes apply to the next request.';
+      });
+      field.append(label, input, hint, error); $('settingsFields').append(field);
+      control = { input, hint, error }; settingsControls.set(key, control);
+    }
+    const { min, max } = schema.ranges[key];
+    control.input.min = String(min); control.input.max = String(max); control.input.value = String(schema.values[key]);
+    control.hint.textContent = `${min.toLocaleString()}–${max.toLocaleString()} ${key === 'transcriptCapChars' ? 'characters' : 'ms'} · default ${schema.defaults[key].toLocaleString()}`;
+  }
+  settingsDirty = false; showSettingsErrors(); $('saveSettings').disabled = true;
+}
+async function loadSettings() {
+  if (settingsLoading || settingsDirty || settingsSaving) return;
+  settingsLoading = true;
+  const revision = ++settingsRevision;
+  try {
+    const response = await fetch('/api/settings', { cache: 'no-store', signal: AbortSignal.timeout(5000) });
+    if (!response.ok) throw new Error();
+    const schema = await response.json();
+    if (revision !== settingsRevision || settingsDirty || settingsSaving) return;
+    renderSettings(schema); $('settingsStatus').textContent = 'Changes apply to the next request.';
+  } catch {
+    if (revision === settingsRevision && !settingsDirty && !settingsSaving) $('settingsStatus').textContent = 'Could not load settings. Reopen Settings to retry.';
+  } finally { settingsLoading = false; }
+}
+async function saveSettings(event) {
+  event?.preventDefault();
+  if (!settingsSchema || settingsSaving) return;
+  const values = {}, errors = {};
+  for (const [key, { input }] of settingsControls) {
+    const value = input.value.trim() === '' ? NaN : Number(input.value), { min, max } = settingsSchema.ranges[key];
+    if (!Number.isInteger(value) || value < min || value > max) errors[key] = `Use a whole number from ${min} to ${max}.`;
+    values[key] = value;
+  }
+  if (!Object.keys(errors).length && values.presendMs + values.sendMs + values.ackWaitMs >= values.requestTimeoutMs) {
+    errors.requestTimeoutMs = 'Must exceed pre-send + send + acknowledgement time.';
+  }
+  showSettingsErrors(errors);
+  if (Object.keys(errors).length) { $('settingsStatus').textContent = 'Fix the highlighted settings.'; return; }
+  const patch = Object.fromEntries(Object.entries(values).filter(([key, value]) => value !== settingsSchema.values[key]));
+  settingsSaving = true; settingsRevision++; $('saveSettings').disabled = true;
+  for (const { input } of settingsControls.values()) input.disabled = true;
+  $('settingsStatus').textContent = 'Saving…';
+  try {
+    const response = await fetch('/api/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch), signal: AbortSignal.timeout(5000) });
+    const result = await response.json();
+    if (!response.ok) {
+      showSettingsErrors(result.errors); $('settingsStatus').textContent = 'Could not save settings. Check the values and try again.';
+      return;
+    }
+    renderSettings(result); $('settingsStatus').textContent = 'Saved. Applies to the next request.';
+  } catch { $('settingsStatus').textContent = 'Could not save settings. Try again.'; }
+  finally {
+    settingsSaving = false; $('saveSettings').disabled = !settingsDirty;
+    for (const { input } of settingsControls.values()) input.disabled = false;
+    maybeReloadDashboard();
+  }
+}
+$('settingsForm').addEventListener('submit', event => { void saveSettings(event); });
+$('settingsPanel').addEventListener('toggle', () => { if ($('settingsPanel').open) void loadSettings(); });
+setInterval(() => { if (!document.hidden && $('settingsPanel').open) void loadSettings(); }, 15000);
+void loadSettings();
 
 const DASHBOARD_POLL_MS = 1000;
 const inboxStates = ['pending', 'delivered', 'acked', 'answered', 'withdrawn', 'expired'];

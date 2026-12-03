@@ -10,6 +10,7 @@ import { test } from 'node:test';
 import { loadConfig } from '../src/config.mjs';
 import { DashboardAssets } from '../src/dashboard-assets.mjs';
 import { createAppServer } from '../src/server.mjs';
+import { DEFAULT_SETTINGS, SETTINGS_RANGES } from '../src/settings-schema.mjs';
 
 const fakeKey = 'fake-dashboard-api-key', fakeToken = 'fake-dashboard-hook-token';
 const secretPath = '/fake/private/configuration';
@@ -19,7 +20,7 @@ async function apiFixture(t, { entries = [], now = Date.now, env = {}, execImpl,
   writeFileSync(path.join(stateDir, 'hook-token'), fakeToken, { mode: 0o600 });
   writeFileSync(path.join(stateDir, 'inbox.jsonl'), entries.map(entry => JSON.stringify({ op: 'create', ...entry }) + '\n').join(''), { mode: 0o600 });
   const calls = [], logs = [];
-  const config = loadConfig({ VOICE_MODE: 'client', VOICE_STATE_DIR: stateDir, PORT: '0',
+  const config = loadConfig({ VOICE_MODE: 'client', VOICE_SETTINGS_PATH: path.join(stateDir, 'settings.json'), VOICE_STATE_DIR: stateDir, PORT: '0',
     TAILSCALE_HOST: 'voice.example.test', ALLOWED_TAILSCALE_LOGIN: 'owner@example.com',
     VOICE_TODOIT_BIN: secretPath + '/todoit with spaces', ...env });
   const server = createAppServer({ config, apiKey: fakeKey, now, log: entry => logs.push(entry),
@@ -163,6 +164,7 @@ async function browserFixture({ phone = false, desktop = false, initialVersion =
       this.append(...children);
     }
     addEventListener(type, fn) { this.listeners[type] = fn; }
+    setAttribute(name, value) { this[name] = value; }
     get childElementCount() { return this.children.length; }
     play() { return Promise.resolve(); } pause() {}
   }
@@ -185,7 +187,8 @@ async function browserFixture({ phone = false, desktop = false, initialVersion =
       matchMedia: () => ({ matches: phone, addEventListener: (name, fn) => { mediaListener = fn; } }) },
     EventSource: EventSourceImpl,
     fetch: async url => { calls.push(url); return new Response(JSON.stringify(url === '/api/inbox' ? { entries: [] }
-      : url === '/api/todoit' ? { rows: [] } : { mode: 'client' })); },
+      : url === '/api/todoit' ? { rows: [] } : url === '/api/settings'
+        ? { values: DEFAULT_SETTINGS, defaults: DEFAULT_SETTINGS, ranges: SETTINGS_RANGES } : { mode: 'client' })); },
     navigator: {}, AbortSignal, AbortController, performance: { now: () => 0 },
     setTimeout: (fn, ms) => { timers.set(++nextTimer, { fn, ms }); return nextTimer; },
     clearTimeout: id => { timers.delete(id); },
@@ -564,4 +567,73 @@ test('hot reload reloads when idle, never reloads mid-call, and reloads right af
   pollInterval.fn(); await new Promise(setImmediate);
   fallback.runTimers();
   assert.equal(fallback.reloads, 1);
+});
+
+function setting(browser, key) { return vm.runInContext(`settingsControls.get('${key}')`, browser.context); }
+function changeSetting(browser, key, value) {
+  const { input } = setting(browser, key); input.value = value; input.listeners.input();
+}
+
+test('Settings renders all nine effective values, ranges and defaults in a collapsible form', async () => {
+  const b = await browserFixture();
+  assert.equal(b.get('settingsFields').children.length, 9);
+  assert.equal(b.get('saveSettings').disabled, true);
+  for (const [key, value] of Object.entries(DEFAULT_SETTINGS)) {
+    const control = setting(b, key);
+    assert.equal(control.input.value, String(value)); assert.equal(control.input.min, String(SETTINGS_RANGES[key].min));
+    assert.equal(control.input.max, String(SETTINGS_RANGES[key].max)); assert.equal(control.input.step, '1');
+    assert.match(control.hint.textContent, /default/);
+    assert.equal(control.input['aria-describedby'], `${control.hint.id} ${control.error.id}`);
+  }
+  assert.match(html, /<details id="settingsPanel"[^>]*>/);
+  assert.ok(!/<details id="settingsPanel"[^>]*\sopen/.test(html));
+});
+
+test('Settings rejects range, integer, empty and sum errors inline before POST', async () => {
+  const b = await browserFixture(); const posts = [];
+  b.context.fetch = async (url, options) => { posts.push({ url, options }); throw new Error('should not post'); };
+  for (const value of ['', '499', '10000.5']) {
+    changeSetting(b, 'settleMs', value); await vm.runInContext('saveSettings()', b.context);
+    assert.match(setting(b, 'settleMs').error.textContent, /whole number/);
+    assert.equal(setting(b, 'settleMs').input['aria-invalid'], 'true');
+  }
+  changeSetting(b, 'settleMs', '2000'); changeSetting(b, 'requestTimeoutMs', '35000');
+  await vm.runInContext('saveSettings()', b.context);
+  assert.match(setting(b, 'requestTimeoutMs').error.textContent, /Must exceed/);
+  assert.equal(posts.length, 0); assert.match(b.get('settingsStatus').textContent, /highlighted/);
+});
+
+test('Settings saves only changed values, shows server errors, and preserves edits during refresh', async () => {
+  const b = await browserFixture(); const posts = [];
+  changeSetting(b, 'settleMs', '3000');
+  b.context.fetch = async (url, options) => {
+    posts.push({ url, options });
+    return new Response(JSON.stringify({ error: 'Invalid voice settings', errors: { settleMs: 'Server validation error.' } }), { status: 400 });
+  };
+  await vm.runInContext('loadSettings()', b.context); assert.equal(posts.length, 0);
+  await vm.runInContext('saveSettings()', b.context);
+  assert.equal(setting(b, 'settleMs').error.textContent, 'Server validation error.');
+  assert.equal(setting(b, 'settleMs').input.value, '3000'); assert.equal(b.get('saveSettings').disabled, false);
+  b.context.fetch = async (url, options) => {
+    posts.push({ url, options });
+    return new Response(JSON.stringify({ values: { ...DEFAULT_SETTINGS, settleMs: 3000 }, defaults: DEFAULT_SETTINGS, ranges: SETTINGS_RANGES }));
+  };
+  await vm.runInContext('saveSettings()', b.context);
+  assert.equal(posts[1].url, '/api/settings'); assert.equal(posts[1].options.method, 'POST');
+  assert.deepEqual(JSON.parse(posts[1].options.body), { settleMs: 3000 });
+  assert.equal(setting(b, 'settleMs').error.textContent, ''); assert.equal(b.get('saveSettings').disabled, true);
+  assert.match(b.get('settingsStatus').textContent, /Saved/);
+});
+
+test('hot reload preserves unsaved settings and a save in flight, then reloads once saved', async () => {
+  const hashA = 'a'.repeat(64), hashB = 'b'.repeat(64);
+  const b = await browserFixture({ initialVersion: hashA });
+  changeSetting(b, 'settleMs', '3000');
+  vm.runInContext(`acceptDashboardVersion('${hashB}')`, b.context); b.runTimers(); assert.equal(b.reloads, 0);
+  let finish;
+  b.context.fetch = () => new Promise(resolve => { finish = resolve; });
+  const saving = vm.runInContext('saveSettings()', b.context);
+  b.runTimers(); assert.equal(b.reloads, 0); assert.equal(setting(b, 'settleMs').input.disabled, true);
+  finish(new Response(JSON.stringify({ values: { ...DEFAULT_SETTINGS, settleMs: 3000 }, defaults: DEFAULT_SETTINGS, ranges: SETTINGS_RANGES })));
+  await saving; b.runTimers(); assert.equal(b.reloads, 1);
 });
