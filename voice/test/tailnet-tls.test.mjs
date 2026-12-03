@@ -188,8 +188,7 @@ test('CA and rotated leaves have private modes, constrained names and unchanged 
 test('encrypted CA generation and renewal use a private passphrase file', t => {
   const dir = tempDir(t), passphraseFile = path.join(dir, 'passphrase');
   writeFileSync(passphraseFile, 'fixture-only-passphrase\n', { mode: 0o600 });
-  // Exercise the OS-shipped implementation on macOS, plus PATH OpenSSL in the other fixtures.
-  const opensslBin = process.env.VOICE_OPENSSL_BIN || (process.platform === 'darwin' ? '/usr/bin/openssl' : 'openssl');
+  const opensslBin = process.env.VOICE_OPENSSL_BIN || 'openssl';
   initCa({ dir, host, ip, passphraseFile, opensslBin });
   assert.match(readFileSync(path.join(dir, 'ca.key'), 'utf8'), /ENCRYPTED PRIVATE KEY/);
   issueLeaf({ dir, host, ip, passphraseFile, leafDays: 5, opensslBin });

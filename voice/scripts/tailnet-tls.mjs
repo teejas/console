@@ -19,10 +19,10 @@ function validateNames(host, ip) {
   if (!isTailscaleIpv4(ip)) throw new Error('Expected a literal Tailscale IPv4 address');
 }
 
-/** @param {string} bin @param {string[]} args */
-function openssl(bin, args) {
+/** @param {string} bin @param {string[]} args @param {string} [passphraseFile] */
+function openssl(bin, args, passphraseFile) {
   try {
-    return execFileSync(bin, args, { encoding: 'utf8', stdio: ['inherit', 'pipe', 'pipe'], maxBuffer: 1024 * 1024 });
+    return execFileSync(bin, args, { encoding: 'utf8', stdio: [passphraseFile ? 'ignore' : 'inherit', 'pipe', 'pipe'], maxBuffer: 1024 * 1024 });
   } catch (error) {
     if (error.code === 'ENOENT') throw new Error('openssl binary not found; install OpenSSL or set VOICE_OPENSSL_BIN');
     // OpenSSL stderr can contain local paths; never forward it into application telemetry.
@@ -48,7 +48,7 @@ function mintLeaf({ dir, host, san, leafDays, temp, opensslBin = 'openssl', pass
   openssl(opensslBin, ['req', '-new', '-sha256', '-key', keyFile, '-config', ext, '-out', csr]);
   const cert = openssl(opensslBin, ['x509', '-req', '-sha256', '-in', csr, '-CA', path.join(dir, 'ca.pem'),
     ...passIn(passphraseFile), '-CAkey', path.join(dir, 'ca.key'), '-set_serial', `0x${randomBytes(16).toString('hex')}`,
-    '-days', String(leafDays), '-extfile', ext, '-extensions', 'leaf']);
+    '-days', String(leafDays), '-extfile', ext, '-extensions', 'leaf'], passphraseFile);
   return { key, cert };
 }
 
@@ -62,8 +62,8 @@ export function initCa({ dir, host, ip, caDays = 1825, leafDays = 90, opensslBin
     const keyFile = path.join(temp, 'ca.key'), config = path.join(temp, 'ca.cnf'), der = path.join(temp, 'ca.cer');
     writePrivateText(config, `[req]\nprompt = no\ndistinguished_name = dn\nx509_extensions = ca\n[dn]\nCN = ${caName}\n[ca]\nbasicConstraints = critical, CA:true, pathlen:0\nkeyUsage = critical, keyCertSign, cRLSign\nnameConstraints = critical, permitted;DNS:${host}, permitted;IP:${ip}/255.255.255.255\n`);
     const encryption = encryptCaKey ? ['-aes256', ...(passphraseFile ? ['-pass', `file:${passphraseFile}`] : [])] : [];
-    openssl(opensslBin, ['genpkey', '-algorithm', 'EC', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-pkeyopt', 'ec_param_enc:named_curve', ...encryption, '-out', keyFile]);
-    const cert = openssl(opensslBin, ['req', '-new', '-x509', '-sha256', ...(encryptCaKey ? passIn(passphraseFile) : []), '-key', keyFile, '-days', String(caDays), '-config', config]);
+    openssl(opensslBin, ['genpkey', '-algorithm', 'EC', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-pkeyopt', 'ec_param_enc:named_curve', ...encryption, '-out', keyFile], passphraseFile);
+    const cert = openssl(opensslBin, ['req', '-new', '-x509', '-sha256', ...(encryptCaKey ? passIn(passphraseFile) : []), '-key', keyFile, '-days', String(caDays), '-config', config], passphraseFile);
     writePrivateText(path.join(dir, 'ca.key'), readFileSync(keyFile));
     writePrivateText(path.join(dir, 'ca.pem'), cert); chmodSync(path.join(dir, 'ca.pem'), 0o644);
     openssl(opensslBin, ['x509', '-in', path.join(dir, 'ca.pem'), '-outform', 'DER', '-out', der]);
