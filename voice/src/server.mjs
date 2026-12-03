@@ -10,6 +10,7 @@ import { VoiceInbox, sameSession } from './inbox.mjs';
 import { InboxDelivery } from './inbox-delivery.mjs';
 import { VoiceBridge, spokenReply } from './bridge.mjs';
 import { DashboardAssets } from './dashboard-assets.mjs';
+import { CanvasStore, createCanvasHandler, ensureCanvasToken } from './canvas.mjs';
 import { writePrivateText } from './private-state.mjs';
 import { readTodoitQueue, TodoitError } from './todoit.mjs';
 import { OrchestratorTransport } from './orchestrator-transport.mjs';
@@ -63,12 +64,16 @@ function json(res, status, body, extraHeaders = {}) {
 }
 
 export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketImpl = WebSocket,
-  transport, hcExecFileImpl, hookToken, todoitExecFileImpl, dashboardAssets = new DashboardAssets({ file: indexUrl }), stateDir = config.stateDir, now = Date.now, closeTimeoutMs = 10_000,
+  transport, hcExecFileImpl, hookToken, canvasToken, canvasStore, todoitExecFileImpl, dashboardAssets = new DashboardAssets({ file: indexUrl }), stateDir = config.stateDir, now = Date.now, closeTimeoutMs = 10_000,
   closeRetryMs = 10_000, statusRetentionMs = 30_000, hookIdleSettleMs = 2000, screenStabilityMs = 1000, readOrchestratorStatus,
   log = createJsonlLogger(config) }) {
   if (config.host !== '127.0.0.1') throw new Error('Server must bind to 127.0.0.1');
   const clientMode = config.mode === 'client';
   const token = clientMode ? (hookToken ?? ensureHookToken(stateDir)) : null;
+  const canvasEnabled = clientMode || Boolean(canvasStore);
+  const resolvedCanvasToken = canvasEnabled ? (canvasToken ?? ensureCanvasToken(stateDir)) : null;
+  const resolvedCanvasStore = canvasEnabled ? (canvasStore ?? new CanvasStore({ stateDir, now, initialize: false })) : null;
+  let canvasHandler = null;
   const orchIdleFlag = clientMode ? path.join(stateDir, 'orch-idle.flag') : null;
   let active = null, creating = null, stopping = false, inboxReady = false;
   let orchTurnState = null, idleSettleTimer = null;
@@ -116,7 +121,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
   };
   const orchestrator = clientMode ? (transport ?? new OrchestratorTransport({
     hcBin: config.hcBin, terminal: config.orchestratorTerminal,
-    redactValues: [apiKey, token, stateDir],
+    redactValues: [apiKey, token, resolvedCanvasToken, stateDir],
     ...(hcExecFileImpl ? { execFileImpl: hcExecFileImpl } : {}),
     screenStabilityMs,
     isHookIdle,
@@ -303,6 +308,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     clearTimeout(idleSettleTimer); idleSettleTimer = null;
     syncOrchIdleFlag(false);
     dashboardAssets.close();
+    canvasHandler?.closeAllStreams();
     clearInterval(deliveryTimer); clearInterval(retentionTimer); delivery?.close();
     if (creating) { try { await creating; } catch {} }
     const tracked = [...sessions.values()];
@@ -401,9 +407,22 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
         void delivery.poll();
         json(res, 200, { ok: true, ...result }); return;
       }
+      if (pathname === '/internal/canvas' || pathname.startsWith('/internal/canvas/')) {
+        if (!canvasHandler) { req.resume(); json(res, 403, { error: 'forbidden' }); return; }
+        await canvasHandler.handleRequest(req, res, pathname);
+        return;
+      }
       const requestConfig = { ...config, port: config.port || server.address()?.port };
       if (!authorizeClientRequest(req, requestConfig).ok) {
         req.resume(); json(res, 403, { error: 'forbidden' }); return;
+      }
+      if (canvasHandler && (pathname === '/api/canvas' || pathname === '/api/canvas/events')) {
+        if (pathname === '/api/canvas/events') {
+          quietStatusPoll = true;
+          if (stopping) { req.resume(); json(res, 503, { error: 'Server is shutting down' }); return; }
+        }
+        await canvasHandler.handleRequest(req, res, pathname);
+        return;
       }
       const closeMatch = pathname.match(/^\/api\/session\/([^/]+)\/(close|status)$/);
       if (closeMatch) {
@@ -494,11 +513,18 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
       } else json(res, 500, { error: 'Internal server error' });
     }
   });
+  if (canvasEnabled) {
+    canvasHandler = createCanvasHandler({
+      store: resolvedCanvasStore,
+      canvasToken: resolvedCanvasToken,
+      authorizeClient: req => authorizeClientRequest(req, { ...config, port: config.port || server.address()?.port }),
+    });
+  }
   server.requestTimeout = 30_000;
   server.headersTimeout = 15_000;
   server.shutdown = shutdown;
   server.once('listening', () => {
-    try { inbox?.initialize(); inboxReady = true; syncOrchIdleFlag(false); void delivery?.poll(); }
+    try { inbox?.initialize(); resolvedCanvasStore?.initialize(); inboxReady = true; syncOrchIdleFlag(false); void delivery?.poll(); }
     catch (error) { server.close(); server.emit('error', error); }
   });
   server.once('close', () => { void shutdown(); });
