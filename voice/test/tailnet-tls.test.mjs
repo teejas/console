@@ -407,6 +407,12 @@ test('main signal shutdown closes both listeners', async t => {
 test('internal listener guard does not add a spurious route to monitoring enumeration', () => {
   const server = readFileSync(new URL('../src/server.mjs', import.meta.url), 'utf8');
   const canvas = readFileSync(new URL('../src/canvas.mjs', import.meta.url), 'utf8');
-  const before = execFileSync('git', ['show', 'origin/main:voice/src/server.mjs'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
-  assert.deepEqual(enumerateVoiceRoutes(server, canvas), enumerateVoiceRoutes(before, canvas));
+  // Keep the pre-TLS route inventory explicit so shallow checkouts need no remote refs.
+  assert.deepEqual(enumerateVoiceRoutes(server, canvas).map(route => `${route.method} ${route.route}`).sort(), [
+    'GET /', 'GET /api/assets/events', 'GET /api/assets/version', 'GET /api/canvas', 'GET /api/canvas/events',
+    'GET /api/health', 'GET /api/history', 'GET /api/inbox', 'GET /api/session/:id/status', 'GET /api/settings',
+    'GET /api/todoit', 'GET /internal/canvas', 'POST /api/session', 'POST /api/session/:id/close', 'POST /api/settings',
+    'POST /internal/canvas/close', 'POST /internal/canvas/render', 'POST /internal/canvas/set-data',
+    'POST /internal/hook/ack', 'POST /internal/hook/claim', 'POST /internal/hook/state', 'POST /internal/hook/stop',
+  ]);
 });
