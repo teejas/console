@@ -147,8 +147,28 @@ test('browser script passes node --check without a bundler', () => {
 function browserFixture(desktop) {
   class Element {
     textContent = ''; children = []; listeners = {}; value = ''; paused = true;
-    append(...children) { this.children.push(...children); }
-    replaceChildren(...children) { this.children = children; }
+    parentNode = null;
+    set innerHTML(value) { throw new Error('HTML interpolation is forbidden'); }
+    append(...children) {
+      for (const child of children) {
+        child.remove(); child.parentNode = this; this.children.push(child);
+      }
+    }
+    insertBefore(node, ref) {
+      node.remove(); node.parentNode = this;
+      const index = ref ? this.children.indexOf(ref) : -1;
+      if (index < 0) this.children.push(node);
+      else this.children.splice(index, 0, node);
+    }
+    remove() {
+      const index = this.parentNode?.children.indexOf(this) ?? -1;
+      if (index >= 0) this.parentNode.children.splice(index, 1);
+      this.parentNode = null;
+    }
+    replaceChildren(...children) {
+      for (const child of [...this.children]) child.remove();
+      this.append(...children);
+    }
     addEventListener(type, listener) { this.listeners[type] = listener; }
     get childElementCount() { return this.children.length; }
     play() { this.paused = false; return Promise.resolve(); }
@@ -240,7 +260,7 @@ test('consecutive transcript deltas append verbatim into one bubble per speaker 
   assert.equal(browser.run('active.captions.input.get(100).textContent'), 'Hello <there>');
   assert.equal(browser.run('active.captions.output.get(300).textContent'), 'Hi Alex.');
   const rows = browser.get('conversation').children;
-  assert.equal(rows.length, 2); assert.equal(rows[0].className, 'message input');
+  assert.equal(rows.length, 2); assert.equal(rows[0].className, 'message input speaking');
   assert.equal(rows[1].className, 'message output speaking');
   assert.match(rows[0].children[1].textContent, /^You · /);
   assert.equal(rows[1].children[1].textContent, 'Assistant · speaking…');
@@ -565,7 +585,7 @@ test('server sideband loss displays closing state before final cleanup', async (
 });
 
 
-test('conversation bubbles stay in first-arrival order with late deltas and untrusted text', () => {
+test('overlapping id-less captions stay whole in start-time order with untrusted text', () => {
   const browser = browserFixture(); fakeActiveCall(browser);
   browser.run(`
     onEvent(active, { type: 'session.input_transcript.delta', start_ms: 900, delta: 'Question one?' });
@@ -574,10 +594,10 @@ test('conversation bubbles stay in first-arrival order with late deltas and untr
     onEvent(active, { type: 'session.output_transcript.delta', start_ms: 200, delta: ' <img src=x onerror=alert(1)>' });
   `);
   const rows = browser.get('conversation').children;
-  assert.deepEqual(rows.map(row => row.className), ['message input', 'message output', 'message input', 'message output speaking']);
-  assert.deepEqual(rows.map(row => row.children[0].textContent), ['Question one?', 'Checking.', 'Question two?', ' <img src=x onerror=alert(1)>']);
-  assert.equal(rows[3].children[0].children.length, 0);
-  assert.match(rows[0].children[1].textContent, /^You · /); assert.match(rows[1].children[1].textContent, /^Assistant · /);
+  assert.deepEqual(rows.map(row => row.className), ['message output speaking', 'message input speaking']);
+  assert.deepEqual(rows.map(row => row.children[0].textContent), ['Checking. <img src=x onerror=alert(1)>', 'Question one?Question two?']);
+  assert.equal(rows[0].children[0].children.length, 0);
+  assert.match(rows[0].children[1].textContent, /^Assistant · /); assert.match(rows[1].children[1].textContent, /^You · /);
   assert.equal(browser.get('conversationEmpty').hidden, true);
 });
 
@@ -606,21 +626,115 @@ test('an unfinished turn stays in place and completes with the time of its first
   assert.equal(browser.get('conversation').children.length, 2);
 });
 
-test('orchestrator reply turns keep their source label and response.done finalizes the bubble', () => {
+for (const responseId of [null, 'reply-1']) test(`late commentary labels one growing assistant bubble (response=${responseId})`, () => {
   const browser = browserFixture(); fakeActiveCall(browser);
   browser.run(`serverMode = 'client';
-    onEvent(active, { type: 'session.output_transcript.delta', start_ms: 0, delta: 'Checking.' });
-    onEvent(active, { type: 'session.commentary.appended' });
-    onEvent(active, { type: 'session.output_transcript.delta', start_ms: 100, delta: 'Full ' });
-    onEvent(active, { type: 'session.output_transcript.delta', start_ms: 200, delta: 'answer.' });
+    onEvent(active, { type: 'session.output_transcript.delta', response_id: ${JSON.stringify(responseId)}, start_ms: 0, delta: 'Heads' });
+    var firstReplyRow = active.captionTurn.row;
+    onEvent(active, { type: 'session.commentary.appended', response_id: ${JSON.stringify(responseId)} });
+    onEvent(active, { type: 'session.output_transcript.delta', response_id: ${JSON.stringify(responseId)}, start_ms: 100, delta: ' up: your orchestrator is waiting.' });
     var replyTime = active.captionTurn.time;
   `);
   const rows = browser.get('conversation').children;
-  assert.equal(rows.length, 2); assert.equal(rows[1].children[0].textContent, 'Full answer.');
+  assert.equal(rows.length, 1); assert.equal(rows[0], browser.run('firstReplyRow'));
+  assert.equal(rows[0].children[0].textContent, 'Heads up: your orchestrator is waiting.');
+  assert.equal(rows[0].children[1].textContent, 'Assistant · via orchestrator · speaking…');
+  browser.run(`onEvent(active, { type: 'response.done', response: { id: ${JSON.stringify(responseId)} } });`);
+  assert.equal(rows[0].className, 'message output');
+  assert.equal(rows[0].children[1].textContent, 'Assistant · via orchestrator · ' + browser.run('replyTime'));
+  browser.run(`onEvent(active, { type: 'session.output_transcript.delta', response_id: 'next-reply', start_ms: 300, delta: 'Next.' });`);
+  assert.equal(rows[1].children[1].textContent, 'Assistant · speaking…');
+});
+
+for (const idField of ['response_id', 'item_id']) test(`${idField} groups long pauses and late deltas while keeping different replies separate`, () => {
+  const browser = browserFixture(); fakeActiveCall(browser);
+  browser.run(`
+    onEvent(active, { type: 'session.output_transcript.delta', ${idField}: 'first', start_ms: 100, end_ms: 200, delta: 'One ' });
+    onEvent(active, { type: 'session.output_transcript.delta', ${idField}: 'first', start_ms: 6000, delta: 'reply.' });
+    onEvent(active, { type: 'session.output_transcript.delta', ${idField}: 'second', start_ms: 6100, delta: 'Another reply.' });
+    onEvent(active, { type: 'session.output_transcript.done', ${idField}: 'first' });
+    onEvent(active, { type: 'session.output_transcript.delta', ${idField}: 'first', start_ms: 6050, delta: ' Late text.' });
+  `);
+  const rows = browser.get('conversation').children;
+  assert.deepEqual(rows.map(row => row.children[0].textContent), ['One reply. Late text.', 'Another reply.']);
+  assert.equal(rows[0].className, 'message output');
+  assert.equal(rows[1].className, 'message output speaking');
+});
+
+for (const responseId of [null, 'answer']) test(`user speech mid-answer leaves both bubbles whole (response=${responseId})`, () => {
+  const browser = browserFixture(); fakeActiveCall(browser);
+  browser.run(`
+    onEvent(active, { type: 'session.output_transcript.delta', response_id: ${JSON.stringify(responseId)}, start_ms: 100, end_ms: 200, delta: 'The answer ' });
+    var assistantRow = active.captionTurn.row;
+    onEvent(active, { type: 'session.input_transcript.delta', item_id: 'question', start_ms: 150, end_ms: 250, delta: 'Wait, ' });
+    onEvent(active, { type: 'session.output_transcript.delta', response_id: ${JSON.stringify(responseId)}, start_ms: 300, delta: 'continues.' });
+    onEvent(active, { type: 'session.input_transcript.delta', item_id: 'question', start_ms: 350, delta: 'why?' });
+  `);
+  const rows = browser.get('conversation').children;
+  assert.equal(rows[0], browser.run('assistantRow'));
+  assert.deepEqual(rows.map(row => row.children[0].textContent), ['The answer continues.', 'Wait, why?']);
+  assert.deepEqual(rows.map(row => row.className), ['message output speaking', 'message input speaking']);
+  browser.run(`onEvent(active, { type: 'session.input_transcript.done', item_id: 'question' });`);
+  assert.equal(rows[0].className, 'message output speaking'); assert.equal(rows[1].className, 'message input');
+  browser.run('cleanup(active)');
+  assert.deepEqual(rows.map(row => row.className), ['message output', 'message input']);
+});
+
+test('late earlier timestamps reorder whole bubbles without replacing their nodes', () => {
+  const browser = browserFixture(); fakeActiveCall(browser);
+  browser.run(`
+    onEvent(active, { type: 'session.output_transcript.delta', response_id: 'answer', start_ms: 1000, delta: 'Answer.' });
+    var assistantRow = active.captionTurn.row;
+    onEvent(active, { type: 'session.input_transcript.delta', item_id: 'question', start_ms: 1200, delta: 'Question' });
+    var userRow = active.captionTurn.row;
+    onEvent(active, { type: 'session.input_transcript.delta', item_id: 'question', start_ms: 800, delta: '?' });
+  `);
+  const rows = browser.get('conversation').children;
+  assert.equal(rows.length, 2); assert.equal(rows[0], browser.run('userRow')); assert.equal(rows[1], browser.run('assistantRow'));
+  assert.deepEqual(rows.map(row => row.children[0].textContent), ['Question?', 'Answer.']);
+});
+
+test('response identity takes priority across items and item aliases still find the bubble', () => {
+  const browser = browserFixture(); fakeActiveCall(browser);
+  browser.run(`
+    onEvent(active, { type: 'session.output_transcript.delta', response_id: 'answer', item_id: 'part-1', delta: 'One ' });
+    onEvent(active, { type: 'session.output_transcript.delta', response_id: 'answer', item_id: 'part-2', delta: 'complete ' });
+    onEvent(active, { type: 'session.output_transcript.delta', item_id: 'part-2', delta: 'answer.' });
+    onEvent(active, { type: 'response.done', response: { id: 'unrelated-backend-response' } });
+  `);
+  const rows = browser.get('conversation').children;
+  assert.equal(rows.length, 1); assert.equal(rows[0].children[0].textContent, 'One complete answer.');
+  assert.equal(rows[0].className, 'message output speaking');
+});
+
+test('commentary before speech labels its matching response without creating a boundary', () => {
+  const browser = browserFixture(); fakeActiveCall(browser);
+  browser.run(`serverMode = 'client';
+    onEvent(active, { type: 'session.commentary.appended', response_id: 'reply' });
+    onEvent(active, { type: 'session.output_transcript.delta', response_id: 'other', delta: 'Checking.' });
+    onEvent(active, { type: 'session.output_transcript.delta', response_id: 'reply', delta: 'Ready.' });
+  `);
+  const rows = browser.get('conversation').children;
+  assert.equal(rows[0].children[1].textContent.startsWith('Assistant · via orchestrator'), false);
   assert.equal(rows[1].children[1].textContent, 'Assistant · via orchestrator · speaking…');
-  browser.run(`onEvent(active, { type: 'response.done' });`);
-  assert.equal(rows[1].className, 'message output');
-  assert.equal(rows[1].children[1].textContent, 'Assistant · via orchestrator · ' + browser.run('replyTime'));
+});
+
+test('pure caption policy uses identities, speaker timelines, pauses and completion', () => {
+  const browser = browserFixture();
+  assert.equal(browser.run(`
+    var inputTurn = { role: 'input', responseId: null, itemIds: [], endMs: 100, finished: false };
+    var outputTurn = { role: 'output', responseId: 'reply', itemIds: ['item'], endMs: 200, finished: false };
+    var turns = [inputTurn, outputTurn];
+    findCaptionTurn(turns, 'input', { event_id: 'unique-delta', start_ms: 5099 }) === inputTurn
+      && findCaptionTurn(turns, 'input', { start_ms: 5100 }) === null
+      && findCaptionTurn(turns, 'output', { response_id: 'reply', start_ms: 9000 }) === outputTurn
+      && findCaptionTurn(turns, 'output', { item_id: 'item' }) === outputTurn
+      && findCaptionTurn(turns, 'output', { response_id: 'different', item_id: 'item' }) === null
+      && findCaptionTurn(turns, 'input', { response_id: 'reply' }) === null
+      && findCaptionTurn(turns, 'output', { event_id: 'another-unique-delta' }) === outputTurn
+  `), true);
+  browser.run('inputTurn.finished = true');
+  assert.equal(browser.run(`findCaptionTurn(turns, 'input', { start_ms: 101 })`), null);
 });
 
 test('a clear transcript pause starts a new turn without fragmenting continuous deltas', () => {
