@@ -37,7 +37,10 @@ def sso_token(session):
     token = SSOTokenProvider(session._session).load_token()
     if token is None:
         raise ExecutorError('SSO_LOGIN_REQUIRED')
-    return token.get_frozen_token().token
+    frozen = token.get_frozen_token()
+    if frozen is None:
+        raise ExecutorError('SSO_LOGIN_REQUIRED')
+    return frozen.token
 
 
 def clear_sso_cache(session, config, *, cache_dir=None):

@@ -153,6 +153,21 @@ class InvokeTests(unittest.TestCase):
         with patch.dict(sys.modules, {'boto3': SimpleNamespace(Session=factory)}): cloud_invoke.sdk_session(CONFIG)
         factory.assert_called_once_with(profile_name=CONFIG.sso_profile, region_name='us-east-1')
 
+    def test_sso_token_requires_provider_and_frozen_token(self):
+        provider = Mock()
+        session = SimpleNamespace(_session=object())
+        with patch.dict(sys.modules, {'botocore.tokens': SimpleNamespace(SSOTokenProvider=Mock(return_value=provider))}):
+            provider.load_token.return_value = None
+            with self.assertRaisesRegex(ExecutorError, 'SSO_LOGIN_REQUIRED'):
+                cloud_invoke.sso_token(session)
+            token = Mock()
+            provider.load_token.return_value = token
+            token.get_frozen_token.return_value = None
+            with self.assertRaisesRegex(ExecutorError, 'SSO_LOGIN_REQUIRED'):
+                cloud_invoke.sso_token(session)
+            token.get_frozen_token.return_value = SimpleNamespace(token='fake-token')
+            self.assertEqual(cloud_invoke.sso_token(session), 'fake-token')
+
     def test_identity_account_role_and_username_mismatches_logout_without_exposing_token(self):
         session = Mock(); sts = Mock(); sso = Mock(); session.client.side_effect = lambda name: {'sts': sts, 'sso': sso}[name]
         good = {'Account': ACCOUNT, 'Arn': f'arn:aws:sts::{ACCOUNT}:assumed-role/AWSReservedSSO_{CONFIG.expected_sso_role}_abc123/{CONFIG.expected_sso_user}'}

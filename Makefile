@@ -1,0 +1,47 @@
+NODE ?= node
+PYTHON ?= $(if $(wildcard .venv/bin/python),.venv/bin/python,python3)
+BASE ?= origin/main
+HEAD ?= HEAD
+
+.PHONY: ci setup test test-voice test-python test-observability test-ci test-desktop test-desktop-canvas typecheck coverage coverage-voice coverage-python coverage-desktop secrets monitoring-coverage actionlint actionlint-local
+
+setup:
+	npm ci --ignore-scripts
+	$(PYTHON) -m pip install -r requirements-ci.txt
+	$(NODE) scripts/desktop.mjs setup
+
+ci: test typecheck coverage secrets monitoring-coverage actionlint-local
+
+test: test-voice test-python test-observability test-ci test-desktop test-desktop-canvas
+test-voice:
+	$(NODE) --test voice/test/*.test.mjs
+test-python:
+	$(PYTHON) -m pytest executors/tests
+test-observability:
+	$(MAKE) -C observability validate
+test-ci:
+	$(NODE) --test scripts/test-*.mjs
+test-desktop:
+	$(NODE) scripts/desktop.mjs test
+test-desktop-canvas:
+	$(NODE) scripts/desktop.mjs test-canvas
+typecheck:
+	$(NODE) scripts/typecheck.mjs
+coverage: coverage-voice coverage-python coverage-desktop
+coverage-voice:
+	./node_modules/.bin/c8 --all --include 'voice/src/**/*.mjs' --include 'voice/hooks/**/*.mjs' --include 'voice/scripts/**/*.mjs' --include 'voice/bin/**/*.mjs' --reporter=text --reporter=json-summary --reports-dir coverage/voice $(NODE) --test voice/test/*.test.mjs
+	$(NODE) scripts/check-coverage.mjs voice
+coverage-python:
+	$(PYTHON) -m pytest executors/tests --cov --cov-report=term-missing --cov-report=json:coverage/python.json
+	$(NODE) scripts/check-coverage.mjs python
+coverage-desktop:
+	$(NODE) scripts/desktop.mjs coverage
+secrets:
+	BASE='$(BASE)' HEAD='$(HEAD)' sh scripts/check-secrets.sh
+monitoring-coverage:
+	PYTHON='$(PYTHON)' $(NODE) --test observability/monitoring-coverage.test.mjs
+	PYTHON='$(PYTHON)' $(NODE) observability/monitoring-coverage.mjs
+actionlint:
+	actionlint
+actionlint-local:
+	@if command -v actionlint >/dev/null 2>&1; then actionlint; else echo 'Warning: actionlint is unavailable; skipping local workflow lint (CI runs it).'; fi

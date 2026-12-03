@@ -1,0 +1,666 @@
+{
+  "version": 1,
+  "total": 200,
+  "diagnostics": [
+    {
+      "file": "executors/cloud_invoke.py",
+      "rule": "reportArgumentType",
+      "message": "Argument of type \"int\" cannot be assigned to parameter \"value\" of type \"str\" in function \"__setitem__\"\n  \"int\" is not assignable to \"str\"",
+      "count": 1
+    },
+    {
+      "file": "executors/cloud_transport.py",
+      "rule": "reportOptionalMemberAccess",
+      "message": "\"public_repo\" is not a known attribute of \"None\"",
+      "count": 1
+    },
+    {
+      "file": "executors/cloud_transport.py",
+      "rule": "reportOptionalMemberAccess",
+      "message": "\"to_dict\" is not a known attribute of \"None\"",
+      "count": 1
+    },
+    {
+      "file": "executors/exec_runner.py",
+      "rule": "reportArgumentType",
+      "message": "Argument of type \"Unknown | None\" cannot be assigned to parameter \"x\" of type \"_SupportsFloatOrIndex\" in function \"isfinite\"\n  Type \"Unknown | None\" is not assignable to type \"_SupportsFloatOrIndex\"\n    Type \"None\" is not assignable to type \"_SupportsFloatOrIndex\"\n      \"None\" is incompatible with protocol \"SupportsFloat\"\n        \"__float__\" is not present\n      \"None\" is incompatible with protocol \"SupportsIndex\"\n        \"__index__\" is not present",
+      "count": 1
+    },
+    {
+      "file": "executors/exec_runner.py",
+      "rule": "reportOptionalMemberAccess",
+      "message": "\"get\" is not a known attribute of \"None\"",
+      "count": 1
+    },
+    {
+      "file": "executors/exec_runner.py",
+      "rule": "reportOptionalMemberAccess",
+      "message": "\"readline\" is not a known attribute of \"None\"",
+      "count": 1
+    },
+    {
+      "file": "executors/exec_runner.py",
+      "rule": "reportOptionalMemberAccess",
+      "message": "\"stdout\" is not a known attribute of \"None\"",
+      "count": 1
+    },
+    {
+      "file": "executors/exec_runner.py",
+      "rule": "reportOptionalOperand",
+      "message": "Operator \">=\" not supported for \"None\"",
+      "count": 1
+    },
+    {
+      "file": "executors/quarantine.py",
+      "rule": "reportGeneralTypeIssues",
+      "message": "Index -1 is out of range for type tuple[()]",
+      "count": 1
+    },
+    {
+      "file": "executors/transports.py",
+      "rule": "reportOptionalMemberAccess",
+      "message": "\"split\" is not a known attribute of \"None\"",
+      "count": 1
+    },
+    {
+      "file": "voice/hooks/hook-client.mjs",
+      "rule": "TS2339",
+      "message": "Property 'input' does not exist on type '{ env?: ProcessEnv; execImpl?: { (file: string): PromiseWithChild<{ stdout: string; stderr: string; }>; (file: string, args: readonly string[]): PromiseWithChild<{ stdout: string; stderr: string; }>; (file: string, options: ExecFileOptionsWithBufferEncoding): PromiseWithChild<...>; (file: string, args: readonly stri...'.",
+      "count": 1
+    },
+    {
+      "file": "voice/hooks/inject-voice-inbox.mjs",
+      "rule": "TS2353",
+      "message": "Object literal may only specify known properties, and 'input' does not exist in type '{ env?: ProcessEnv; execImpl?: { (file: string): PromiseWithChild<{ stdout: string; stderr: string; }>; (file: string, args: readonly string[]): PromiseWithChild<{ stdout: string; stderr: string; }>; (file: string, options: ExecFileOptionsWithBufferEncoding): PromiseWithChild<...>; (file: string, args: readonly stri...'.",
+      "count": 1
+    },
+    {
+      "file": "voice/hooks/stop-voice-reply.mjs",
+      "rule": "TS2353",
+      "message": "Object literal may only specify known properties, and 'input' does not exist in type '{ env?: ProcessEnv; execImpl?: { (file: string): PromiseWithChild<{ stdout: string; stderr: string; }>; (file: string, args: readonly string[]): PromiseWithChild<{ stdout: string; stderr: string; }>; (file: string, options: ExecFileOptionsWithBufferEncoding): PromiseWithChild<...>; (file: string, args: readonly stri...'.",
+      "count": 1
+    },
+    {
+      "file": "voice/scripts/spike-orch-roundtrip.mjs",
+      "rule": "TS2322",
+      "message": "Type 'number' is not assignable to type '45000'.",
+      "count": 1
+    },
+    {
+      "file": "voice/scripts/spike-orch-roundtrip.mjs",
+      "rule": "TS2339",
+      "message": "Property 'code' does not exist on type 'Error'.",
+      "count": 2
+    },
+    {
+      "file": "voice/scripts/spike-orch-roundtrip.mjs",
+      "rule": "TS2339",
+      "message": "Property 'transport' does not exist on type '{ stateDir?: string; port?: number; transportMode?: string; timeoutMs?: number; onListening?: () => void; }'.",
+      "count": 1
+    },
+    {
+      "file": "voice/scripts/spike-orch-roundtrip.mjs",
+      "rule": "TS2345",
+      "message": "Argument of type '{ id: string; sessionId: string; transcript: string; }' is not assignable to parameter of type '{ id: any; sessionId: any; transcript: any; supersedesId?: any; followUpTo?: any; settings: any; }'.\n  Property 'settings' is missing in type '{ id: string; sessionId: string; transcript: string; }' but required in type '{ id: any; sessionId: any; transcript: any; supersedesId?: any; followUpTo?: any; settings: any; }'.",
+      "count": 1
+    },
+    {
+      "file": "voice/scripts/spike-orch-roundtrip.mjs",
+      "rule": "TS2554",
+      "message": "Expected 0 arguments, but got 1.",
+      "count": 1
+    },
+    {
+      "file": "voice/scripts/spike-orch-roundtrip.mjs",
+      "rule": "TS2769",
+      "message": "No overload matches this call.\n  The last overload gave the following error.\n    Argument of type 'string' is not assignable to parameter of type 'number'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/blocked-alerts.mjs",
+      "rule": "TS2339",
+      "message": "Property 'clearTimer' does not exist on type 'BlockedAlerts'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/blocked-alerts.mjs",
+      "rule": "TS2339",
+      "message": "Property 'log' does not exist on type 'BlockedAlerts'.",
+      "count": 4
+    },
+    {
+      "file": "voice/src/blocked-alerts.mjs",
+      "rule": "TS2339",
+      "message": "Property 'readStatus' does not exist on type 'BlockedAlerts'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/blocked-alerts.mjs",
+      "rule": "TS2339",
+      "message": "Property 'setTimer' does not exist on type 'BlockedAlerts'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/blocked-alerts.mjs",
+      "rule": "TS2339",
+      "message": "Property 'speak' does not exist on type 'BlockedAlerts'.",
+      "count": 3
+    },
+    {
+      "file": "voice/src/blocked-alerts.mjs",
+      "rule": "TS2551",
+      "message": "Property 'pollMs' does not exist on type 'BlockedAlerts'. Did you mean 'poll'?",
+      "count": 1
+    },
+    {
+      "file": "voice/src/bridge.mjs",
+      "rule": "TS2322",
+      "message": "Type 'number' is not assignable to type '600000'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/bridge.mjs",
+      "rule": "TS2339",
+      "message": "Property 'answerRequest' does not exist on type 'VoiceBridge'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/bridge.mjs",
+      "rule": "TS2339",
+      "message": "Property 'answerRetryMaxMs' does not exist on type '{ maxCommentaryChars: number; maxAnswerRetries: number; presendMs: 5000; sendMs: 15000; ackWaitMs: 15000; settleMs: 2000; stabilityGapMs: 1000; requestTimeoutMs: 45000; answerTimeoutMs: 120000; ... 5 more ...; stillWorkingMs: number; }'.",
+      "count": 2
+    },
+    {
+      "file": "voice/src/bridge.mjs",
+      "rule": "TS2339",
+      "message": "Property 'answerRetryMs' does not exist on type '{ maxCommentaryChars: number; maxAnswerRetries: number; presendMs: 5000; sendMs: 15000; ackWaitMs: 15000; settleMs: 2000; stabilityGapMs: 1000; requestTimeoutMs: 45000; answerTimeoutMs: 120000; ... 5 more ...; stillWorkingMs: number; }'.",
+      "count": 3
+    },
+    {
+      "file": "voice/src/bridge.mjs",
+      "rule": "TS2339",
+      "message": "Property 'clearPendingRequest' does not exist on type 'VoiceBridge'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/bridge.mjs",
+      "rule": "TS2339",
+      "message": "Property 'clearTimer' does not exist on type 'VoiceBridge'.",
+      "count": 17
+    },
+    {
+      "file": "voice/src/bridge.mjs",
+      "rule": "TS2339",
+      "message": "Property 'createRequest' does not exist on type 'VoiceBridge'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/bridge.mjs",
+      "rule": "TS2339",
+      "message": "Property 'failed' does not exist on type '{}'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/bridge.mjs",
+      "rule": "TS2339",
+      "message": "Property 'getSettings' does not exist on type 'VoiceBridge'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/bridge.mjs",
+      "rule": "TS2339",
+      "message": "Property 'hookEvent' does not exist on type '{}'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/bridge.mjs",
+      "rule": "TS2339",
+      "message": "Property 'id' does not exist on type '{}'.",
+      "count": 2
+    },
+    {
+      "file": "voice/src/bridge.mjs",
+      "rule": "TS2339",
+      "message": "Property 'isOrchestratorBlocked' does not exist on type 'VoiceBridge'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/bridge.mjs",
+      "rule": "TS2339",
+      "message": "Property 'log' does not exist on type 'VoiceBridge'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/bridge.mjs",
+      "rule": "TS2339",
+      "message": "Property 'markAnswerSpoken' does not exist on type 'VoiceBridge'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/bridge.mjs",
+      "rule": "TS2339",
+      "message": "Property 'maxSessionMs' does not exist on type '{ maxCommentaryChars: number; maxAnswerRetries: number; presendMs: 5000; sendMs: 15000; ackWaitMs: 15000; settleMs: 2000; stabilityGapMs: 1000; requestTimeoutMs: 45000; answerTimeoutMs: 120000; ... 5 more ...; stillWorkingMs: number; }'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/bridge.mjs",
+      "rule": "TS2339",
+      "message": "Property 'message' does not exist on type '{}'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/bridge.mjs",
+      "rule": "TS2339",
+      "message": "Property 'notifyBlocked' does not exist on type 'VoiceBridge'.",
+      "count": 4
+    },
+    {
+      "file": "voice/src/bridge.mjs",
+      "rule": "TS2339",
+      "message": "Property 'now' does not exist on type 'VoiceBridge'.",
+      "count": 8
+    },
+    {
+      "file": "voice/src/bridge.mjs",
+      "rule": "TS2339",
+      "message": "Property 'retireRequest' does not exist on type 'VoiceBridge'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/bridge.mjs",
+      "rule": "TS2339",
+      "message": "Property 'sendSideband' does not exist on type 'VoiceBridge'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/bridge.mjs",
+      "rule": "TS2339",
+      "message": "Property 'sendToOrchestrator' does not exist on type 'VoiceBridge'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/bridge.mjs",
+      "rule": "TS2339",
+      "message": "Property 'sessionId' does not exist on type 'VoiceBridge'.",
+      "count": 3
+    },
+    {
+      "file": "voice/src/bridge.mjs",
+      "rule": "TS2339",
+      "message": "Property 'sessionStartMs' does not exist on type '{ maxCommentaryChars: number; maxAnswerRetries: number; presendMs: 5000; sendMs: 15000; ackWaitMs: 15000; settleMs: 2000; stabilityGapMs: 1000; requestTimeoutMs: 45000; answerTimeoutMs: 120000; ... 5 more ...; stillWorkingMs: number; }'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/bridge.mjs",
+      "rule": "TS2339",
+      "message": "Property 'setTimer' does not exist on type 'VoiceBridge'.",
+      "count": 5
+    },
+    {
+      "file": "voice/src/bridge.mjs",
+      "rule": "TS2339",
+      "message": "Property 'spokenText' does not exist on type '{}'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/bridge.mjs",
+      "rule": "TS2339",
+      "message": "Property 'transcriptFutureMarginMs' does not exist on type '{ maxCommentaryChars: number; maxAnswerRetries: number; presendMs: 5000; sendMs: 15000; ackWaitMs: 15000; settleMs: 2000; stabilityGapMs: 1000; requestTimeoutMs: 45000; answerTimeoutMs: 120000; ... 5 more ...; stillWorkingMs: number; }'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/bridge.mjs",
+      "rule": "TS2339",
+      "message": "Property 'writePendingRequest' does not exist on type 'VoiceBridge'.",
+      "count": 2
+    },
+    {
+      "file": "voice/src/bridge.mjs",
+      "rule": "TS2345",
+      "message": "Argument of type 'boolean' is not assignable to parameter of type 'string'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/bridge.mjs",
+      "rule": "TS2550",
+      "message": "Property 'toWellFormed' does not exist on type 'string'. Do you need to change your target library? Try changing the 'lib' compiler option to 'es2024' or later.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/canvas.mjs",
+      "rule": "TS2322",
+      "message": "Type 'boolean' is not assignable to type 'true'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/canvas.mjs",
+      "rule": "TS2339",
+      "message": "Property 'data' does not exist on type '{}'.",
+      "count": 2
+    },
+    {
+      "file": "voice/src/canvas.mjs",
+      "rule": "TS2339",
+      "message": "Property 'html' does not exist on type '{}'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/canvas.mjs",
+      "rule": "TS2339",
+      "message": "Property 'id' does not exist on type '{}'.",
+      "count": 3
+    },
+    {
+      "file": "voice/src/canvas.mjs",
+      "rule": "TS2339",
+      "message": "Property 'pinned' does not exist on type '{}'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/canvas.mjs",
+      "rule": "TS2339",
+      "message": "Property 'retryAfterSec' does not exist on type 'CanvasError'.",
+      "count": 2
+    },
+    {
+      "file": "voice/src/canvas.mjs",
+      "rule": "TS2339",
+      "message": "Property 'title' does not exist on type '{}'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/canvas.mjs",
+      "rule": "TS2353",
+      "message": "Object literal may only specify known properties, and 'exactMode' does not exist in type '{ label?: string; requireOwner?: boolean; validate?: () => boolean; }'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/config.mjs",
+      "rule": "TS2322",
+      "message": "Type 'boolean' is not assignable to type 'true'.",
+      "count": 2
+    },
+    {
+      "file": "voice/src/config.mjs",
+      "rule": "TS2339",
+      "message": "Property 'exactMode' does not exist on type '{ label?: string; requireOwner?: boolean; validate?: () => boolean; }'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/config.mjs",
+      "rule": "TS2353",
+      "message": "Object literal may only specify known properties, and 'exactMode' does not exist in type '{ label?: string; requireOwner?: boolean; validate?: () => boolean; }'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/config.mjs",
+      "rule": "TS2554",
+      "message": "Expected 0 arguments, but got 1.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/dashboard-assets.mjs",
+      "rule": "TS2339",
+      "message": "Property 'file' does not exist on type '{ debounceMs?: number; heartbeatMs?: number; watchImpl?: { (filename: PathLike, options?: BufferEncoding | WatchOptionsWithStringEncoding, listener?: WatchListener<...>): FSWatcher; (filename: PathLike, options: WatchOptionsWithBufferEncoding | \"buffer\", listener: WatchListener<...>): FSWatcher; (filename: PathLike,...'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/inbox-delivery.mjs",
+      "rule": "TS18048",
+      "message": "'lastProgress' is possibly 'undefined'.",
+      "count": 2
+    },
+    {
+      "file": "voice/src/inbox-delivery.mjs",
+      "rule": "TS2339",
+      "message": "Property 'ackTimeoutMs' does not exist on type 'InboxDelivery'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/inbox-delivery.mjs",
+      "rule": "TS2339",
+      "message": "Property 'clearTimer' does not exist on type 'InboxDelivery'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/inbox-delivery.mjs",
+      "rule": "TS2339",
+      "message": "Property 'getSettings' does not exist on type 'InboxDelivery'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/inbox-delivery.mjs",
+      "rule": "TS2339",
+      "message": "Property 'inbox' does not exist on type 'InboxDelivery'.",
+      "count": 14
+    },
+    {
+      "file": "voice/src/inbox-delivery.mjs",
+      "rule": "TS2339",
+      "message": "Property 'log' does not exist on type 'InboxDelivery'.",
+      "count": 3
+    },
+    {
+      "file": "voice/src/inbox-delivery.mjs",
+      "rule": "TS2339",
+      "message": "Property 'onBlocked' does not exist on type 'InboxDelivery'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/inbox-delivery.mjs",
+      "rule": "TS2339",
+      "message": "Property 'setTimer' does not exist on type 'InboxDelivery'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/inbox-delivery.mjs",
+      "rule": "TS2339",
+      "message": "Property 'transport' does not exist on type 'InboxDelivery'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/inbox-delivery.mjs",
+      "rule": "TS2551",
+      "message": "Property 'onDelivered' does not exist on type 'InboxDelivery'. Did you mean 'delivered'?",
+      "count": 1
+    },
+    {
+      "file": "voice/src/inbox.mjs",
+      "rule": "TS2339",
+      "message": "Property 'now' does not exist on type 'VoiceInbox'.",
+      "count": 9
+    },
+    {
+      "file": "voice/src/inbox.mjs",
+      "rule": "TS2339",
+      "message": "Property 'stateDir' does not exist on type 'VoiceInbox'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/inbox.mjs",
+      "rule": "TS2345",
+      "message": "Argument of type 'this' is not assignable to parameter of type '{ pendingTtlMs?: 900000; deliveredTtlMs?: number; }'.\n  Type 'VoiceInbox' has no properties in common with type '{ pendingTtlMs?: 900000; deliveredTtlMs?: number; }'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/inbox.mjs",
+      "rule": "TS2353",
+      "message": "Object literal may only specify known properties, and 'exactMode' does not exist in type '{ label?: string; requireOwner?: boolean; validate?: () => boolean; }'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/openai-live.mjs",
+      "rule": "TS2339",
+      "message": "Property 'requestId' does not exist on type 'UpstreamError'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/openai-live.mjs",
+      "rule": "TS2339",
+      "message": "Property 'type' does not exist on type 'UpstreamError'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/openai-live.mjs",
+      "rule": "TS2339",
+      "message": "Property 'upstreamCode' does not exist on type 'UpstreamError'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/openai-live.mjs",
+      "rule": "TS2339",
+      "message": "Property 'upstreamStatus' does not exist on type 'UpstreamError'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/openai-live.mjs",
+      "rule": "TS2353",
+      "message": "Object literal may only specify known properties, and 'headers' does not exist in type 'string[]'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/openai-live.mjs",
+      "rule": "TS2554",
+      "message": "Expected 0 arguments, but got 1.",
+      "count": 4
+    },
+    {
+      "file": "voice/src/orchestrator-transport.mjs",
+      "rule": "TS2339",
+      "message": "Property 'execFileImpl' does not exist on type 'OrchestratorTransport'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/orchestrator-transport.mjs",
+      "rule": "TS2339",
+      "message": "Property 'hcBin' does not exist on type 'OrchestratorTransport'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/orchestrator-transport.mjs",
+      "rule": "TS2339",
+      "message": "Property 'isHookIdle' does not exist on type 'OrchestratorTransport'.",
+      "count": 3
+    },
+    {
+      "file": "voice/src/orchestrator-transport.mjs",
+      "rule": "TS2339",
+      "message": "Property 'redactValues' does not exist on type 'OrchestratorTransport'.",
+      "count": 2
+    },
+    {
+      "file": "voice/src/orchestrator-transport.mjs",
+      "rule": "TS2339",
+      "message": "Property 'requestTimeoutMs' does not exist on type 'OrchestratorTransport'.",
+      "count": 2
+    },
+    {
+      "file": "voice/src/orchestrator-transport.mjs",
+      "rule": "TS2339",
+      "message": "Property 'screenStabilityMs' does not exist on type 'OrchestratorTransport'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/orchestrator-transport.mjs",
+      "rule": "TS2339",
+      "message": "Property 'sendTimeoutMs' does not exist on type 'OrchestratorTransport'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/orchestrator-transport.mjs",
+      "rule": "TS2339",
+      "message": "Property 'signal' does not exist on type '{}'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/orchestrator-transport.mjs",
+      "rule": "TS2339",
+      "message": "Property 'terminal' does not exist on type 'OrchestratorTransport'.",
+      "count": 5
+    },
+    {
+      "file": "voice/src/orchestrator-transport.mjs",
+      "rule": "TS2551",
+      "message": "Property 'retryMs' does not exist on type 'OrchestratorTransport'. Did you mean 'retry'?",
+      "count": 1
+    },
+    {
+      "file": "voice/src/server.mjs",
+      "rule": "TS2322",
+      "message": "Type '(terminal: any, request: any) => boolean' is not assignable to type '() => boolean'.\n  Type 'boolean' is not assignable to type 'false'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/server.mjs",
+      "rule": "TS2339",
+      "message": "Property 'port' does not exist on type 'string | AddressInfo'.\n  Property 'port' does not exist on type 'string'.",
+      "count": 3
+    },
+    {
+      "file": "voice/src/server.mjs",
+      "rule": "TS2339",
+      "message": "Property 'requestId' does not exist on type 'UpstreamError'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/server.mjs",
+      "rule": "TS2339",
+      "message": "Property 'shutdown' does not exist on type 'Server<typeof IncomingMessage, typeof ServerResponse>'.",
+      "count": 2
+    },
+    {
+      "file": "voice/src/server.mjs",
+      "rule": "TS2339",
+      "message": "Property 'status' does not exist on type 'InvalidSessionInput | RequestError'.\n  Property 'status' does not exist on type 'InvalidSessionInput'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/server.mjs",
+      "rule": "TS2339",
+      "message": "Property 'type' does not exist on type 'UpstreamError'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/server.mjs",
+      "rule": "TS2339",
+      "message": "Property 'upstreamCode' does not exist on type 'UpstreamError'.",
+      "count": 2
+    },
+    {
+      "file": "voice/src/server.mjs",
+      "rule": "TS2339",
+      "message": "Property 'upstreamStatus' does not exist on type 'UpstreamError'.",
+      "count": 2
+    },
+    {
+      "file": "voice/src/server.mjs",
+      "rule": "TS2345",
+      "message": "Argument of type '{ config: { host: string; port: number; mode: string; todoitBin: string; todoitTimeoutMs: number; voice: string; responsesModel: string; keyPath: string; allowTailscale: boolean; allowedTailscaleLogin: string; ... 11 more ...; inboxDeliveredTtlMs: number; }; apiKey: string; log: (entry: any) => void; }' is not assignable to parameter of type '{ config: any; apiKey: any; fetchImpl?: { (input: URL | RequestInfo, init?: RequestInit): Promise<Response>; (input: string | URL | Request, init?: RequestInit): Promise<...>; }; ... 16 more ...; log?: (entry: any) => void; }'.\n  Type '{ config: { host: string; port: number; mode: string; todoitBin: string; todoitTimeoutMs: number; voice: string; responsesModel: string; keyPath: string; allowTailscale: boolean; allowedTailscaleLogin: string; ... 11 more ...; inboxDeliveredTtlMs: number; }; apiKey: string; log: (entry: any) => void; }' is missing the following properties from type '{ config: any; apiKey: any; fetchImpl?: { (input: URL | RequestInfo, init?: RequestInit): Promise<Response>; (input: string | URL | Request, init?: RequestInit): Promise<...>; }; ... 16 more ...; log?: (entry: any) => void; }': transport, hcExecFileImpl, hookToken, canvasToken, and 5 more.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/server.mjs",
+      "rule": "TS2353",
+      "message": "Object literal may only specify known properties, and 'file' does not exist in type '{ debounceMs?: number; heartbeatMs?: number; watchImpl?: { (filename: PathLike, options?: BufferEncoding | WatchOptionsWithStringEncoding, listener?: WatchListener<...>): FSWatcher; (filename: PathLike, options: WatchOptionsWithBufferEncoding | \"buffer\", listener: WatchListener<...>): FSWatcher; (filename: PathLike,...'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/settings.mjs",
+      "rule": "TS2353",
+      "message": "Object literal may only specify known properties, and 'exactMode' does not exist in type '{ label?: string; requireOwner?: boolean; validate?: () => boolean; }'.",
+      "count": 1
+    },
+    {
+      "file": "voice/src/settings.mjs",
+      "rule": "TS2554",
+      "message": "Expected 0 arguments, but got 1.",
+      "count": 3
+    },
+    {
+      "file": "voice/src/telemetry.mjs",
+      "rule": "TS2339",
+      "message": "Property 'parent' does not exist on type '{ attributes?: {}; }'.",
+      "count": 1
+    }
+  ]
+}

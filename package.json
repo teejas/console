@@ -1,0 +1,13 @@
+{
+  "name": "console-ci",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "devDependencies": {
+    "@types/node": "22.20.7",
+    "c8": "12.0.0",
+    "pyright": "1.1.414",
+    "typescript": "5.9.3"
+  },
+  "overrides": { "glob": "14.0.7", "minimatch": "11.0.10" }
+}

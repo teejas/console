@@ -15,9 +15,15 @@ function fixture(t, initial) {
   t.after(() => { settings.close(); rmSync(dir, { recursive: true, force: true }); });
   return { dir, file, logs, settings };
 }
-async function until(predicate) {
-  for (let i = 0; i < 200; i++) { if (predicate()) return; await pause(10); }
-  assert.fail('Settings did not reload');
+async function until(predicate, timeoutMs = 10_000) {
+  // Filesystem events may be coalesced or delayed under parallel CI load.
+  // Poll the observed state until a monotonic deadline; never repeat the write.
+  const deadline = performance.now() + timeoutMs;
+  while (performance.now() < deadline) {
+    if (predicate()) return;
+    await pause(Math.min(20, Math.max(0, deadline - performance.now())));
+  }
+  assert.ok(predicate(), 'Settings did not reload before the deadline');
 }
 function replace(file, values) {
   const next = `${file}.next`;

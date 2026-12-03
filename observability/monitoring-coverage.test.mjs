@@ -1,0 +1,175 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { test } from 'node:test';
+import {
+  checkCompleteness, checkDowngrades, checkSchema, enumerateAll, enumerateCloudWorkerRoutes, enumerateEvents,
+  enumerateExecutor, enumerateVoiceRoutes, enumerateInboxStates, loadBaseManifest, manifestPath, repoRoot, run, startReceiver, verifyCovered,
+} from './monitoring-coverage.mjs';
+
+const manifest = JSON.parse(readFileSync(path.join(repoRoot, manifestPath), 'utf8'));
+const serverSrc = readFileSync(path.join(repoRoot, 'voice/src/server.mjs'), 'utf8');
+const canvasSrc = readFileSync(path.join(repoRoot, 'voice/src/canvas.mjs'), 'utf8');
+const executor = enumerateExecutor();
+
+test('full run passes: schema, completeness, downgrade ratchet and covered emission', async () => {
+  const result = await run();
+  assert.deepEqual(result.errors, []);
+  assert.equal(result.total, result.enumerated);
+  assert.ok(result.covered > 0);
+});
+
+test('every voice HTTP route is enumerated with its method', () => {
+  const ids = enumerateVoiceRoutes(serverSrc, canvasSrc).map(r => `${r.method} ${r.route}`).sort();
+  assert.deepEqual(ids, [
+    'GET /', 'GET /api/assets/events', 'GET /api/assets/version', 'GET /api/canvas',
+    'GET /api/canvas/events', 'GET /api/health', 'GET /api/history', 'GET /api/inbox',
+    'GET /api/session/:id/status', 'GET /api/settings', 'GET /api/todoit', 'GET /internal/canvas',
+    'POST /api/session', 'POST /api/session/:id/close', 'POST /api/settings',
+    'POST /internal/canvas/close', 'POST /internal/canvas/render', 'POST /internal/canvas/set-data',
+    'POST /internal/hook/ack', 'POST /internal/hook/claim', 'POST /internal/hook/state', 'POST /internal/hook/stop',
+  ].sort());
+});
+
+test('a new voice route without a manifest entry fails completeness', () => {
+  const changed = serverSrc.replace("'/api/health': 'GET',", "'/api/health': 'GET', '/api/debug': 'GET',");
+  assert.notEqual(changed, serverSrc);
+  const errors = checkCompleteness(enumerateAll({ executor, sources: { 'voice/src/server.mjs': changed } }), manifest);
+  assert.deepEqual(errors, ['missing manifest entry: voice.http.GET /api/debug (voice/src/server.mjs)']);
+});
+
+test('new delivery transitions, executor states and stale entries fail completeness', () => {
+  const bridge = readFileSync(path.join(repoRoot, 'voice/src/bridge.mjs'), 'utf8')
+    .replace("this.record('sent', active.requestId);", "this.record('sent', active.requestId); this.record('acknowledged', active.requestId);");
+  const points = enumerateAll({ executor: { ...executor, states: [...executor.states, 'paused'] },
+    sources: { 'voice/src/bridge.mjs': bridge } });
+  const extra = { ...manifest, entries: [...manifest.entries, { ...manifest.entries[0], id: 'voice.http.GET /gone' }] };
+  assert.deepEqual(checkCompleteness(points, extra).sort(), [
+    'missing manifest entry: executor.state.paused (executors/contract.py)',
+    'missing manifest entry: voice.delivery.acknowledged (voice/src/bridge.mjs)',
+    'stale manifest entry (not found in code): voice.http.GET /gone',
+  ]);
+});
+
+test('event enumeration reads ternary record() arguments', () => {
+  assert.deepEqual(enumerateEvents("record(ok ? 'a.closed' : 'a.unconfirmed', id); log({ event: 'b' });"),
+    ['a.closed', 'a.unconfirmed', 'b']);
+  assert.ok(enumerateEvents(serverSrc).includes('session.close_unconfirmed'));
+});
+
+test('cloud worker routes are enumerated per handler method', () => {
+  const src = readFileSync(path.join(repoRoot, 'cloud-worker/server.py'), 'utf8');
+  assert.deepEqual(enumerateCloudWorkerRoutes(src), [{ method: 'GET', route: '/ping' }, { method: 'POST', route: '/invocations' }]);
+});
+
+test('executor states and phases come from the real Python classes', () => {
+  assert.deepEqual(executor.states, ['queued', 'starting', 'running', 'outcome_unknown', 'succeeded', 'failed',
+    'timed_out', 'rate_limited', 'cancelled']);
+  assert.deepEqual(executor.phases, ['cancel', 'cleanup', 'collect', 'start', 'status', 'stream']);
+});
+
+test('covered entries fail when the code path emits nothing', async () => {
+  const receiver = await startReceiver();
+  try {
+    const covered = manifest.entries.filter(e => e.status === 'covered');
+    // Telemetry without an endpoint is a silent no-op: nothing may count as covered.
+    const silent = await verifyCovered(manifest, { env: {}, received: receiver.received, waitMs: 300 });
+    assert.equal(silent.length, covered.length);
+    for (const r of silent) assert.equal(r.ok, false, r.id);
+    // A covered entry whose expected signal name is never emitted also fails.
+    const wrong = { ...manifest, entries: covered.map(e => ({ ...e, signal: { ...e.signal, name: 'never.emitted' } })) };
+    const misnamed = await verifyCovered(wrong, { env: { OTEL_EXPORTER_OTLP_ENDPOINT: receiver.endpoint },
+      received: receiver.received, waitMs: 300 });
+    for (const r of misnamed) assert.equal(r.ok, false, r.id);
+  } finally { await receiver.close(); }
+});
+
+test('schema rejects dishonest entries', () => {
+  const pending = manifest.entries.find(e => e.status === 'pending');
+  const covered = manifest.entries.find(e => e.status === 'covered');
+  const bad = { version: 1, entries: [
+    { ...pending, id: 'a', reason: '' },
+    { ...pending, id: 'b', scenario: 'telemetry-span' },
+    { ...covered, id: 'c', scenario: 'no-such-scenario' },
+    { ...covered, id: 'd', signal: undefined },
+    { ...covered, id: 'd' },
+    { ...pending, id: 'e', status: 'partial' },
+  ] };
+  assert.deepEqual(checkSchema(bad), [
+    'entry "a": pending needs a reason',
+    'entry "b": pending must not claim a scenario or signal; use target',
+    'entry "c": covered needs a known scenario',
+    'entry "d": covered needs signal {type, name}',
+    'entry "d": duplicate id',
+    'entry "e": status must be covered or pending',
+  ]);
+  assert.deepEqual(checkSchema(manifest), []);
+});
+
+test('covered-to-pending downgrades and covered removals fail unless acknowledged', () => {
+  const points = enumerateAll({ executor });
+  const id = manifest.entries.find(e => e.status === 'covered').id;
+  const downgraded = { ...manifest, entries: manifest.entries.map(e => e.id === id
+    ? { id, component: e.component, kind: e.kind, source: e.source, status: 'pending', reason: 'temporarily unwired' } : e) };
+  assert.deepEqual(checkDowngrades(manifest, downgraded, points), [`downgrade covered -> pending: ${id}`]);
+  const removed = { ...manifest, entries: manifest.entries.filter(e => e.id !== id) };
+  assert.deepEqual(checkDowngrades(manifest, removed, points), [`covered entry removed while code still exists: ${id}`]);
+  const acknowledged = { ...downgraded, allowed_downgrades: [{ id, reason: 'exporter replaced; tracked separately' }] };
+  assert.deepEqual(checkDowngrades(manifest, acknowledged, points), []);
+  assert.deepEqual(checkDowngrades(null, downgraded, points), []);
+});
+
+test('baseline loading fails closed on bad refs and malformed manifests', () => {
+  /** @param {Record<string, string | null>} files @param {string[]} commits */
+  const fakeGit = (commits, files) => (/** @type {string[]} */ args) => {
+    if (args[0] === 'rev-parse') { if (commits.includes(args[3].replace('^{commit}', ''))) return 'sha'; throw new Error('bad ref'); }
+    const text = files[args[args.length - 1]];
+    if (text == null) throw new Error('missing');
+    return text;
+  };
+  const key = `base:${manifestPath}`;
+  assert.throws(() => loadBaseManifest({ MONITORING_BASE_REF: 'no-such-ref' }, fakeGit([], {})), /does not resolve to a commit/);
+  assert.throws(() => loadBaseManifest({ MONITORING_BASE_REF: 'no-such-ref-for-real' }), /does not resolve to a commit/);
+  assert.throws(() => loadBaseManifest({ MONITORING_BASE_REF: 'base' }, fakeGit(['base'], { [key]: '{not json' })), /not valid JSON/);
+  assert.throws(() => loadBaseManifest({ MONITORING_BASE_REF: 'base' }, fakeGit(['base'], { [key]: '{"version":2}' })), /malformed/);
+  const absent = loadBaseManifest({ MONITORING_BASE_REF: 'base' }, fakeGit(['base'], {}));
+  assert.equal(absent.manifest, null);
+  assert.match(absent.note, /first addition/);
+  const zero = loadBaseManifest({ MONITORING_BASE_REF: '0'.repeat(40) }, fakeGit([], {}));
+  assert.match(zero.note, /all-zero/);
+  assert.throws(() => loadBaseManifest({ MONITORING_BASE_REF: '0'.repeat(39) }, fakeGit([], {})), /does not resolve/);
+  const ok = loadBaseManifest({ MONITORING_BASE_REF: 'base' }, fakeGit(['base'], { [key]: JSON.stringify(manifest) }));
+  assert.equal(ok.manifest?.entries.length, manifest.entries.length);
+  const unset = loadBaseManifest({}, fakeGit([], {}));
+  assert.match(unset.note, /unset/);
+});
+
+
+test('new hook and delegated canvas routes must be declared', () => {
+  const server = serverSrc.replace("'/internal/hook/claim',", "'/internal/hook/debug', '/internal/hook/claim',");
+  const canvas = canvasSrc.replace("'/internal/canvas/render':", "'/internal/canvas/debug': { run: () => {} }, '/internal/canvas/render':");
+  assert.notEqual(server, serverSrc);
+  assert.notEqual(canvas, canvasSrc);
+  const errors = checkCompleteness(enumerateAll({ executor, sources: {
+    'voice/src/server.mjs': server, 'voice/src/canvas.mjs': canvas,
+  } }), manifest);
+  assert.deepEqual(errors.sort(), [
+    'missing manifest entry: voice.http.POST /internal/canvas/debug (voice/src/canvas.mjs)',
+    'missing manifest entry: voice.http.POST /internal/hook/debug (voice/src/server.mjs)',
+  ]);
+});
+
+test('durable inbox states and settings events are enumerated and ratcheted', () => {
+  const inbox = readFileSync(path.join(repoRoot, 'voice/src/inbox.mjs'), 'utf8');
+  assert.deepEqual(enumerateInboxStates(inbox), ['acked', 'answered', 'delivered', 'expired', 'pending', 'withdrawn']);
+  const settings = readFileSync(path.join(repoRoot, 'voice/src/settings.mjs'), 'utf8');
+  assert.deepEqual(enumerateEvents(settings), ['settings.changed', 'settings.rejected']);
+  const points = enumerateAll({ executor, sources: {
+    'voice/src/inbox.mjs': `${inbox}\ninbox.transition(id, 'paused');`,
+    'voice/src/settings.mjs': `${settings}\nlog({ event: 'settings.saved' });`,
+  } });
+  assert.deepEqual(checkCompleteness(points, manifest).sort(), [
+    'missing manifest entry: voice.inbox.state.paused (voice/src/inbox.mjs)',
+    'missing manifest entry: voice.settings.settings.saved (voice/src/settings.mjs)',
+  ]);
+});
