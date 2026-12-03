@@ -64,6 +64,8 @@ export function loadConfig(env = process.env) {
   }
   return {
     host: '127.0.0.1', port, mode,
+    todoitBin: env.VOICE_TODOIT_BIN || 'todoit',
+    todoitTimeoutMs: positiveTimer(env.VOICE_TODOIT_TIMEOUT_MS, 5000),
     voice: env.VOICE_NAME || 'meridian',
     responsesModel: env.VOICE_RESPONSES_MODEL || 'gpt-6-luna',
     keyPath: env.OPENAI_KEY_FILE || path.join(os.homedir(), '.config/console-voice/openai-key'),

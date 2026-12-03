@@ -9,8 +9,9 @@ import { createJsonlLogger } from './log.mjs';
 import { VoiceInbox, sameSession } from './inbox.mjs';
 import { InboxDelivery } from './inbox-delivery.mjs';
 import { VoiceBridge, spokenReply } from './bridge.mjs';
-import { readFile } from 'node:fs/promises';
+import { DashboardAssets } from './dashboard-assets.mjs';
 import { writePrivateText } from './private-state.mjs';
+import { readTodoitQueue, TodoitError } from './todoit.mjs';
 import { OrchestratorTransport } from './orchestrator-transport.mjs';
 import { attachSideband, buildSessionPayload, createLiveWebRTCSession, InvalidSessionInput, UpstreamError } from './openai-live.mjs';
 
@@ -62,7 +63,7 @@ function json(res, status, body, extraHeaders = {}) {
 }
 
 export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketImpl = WebSocket,
-  transport, hcExecFileImpl, hookToken, stateDir = config.stateDir, now = Date.now, closeTimeoutMs = 10_000,
+  transport, hcExecFileImpl, hookToken, todoitExecFileImpl, dashboardAssets = new DashboardAssets({ file: indexUrl }), stateDir = config.stateDir, now = Date.now, closeTimeoutMs = 10_000,
   closeRetryMs = 10_000, statusRetentionMs = 30_000, hookIdleSettleMs = 2000, screenStabilityMs = 1000, readOrchestratorStatus,
   log = createJsonlLogger(config) }) {
   if (config.host !== '127.0.0.1') throw new Error('Server must bind to 127.0.0.1');
@@ -301,6 +302,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     stopping = true;
     clearTimeout(idleSettleTimer); idleSettleTimer = null;
     syncOrchIdleFlag(false);
+    dashboardAssets.close();
     clearInterval(deliveryTimer); clearInterval(retentionTimer); delivery?.close();
     if (creating) { try { await creating; } catch {} }
     const tracked = [...sessions.values()];
@@ -421,14 +423,31 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
         const confirmed = await closeSession(session);
         json(res, confirmed ? 200 : 504, { ok: confirmed, closed: confirmed }); return;
       }
-      const methods = { '/': 'GET', '/api/health': 'GET', '/api/history': 'GET', '/api/session': 'POST' };
+      const methods = { '/': 'GET', '/api/health': 'GET', '/api/history': 'GET', '/api/inbox': 'GET', '/api/todoit': 'GET',
+        '/api/assets/version': 'GET', '/api/assets/events': 'GET', '/api/session': 'POST' };
       if (!Object.hasOwn(methods, pathname)) {
         req.resume(); json(res, 404, { error: 'Not found' });
       } else if (req.method !== methods[pathname]) {
         req.resume(); json(res, 405, { error: 'Method not allowed' }, { Allow: methods[pathname] });
       } else if (pathname === '/') {
-        const html = await readFile(indexUrl, 'utf8');
+        const html = dashboardAssets.html();
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': csp }); res.end(html);
+      } else if (pathname === '/api/assets/version') {
+        quietStatusPoll = true;
+        json(res, 200, { hash: dashboardAssets.read().hash });
+      } else if (pathname === '/api/assets/events') {
+        quietStatusPoll = true;
+        if (stopping) { json(res, 503, { error: 'Server is shutting down' }); return; }
+        dashboardAssets.subscribe(res);
+      } else if (pathname === '/api/inbox') {
+        quietStatusPoll = true;
+        const entries = (inbox?.snapshot() ?? []).map(entry => ({ id: entry.id, createdAtMs: entry.createdAtMs,
+          transcript: entry.transcript, state: entry.state, replyText: entry.state === 'answered' ? entry.replyText ?? null : null }));
+        json(res, 200, { entries });
+      } else if (pathname === '/api/todoit') {
+        quietStatusPoll = true;
+        const rows = await readTodoitQueue({ bin: config.todoitBin, timeoutMs: config.todoitTimeoutMs, execFileImpl: todoitExecFileImpl });
+        json(res, 200, { rows });
       } else if (pathname === '/api/history') {
         const query = new URL(req.url, 'http://localhost').searchParams;
         const limit = Number(query.get('limit') ?? 50), since = Number(query.get('since') ?? 0);
@@ -463,7 +482,9 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
       }
     } catch (error) {
       if (res.destroyed || res.writableEnded) return;
-      if (error instanceof RequestError || error instanceof InvalidSessionInput) {
+      if (error instanceof TodoitError) {
+        json(res, error.status, { error: error.message });
+      } else if (error instanceof RequestError || error instanceof InvalidSessionInput) {
         json(res, error.status || 400, { error: error.message });
       } else if (error instanceof UpstreamError) {
         upstreamDetails = Object.fromEntries(Object.entries({ upstreamStatus: error.upstreamStatus,

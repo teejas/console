@@ -23,7 +23,7 @@ test('configuration defaults and explicit overrides', () => {
   assert.deepEqual(loadConfig({ PORT: '0', VOICE_MODE: 'client', VOICE_NAME: 'test-voice',
     VOICE_RESPONSES_MODEL: 'test-model', OPENAI_KEY_FILE: '/fake/key', ALLOW_TAILSCALE: '1',
     ALLOWED_TAILSCALE_LOGIN: 'USER@EXAMPLE.COM', TAILSCALE_HOST: 'voice.example.test', VOICE_STATE_DIR: '/fake/state', VOICE_MAX_SESSION_MS: '60000' }), {
-    host: '127.0.0.1', port: 0, mode: 'client', voice: 'test-voice', responsesModel: 'test-model',
+    host: '127.0.0.1', port: 0, mode: 'client', todoitBin: 'todoit', todoitTimeoutMs: 5000, voice: 'test-voice', responsesModel: 'test-model',
     keyPath: '/fake/key', allowTailscale: true, allowedTailscaleLogin: 'user@example.com', orchestratorTerminal: 'orch', hcBin: 'hc',
     tailscaleHost: 'voice.example.test',
     stateDir: '/fake/state', maxSessionMs: 60_000, logPath: '/fake/state/server.jsonl', liveUsdPerMinute: 0.05, replyTimeoutMs: 120_000, blockedPollMs: 3000, inboxPendingTtlMs: 900_000, inboxDeliveredTtlMs: 1_800_000, transcriptFutureMarginMs: 120000,

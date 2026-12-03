@@ -142,7 +142,7 @@ test('browser script passes node --check without a bundler', () => {
   assert.equal(result.status, 0, result.stderr);
 });
 
-function browserFixture() {
+function browserFixture(desktop) {
   class Element {
     textContent = ''; children = []; listeners = {}; value = ''; paused = true;
     append(...children) { this.children.push(...children); }
@@ -154,96 +154,26 @@ function browserFixture() {
   }
   const elements = new Map();
   const get = id => { if (!elements.has(id)) elements.set(id, new Element()); return elements.get(id); };
-  get('threshold').value = '0.02'; get('hang').value = '150';
   const timers = new Map(); let nextTimer = 0;
   const listeners = {};
+  const classes = new Set();
+  const styles = new Map();
+  const documentElement = {
+    dataset: {},
+    classList: { add: name => classes.add(name), contains: name => classes.has(name) },
+    style: { setProperty: (name, value) => styles.set(name, value), getPropertyValue: name => styles.get(name) || '' },
+  };
   const context = vm.createContext({
-    document: { getElementById: get, createElement: () => new Element() },
-    window: { addEventListener: (type, listener) => { listeners[type] = listener; } },
+    document: { documentElement, getElementById: get, createElement: () => new Element() },
+    window: { consoleVoiceDesktop: desktop, addEventListener: (type, listener) => { listeners[type] = listener; } },
     navigator: {}, fetch: () => new Promise(() => {}), AbortSignal, AbortController,
     performance: { now: () => 0 },
     setTimeout: (fn, ms) => { timers.set(++nextTimer, { fn, ms }); return nextTimer; },
     clearTimeout: id => timers.delete(id), setInterval: () => 0, clearInterval: () => {},
   });
   vm.runInContext(clientScript, context);
-  return { context, get, timers, listeners, run: script => vm.runInContext(script, context) };
+  return { context, get, timers, listeners, classes, styles, run: script => vm.runInContext(script, context) };
 }
-
-test('audio meter measures ack from waveform silence, including replies inside the hang window', () => {
-  const browser = browserFixture();
-  browser.run(`
-    var recorded = [];
-    var measured = new LatencyMeter((field, value) => recorded.push({ field, value }));
-    measured.sample(.1, 0, 0, .02, 150);
-    measured.sample(.1, 0, 100, .02, 150);
-    measured.sample(0, 0, 250, .02, 150);
-    measured.sample(0, .1, 400, .02, 150);
-  `);
-  assert.deepEqual(JSON.parse(browser.run('JSON.stringify(recorded)')), [{ field: 'ackMs', value: 300 }]);
-  browser.run(`
-    recorded.length = 0; measured.reset();
-    measured.sample(.1, 0, 0, .02, 150);
-    measured.sample(.1, 0, 100, .02, 150);
-    measured.sample(0, .1, 180, .02, 150);
-    measured.sample(0, .1, 250, .02, 150);
-  `);
-  assert.deepEqual(JSON.parse(browser.run('JSON.stringify(recorded)')), [{ field: 'ackMs', value: 80 }]);
-});
-
-test('audio meter ignores late acknowledgements and speech already playing before the mic ended', () => {
-  const browser = browserFixture();
-  browser.run(`
-    var recorded = [];
-    var measured = new LatencyMeter((field, value) => recorded.push({ field, value }));
-    measured.sample(.1, 0, 0, .02, 150);
-    measured.sample(0, 0, 150, .02, 150);
-    measured.sample(0, .1, 5100, .02, 150);
-    measured.reset();
-    measured.sample(0, .1, 0, .02, 150);
-    measured.sample(.1, .1, 100, .02, 150);
-    measured.sample(.1, .1, 200, .02, 150);
-    measured.sample(0, .1, 350, .02, 150);
-  `);
-  assert.equal(browser.run('recorded.filter(value => value.field === "ackMs").length'), 0);
-});
-
-test('interruption meter requires 100 ms of speech and keeps a short barge-in until audio stops', () => {
-  const browser = browserFixture();
-  browser.run(`
-    var recorded = [];
-    var measured = new LatencyMeter((field, value) => recorded.push({ field, value }));
-    measured.sample(0, .1, 0, .02, 150);
-    measured.sample(.1, .1, 100, .02, 150);
-    measured.sample(.1, .1, 200, .02, 150);
-    measured.sample(0, .1, 350, .02, 150);
-    measured.sample(0, .1, 600, .02, 150);
-    measured.sample(0, 0, 750, .02, 150);
-  `);
-  assert.deepEqual(JSON.parse(browser.run('JSON.stringify(recorded)')), [{ field: 'stopMs', value: 500 }]);
-  browser.run(`
-    recorded.length = 0; measured.reset();
-    measured.sample(0, .1, 0, .02, 150);
-    measured.sample(.1, .1, 100, .02, 150);
-    measured.sample(0, .1, 150, .02, 150);
-    measured.sample(0, .1, 250, .02, 150);
-    measured.sample(0, 0, 400, .02, 150);
-  `);
-  assert.equal(browser.run('recorded.length'), 0);
-});
-
-test('a fast interruption stop is recorded after the mic speech is confirmed', () => {
-  const browser = browserFixture();
-  browser.run(`
-    var recorded = [];
-    var measured = new LatencyMeter((field, value) => recorded.push({ field, value }));
-    measured.sample(0, .1, 0, .02, 150);
-    measured.sample(.1, .1, 100, .02, 150);
-    measured.sample(.1, .1, 140, .02, 150);
-    measured.sample(.1, 0, 200, .02, 150);
-    measured.sample(.1, 0, 290, .02, 150);
-  `);
-  assert.deepEqual(JSON.parse(browser.run('JSON.stringify(recorded)')), [{ field: 'stopMs', value: 40 }]);
-});
 
 function fakeActiveCall(browser) {
   browser.run(`
@@ -312,13 +242,6 @@ test('consecutive transcript deltas append verbatim into one bubble per speaker 
   assert.equal(rows[1].className, 'message output speaking');
   assert.match(rows[0].children[1].textContent, /^You · /);
   assert.equal(rows[1].children[1].textContent, 'Assistant · speaking…');
-});
-
-test('statistics report median and max for even and odd sample counts', () => {
-  const browser = browserFixture();
-  assert.deepEqual(JSON.parse(browser.run('JSON.stringify(summary([800, 100, 200, 300]))')), { count: 4, median: 250, max: 800 });
-  assert.deepEqual(JSON.parse(browser.run('JSON.stringify(summary([800, 100, 200]))')), { count: 3, median: 200, max: 800 });
-  assert.deepEqual(JSON.parse(browser.run('JSON.stringify(summary([]))')), { count: 0, median: null, max: null });
 });
 
 function installWebRtcMocks(browser) {
@@ -431,7 +354,7 @@ test('upstream 401 diagnosis reaches logs and response without the echoed fake k
 test('data-channel errors display code and type without copying error.message', () => {
   const browser = browserFixture(); fakeActiveCall(browser);
   browser.run(`onEvent(active, { type: 'error', error: { code: 'responses_validation_failed', type: 'invalid_request_error', message: 'do-not-copy-this-message' } })`);
-  const log = browser.get('events').children.at(-1).textContent;
+  const log = browser.get('notice').textContent;
   assert.match(log, /code=responses_validation_failed, type=invalid_request_error/);
   assert.ok(!log.includes('do-not-copy-this-message'));
 });
@@ -595,7 +518,7 @@ test('client-mode disconnect falls back to HTTP close when the data channel cann
   assert.equal(browser.run('call'), null);
 });
 
-test('commentary and thinking acknowledgements update the delegation indicator and event log', () => {
+test('commentary and thinking acknowledgements update the delegation indicator', () => {
   const browser = browserFixture(); fakeActiveCall(browser);
   browser.run(`onEvent(active, { type: 'session.delegation.created' });`);
   assert.match(browser.get('delegation').textContent, /Checking/);
@@ -603,7 +526,6 @@ test('commentary and thinking acknowledgements update the delegation indicator a
   assert.equal(browser.get('delegation').textContent, 'Reply ready');
   browser.run(`onEvent(active, { type: 'session.thinking.appended' });`);
   assert.equal(browser.get('delegation').textContent, 'Request updated');
-  assert.match(browser.get('events').children.at(-1).textContent, /session.thinking.appended/);
 });
 
 for (const confirmed of [false, true]) test(`server-ended status cleans up the browser and enables reconnect (confirmed=${confirmed})`, async () => {
@@ -721,4 +643,67 @@ test('blocked banner uses only fixed kind text and clears when the session ends'
   assert.ok(!browser.get('blockedBanner').textContent.includes('<secret>'));
   browser.run(`renderBlockedBanner({ state: 'working' })`); assert.equal(browser.get('blockedBanner').hidden, true);
   browser.run(`renderBlockedBanner({ state: 'blocked' }); cleanup(active);`); assert.equal(browser.get('blockedBanner').hidden, true);
+});
+
+test('desktop starts muted and PTT commands immediately gate tracks and provider events', async () => {
+  assert.equal(browserFixture().classes.has('desktop-shell'), false);
+  let command;
+  let onAppearance;
+  const states = [];
+  const browser = browserFixture({
+    onCommand(callback) { command = callback; },
+    onAppearance(callback) { onAppearance = callback; },
+    reportState(value) { states.push(JSON.parse(JSON.stringify(value))); },
+    getCapabilities: async () => ({ pushToTalk: true, warning: '' }),
+    getAppearance: async () => ({ translucency: 0.7 }),
+  });
+  await Promise.resolve();
+  assert.equal(browser.classes.has('desktop-shell'), true);
+  assert.ok(Number(browser.styles.get('--panel-alpha')) > 0 && Number(browser.styles.get('--panel-alpha')) < 0.08);
+  onAppearance({ translucency: 0 });
+  assert.ok(Number(browser.styles.get('--backdrop-alpha')) > 0.8);
+  onAppearance({ translucency: 1 });
+  assert.equal(browser.styles.get('--backdrop-alpha'), '0');
+  installWebRtcMocks(browser);
+  await browser.run('connect()');
+  assert.equal(states.at(-1).phase, 'connected');
+  assert.equal(states.at(-1).muted, true);
+  assert.equal(browser.run('call.mic.getAudioTracks()[0].enabled'), false);
+  assert.ok(browser.run('flow.includes("session.input_audio.mute")'));
+  command('set-mic', { muted: false, pttActive: true, latched: false });
+  assert.equal(browser.run('call.mic.getAudioTracks()[0].enabled'), true);
+  assert.equal(states.at(-1).pttActive, true);
+  assert.ok(browser.run('flow.includes("session.input_audio.unmute")'));
+  command('set-mic', { muted: true, pttActive: false, latched: false });
+  assert.equal(browser.run('call.mic.getAudioTracks()[0].enabled'), false);
+  command('set-mic', { muted: false, pttActive: false, latched: true });
+  assert.match(browser.get('mute').textContent, /latched/);
+  browser.get('mute').listeners.click();
+  assert.equal(states.at(-1).userAction, 'toggle-mute');
+  command('capabilities', { pushToTalk: false, warning: 'Fake monitoring denial' });
+  assert.equal(browser.get('desktopNotice').textContent, 'Fake monitoring denial');
+  browser.run('call.dc.send = () => onEvent(call, { type: "session.closed", reason: "close_requested" })');
+  assert.equal((await command('disconnect')).closed, true);
+  assert.equal(states.at(-1).phase, 'idle');
+  assert.equal(states.at(-1).muted, true);
+  command('set-mic', { muted: false, pttActive: true, latched: false });
+  assert.equal(browser.run('call'), null);
+});
+
+test('desktop quit joins an in-progress disconnect and only confirms acknowledged closure', async () => {
+  let command;
+  const browser = browserFixture({ onCommand(callback) { command = callback; }, reportState() {}, getCapabilities: async () => ({}) });
+  fakeActiveCall(browser);
+  const first = browser.run('disconnect()');
+  const second = command('disconnect');
+  assert.deepEqual(JSON.parse(browser.run('JSON.stringify(operations)')), ['session.close']);
+  browser.run('onEvent(active, { type: "session.closed", reason: "close_requested" })');
+  assert.equal((await first).closed, true);
+  assert.equal((await second).closed, true);
+  assert.equal((await command('disconnect')).closed, true);
+
+  fakeActiveCall(browser);
+  const unconfirmed = command('disconnect');
+  for (const timer of [...browser.timers.values()]) timer.fn();
+  assert.equal((await unconfirmed).closed, false);
 });

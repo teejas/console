@@ -45,6 +45,34 @@ transcript is observed.
 authorization and `Cache-Control: no-store`. The dashboard loads history on
 page load/reconnect and refreshes it while visible.
 
+The Voice inbox panel uses `GET /api/inbox`, a read-only view of retained
+requests with derived state, transcript previews, and answered replies. It polls
+on the one-second status cadence. `GET /api/todoit` runs only the local command
+`todoit api queue '{"limit":10}'` through execFile without a shell, then returns
+only title, priority, due, when, and urgency. The queue panel refreshes every
+60 seconds; both panels support manual refresh, empty/error states, and collapse
+on phone screens. All dynamic content uses textContent.
+
+Set `VOICE_TODOIT_BIN` to the Mini Todoit executable (default `todoit` on PATH).
+`VOICE_TODOIT_TIMEOUT_MS` defaults to 5000. No queue-edit commands are exposed;
+Todoit's own query loader may perform its normal rollover/ID housekeeping.
+CLI errors, paths, stderr, credentials, and extra task metadata are not returned.
+Both APIs use the dashboard's existing loopback/Tailscale authorization and
+no-store responses. The approved translucent blue palette uses CSS alpha
+variables (`--panel-alpha`, `--border-alpha`, `--backdrop-alpha`), the design's
+radial backdrop in browsers, and transparent html/body plus optional
+`consoleVoiceDesktop` appearance updates in Electron.
+
+Dashboard hot reload covers static page/asset edits (`voice/public/index.html`):
+`GET /api/assets/version` returns its SHA-256 hash and `GET /api/assets/events`
+streams debounced `version` SSE updates using the same client authorization.
+Idle clients reload automatically when the hash changes; during an active or
+connecting call the page never reloads mid-call, displays
+`Update available, reloads after you disconnect`, and reloads right after
+disconnect. If SSE is unavailable it falls back to polling `/api/assets/version`
+every 10 seconds. Server code changes (`voice/src/`) still require an operator
+restart of the voice server; this implementation never restarts the live server.
+
 The 24-hour purge covers the voice inbox. Text delivered to Claude Code also
 persists in its session transcripts and hc scrollback under their own retention.
 Operational `server.jsonl` events contain no transcripts or reply text.
