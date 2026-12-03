@@ -11,4 +11,4 @@ lint: check-python
 check: lint test
 	git diff --check
 smoke:
-	@echo 'Live smoke is manual and is not run by this target. See README.md; start with the restricted Claude keychain probe.'
+	@echo 'Live smoke is manual and is not run by this target. See README.md for the interactive laptop smoke test steps.'

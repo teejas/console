@@ -8,7 +8,7 @@ import hashlib
 import json
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import queue
 import re
 import signal
@@ -29,6 +29,8 @@ MAX_REPORT = 512 * 1024
 MAX_PATCH = 5 * 1024 * 1024
 MAX_EVENTS = 20 * 1024 * 1024
 CLOUD_MODEL = 'us.anthropic.claude-sonnet-5-5'
+CLAUDE_MODEL_RE = re.compile(r'claude-[a-z0-9]+(?:-[a-z0-9]+)*-[0-9]+')
+CODEX_MODEL_RE = re.compile(r'(?!.*-latest$)(?:gpt-[0-9]+(?:\.[0-9]+)*(?:-[a-z0-9]+)*|o[0-9]+(?:-[a-z0-9]+)*-[0-9]{4}-[0-9]{2}-[0-9]{2})')
 TERMINAL = frozenset({'succeeded', 'failed', 'timed_out', 'rate_limited', 'cancelled'})
 GIT_FLAGS = ['--no-pager', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=', '-c', 'diff.external=', '-c', 'core.attributesFile=/dev/null']
 
@@ -56,6 +58,21 @@ def load_executor_settings(path=None, *, environ=None):
     return validate_executor_settings(value)
 
 
+def validate_harness_bins(value):
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ExecutorError('EXECUTOR_CONFIG_INVALID')
+    validated = {}
+    for key, binary in value.items():
+        if key not in ('claude', 'codex') or not isinstance(binary, str) or not binary.startswith('/') or binary.endswith('/'):
+            raise ExecutorError('EXECUTOR_CONFIG_INVALID')
+        if any(ch in binary for ch in '\0\n\r~') or '..' in PurePosixPath(binary).parts:
+            raise ExecutorError('EXECUTOR_CONFIG_INVALID')
+        validated[key] = str(PurePosixPath(binary))
+    return validated
+
+
 def validate_executor_settings(value):
     if not isinstance(value, dict) or not isinstance(value.get('trusted_repositories'), dict):
         raise ExecutorError('EXECUTOR_CONFIG_INVALID')
@@ -65,6 +82,9 @@ def validate_executor_settings(value):
     hosts = value.get('git_hosts', ['github.com'])
     if not isinstance(hosts, list) or not all(isinstance(host, str) and re.fullmatch(r'[A-Za-z0-9.-]+', host) for host in hosts):
         raise ExecutorError('EXECUTOR_CONFIG_INVALID')
+    if 'harness_bins' in value:
+        validated_bins = validate_harness_bins(value['harness_bins'])
+        return {**value, 'git_hosts': hosts, 'harness_bins': validated_bins}
     return {**value, 'git_hosts': hosts}
 
 
@@ -126,14 +146,15 @@ class TaskSpec:
             raise ExecutorError('INVALID_REPO')
         if self.branch != f'exec/{self.run_id}':
             raise ExecutorError('INVALID_BRANCH', 'Use exec/<run_id>')
-        if self.harness != 'claude':
-            raise ExecutorError('HARNESS_NOT_SUPPORTED', 'Milestone 1 supports Claude Code only; Codex and opencode are disabled')
+        if self.harness not in ('claude', 'codex'):
+            raise ExecutorError('HARNESS_NOT_SUPPORTED', 'Supported harnesses are claude and codex; opencode is disabled')
         if self.creds:
-            raise ExecutorError('CREDS_NOT_ALLOWED', 'Milestone 1 rejects non-empty creds')
+            raise ExecutorError('CREDS_NOT_ALLOWED', 'Non-empty creds are rejected')
         if not isinstance(self.creds, (tuple, list)):
             raise ExecutorError('INVALID_CREDS')
         object.__setattr__(self, 'creds', tuple(self.creds))
-        if not isinstance(self.model, str) or not re.fullmatch(r'claude-[a-z0-9]+(?:-[a-z0-9]+)*-[0-9]+', self.model):
+        model_re = CLAUDE_MODEL_RE if self.harness == 'claude' else CODEX_MODEL_RE
+        if not isinstance(self.model, str) or not model_re.fullmatch(self.model):
             raise ExecutorError('INVALID_MODEL')
         if not isinstance(self.brief, str) or len(self.brief.encode('utf-8')) > MAX_BRIEF:
             raise ExecutorError('BRIEF_TOO_LARGE')
@@ -165,41 +186,48 @@ class TaskSpec:
 class RunResult:
     run_id: str
     status: str
-    exit_code: int
+    exit_code: int | None
     base_sha: str
     head_sha: str
-    patch_sha256: str
-    patch_bytes: int
+    patch_sha256: str | None = None
+    patch_bytes: int | None = None
     report_path: str = 'report.md'
-    patch_path: str = 'changes.patch'
-    usage: dict = dataclasses.field(default_factory=lambda: {
+    patch_path: str | None = 'changes.patch'
+    usage: dict | None = dataclasses.field(default_factory=lambda: {
         'input_tokens': 0, 'output_tokens': 0, 'cache_read_tokens': 0, 'cost_usd': 0.0})
     error_code: str | None = None
     retry_after_s: float | None = None
     started_at: str = ''
     finished_at: str = ''
+    diff_stat: str | None = None
 
     def __post_init__(self):
         try:
             uuid.UUID(self.run_id)
         except (ValueError, TypeError, AttributeError):
             raise ExecutorError('INVALID_RESULT') from None
-        if (self.status not in TERMINAL or type(self.exit_code) is not int
+        no_patch = self.patch_sha256 is None and self.patch_bytes is None and self.patch_path is None
+        valid_patch = (hex_value(self.patch_sha256, 64) and type(self.patch_bytes) is int
+                       and 0 <= self.patch_bytes <= MAX_PATCH and self.patch_path == 'changes.patch')
+        if (self.status not in TERMINAL
+                or (self.exit_code is not None and type(self.exit_code) is not int)
                 or not hex_value(self.base_sha, 40) or not hex_value(self.head_sha, 40)
-                or not hex_value(self.patch_sha256, 64) or type(self.patch_bytes) is not int
-                or not 0 <= self.patch_bytes <= MAX_PATCH
-                or self.report_path != 'report.md' or self.patch_path != 'changes.patch'):
+                or not (no_patch or valid_patch)
+                or self.report_path != 'report.md'):
             raise ExecutorError('INVALID_RESULT')
-        if not isinstance(self.usage, dict) or set(self.usage) != {'input_tokens', 'output_tokens', 'cache_read_tokens', 'cost_usd'}:
-            raise ExecutorError('INVALID_USAGE')
-        for key, value in self.usage.items():
-            if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+        if self.usage is not None:
+            if not isinstance(self.usage, dict) or set(self.usage) != {'input_tokens', 'output_tokens', 'cache_read_tokens', 'cost_usd'}:
                 raise ExecutorError('INVALID_USAGE')
-            if key != 'cost_usd' and type(value) is not int:
-                raise ExecutorError('INVALID_USAGE')
+            for key, value in self.usage.items():
+                if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+                    raise ExecutorError('INVALID_USAGE')
+                if key != 'cost_usd' and type(value) is not int:
+                    raise ExecutorError('INVALID_USAGE')
         if self.error_code is not None and (not isinstance(self.error_code, str) or not re.fullmatch(r'[A-Z0-9_]{1,64}', self.error_code)):
             raise ExecutorError('INVALID_RESULT')
         if self.retry_after_s is not None and (type(self.retry_after_s) not in (int, float) or not math.isfinite(self.retry_after_s) or self.retry_after_s < 0):
+            raise ExecutorError('INVALID_RESULT')
+        if self.diff_stat is not None and (not isinstance(self.diff_stat, str) or len(self.diff_stat.encode('utf-8')) > MAX_REPORT):
             raise ExecutorError('INVALID_RESULT')
         for value in (self.started_at, self.finished_at):
             try:
@@ -338,9 +366,11 @@ def scrub_environment(source, *, home=None, cloud=False, traceparent=None):
     return env
 
 
-def harness_argv(task, env, *, cloud=False):
+def harness_argv(task, env, *, cloud=True):
+    if not cloud:
+        raise ExecutorError('CLOUD_RUNNER_ONLY')
     return ['/usr/bin/env', '-i', *(f'{key}={value}' for key, value in sorted(env.items())),
-            'claude', '-p', '--model', CLOUD_MODEL if cloud else task.model, '--restricted', '--strict-mcp-config',
+            'claude', '-p', '--model', CLOUD_MODEL, '--restricted', '--strict-mcp-config',
             '--tools', 'Read,Edit,Write,Glob,Grep', '--output-format', 'stream-json', '--verbose',
             '--permission-mode', 'acceptEdits', '--permission-prompts', 'none', '--no-session-persistence']
 
@@ -394,8 +424,10 @@ def guard_harness(parent_fd, timeout_s, argv):
 
 class Runner:
     def __init__(self, cwd, out, *, command=subprocess.run, popen=subprocess.Popen,
-                 environ=None, monotonic=time.monotonic, killpg=os.killpg, stdout=None, cloud=False, settings=None):
-        self.cloud = cloud; self.settings = settings
+                 environ=None, monotonic=time.monotonic, killpg=os.killpg, stdout=None, cloud=True, settings=None):
+        if not cloud:
+            raise ExecutorError('CLOUD_RUNNER_ONLY')
+        self.cloud = True; self.settings = settings
         self.cwd = Path(cwd).resolve(); self.out = Path(out).resolve()
         self.git = Git(self.cwd, command); self.popen = popen
         self.environ = os.environ if environ is None else environ
@@ -443,7 +475,9 @@ class Runner:
         retry_after = None; rate_limited = False; head = task.base_sha; patch = b''
         guard_write = None
         try:
-            env = scrub_environment(self.environ, cloud=self.cloud, traceparent=task.traceparent)
+            if task.harness != 'claude':
+                raise ExecutorError('HARNESS_NOT_SUPPORTED', 'Headless cloud runner supports claude only')
+            env = scrub_environment(self.environ, cloud=True)
             original_gitfile = self.gitfile()
             match = re.fullmatch(rb'gitdir: ([^\r\n]+)\n?', original_gitfile[2])
             if not match:
@@ -453,16 +487,12 @@ class Runner:
                 raise ExecutorError('GIT_FILE_CHANGED')
             self.git = Git(self.cwd, self.git.command, env=env, git_dir=git_dir)
             self.git.disable_filters()
-            if self.cloud:
-                if task.timeout_s > 3300: raise ExecutorError('CLOUD_TIMEOUT_CAP')
-                if task.model != 'claude-sonnet-5-5': raise ExecutorError('CLOUD_MODEL_REQUIRED')
-                if self.git.run('rev-parse', 'HEAD').stdout.decode().strip() != task.base_sha:
-                    raise ExecutorError('BASE_MISMATCH')
-                if self.git.run('status', '--porcelain', '--untracked-files=normal').stdout.strip():
-                    raise ExecutorError('DIRTY_WORKTREE')
-            else:
-                if self.settings is None: self.settings = load_executor_settings()
-                verify_trust(task, self.git, require_head=True, require_clean=True, settings=self.settings)
+            if task.timeout_s > 3300: raise ExecutorError('CLOUD_TIMEOUT_CAP')
+            if task.model != 'claude-sonnet-5-5': raise ExecutorError('CLOUD_MODEL_REQUIRED')
+            if self.git.run('rev-parse', 'HEAD').stdout.decode().strip() != task.base_sha:
+                raise ExecutorError('BASE_MISMATCH')
+            if self.git.run('status', '--porcelain', '--untracked-files=normal').stdout.strip():
+                raise ExecutorError('DIRTY_WORKTREE')
             if self.cancelled.is_set():
                 status = 'cancelled'
             else:
@@ -471,7 +501,7 @@ class Runner:
                 with brief.open('rb') as stdin, events.open('ab') as log:
                     guard_read, guard_write = os.pipe()
                     try:
-                        self.process = self.popen(guard_argv(guard_read, task.timeout_s, harness_argv(task, env, cloud=self.cloud)),
+                        self.process = self.popen(guard_argv(guard_read, task.timeout_s, harness_argv(task, env)),
                                                   cwd=self.cwd, env=env, pass_fds=(guard_read,),
                                                   stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                                   start_new_session=True)
@@ -579,8 +609,6 @@ def main():
         return guard_harness(int(sys.argv[2]), float(sys.argv[3]), sys.argv[4:])
     parser = argparse.ArgumentParser()
     parser.add_argument('--sha256', action='store_true')
-    parser.add_argument('--cloud', action='store_true')
-    parser.add_argument('--config', type=Path)
     parser.add_argument('--task', type=Path); parser.add_argument('--out', type=Path)
     args = parser.parse_args()
     if args.sha256:
@@ -591,7 +619,7 @@ def main():
     if len(raw) > 8 * MAX_BRIEF:
         raise ExecutorError('INVALID_TASK')
     task = TaskSpec.from_dict(json.loads(raw))
-    runner = Runner(Path.cwd(), args.out, cloud=args.cloud, settings=load_executor_settings(args.config) if not args.cloud else None)
+    runner = Runner(Path.cwd(), args.out)
     signal.signal(signal.SIGHUP, runner.cancel); signal.signal(signal.SIGTERM, runner.cancel)
     return 0 if runner.run(task).status == 'succeeded' else 1
 

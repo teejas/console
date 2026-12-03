@@ -29,11 +29,14 @@
       "pattern": "^exec/[0-9a-f-]{36}$"
     },
     "harness": {
-      "const": "claude"
+      "enum": [
+        "claude",
+        "codex"
+      ]
     },
     "model": {
       "type": "string",
-      "pattern": "^claude-[a-z0-9]+(?:-[a-z0-9]+)*-[0-9]+$"
+      "pattern": "^(?:claude-[a-z0-9]+(?:-[a-z0-9]+)*-[0-9]+|(?!.*-latest$)(?:gpt-[0-9]+(?:\\.[0-9]+)*(?:-[a-z0-9]+)*|o[0-9]+(?:-[a-z0-9]+)*-[0-9]{4}-[0-9]{2}-[0-9]{2}))$"
     },
     "creds": {
       "type": "array",

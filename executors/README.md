@@ -1,133 +1,212 @@
-# Executor milestone 1
+# Executors
 
-Python 3.11+ standard library implementation; quarantine scanning requires
-trufflehog. Claude Code is the sole enabled harness.
-Codex, opencode, non-empty `creds`, and caller-supplied `trust` are rejected.
-CloudTransport is the optional direct Mini AgentCore POC; it rejects work until
-configured. Untrusted work never falls back to the laptop. See the
-[cloud POC run instructions](../cloud-worker/README.md); IAM is provisioned separately through your own reviewed IaC, and deployment helpers only print non-IAM commands.
+Python 3.11+ standard library implementation supporting two transports under
+one `ExecutorTransport` contract:
+
+- **Laptop transport (`LaptopTransport`):** launches **interactive** Claude Code
+  (`claude`) or Codex (`codex`) sessions via `hc` in a fresh git worktree off
+  freshly fetched `origin/main` of an already-trusted main checkout, visible in
+  Herdr under `orch`. Sessions inherit the laptop's configured permissions
+  unchanged (no `env -i`, no `--restricted`, no CLI deny overrides, no `-s`
+  sandbox override). Commits stay on `exec/<run_id>` in the worktree for the
+  operator's walkthrough in the Herdr Changes panel before any manual push.
+- **Cloud transport (`CloudTransport`):** optional direct Mini AgentCore microVM
+  sandbox for untrusted work (PR heads, forks, foreign refs, non-allowlisted
+  repos). Keeps the headless `exec_runner.py` + `quarantine.py` (with
+  `trufflehog`) contract unchanged. Untrusted work never falls back to the
+  laptop. See the [cloud POC run instructions](../cloud-worker/README.md); IAM
+  is provisioned separately through reviewed IaC, and deployment helpers only
+  print non-IAM commands.
+
+`opencode`, non-empty `creds`, and caller-supplied `trust` are rejected.
 
 ## Verify locally
 
-Run `make test`, `make lint`, or `make check` here. The Makefile uses an installed
-Python 3.12 (including an offline uv-managed runtime); override with
-`make PYTHON=/absolute/path/to/python3.11 test` when needed. Unit tests mock hc,
-git, secret scanning and the harness. Offline integration tests use local Git,
-an installed trufflehog (verification and updates disabled), and Python sleeper
-processes. The standalone runner hash test executes only `--sha256` locally. `make smoke` prints a reminder; it never starts a live run.
+Run `make test`, `make lint`, or `make check` here. The Makefile uses an
+installed Python 3.12 (including an offline uv-managed runtime); override with
+`make PYTHON=/absolute/path/to/python3.11 test` when needed. Unit tests mock
+`hc`, `git`, settings reads, secret scanning, and harnesses — no live laptop or
+cloud calls are made in tests. Offline integration tests use local Git, an
+installed `trufflehog` (verification and updates disabled), and Python sleeper
+processes. `make smoke` prints a reminder; it never starts a live run.
 
 ## Contract and components
 
-- `task.schema.json` and `result.schema.json` describe contract v1. `TaskSpec`
-  validates types, UTF-8 byte limits, the canonical UUID/`exec/<run_id>` branch,
-  a full Claude model ID with or without a date suffix (aliases are rejected),
-  and M1 harness/credential restrictions without dependencies.
-  Optional `traceparent` (W3C version 00) and `correlation_id` fields are strictly
-  validated; a valid Bash `TRACEPARENT` environment variable takes precedence and
-  overrides both caller-supplied `traceparent` and `correlation_id` (setting
-  `correlation_id` to the environment trace ID), while absent or invalid
-  environment headers preserve caller-supplied values. The laptop harness receives the validated task parent plus an
-  explicit allowlist of loopback OTLP settings through `env -i`; content flags
-  and telemetry headers never pass through. Cloud tasks retain IDs in JSON only.
-  See [local observability](../observability/README.md) for the env allowlist,
+- `task.schema.json` and `result.schema.json`: `TaskSpec` validates types,
+  UTF-8 byte limits (brief 1 MiB), canonical UUID and `exec/<run_id>` branch,
+  `harness` in `{"claude", "codex"}` (with pinned Claude or Codex/OpenAI model
+  IDs; aliases are rejected), and empty `creds`. `RunResult` allows `null` for
+  `patch_sha256`, `patch_bytes`, `patch_path`, `usage`, and `exit_code` on
+  interactive laptop runs, plus optional `diff_stat`, while cloud/headless runs
+  still populate and verify the patch hash, byte length, and usage.
+  Optional `traceparent` (W3C version 00) and `correlation_id` fields remain
+  strictly validated. A valid Bash `TRACEPARENT` overrides both caller-supplied
+  fields, deriving `correlation_id` from its trace ID; absent or invalid
+  environment headers preserve caller values. Interactive laptop launches pass
+  the validated task parent and the explicit allowlist of loopback OTLP settings
+  with `/usr/bin/env` while retaining the laptop's environment and configured
+  permissions. Content flags and telemetry headers are never forwarded from the
+  control plane. Cloud tasks retain trace IDs in JSON only. See
+  [local observability](../observability/README.md) for the telemetry allowlist,
   opt-in collector templates, dashboard definitions and held voice wiring.
 - `contract.py`: `ExecutorTransport.start/stream/status/cancel/collect/cleanup`,
-  `RunHandle`, `RunState`, and an atomic, locked state store. Starting is persisted
-  before remote mutation. A dropped starting/running run becomes outcome_unknown;
-  only reconciliation can resume it. Retrying the same run never launches twice.
-- `exec_runner.py` is self-contained and copied unchanged to the host. It checks
-  repo origin, main ancestry, pinned HEAD and clean status again; invokes Claude
-  under `env -i`, restricted file tools and strict MCP settings; kills the entire
-  harness process group on HUP/TERM/cancel/timeout. An independent watchdog also
-  stops the group if the runner dies, including SIGKILL. It sends SIGTERM and
-  allows up to two seconds for exit before SIGKILL, stopping early when the group
-  has exited. Post-agent Git pins the
-  original gitdir/worktree, rejects a changed `.git` file, scrubs the environment,
-  and disables hooks, fsmonitor, external diff, text conversion and filters. It
-  captures binary patches and usage, and atomically renames result.json last. Limits: brief 1 MiB, report
-  512 KiB, patch 5 MiB, tail-rotated events 20 MiB.
-- `transports.py`: derived-trust routing and the hc-only laptop transport. Configure
-  a Repository binding for each enabled allowlisted key (`console`, `example-org/project`)
-  and a pinned laptop Python path. Paths can be absolute or relative to the laptop
-  HOME; `~` and parent traversal are rejected. HOME is resolved once. Python is
-  checked for 3.11+ and every hc exec has an explicit timeout. The fetch includes
-  `+refs/heads/main:refs/remotes/origin/main` and the pinned SHA. Runner content is
-  read and hashed before replacement; an old runner is never executed to verify
-  its version. Artifact reads use bounded, binary-safe `hc exec` streams; remote
-  terminal reconciliation trusts the server task-label filter even when rows omit
-  labels. Only the executor worktree must be clean; the main checkouts may have
-  local edits. Launch uses the absolute Python interpreter, not an executable bit.
-- `quarantine.py`: validate hash/size, apply with `am --no-3way` in a disposable
-  worktree, inspect changed paths and actual tree modes, and run trufflehog with
-  verification/update disabled. Every git call disables hooks and fsmonitor.
-  Denied paths are compared case-insensitively and only among changed paths;
-  `.github` and `.gitignore` are allowed. Symlink/submodule additions are rejected;
-  executable files, workflow changes, execution configuration and package lifecycle
-  scripts (`preinstall`, `install`, `postinstall`, `prepare`) are flagged. Mise
-  auto-loading paths (`mise.toml`, `.mise/`, `.config/mise*`) are also denied.
-  A successful ApplyReview keeps the quarantine for Tejas's walkthrough; cleanup
-  removes it. This does not merge into main or push anything.
+  `RunHandle`, `RunState` (including `BLOCKED`), and an atomic, locked
+  `StateStore`. `starting` is persisted before any remote mutation. A dropped
+  `starting`/`running`/`blocked` run becomes `outcome_unknown`; only
+  reconciliation can resume it. Retrying the same `run_id` never launches twice.
+- `transports.py`: derived-trust routing (`ExecutorRouter`) and the interactive
+  `hc` laptop transport (`LaptopTransport`):
+  - Resolves `<LAPTOP_HOME>` once via `hc exec --on <LAPTOP_HC_MACHINE> -- printenv HOME`
+    and constructs every remote path (`<main_checkout>`, `<worktree>`, `<worktree>/.exec`)
+    as an absolute POSIX path (`~` and `..` are rejected).
+  - Performs a **read-only** pre-launch trust check against the main checkout
+    (`<LAPTOP_HOME>/.claude.json` → `projects["<main_checkout>"].hasTrustDialogAccepted === true`
+    for Claude Code; `<LAPTOP_HOME>/.codex/config.toml` → `[projects."<main_checkout>"]`
+    with `trust_level = "trusted"` for Codex). Aborts with `MAIN_CHECKOUT_UNTRUSTED`
+    if untrusted; never writes trust records and never passes `--trust-workspace`
+    or `CLAUDE_CODE_SANDBOXED`.
+  - Fetches `+refs/heads/main:refs/remotes/origin/main` + pinned `base_sha`,
+    creates `<LAPTOP_HOME>/.worktrees/<repo>/exec/<run_id>` with hooks disabled
+    (`core.hooksPath=/dev/null`), and excludes `/.exec/` via the repository's
+    `git info/exclude` so brief/report files stay inside the trusted worktree
+    without touching `.gitignore` or needing `--add-dir`.
+  - Writes `<worktree>/.exec/brief.md` (`0600`) via `hc file write` and launches
+    `hc run --bg --json --on <LAPTOP_HC_MACHINE> --cwd <worktree> --name exec-<short_id> --outlive-parent`
+    (keeping default `--parent` and omitting `--no-notify`, with **no `--add-dir`**) with:
+    - Claude Code: `claude --model <pinned-model> "<first-message>"`
+    - Codex: `codex --no-daemon -c features.computer_use=false -c features.browser_use=false -m <pinned-model> "<first-message>"`
+      (`--no-daemon` keeps Codex commands inside `hc`, and disabling
+      `features.computer_use` / `features.browser_use` prevents automated runs
+      from inheriting desktop GUI/browser control)
+    Optional `harness_bins` in config (`{"claude": "/abs/path/claude", "codex": "/abs/path/codex"}`)
+    overrides the bare binary names with validated absolute laptop paths (for
+    installs outside `hc run`'s default `PATH`, such as nvm). If a harness
+    binary cannot be launched (`hc run` failure, missing terminal, exit `127`,
+    or `command not found` on screen), the run fails with
+    `outcome="harness_not_found"` / `error_code="HARNESS_NOT_FOUND"` naming the
+    binary instead of staying `outcome_unknown`.
+    where `<first-message>` directs the agent to read `<worktree>/.exec/brief.md`,
+    never commit `.exec/`, commit on `exec/<run_id>` (no AI trailers; never push
+    or open a PR before the operator's walkthrough in the Herdr Changes panel),
+    write `<worktree>/.exec/report.md`, and report back via `hc send <MINI_HC_MACHINE>/<orch_tid> "..."`.
+  - **Residual risk:** because laptop sessions run with the laptop's configured
+    permissions unchanged (no CLI deny overrides), *"never push or open a PR
+    before the operator's walkthrough in the Herdr Changes panel"* is
+    prompt-enforced rather than permission-enforced. Mitigations are strict
+    derived trust routing (allowlisted repos + `origin/main` ancestry only),
+    live Herdr visibility, and operator review.
+  - **`blocked` surfacing:** detects OSC 7501 `status.state === "blocked"` via
+    `hc get --json` as well as pre-first-turn modal dialogs while `status` is
+    `null` (or non-working with no turn yet) by reading the non-scrolling visible
+    screen with `hc read --lines 0`, and surfaces the prompt + Herdr terminal name
+    (`exec-<short_id>`) without ever calling `hc send --force` or answering
+    prompts. State and blocked events retain only the last five screen lines,
+    capped at 200 characters per line, to preserve recent prompt context without
+    retaining unrelated terminal output. Error state uses the same bound.
+  - **Done detection & collection:** detects completion via child `hc send`
+    report (`mark_reported()`) or `status.state` in `{"done", "idle"}` after
+    turn advancement past launch delivery (top-level `turn`, with nested
+    `status.turn` as a compatibility fallback) with `<worktree>/.exec/report.md`
+    present (or process exit with exit code `0` and `report.md`). If the
+    operator steers interactively (`working`), waiting continues. `collect()`
+    fetches `<worktree>/.exec/report.md` via `hc file read`, mirrors `report.md`
+    and `result.json` to `~/.local/state/executors/runs/<run_id>/` and
+    `~/handoff/executors/<run_id>/`, records `head_sha` and `diff_stat`, and
+    leaves the terminal, worktree, and branch open for review.
+  - **Cleanup order:** explicit `cleanup(handle)` refuses dirty worktrees
+    (`DIRTY_WORKTREE`, never passing `--force` to `git worktree remove`) and runs
+    in order: (1) `hc kill` if the session is `live` (confirming `finished`),
+    (2) `hc rm`, (3) `git -c core.hooksPath=/dev/null worktree remove <worktree>`,
+    and (4) `git -c core.hooksPath=/dev/null branch -D exec/<run_id>` (strictly
+    gated on `branch.startswith("exec/")`).     Runs that failed before `worktree add` skip the `git` worktree/branch steps
+    while still cleaning up any terminal or run directory. Runs with no terminal
+    (`outcome_unknown` or launch-failed) can be cleaned up with
+    `cleanup(handle, dismiss_failed=True)` to remove their worktree and
+    `exec/<run_id>` branch (still refusing non-`exec/` branches).
+- `exec_runner.py` & `quarantine.py` (**cloud transport only**): headless
+  Claude Code wrapper (`env -i`, restricted tools, process-group watchdog,
+  post-agent pinned Git, binary patch export) and Mini-side detached-worktree
+  quarantine apply + `trufflehog` secret scan. Not used for laptop runs.
+- `cloud_transport.py`, `cloud_invoke.py`, `cloud_protocol.py`: direct Mini
+  AgentCore cloud transport and wire protocol (unchanged).
 
-Example control-plane construction (configure the actual laptop interpreter and
-checkout locations before the manual smoke):
+Example control-plane construction:
 
 ```python
-from pathlib import Path
-from executors.transports import ExecutorRouter, LaptopTransport, Repository
 from executors.exec_runner import load_executor_settings
-from executors.transports import repositories_from_settings
+from executors.transports import ExecutorRouter, LaptopTransport, repositories_from_settings
+
 settings = load_executor_settings()
 repos = repositories_from_settings(settings)
-laptop = LaptopTransport(repos, python_path="/absolute/pinned/python3.12", settings=settings)
+laptop = LaptopTransport(repos, settings=settings)
 router = ExecutorRouter(repos, laptop, settings=settings)
 # router.start(TaskSpec.from_dict(task_json)) is a live action, not part of tests.
 ```
 
-Mini state defaults to `~/.local/state/executors/runs/<run_id>/`; verified artifacts
-are mirrored to `~/handoff/executors/<run_id>/`. Laptop state uses its own resolved
-HOME under `.local/state/executors/runs/`, with worktrees under `.worktrees/`.
-A failed worktree is retained until explicit dismissal. Successful cleanup requires
-collection first. Terminal states stay final; missing/ambiguous reconciliation
-records remain outcome_unknown and require a new run_id for an authorized retry.
+Mini state defaults to `~/.local/state/executors/runs/<run_id>/`; collected
+reports and results are mirrored to `~/handoff/executors/<run_id>/`. Laptop
+worktrees live under `<LAPTOP_HOME>/.worktrees/<repo>/exec/<run_id>`, with
+per-run `brief.md` and `report.md` inside `<worktree>/.exec/` (excluded via
+`git info/exclude`). A failed worktree is retained until explicit
+`cleanup(handle, dismiss_failed=True)`. Successful cleanup requires `collect()`
+first.
 
-## Manual live smoke: Orch and Tejas only
+## Manual live smoke test (Orch and operator only)
 
-Nothing in this implementation task deploys the runner, contacts the laptop or
-starts a real harness. First verify subscription/keychain access on the laptop
-under the same scrubbed environment and a full pinned model ID in `MODEL`:
+Do not run this during automated tests. Perform these steps manually on a
+disposable private smoke repository (`<GITHUB_OWNER>/executor-smoke`,
+allowlisted in local `config.local.json`, never pushed):
 
-```sh
-env -i HOME="$HOME" USER="$USER" LOGNAME="${LOGNAME:-$USER}" PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" LANG="${LANG:-en_US.UTF-8}" TERM=dumb TMPDIR="${TMPDIR:-/tmp}" AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null KUBECONFIG=/dev/null GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0= GIT_CONFIG_KEY_1=remote.origin.pushurl GIT_CONFIG_VALUE_1=no_push ENABLE_CLAUDEAI_MCP_SERVERS=false CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 claude -p --model "$MODEL" --restricted --strict-mcp-config --tools Read,Edit,Write,Glob,Grep --output-format stream-json --verbose --permission-mode acceptEdits --permission-prompts none --no-session-persistence 'Reply exactly executor-auth-ok. Do not use tools.'
-```
-
-Keychain access under the laptop's hc core is unverified. If the probe fails,
-resolve host authentication with Orch/Tejas before enabling live runs; M1 does not
-forward an ambient OAuth token or accept business credentials. Any OAuth fallback
-is a separate explicit host-authentication setup. Do not place tokens in task JSON.
-Then use one disposable console branch at a clean, freshly fetched main ancestor,
-collect and quarantine the patch, require trufflehog on the Mini, and walk through
-it before Tejas performs any manual push. Never smoke-test an untrusted PR head.
-
-References: [executor API](contract.py), [task schema](task.schema.json),
-[result schema](result.schema.json), and
-[Claude headless CLI](https://code.claude.com/docs/en/headless.md).
+1. **Main-checkout trust check (negative, then manual trust):**
+   - Before accepting trust in `<MAIN_CHECKOUT>` on `<LAPTOP_HC_MACHINE>`,
+     verify `LaptopTransport.start()` aborts with `MAIN_CHECKOUT_UNTRUSTED` and
+     makes zero writes to `~/.claude.json` or `~/.codex/config.toml` and creates
+     no worktree.
+   - On `<LAPTOP_HC_MACHINE>`, open Claude Code (`claude`) and Codex (`codex`)
+     once in `<MAIN_CHECKOUT>` and accept trust manually.
+2. **Interactive Claude Code run:**
+   - Dispatch a trivial task on a freshly fetched `origin/main` commit of
+     `<GITHUB_OWNER>/executor-smoke` with `harness="claude"` and a pinned
+     Claude model ID: *"Add `smoke-claude.txt`, commit on `exec/<run_id>`,
+     write `<worktree>/.exec/report.md`, and report via `hc send <MINI_HC_MACHINE>/<orch_tid>`."*
+   - Confirm:
+     - Fresh worktree created under `<LAPTOP_HOME>/.worktrees/<repo>/exec/<run_id>`
+       with `/.exec/` excluded in `git info/exclude` and `brief.md` inside
+       `<worktree>/.exec/brief.md`.
+     - All remote paths are absolute `<LAPTOP_HOME>/...` with zero `~` and no
+       `--add-dir` flag (no "Adding a new directory" trust prompt).
+     - Session `exec-<short_id>` is visible under `orch` in Herdr.
+     - If any permission/dialog prompt appears (including pre-first-turn when
+       `hc get` reports `status: null`), `orch` surfaces the prompt and terminal
+       name without answering it; operator clears it in Herdr.
+     - Commit lands on `exec/<run_id>` (without `.exec/`),
+       `<worktree>/.exec/report.md` is mirrored to Mini
+       `~/handoff/executors/<run_id>/report.md`, `collect()` records `head_sha`
+       and `diff_stat` with `patch_sha256=None` / `usage=None`, and
+       cross-machine `hc send` arrives at `orch`.
+   - Complete a walkthrough in the Herdr Changes panel (and optional local
+     `trufflehog` scan), without pushing.
+   - Run `cleanup(handle)` and verify order: `hc kill` → `hc rm` → worktree
+     removed (no `--force`) → `exec/<run_id>` branch deleted.
+3. **Interactive Codex run:**
+   - Repeat step 2 with `harness="codex"` and a pinned Codex model ID
+     (`--no-daemon`, no `-s` override, no `--add-dir`), verifying `[projects."<MAIN_CHECKOUT>"]`
+     trust inheritance from `<LAPTOP_HOME>/.codex/config.toml`, commit on
+     `exec/<run_id>`, `report.md` collection, cross-machine `hc send`,
+     walkthrough in the Herdr Changes panel, and full `cleanup(handle)`.
 
 ## Private target configuration
 
 Python target settings use private JSON files plus environment selection. Copy
-`config.example.json` to `config.local.json`, fill the machine, repository trust,
-SSH host policy, path bindings and Git author, then set mode 0600.
-`EXECUTOR_CONFIG_FILE` selects another file. A missing/insecure config fails
-clearly; no repository or machine is a built-in fallback. Use
-`load_executor_settings()` and `repositories_from_settings(settings)` for bindings,
-or pass explicit bindings/settings to the transport. The laptop transport sends
-that reviewed configuration beside each task and starts the copied runner with
-`--config`, so both hosts apply the same trust policy.
+`config.example.json` to `config.local.json`, fill `laptop_machine`,
+`mini_machine`, `orch_terminal` (or `orch_address`), repository trust, Git
+hosts, path bindings, and Git author, then set mode `0600`.
+`EXECUTOR_CONFIG_FILE` selects another file. A missing or insecure config fails
+closed; no private repository or machine is a built-in fallback. Use
+`load_executor_settings()` and `repositories_from_settings(settings)` for
+bindings, or pass explicit bindings/settings to the transport.
 
 The AgentCore invocation and print-only deployment files use the same JSON
 mechanism: fill `cloud.example.json` and `cloud-worker/config.example.json` in
-ignored `*.local.json` files. Account, region, expected identity, profiles,
-resource names, role ARN and author are required target data. Examples do not
-contain working deployment identifiers. Keep actual credentials in the standard
-provider store, never these files. Runtime cloud region and author are supplied
-by deployment config; all model calls retain the pinned model selection.
+ignored `*.local.json` files. Keep actual credentials in the standard provider
+store, never in these files.

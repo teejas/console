@@ -1,5 +1,3 @@
-import dataclasses
-import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -7,51 +5,135 @@ import tempfile
 import unittest
 from unittest.mock import Mock
 
-from executors.contract import CloudTransport, RunHandle, RunState
-from executors.exec_runner import ExecutorError
-from executors.transports import ExecutorRouter, LaptopTransport, Repository, absolute_remote
-from helpers import BASE, HEAD, FakeGit, SETTINGS, completed, result, task
+from executors.contract import RunState
+from executors.exec_runner import ExecutorError, MAX_REPORT
+from executors.transports import (ExecutorRouter, LaptopTransport, Repository,
+                                  absolute_remote, interactive_harness_argv)
+from helpers import BASE, HEAD, FakeGit, SETTINGS, completed, task
+
+LAPTOP_HOME = '/Users/laptop-owner'
+MAIN_CHECKOUT = f'{LAPTOP_HOME}/personal/console/main'
+
+
+def claude_trusted(path=MAIN_CHECKOUT, accepted=True):
+    return json.dumps({'projects': {path: {'hasTrustDialogAccepted': accepted}}}).encode()
+
+
+def codex_trusted(path=MAIN_CHECKOUT, level='trusted'):
+    return f'[projects."{path}"]\ntrust_level = "{level}"\n'.encode()
 
 
 class FakeHC:
     def __init__(self):
-        self.git = FakeGit(); self.calls = []; self.online = True; self.remote_python = 'Python 3.12.15\n'
-        self.files = {}; self.rows = []; self.drop_run = False; self.before_run = None; self.remote_dirty = False
-        self.remote_ancestor = True; self.remote_origin = None; self.on_task_write = None
+        self.git = FakeGit()
+        self.calls = []
+        self.online = True
+        self.remote_home = LAPTOP_HOME + '\n'
+        self.files = {
+            f'{LAPTOP_HOME}/.claude.json': claude_trusted(),
+            f'{LAPTOP_HOME}/.codex/config.toml': codex_trusted(),
+        }
+        self.rows = []
+        self.terminal_info = {}
+        self.screen = b'working...\n'
+        self.drop_run = False
+        self.before_run = None
+        self.remote_dirty = False
+        self.worktree_dirty = False
+        self.worktree_remove_dirty = False
+        self.remote_ancestor = True
+        self.remote_origin = None
+        self.remote_head = HEAD
+        self.remote_diff_stat = b' smoke.txt | 1 +\n 1 file changed, 1 insertion(+)\n'
+        self.on_brief_write = None
+        self.stay_live_after_kill = False
+        self.wait_handler = None
+        self.run_handler = None
 
     def __call__(self, argv, **kwargs):
-        if argv[0] == 'git': return self.git(argv, **kwargs)
-        self.calls.append((argv, kwargs)); args = argv[1:]
+        if argv[0] == 'git':
+            return self.git(argv, **kwargs)
+        self.calls.append((argv, kwargs))
+        args = argv[1:]
         if args[:3] == ['machine', 'ls', '--json']:
-            return completed(argv, stdout=json.dumps({'machines': [{'name': 'laptop-fixture', 'state': 'connected' if self.online else 'unreachable'}]}).encode())
+            state = 'connected' if self.online else 'unreachable'
+            return completed(argv, stdout=json.dumps({'machines': [{'name': 'laptop-fixture', 'state': state}]}).encode())
         if args[0] == 'exec':
             assert '--timeout' in args
             command = args[args.index('--') + 1:]
-            if command == ['printenv', 'HOME']: return completed(argv, stdout=b'/Users/laptop-owner\n')
-            if command[-1] == '--version': return completed(argv, stdout=self.remote_python.encode())
-            if command[0] == '/bin/bash':
-                value = self.files.get(command[-2]); cap = int(command[-1])
-                return completed(argv, 1 if value is None else 0, (value or b'')[:cap])
+            if command == ['printenv', 'HOME']:
+                return completed(argv, stdout=self.remote_home.encode())
             if command[0] == 'git':
-                if 'merge-base' in command: return completed(argv, 0 if self.remote_ancestor else 1)
-                if 'status' in command: return completed(argv, stdout=b' M x\n' if self.remote_dirty else b'')
+                if 'merge-base' in command:
+                    return completed(argv, 0 if self.remote_ancestor else 1)
+                if 'status' in command:
+                    cwd = args[args.index('--cwd') + 1] if '--cwd' in args else ''
+                    dirty = self.worktree_dirty if '/.worktrees/' in cwd else self.remote_dirty
+                    return completed(argv, stdout=b' M uncommitted.py\n' if dirty else b'')
+                if 'worktree' in command and 'remove' in command and self.worktree_remove_dirty:
+                    return completed(argv, 128, stderr=b"fatal: worktree contains modified or untracked files, use --force to delete it\n")
                 if command[-3:] == ['remote', 'get-url', 'origin']:
                     return completed(argv, stdout=self.remote_origin or self.git.origin)
+                if 'rev-parse' in command and 'info/exclude' in command:
+                    return completed(argv, stdout=f'{MAIN_CHECKOUT}/.git/info/exclude\n'.encode())
+                if 'rev-parse' in command:
+                    return completed(argv, stdout=(self.remote_head + '\n').encode())
+                if 'diff' in command and '--stat' in command:
+                    return completed(argv, stdout=self.remote_diff_stat)
                 return completed(argv)
             return completed(argv)
         if args[:2] == ['file', 'read']:
-            value = self.files.get(args[-1])
-            return completed(argv, 3 if value is None else 0, value or b'')
+            path = next(part for i, part in enumerate(args[2:], 2)
+                        if not part.startswith('-') and args[i - 1] not in ('--on', '--cwd', '--offset', '--limit'))
+            value = self.files.get(path)
+            if value is None:
+                return completed(argv, 3, stderr=b'{"error":{"kind":"not_found"}}')
+            return completed(argv, 0, value)
         if args[:2] == ['file', 'write']:
-            self.files[args[-1]] = kwargs['input']
-            if args[-1].endswith('/task.json') and self.on_task_write: self.on_task_write()
+            path = args[-1]
+            self.files[path] = kwargs['input']
+            if path.endswith('/brief.md') and self.on_brief_write:
+                self.on_brief_write()
             return completed(argv)
         if args[0] == 'run':
-            if self.before_run: self.before_run()
-            if self.drop_run: raise subprocess.TimeoutExpired('hc', 10)
+            if self.before_run:
+                self.before_run()
+            if self.drop_run:
+                raise subprocess.TimeoutExpired('hc', 10)
+            if self.run_handler:
+                return self.run_handler(argv)
             return completed(argv, stdout=b'{"address":"t42"}')
-        if args[0] == 'ls': return completed(argv, stdout=json.dumps({'terminals': self.rows}).encode())
-        if args[0] == 'read': return completed(argv, stdout=b'progress\n')
+        if args[0] == 'ls':
+            return completed(argv, stdout=json.dumps({'terminals': self.rows}).encode())
+        if args[0] == 'get':
+            address = args[1]
+            info = self.terminal_info.get(address)
+            if info is None and self.rows:
+                info = next((row for row in self.rows if row.get('address') == address), None)
+            if info is None:
+                return completed(argv, 3, stderr=b'{"error":{"kind":"not_found"}}')
+            return completed(argv, stdout=json.dumps(info).encode())
+        if args[0] == 'read':
+            return completed(argv, stdout=self.screen)
+        if args[0] == 'wait':
+            if self.wait_handler:
+                return self.wait_handler(argv)
+            return completed(argv, stdout=b'{}')
+        if args[0] == 'kill':
+            address = args[1]
+            if not self.stay_live_after_kill:
+                if address in self.terminal_info:
+                    self.terminal_info[address] = {**self.terminal_info[address], 'state': 'finished', 'exit_code': 143}
+                for row in self.rows:
+                    if row.get('address') == address:
+                        row['state'] = 'finished'
+                        row['exit_code'] = 143
+            return completed(argv)
+        if args[0] == 'rm':
+            address = args[1]
+            self.terminal_info.pop(address, None)
+            self.rows = [row for row in self.rows if row.get('address') != address]
+            return completed(argv)
         return completed(argv, stdout=b'{}')
 
 
@@ -76,187 +158,616 @@ class TransportTests(unittest.TestCase):
             self.assertEqual(laptop.start.call_args.args[0], spec)
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name); self.fake = FakeHC()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.fake = FakeHC()
+        self.sleeps = []
         self.repos = {'console': Repository(Path('/fake/mini/console'), 'personal/console/main')}
-        self.transport = LaptopTransport(self.repos, python_path='.local/bin/python3.12', settings=SETTINGS, command=self.fake,
-                                         state_root=self.root / 'runs', handoff_root=self.root / 'handoff')
+        self.transport = LaptopTransport(
+            self.repos, settings=SETTINGS, command=self.fake,
+            state_root=self.root / 'runs', handoff_root=self.root / 'handoff',
+            sleep=self.sleeps.append, environ={},
+        )
 
-    def row(self, spec, state='live', exit_code=None):
+    def set_terminal(self, spec, *, state='live', agent_state='working', kind=None, turn=None,
+                     exit_code=None, labels=True):
         stored = self.transport.store.read(spec.run_id)
-        return {'address': 'laptop-fixture/t42', 'state': state, 'exit_code': exit_code,
-                'status': {'state': 'done'},
-                'labels': {'task': spec.run_id, 'role': 'executor', 'repo': spec.repo, 'branch': spec.branch, 'worktree': stored['worktree']}}
+        status = {'state': agent_state} if agent_state is not None else None
+        if status is not None and kind is not None:
+            status['kind'] = kind
+        row = {
+            'address': 'laptop-fixture/t42',
+            'name': stored.get('name', 'exec-' + spec.run_id[:8]),
+            'state': state,
+            'exit_code': exit_code,
+            'status': status,
+        }
+        if turn is not None:
+            row['turn'] = turn
+        if labels is True:
+            row['labels'] = {
+                'task': spec.run_id, 'role': 'executor', 'executor': 'laptop',
+                'repo': spec.repo, 'branch': spec.branch, 'worktree': stored['worktree'],
+            }
+        elif labels is None:
+            row['labels'] = None
+        self.fake.rows = [row]
+        self.fake.terminal_info['laptop-fixture/t42'] = dict(row)
+        return row
 
-    def test_start_resolves_home_once_updates_main_and_uses_only_absolute_remote_paths(self):
+    def test_interactive_launch_preserves_trace_and_only_forwards_local_telemetry(self):
+        parent = '00-' + 'a' * 32 + '-' + 'b' * 16 + '-01'
+        caller_parent = '00-' + 'c' * 32 + '-' + 'd' * 16 + '-01'
+        self.transport.environ = {
+            'TRACEPARENT': caller_parent,
+            'CLAUDE_CODE_ENABLE_TELEMETRY': '1',
+            'OTEL_EXPORTER_OTLP_ENDPOINT': 'http://127.0.0.1:4318',
+            'OTEL_EXPORTER_OTLP_PROTOCOL': 'http/protobuf',
+            'OTEL_TRACES_EXPORTER': 'otlp',
+            'OTEL_LOG_USER_PROMPTS': '1',
+            'OTEL_EXPORTER_OTLP_HEADERS': 'Authorization=Bearer fake',
+            'OTEL_RESOURCE_ATTRIBUTES': 'user.email=private@example.invalid',
+            'HTTPS_PROXY': 'http://example.invalid',
+            'GH_TOKEN': 'obviously-fake',
+        }
+        router = ExecutorRouter(self.repos, self.transport, command=self.fake,
+                                settings=SETTINGS, environ={'TRACEPARENT': parent})
+        for harness, model in [('claude', 'claude-sonnet-5-5'), ('codex', 'gpt-5.3-codex')]:
+            with self.subTest(harness=harness):
+                spec = task(harness=harness, model=model, traceparent=caller_parent,
+                            correlation_id='caller-trace')
+                handle = router.start(spec)
+                stored = self.transport.store.read(handle.run_id)['task']
+                self.assertEqual(stored['traceparent'], parent)
+                self.assertEqual(stored['correlation_id'], 'a' * 32)
+                argv = [argv for argv, _ in self.fake.calls if argv[1] == 'run'][-1]
+                command = argv[argv.index('--') + 1:]
+                self.assertEqual(command[0], '/usr/bin/env')
+                self.assertNotIn('-i', command)
+                if harness == 'codex':
+                    harness_index = command.index('codex')
+                    self.assertEqual(command[harness_index:harness_index + 8], [
+                        'codex', '--no-daemon', '-c', 'features.computer_use=false',
+                        '-c', 'features.browser_use=false', '-m', model,
+                    ])
+                forwarded = dict(part.split('=', 1) for part in command[1:command.index(harness)])
+                self.assertEqual(forwarded, {
+                    'TRACEPARENT': parent,
+                    'CLAUDE_CODE_ENABLE_TELEMETRY': '1',
+                    'OTEL_EXPORTER_OTLP_ENDPOINT': 'http://127.0.0.1:4318',
+                    'OTEL_EXPORTER_OTLP_PROTOCOL': 'http/protobuf',
+                    'OTEL_TRACES_EXPORTER': 'otlp',
+                })
+
+    def test_interactive_launch_rejects_remote_otlp_and_ignores_ambient_parent(self):
+        parent = '00-' + 'a' * 32 + '-' + 'b' * 16 + '-01'
+        self.transport.environ = {
+            'TRACEPARENT': parent,
+            'CLAUDE_CODE_ENABLE_TELEMETRY': '1',
+            'OTEL_EXPORTER_OTLP_ENDPOINT': 'https://example.invalid:4318',
+        }
+        for task_parent in (None, parent):
+            with self.subTest(task_parent=task_parent):
+                spec = task() if task_parent is None else task(traceparent=task_parent)
+                self.transport.start(spec)
+                argv = [argv for argv, _ in self.fake.calls if argv[1] == 'run'][-1]
+                command = argv[argv.index('--') + 1:]
+                if task_parent is None:
+                    self.assertEqual(command[0], 'claude')
+                else:
+                    self.assertEqual(command[:3], ['/usr/bin/env', 'TRACEPARENT=' + parent, 'claude'])
+                self.assertFalse(any(part.startswith(('OTEL_', 'CLAUDE_CODE_ENABLE_TELEMETRY=')) for part in command))
+
+    def test_start_resolves_home_once_uses_absolute_paths_and_launches_interactive_claude_and_codex(self):
         seen = []
-        for _ in range(2):
-            spec = task()
-            self.fake.before_run = lambda: seen.append(self.transport.store.read(spec.run_id)['state'])
+        specs = [task(), task(harness='codex', model='gpt-5.3-codex')]
+        for spec in specs:
+            self.fake.before_run = lambda s=spec: seen.append(self.transport.store.read(s.run_id)['state'])
             handle = self.transport.start(spec)
-            self.assertEqual(handle.terminal, 'laptop-fixture/t42'); self.assertEqual(self.transport.store.read(spec.run_id)['state'], 'running')
+            self.assertEqual(handle.terminal, 'laptop-fixture/t42')
+            self.assertEqual(self.transport.store.read(spec.run_id)['state'], 'running')
         self.assertEqual(seen, ['starting', 'starting'])
         calls = [argv for argv, _ in self.fake.calls]
         self.assertEqual(sum(argv[-2:] == ['printenv', 'HOME'] for argv in calls), 1)
         fetches = [argv for argv in calls if '+refs/heads/main:refs/remotes/origin/main' in argv]
-        self.assertEqual(len(fetches), 2); self.assertTrue(all(BASE in argv and '--timeout' in argv for argv in fetches))
+        self.assertEqual(len(fetches), 2)
+        self.assertTrue(all(BASE in argv and '--timeout' in argv and 'core.hooksPath=/dev/null' in argv for argv in fetches))
         for argv in calls:
-            self.assertFalse(any('~' in part for part in argv))
-            for flag in ('--cwd', '--task', '--out'):
+            self.assertFalse(any('~' in part for part in argv), argv)
+            for flag in ('--cwd', '--add-dir'):
                 if flag in argv:
                     value = argv[argv.index(flag) + 1]
-                    self.assertTrue(value == '/Users/laptop-owner' or value.startswith('/Users/laptop-owner/'))
-        launch = next(argv for argv in calls if argv[1] == 'run')
-        self.assertIn('/Users/laptop-owner/.local/bin/python3.12', launch)
-        self.assertTrue(any(part.startswith('worktree=/Users/laptop-owner/') for part in launch))
+                    self.assertTrue(value == LAPTOP_HOME or value.startswith(LAPTOP_HOME + '/'), value)
+        launches = [argv for argv in calls if argv[1] == 'run']
+        self.assertEqual(len(launches), 2)
+        forbidden = {'--no-notify', '--add-dir', '--restricted', '--strict-mcp-config', '--disallowedTools',
+                     '--permission-mode', '--permission-prompts', '--trust-workspace',
+                     'CLAUDE_CODE_SANDBOXED', '-p', '-s', '--sandbox', 'env', '/usr/bin/env', 'exec-runner'}
+        for spec, launch in zip(specs, launches):
+            self.assertIn('--bg', launch)
+            self.assertIn('--outlive-parent', launch)
+            self.assertIn('--name', launch)
+            self.assertEqual(launch[launch.index('--name') + 1], 'exec-' + spec.run_id[:8])
+            self.assertTrue(any(part.startswith('worktree=' + LAPTOP_HOME + '/') for part in launch))
+            self.assertFalse(forbidden.intersection(launch), launch)
+            cmd = launch[launch.index('--') + 1:]
+            run_dir = f'{LAPTOP_HOME}/.worktrees/{spec.repo}/{spec.branch}/.exec'
+            if spec.harness == 'claude':
+                self.assertEqual(cmd[:3], ['claude', '--model', spec.model])
+                prompt = cmd[3]
+            else:
+                self.assertEqual(cmd[:8], ['codex', '--no-daemon', '-c', 'features.computer_use=false',
+                                           '-c', 'features.browser_use=false', '-m', spec.model])
+                prompt = cmd[8]
+            self.assertIn(f'{run_dir}/brief.md', prompt)
+            self.assertIn(f'{run_dir}/report.md', prompt)
+            self.assertIn('.exec/', prompt)
+            self.assertIn('hc send mini-fixture/orch', prompt)
+            self.assertIn(spec.branch, prompt)
+            self.assertIn('Herdr Changes panel', prompt)
+            self.assertNotIn('lazygit', prompt.lower())
+            self.assertNotIn('~', prompt)
         writes = [argv[-1] for argv in calls if argv[1:3] == ['file', 'write']]
-        self.assertEqual(sum(value.endswith('/exec-runner') for value in writes), 1)
-        self.assertEqual(sum(value.endswith('/task.json') for value in writes), 2)
+        brief_writes = [path for path in writes if path.endswith('/.exec/brief.md')]
+        exclude_writes = [path for path in writes if path.endswith('/info/exclude')]
+        self.assertEqual(len(brief_writes), 2)
+        self.assertEqual(len(exclude_writes), 1)  # Idempotent across runs on same repo.
+        self.assertIn(b'/.exec/\n', self.fake.files[f'{MAIN_CHECKOUT}/.git/info/exclude'])
+        self.assertFalse(any(path.endswith(('.claude.json', 'config.toml', 'exec-runner', 'task.json')) for path in writes))
 
-    def test_python_requires_311_and_does_not_cache_a_failed_version(self):
-        self.fake.remote_python = 'Python 3.9.6\n'
-        for _ in range(2):
-            with self.assertRaisesRegex(ExecutorError, '3.11'):
-                self.transport.resolve_home()
-        self.assertIsNone(self.transport.home)
-        self.assertFalse(any(argv[1] == 'run' for argv, _ in self.fake.calls))
-        with self.assertRaises(ExecutorError): absolute_remote('/Users/x', '~/.worktrees')
+    def test_invalid_remote_home_is_rejected_and_not_cached(self):
+        for bad in ('relative/path\n', '/Users/owner/../escape\n', '~/home\n', '\n'):
+            with self.subTest(bad=bad):
+                self.fake.remote_home = bad
+                with self.assertRaisesRegex(ExecutorError, 'INVALID_REMOTE_HOME'):
+                    self.transport.resolve_home()
+                self.assertIsNone(self.transport.home)
+        with self.assertRaises(ExecutorError):
+            absolute_remote('/Users/x', '~/.worktrees')
+
+    def test_read_only_trust_check_claude_and_codex_missing_untrusted_malformed_and_zero_writes(self):
+        cases = [
+            ('claude', 'claude-sonnet-4-5-20250929', f'{LAPTOP_HOME}/.claude.json', None),
+            ('claude', 'claude-sonnet-4-5-20250929', f'{LAPTOP_HOME}/.claude.json', claude_trusted(accepted=False)),
+            ('claude', 'claude-sonnet-4-5-20250929', f'{LAPTOP_HOME}/.claude.json', claude_trusted(path='/other/repo')),
+            ('claude', 'claude-sonnet-4-5-20250929', f'{LAPTOP_HOME}/.claude.json', b'{bad json'),
+            ('codex', 'gpt-5.3-codex', f'{LAPTOP_HOME}/.codex/config.toml', None),
+            ('codex', 'gpt-5.3-codex', f'{LAPTOP_HOME}/.codex/config.toml', codex_trusted(level='untrusted')),
+            ('codex', 'gpt-5.3-codex', f'{LAPTOP_HOME}/.codex/config.toml', codex_trusted(path='/other/repo')),
+            ('codex', 'gpt-5.3-codex', f'{LAPTOP_HOME}/.codex/config.toml', b'[broken toml'),
+        ]
+        for harness, model, config_path, content in cases:
+            with self.subTest(harness=harness, content=content):
+                fake = FakeHC()
+                if content is None:
+                    fake.files.pop(config_path, None)
+                else:
+                    fake.files[config_path] = content
+                transport = LaptopTransport(self.repos, settings=SETTINGS, command=fake,
+                                            state_root=self.root / f'trust-{harness}-{len(fake.calls)}')
+                with self.assertRaises(ExecutorError) as ctx:
+                    transport.start(task(harness=harness, model=model))
+                self.assertEqual(ctx.exception.code, 'MAIN_CHECKOUT_UNTRUSTED')
+                self.assertIn(MAIN_CHECKOUT, str(ctx.exception))
+                self.assertFalse(any(argv[1:3] == ['file', 'write'] for argv, _ in fake.calls))
+                self.assertFalse(any(argv[1] == 'run' for argv, _ in fake.calls))
+                self.assertFalse(any('worktree' in argv for argv, _ in fake.calls))
+
+    def test_blocked_surfaces_non_scrolling_screen_never_sends_force_and_resumes_when_cleared(self):
+        spec = task()
+        handle = self.transport.start(spec)
+        self.fake.screen = b'Allow command?\x1b[33m [y/n]\n'
+        self.set_terminal(spec, state='live', agent_state='blocked', kind='permission')
+        self.assertEqual(self.transport.status(handle), RunState.BLOCKED)
+        prompt = self.transport.blocked_prompt(handle)
+        self.assertEqual(prompt['terminal'], 'laptop-fixture/t42')
+        self.assertEqual(prompt['name'], 'exec-' + spec.run_id[:8])
+        self.assertEqual(prompt['kind'], 'permission')
+        self.assertEqual(prompt['screen'], 'Allow command? [y/n]\n')
+        stream = self.transport.stream(handle)
+        event = next(stream)
+        self.assertEqual(event['type'], 'blocked')
+        self.assertEqual(event['name'], 'exec-' + spec.run_id[:8])
+        self.assertEqual(event['kind'], 'permission')
+        self.assertEqual(event['screen'], 'Allow command? [y/n]\n')
+        stream.close()
+        reads = [argv for argv, _ in self.fake.calls if argv[1] == 'read']
+        self.assertTrue(reads and all(argv[2:4] == ['--lines', '0'] for argv in reads))
+        self.assertFalse(any(argv[1] in ('send', 'keys') or '--force' in argv for argv, _ in self.fake.calls))
+        # Operator clears the prompt in Herdr -> returns to running.
+        self.set_terminal(spec, state='live', agent_state='working')
+        self.assertEqual(self.transport.status(handle), RunState.RUNNING)
+        self.assertIsNone(self.transport.blocked_prompt(handle))
+
+    def test_blocked_state_prompt_and_stream_retain_only_bounded_screen_excerpt(self):
+        # Detection uses the full visible screen, even if the prompt is outside
+        # the retained excerpt. State and blocked events retain recent lines only.
+        screen = ('Earlier output: do you want to proceed? [y/n]\n'
+                  + 'omitted context\n' * 6
+                  + '\n'.join('\x1b[33m' + str(i) * 250 + '\x1b[0m' for i in range(5)) + '\n')
+        expected = '\n'.join(str(i) * 200 for i in range(5)) + '\n'
+        for agent_state in ('blocked', None):
+            with self.subTest(agent_state=agent_state):
+                spec = task()
+                handle = self.transport.start(spec)
+                self.fake.screen = screen.encode()
+                self.set_terminal(spec, agent_state=agent_state, kind='permission')
+                self.assertEqual(self.transport.status(handle), RunState.BLOCKED)
+                stored = self.transport.store.read(spec.run_id)
+                self.assertEqual(stored['blocked_screen'], expected)
+                self.assertEqual(self.transport.blocked_prompt(handle)['screen'], expected)
+                stream = self.transport.stream(handle)
+                self.assertEqual(next(stream)['screen'], expected)
+                stream.close()
+                self.assertNotIn('Earlier output', json.dumps(stored))
+                self.assertEqual(len(expected.splitlines()), 5)
+                self.assertTrue(all(len(line) <= 200 for line in expected.splitlines()))
+
+    def test_idle_completion_uses_top_level_turn_with_nested_fallback(self):
+        for nested in (False, True):
+            with self.subTest(nested=nested):
+                spec = task()
+                # Real hc output carries turn beside status. Retain support for
+                # older nested-turn fixtures, and prefer top-level on conflict.
+                launch = {'address': 't42', 'state': 'live', 'status': {'state': 'idle'}}
+                if nested:
+                    launch['status']['turn'] = 3
+                else:
+                    launch['turn'] = 3
+                    launch['status']['turn'] = 99
+                self.fake.run_handler = lambda argv: completed(argv, stdout=json.dumps(launch).encode())
+                handle = self.transport.start(spec)
+                stored = self.transport.store.read(spec.run_id)
+                self.assertEqual(stored['launch_turn'], 3)
+                self.fake.files[stored['out'] + '/report.md'] = b'Done\n'
+                for turn, expected_state in [(3, RunState.RUNNING), (4, RunState.SUCCEEDED)]:
+                    self.set_terminal(spec, agent_state='idle', turn=turn)
+                    for row in (self.fake.rows[0], self.fake.terminal_info[handle.terminal]):
+                        if nested:
+                            row['status']['turn'] = row.pop('turn')
+                        else:
+                            row['status']['turn'] = 99 if turn == 3 else 0
+                    self.assertEqual(self.transport.status(handle), expected_state)
+
+    def test_done_idle_and_report_md_detection_steering_and_child_report(self):
+        spec = task()
+        handle = self.transport.start(spec)
+        stored = self.transport.store.read(spec.run_id)
+        report_path = stored['out'] + '/report.md'
+        # Startup idle before turn advancement does not complete.
+        self.set_terminal(spec, state='live', agent_state='idle', turn=0)
+        self.assertEqual(self.transport.status(handle), RunState.RUNNING)
+        # Working advances the turn; idle without report.md still running.
+        self.set_terminal(spec, state='live', agent_state='working', turn=1)
+        self.assertEqual(self.transport.status(handle), RunState.RUNNING)
+        self.set_terminal(spec, state='live', agent_state='idle', turn=1)
+        self.assertEqual(self.transport.status(handle), RunState.RUNNING)
+        # If operator steers back to working even with report.md present, keep waiting.
+        self.fake.files[report_path] = b'Summary\x1b[31m clean\n'
+        self.set_terminal(spec, state='live', agent_state='working', turn=2)
+        self.assertEqual(self.transport.status(handle), RunState.RUNNING)
+        # Once idle/done after turn advancement with report.md present -> succeeded.
+        self.set_terminal(spec, state='live', agent_state='done', turn=2)
+        self.assertEqual(self.transport.status(handle), RunState.SUCCEEDED)
+        # Terminal state remains final even if laptop later disconnects.
+        self.fake.online = False
+        self.assertEqual(self.transport.status(handle), RunState.SUCCEEDED)
+
+        # Child hc send report (mark_reported) + idle + report.md also completes cleanly.
+        self.fake.online = True
+        spec2 = task()
+        handle2 = self.transport.start(spec2)
+        stored2 = self.transport.store.read(spec2.run_id)
+        self.fake.files[stored2['out'] + '/report.md'] = b'Done via hc send\n'
+        self.transport.mark_reported(handle2, 'exec done')
+        self.set_terminal(spec2, state='live', agent_state='idle')
+        self.assertEqual(self.transport.status(handle2), RunState.SUCCEEDED)
 
     def test_offline_queued_and_cancel_does_not_launch_or_contact_remote_exec(self):
-        self.fake.online = False; spec = task(); handle = self.transport.start(spec)
+        self.fake.online = False
+        spec = task()
+        handle = self.transport.start(spec)
         self.assertEqual(self.transport.status(handle), RunState.QUEUED)
-        self.transport.cancel(handle); self.assertEqual(self.transport.status(handle), RunState.CANCELLED)
+        self.transport.cancel(handle)
+        self.assertEqual(self.transport.status(handle), RunState.CANCELLED)
         self.assertFalse(any(argv[1] in ('exec', 'run', 'kill') for argv, _ in self.fake.calls))
 
-    def test_drop_during_starting_is_unknown_and_reconcile_never_relaunches(self):
-        self.fake.drop_run = True; spec = task(); handle = self.transport.start(spec)
+    def test_sleep_outcome_unknown_and_wake_reconcile_without_relaunch(self):
+        self.fake.drop_run = True
+        spec = task()
+        handle = self.transport.start(spec)
         self.assertEqual(self.transport.store.read(spec.run_id)['state'], 'outcome_unknown')
         before = sum(argv[1] == 'run' for argv, _ in self.fake.calls)
         self.transport.start(spec)
         self.assertEqual(sum(argv[1] == 'run' for argv, _ in self.fake.calls), before)
-        self.fake.rows = [self.row(spec)]
+        # Wake into running.
+        self.set_terminal(spec, state='live', agent_state='working')
         self.assertEqual(self.transport.status(handle), RunState.RUNNING)
+        # Mid-run sleep -> outcome_unknown.
         self.fake.online = False
         self.assertEqual(self.transport.status(handle), RunState.OUTCOME_UNKNOWN)
-        self.fake.online = True; self.fake.rows = []
+        # Wake into blocked.
+        self.fake.online = True
+        self.set_terminal(spec, state='live', agent_state='blocked', kind='question')
+        self.assertEqual(self.transport.status(handle), RunState.BLOCKED)
+        # Sleep again, wake with missing terminal -> stays outcome_unknown.
+        self.fake.rows = []
+        self.fake.terminal_info.clear()
         self.assertEqual(self.transport.status(handle), RunState.OUTCOME_UNKNOWN)
 
-    def test_terminal_process_exit_not_agent_done_controls_completion(self):
-        spec = task(); handle = self.transport.start(spec)
-        self.fake.rows = [self.row(spec, 'live')]
-        self.assertEqual(self.transport.status(handle), RunState.RUNNING)
-        stored = self.transport.store.read(spec.run_id); value = result(spec)
-        self.fake.files[stored['out'] + '/result.json'] = json.dumps(value.to_dict()).encode()
-        self.fake.rows = [self.row(spec, 'finished', 0)]
+    def test_collect_mirrors_report_records_head_and_diff_stat_and_keeps_worktree_open(self):
+        spec = task()
+        handle = self.transport.start(spec)
+        state = self.transport.store.read(spec.run_id)
+        self.fake.files[state['out'] + '/report.md'] = b'Report\x1b[31m clean\n'
+        self.set_terminal(spec, state='live', agent_state='done', turn=1)
         self.assertEqual(self.transport.status(handle), RunState.SUCCEEDED)
-        self.fake.online = False
-        self.assertEqual(self.transport.status(handle), RunState.SUCCEEDED)
+        res = self.transport.collect(handle)
+        self.assertEqual(res.status, 'succeeded')
+        self.assertEqual(res.head_sha, HEAD)
+        self.assertIsNone(res.patch_sha256)
+        self.assertIsNone(res.patch_bytes)
+        self.assertIsNone(res.patch_path)
+        self.assertIsNone(res.usage)
+        self.assertIn('1 file changed', res.diff_stat)
+        self.assertEqual((self.root / 'handoff' / spec.run_id / 'report.md').read_text(), 'Report clean\n')
+        self.assertFalse((self.root / 'handoff' / spec.run_id / 'changes.patch').exists())
+        saved_result = json.loads((self.root / 'handoff' / spec.run_id / 'result.json').read_text())
+        self.assertIsNone(saved_result['patch_sha256'])
+        self.assertIsNone(saved_result['usage'])
+        # collect() never kills/rms terminal, removes worktree, or deletes branch.
+        self.assertFalse(any(argv[1] in ('kill', 'rm') for argv, _ in self.fake.calls))
+        self.assertFalse(any('remove' in argv or '-D' in argv for argv, _ in self.fake.calls))
+        # Oversized report is rejected.
+        self.fake.files[state['out'] + '/report.md'] = b'x' * (MAX_REPORT + 1)
+        with self.assertRaisesRegex(ExecutorError, 'ARTIFACT_TOO_LARGE'):
+            self.transport.collect(handle)
 
-    def test_collect_verifies_hash_bounds_and_mirrors_private_artifacts_before_cleanup(self):
-        spec = task(); handle = self.transport.start(spec); state = self.transport.store.read(spec.run_id)
-        patch = b'GIT binary patch\nliteral 3\nfake\n'; value = result(spec, patch)
-        self.fake.files.update({state['out'] + '/result.json': json.dumps(value.to_dict()).encode(),
-                                state['out'] + '/changes.patch': patch, state['out'] + '/report.md': b'report\x1b[31m clean'})
-        self.fake.rows = [self.row(spec, 'finished', 0)]
-        self.assertEqual(self.transport.collect(handle), value)
-        self.assertEqual((self.root / 'handoff' / spec.run_id / 'changes.patch').read_bytes(), patch)
-        self.assertEqual((self.root / 'handoff' / spec.run_id / 'report.md').read_text(), 'report clean')
+    def test_cleanup_order_kills_live_session_rms_removes_worktree_deletes_exec_branch_and_refuses_non_exec(self):
+        spec = task()
+        handle = self.transport.start(spec)
+        state = self.transport.store.read(spec.run_id)
+        self.fake.files[state['out'] + '/report.md'] = b'All done\n'
+        self.set_terminal(spec, state='live', agent_state='done', turn=1)
+        self.assertEqual(self.transport.status(handle), RunState.SUCCEEDED)
+        with self.assertRaisesRegex(ExecutorError, 'COLLECT_FIRST'):
+            self.transport.cleanup(handle)
+        self.transport.collect(handle)
+        start_idx = len(self.fake.calls)
         self.transport.cleanup(handle)
         self.assertTrue(self.transport.store.read(spec.run_id)['cleaned'])
-        self.assertTrue(any(argv[1] == 'rm' for argv, _ in self.fake.calls))
-        self.assertTrue(any('remove' in argv and 'core.hooksPath=/dev/null' in argv for argv, _ in self.fake.calls))
+        cleanup_calls = [argv for argv, _ in self.fake.calls[start_idx:]]
+        # Verify strict order: get(live) -> kill -> get(finished) -> rm -> worktree remove (no --force) -> branch -D exec/* -> rm -rf out
+        actions = []
+        for argv in cleanup_calls:
+            if argv[1] in ('get', 'kill', 'rm'):
+                actions.append(argv[1])
+            elif argv[1] == 'exec' and 'worktree' in argv and 'remove' in argv:
+                self.assertIn('core.hooksPath=/dev/null', argv)
+                self.assertNotIn('--force', argv)
+                actions.append('worktree-remove')
+            elif argv[1] == 'exec' and 'branch' in argv and '-D' in argv:
+                self.assertIn('core.hooksPath=/dev/null', argv)
+                self.assertEqual(argv[-1], spec.branch)
+                actions.append('branch-delete')
+        self.assertEqual(actions, ['get', 'kill', 'get', 'rm', 'worktree-remove', 'branch-delete'])
 
-    def test_corrupt_patch_is_rejected_and_failed_worktree_kept(self):
-        spec = task(); handle = self.transport.start(spec); state = self.transport.store.read(spec.run_id)
-        value = result(spec)
-        self.fake.files.update({state['out'] + '/result.json': json.dumps(value.to_dict()).encode(),
-                                state['out'] + '/changes.patch': b'bad bytes!', state['out'] + '/report.md': b'report'})
-        self.fake.rows = [self.row(spec, 'finished', 0)]
-        with self.assertRaises(ExecutorError): self.transport.collect(handle)
-        self.assertFalse(self.transport.store.read(spec.run_id)['collected'])
-        other = task(); h2 = self.transport.start(other)
-        self.transport.store.update(other.run_id, 'failed')
-        with self.assertRaisesRegex(ExecutorError, 'KEEP_FAILED_WORKTREE'):
-            self.transport.cleanup(h2)
+        # Refuses dirty worktree without --force or killing/removing anything.
+        spec_dirty = task()
+        handle_dirty = self.transport.start(spec_dirty)
+        self.transport.store.update(spec_dirty.run_id, 'succeeded', collected=True)
+        self.set_terminal(spec_dirty, state='live', agent_state='done', turn=1)
+        self.fake.worktree_dirty = True
+        before_dirty = len(self.fake.calls)
+        with self.assertRaises(ExecutorError) as dirty_ctx:
+            self.transport.cleanup(handle_dirty)
+        self.assertEqual(dirty_ctx.exception.code, 'DIRTY_WORKTREE')
+        self.assertIn('uncommitted.py', str(dirty_ctx.exception))
+        dirty_calls = [argv for argv, _ in self.fake.calls[before_dirty:]]
+        self.assertFalse(any(argv[1] in ('kill', 'rm') or '--force' in argv or 'remove' in argv or '-D' in argv for argv in dirty_calls))
+        # Also catches git worktree remove failing due to dirty worktree if dirtied after status check.
+        self.fake.worktree_dirty = False
+        self.fake.worktree_remove_dirty = True
+        with self.assertRaises(ExecutorError) as dirty_rm_ctx:
+            self.transport.cleanup(handle_dirty)
+        self.assertEqual(dirty_rm_ctx.exception.code, 'DIRTY_WORKTREE')
+        self.fake.worktree_remove_dirty = False
 
-    def test_cancel_uses_hc_kill_and_missing_terminal_result_is_not_success(self):
-        spec = task(); handle = self.transport.start(spec); self.fake.rows = [self.row(spec)]
+        # Run failed before worktree add cleans up without remote_git checks.
+        fake_pre = FakeHC()
+        fake_pre.remote_ancestor = False
+        transport_pre = LaptopTransport(self.repos, settings=SETTINGS, command=fake_pre,
+                                        state_root=self.root / 'pre-wt', handoff_root=self.root / 'handoff-pre',
+                                        sleep=self.sleeps.append)
+        spec_pre = task()
+        with self.assertRaises(ExecutorError):
+            transport_pre.start(spec_pre)
+        handle_pre = transport_pre.store.handle(spec_pre.run_id)
+        before_pre = len(fake_pre.calls)
+        transport_pre.cleanup(handle_pre, dismiss_failed=True)
+        self.assertTrue(transport_pre.store.read(spec_pre.run_id)['cleaned'])
+        self.assertFalse(any('git' in argv for argv, _ in fake_pre.calls[before_pre:]))
+
+        # Refuses non-exec/* branch without mutating anything.
+        spec2 = task()
+        handle2 = self.transport.start(spec2)
+        stored2 = self.transport.store.read(spec2.run_id)
+        stored2['task']['branch'] = 'main'
+        self.transport.store.update(spec2.run_id, 'succeeded', task=stored2['task'], collected=True)
+        before = len(self.fake.calls)
+        with self.assertRaisesRegex(ExecutorError, 'REFUSE_NON_EXEC_BRANCH'):
+            self.transport.cleanup(handle2)
+        self.assertEqual(len(self.fake.calls), before)
+
+        # Refuses hc rm if terminal stays live after kill.
+        spec3 = task()
+        handle3 = self.transport.start(spec3)
+        self.transport.store.update(spec3.run_id, 'succeeded', collected=True)
+        self.set_terminal(spec3, state='live', agent_state='done', turn=1)
+        self.fake.stay_live_after_kill = True
+        before3 = len(self.fake.calls)
+        with self.assertRaisesRegex(ExecutorError, 'TERMINAL_STILL_LIVE'):
+            self.transport.cleanup(handle3)
+        self.assertFalse(any(argv[1] == 'rm' for argv, _ in self.fake.calls[before3:]))
+
+    def test_stream_wait_exit_9_surfaces_blocked_and_nonzero_exit_maps_to_failed(self):
+        # Exit 9 from hc wait transitions stream cleanly to 'blocked' event (not outcome_unknown).
+        spec = task()
+        handle = self.transport.start(spec)
+        self.set_terminal(spec, state='live', agent_state='working')
+        def wait_blocks(argv):
+            self.fake.screen = b'Approve tool? [y/n]\n'
+            self.set_terminal(spec, state='live', agent_state='blocked', kind='permission')
+            return completed(argv, 9, stderr=b'{"error":{"kind":"blocked"}}')
+        self.fake.wait_handler = wait_blocks
+        stream = self.transport.stream(handle)
+        first = next(stream)
+        self.assertEqual(first['type'], 'snapshot')
+        second = next(stream)
+        self.assertEqual(second['type'], 'blocked')
+        self.assertEqual(second['kind'], 'permission')
+        self.assertIn('Approve tool?', second['screen'])
+        stream.close()
+        self.assertEqual(self.transport.store.read(spec.run_id)['state'], 'blocked')
+
+        # Non-zero exit code (e.g. 1) from hc wait maps to terminal 'failed' (not outcome_unknown).
+        spec2 = task()
+        handle2 = self.transport.start(spec2)
+        self.set_terminal(spec2, state='live', agent_state='working')
+        def wait_crashes(argv):
+            self.set_terminal(spec2, state='finished', agent_state=None, exit_code=1)
+            return completed(argv, 1)
+        self.fake.wait_handler = wait_crashes
+        events = list(self.transport.stream(handle2))
+        self.assertEqual(events[-1], {'type': 'state', 'run_id': spec2.run_id, 'state': 'failed'})
+        self.assertEqual(self.transport.store.read(spec2.run_id)['state'], 'failed')
+
+    def test_stream_only_calls_hc_wait_while_working_and_backs_off_when_idle_done_or_blocked(self):
+        spec = task()
+        handle = self.transport.start(spec)
+        stored = self.transport.store.read(spec.run_id)
+        # Idle without report.md -> no hc wait, exponential backoff 5 -> 10 -> 20 -> 30.
+        self.set_terminal(spec, state='live', agent_state='idle', turn=0)
+        self.sleeps.clear()
+        calls = 0
+        def sleep_and_finish(seconds):
+            nonlocal calls
+            self.sleeps.append(seconds)
+            calls += 1
+            if calls == 4:
+                self.fake.files[stored['out'] + '/report.md'] = b'done\n'
+                self.set_terminal(spec, state='live', agent_state='done', turn=1)
+        self.transport.sleep = sleep_and_finish
+        before_waits = sum(argv[1] == 'wait' for argv, _ in self.fake.calls)
+        events = list(self.transport.stream(handle))
+        self.assertEqual(events[-1]['state'], 'succeeded')
+        self.assertEqual(self.sleeps, [5.0, 10.0, 20.0, 30.0])
+        self.assertEqual(sum(argv[1] == 'wait' for argv, _ in self.fake.calls), before_waits)
+
+        # Blocked also backs off without calling hc wait.
+        spec2 = task()
+        handle2 = self.transport.start(spec2)
+        self.set_terminal(spec2, state='live', agent_state='blocked', kind='question')
+        self.sleeps.clear()
+        b_calls = 0
+        def sleep_blocked(seconds):
+            nonlocal b_calls
+            self.sleeps.append(seconds)
+            b_calls += 1
+            if b_calls == 2:
+                self.set_terminal(spec2, state='finished', agent_state=None, exit_code=1)
+        self.transport.sleep = sleep_blocked
+        before_waits2 = sum(argv[1] == 'wait' for argv, _ in self.fake.calls)
+        events2 = list(self.transport.stream(handle2))
+        self.assertEqual(events2[0]['type'], 'blocked')
+        self.assertEqual(events2[-1]['state'], 'failed')
+        self.assertEqual(self.sleeps, [5.0, 10.0])
+        self.assertEqual(sum(argv[1] == 'wait' for argv, _ in self.fake.calls), before_waits2)
+
+    def test_failed_worktree_kept_until_dismissed_and_cancel_kills_running_or_blocked(self):
+        spec = task()
+        handle = self.transport.start(spec)
+        self.set_terminal(spec, state='live', agent_state='blocked', kind='permission')
         self.transport.cancel(handle)
         self.assertTrue(any(argv[1:] == ['kill', 'laptop-fixture/t42'] for argv, _ in self.fake.calls))
-        self.fake.rows = [self.row(spec, 'finished', 1)]
         self.assertEqual(self.transport.status(handle), RunState.CANCELLED)
-        with self.assertRaises(ExecutorError): self.transport.collect(handle)
+        with self.assertRaisesRegex(ExecutorError, 'KEEP_FAILED_WORKTREE'):
+            self.transport.cleanup(handle)
+        self.transport.cleanup(handle, dismiss_failed=True)
+        self.assertTrue(self.transport.store.read(spec.run_id)['cleaned'])
+
+    def test_finished_process_without_report_is_failed_not_succeeded(self):
+        spec = task()
+        handle = self.transport.start(spec)
+        self.set_terminal(spec, state='finished', agent_state=None, exit_code=0)
+        self.assertEqual(self.transport.status(handle), RunState.FAILED)
+        self.assertEqual(self.transport.store.read(spec.run_id)['error_code'], 'REPORT_MISSING')
+        with self.assertRaisesRegex(ExecutorError, 'REPORT_MISSING'):
+            self.transport.collect(handle)
 
     def test_laptop_double_checks_remote_trust_and_never_launches_bad_checkout(self):
         for attribute, value in [('remote_ancestor', False), ('remote_origin', b'git@github.com:fork/repo.git')]:
             with self.subTest(attribute=attribute):
-                fake = FakeHC(); setattr(fake, attribute, value)
-                transport = LaptopTransport(self.repos, python_path='.local/bin/python3.12', settings=SETTINGS, command=fake,
-                                             state_root=self.root / attribute)
-                with self.assertRaises(ExecutorError): transport.start(task())
+                fake = FakeHC()
+                setattr(fake, attribute, value)
+                transport = LaptopTransport(self.repos, settings=SETTINGS, command=fake,
+                                            state_root=self.root / attribute)
+                with self.assertRaises(ExecutorError):
+                    transport.start(task())
                 self.assertFalse(any(argv[1] == 'run' for argv, _ in fake.calls))
 
     def test_router_derives_trust_and_parks_untrusted_without_laptop_fallback(self):
-        laptop = Mock(); router = ExecutorRouter(self.repos, laptop, command=self.fake, settings=SETTINGS, environ={})
-        spec = task(); router.start(spec); laptop.start.assert_called_once_with(spec)
+        laptop = Mock()
+        router = ExecutorRouter(self.repos, laptop, command=self.fake, settings=SETTINGS, environ={})
+        spec = task()
+        router.start(spec)
+        laptop.start.assert_called_once_with(spec)
         for foreign in (True, False):
-            laptop.reset_mock(); self.fake.git.ancestor = not foreign
+            laptop.reset_mock()
+            self.fake.git.ancestor = not foreign
             value = spec if foreign else task(repo='foreign/fork')
-            with self.assertRaisesRegex(ExecutorError, 'CLOUD_NOT_CONFIGURED'): router.start(value)
+            with self.assertRaisesRegex(ExecutorError, 'CLOUD_NOT_CONFIGURED'):
+                router.start(value)
             laptop.start.assert_not_called()
-        self.fake.git.ancestor = True; self.fake.git.dirty = True
-        router.start(spec); laptop.start.assert_called_once_with(spec)
+        self.fake.git.ancestor = True
+        self.fake.git.dirty = True
+        router.start(spec)
+        laptop.start.assert_called_once_with(spec)
 
     def test_stream_drop_persists_outcome_unknown(self):
-        spec = task(); handle = self.transport.start(spec); self.fake.rows = [self.row(spec)]
+        spec = task()
+        handle = self.transport.start(spec)
+        self.set_terminal(spec, state='live', agent_state='working')
         stream = self.transport.stream(handle)
         self.assertEqual(next(stream)['type'], 'snapshot')
         original = self.transport.hc
         def unavailable(*args, **kwargs):
-            if args[0] == 'wait': raise ExecutorError('TRANSPORT_UNAVAILABLE')
+            if args[0] == 'wait':
+                raise ExecutorError('TRANSPORT_UNAVAILABLE')
             return original(*args, **kwargs)
         self.transport.hc = unavailable
         self.assertEqual(next(stream)['state'], 'outcome_unknown')
         self.assertEqual(self.transport.store.read(spec.run_id)['state'], 'outcome_unknown')
 
     def test_remote_rows_with_null_or_missing_labels_reconcile_stream_collect_and_cancel(self):
-        for missing in (False, True):
-            with self.subTest(missing=missing):
-                spec = task(); handle = self.transport.start(spec); state = self.transport.store.read(spec.run_id)
-                row = self.row(spec)
-                if missing: row.pop('labels')
-                else: row['labels'] = None
-                self.fake.rows = [row]
+        for labels in (None, False):
+            with self.subTest(labels=labels):
+                spec = task()
+                handle = self.transport.start(spec)
+                state = self.transport.store.read(spec.run_id)
+                self.set_terminal(spec, state='live', agent_state='working', labels=labels)
                 self.assertEqual(self.transport.status(handle), RunState.RUNNING)
                 stream = self.transport.stream(handle)
-                self.assertEqual(next(stream)['type'], 'snapshot'); stream.close()
-                self.transport.cancel(handle)
-                self.assertTrue(any(argv[1:] == ['kill', 'laptop-fixture/t42'] for argv, _ in self.fake.calls))
-                value = result(spec)
-                self.fake.files.update({state['out'] + '/result.json': json.dumps(value.to_dict()).encode(),
-                                       state['out'] + '/changes.patch': b'test patch\n', state['out'] + '/report.md': b'report'})
-                row['state'] = 'finished'; row['exit_code'] = 0
-                self.assertEqual(self.transport.collect(handle), value)
-
-    def test_artifact_cat_preserves_nul_latin1_and_limits_remote_output(self):
-        from executors.exec_runner import MAX_PATCH
-        spec = task(); handle = self.transport.start(spec); state = self.transport.store.read(spec.run_id)
-        patch = b'format-patch latin1 \xe9 and NUL \x00'; value = result(spec, patch)
-        self.fake.files.update({state['out'] + '/result.json': json.dumps(value.to_dict()).encode(),
-                                state['out'] + '/changes.patch': patch, state['out'] + '/report.md': b'report'})
-        self.fake.rows = [self.row(spec, 'finished', 0)]
-        self.assertEqual(self.transport.collect(handle), value)
-        self.assertEqual((self.root / 'handoff' / spec.run_id / 'changes.patch').read_bytes(), patch)
-        self.assertFalse(any(argv[1:3] == ['file', 'read'] and argv[-1].endswith(('changes.patch', 'report.md')) for argv, _ in self.fake.calls))
-        self.fake.files[state['out'] + '/changes.patch'] = b'x' * (MAX_PATCH + 10)
-        with self.assertRaisesRegex(ExecutorError, 'ARTIFACT_TOO_LARGE'):
-            self.transport.collect(handle)
-        reads = [argv for argv, _ in self.fake.calls if '/bin/bash' in argv]
-        self.assertTrue(all('/bin/cat' in argv[-4] for argv in reads))
-        self.assertEqual(reads[-1][-1], str(MAX_PATCH + 1))
+                self.assertEqual(next(stream)['type'], 'snapshot')
+                stream.close()
+                self.fake.files[state['out'] + '/report.md'] = b'ok\n'
+                self.set_terminal(spec, state='finished', agent_state=None, exit_code=0, labels=labels)
+                self.assertEqual(self.transport.collect(handle).status, 'succeeded')
 
     def test_dirty_main_checkouts_do_not_block_fresh_clean_exec_worktree(self):
-        self.fake.git.dirty = True; self.fake.remote_dirty = True
+        self.fake.git.dirty = True
+        self.fake.remote_dirty = True
         handle = self.transport.start(task())
         self.assertEqual(self.transport.store.read(handle.run_id)['state'], 'running')
         self.assertFalse(any('status' in argv for argv, _ in self.fake.git.calls))
@@ -264,7 +775,225 @@ class TransportTests(unittest.TestCase):
 
     def test_cancel_during_preparation_is_checked_again_before_launch(self):
         spec = task()
-        self.fake.on_task_write = lambda: self.transport.store.update(spec.run_id, cancel_requested=True)
+        self.fake.on_brief_write = lambda: self.transport.store.update(spec.run_id, cancel_requested=True)
         handle = self.transport.start(spec)
         self.assertEqual(self.transport.status(handle), RunState.CANCELLED)
         self.assertFalse(any(argv[1] == 'run' for argv, _ in self.fake.calls))
+
+    def test_orch_address_required_and_cross_machine(self):
+        bad_settings = {k: v for k, v in SETTINGS.items() if k not in ('mini_machine', 'orch_terminal')}
+        with self.assertRaisesRegex(ExecutorError, 'ORCH_ADDRESS_REQUIRED'):
+            LaptopTransport(self.repos, settings=bad_settings, command=self.fake)
+        with self.assertRaisesRegex(ExecutorError, 'ORCH_ADDRESS_REQUIRED'):
+            LaptopTransport(self.repos, orch_address='orch', settings=bad_settings, command=self.fake)
+        # Explicit orch_address works.
+        transport = LaptopTransport(self.repos, orch_address='mini-fixture/t7', settings=bad_settings, command=self.fake)
+        cmd = interactive_harness_argv(task(), '/Users/x/wt/.exec', transport.orch_address)
+        self.assertNotIn('--add-dir', cmd)
+        self.assertIn('hc send mini-fixture/t7', cmd[-1])
+
+    def test_status_null_or_pre_turn_idle_with_dialog_surfaces_blocked_and_never_answers(self):
+        # Pre-first-turn trust dialog while hc get reports status: null.
+        spec = task()
+        handle = self.transport.start(spec)
+        self.fake.screen = b'Adding a new directory\nIs this a directory you trust?\n1. Yes, proceed\n2. No, exit\n'
+        self.set_terminal(spec, state='live', agent_state=None)
+        self.assertEqual(self.transport.status(handle), RunState.BLOCKED)
+        prompt = self.transport.blocked_prompt(handle)
+        self.assertEqual(prompt['kind'], 'trust')
+        self.assertIn('Is this a directory you trust?', prompt['screen'])
+        stream = self.transport.stream(handle)
+        event = next(stream)
+        self.assertEqual(event['type'], 'blocked')
+        self.assertEqual(event['kind'], 'trust')
+        self.assertEqual(event['name'], 'exec-' + spec.run_id[:8])
+        stream.close()
+        self.assertFalse(any(argv[1] in ('send', 'keys') or '--force' in argv for argv, _ in self.fake.calls))
+
+        # Pre-first-turn idle (turn 0) with a confirmation dialog also emits blocked.
+        spec2 = task()
+        handle2 = self.transport.start(spec2)
+        self.fake.screen = b'Do you want to proceed? [y/n]\nEnter to confirm\n'
+        self.set_terminal(spec2, state='live', agent_state='idle', turn=0)
+        self.assertEqual(self.transport.status(handle2), RunState.BLOCKED)
+        self.assertEqual(self.transport.blocked_prompt(handle2)['kind'], 'dialog')
+
+        # status: null with normal startup banner stays running (no false positive),
+        # backs off without hc wait, then surfaces blocked if a dialog appears next.
+        spec3 = task()
+        handle3 = self.transport.start(spec3)
+        self.fake.screen = b'Claude Code v2.1\n> \n'
+        self.set_terminal(spec3, state='live', agent_state=None)
+        self.sleeps.clear()
+        def show_dialog_on_sleep(seconds):
+            self.sleeps.append(seconds)
+            self.fake.screen = b'Quick safety check\nDo you trust the files in this folder?\n'
+        self.transport.sleep = show_dialog_on_sleep
+        before_waits = sum(argv[1] == 'wait' for argv, _ in self.fake.calls)
+        stream3 = self.transport.stream(handle3)
+        first = next(stream3)
+        self.assertEqual(first['type'], 'snapshot')
+        second = next(stream3)
+        self.assertEqual(second['type'], 'blocked')
+        self.assertEqual(second['kind'], 'trust')
+        stream3.close()
+        self.assertEqual(self.sleeps, [5.0])
+        self.assertEqual(sum(argv[1] == 'wait' for argv, _ in self.fake.calls), before_waits)
+        # Operator clears the dialog -> resumes running.
+        self.fake.screen = b'working...\n'
+        self.set_terminal(spec3, state='live', agent_state='working', turn=1)
+        self.assertEqual(self.transport.status(handle3), RunState.RUNNING)
+        self.assertIsNone(self.transport.blocked_prompt(handle3))
+
+    def test_info_exclude_preserves_existing_lines_and_keeps_real_git_worktree_clean(self):
+        # Preserves existing info/exclude lines when appending /.exec/.
+        exclude_path = f'{MAIN_CHECKOUT}/.git/info/exclude'
+        self.fake.files[exclude_path] = b'*.tmp'
+        self.transport.start(task())
+        self.assertEqual(self.fake.files[exclude_path], b'*.tmp\n/.exec/\n')
+
+        # Real local git verification: /.exec/ in info/exclude hides brief/report
+        # from git status and lets `git worktree remove` (without --force) succeed.
+        from executors.exec_runner import Git
+        repo = self.root / 'real-repo'
+        repo.mkdir()
+        git = Git(repo)
+        git.run('init')
+        (repo / 'README.md').write_text('hello\n')
+        git.run('add', '--all')
+        git.run('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                '-c', 'commit.gpgsign=false', 'commit', '-m', 'base')
+        wt = self.root / 'real-wt'
+        git.run('worktree', 'add', '-b', 'exec/test-clean', str(wt))
+        exclude = Path(Git(wt).run('rev-parse', '--path-format=absolute', '--git-path', 'info/exclude').stdout.decode().strip())
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        exclude.write_text('/.exec/\n')
+        exec_dir = wt / '.exec'
+        exec_dir.mkdir(mode=0o700)
+        (exec_dir / 'brief.md').write_text('brief\n')
+        (exec_dir / 'report.md').write_text('report\n')
+        self.assertEqual(Git(wt).run('status', '--porcelain', '--untracked-files=normal').stdout, b'')
+        git.run('worktree', 'remove', str(wt))
+        self.assertFalse(wt.exists())
+
+    def test_harness_bins_config_uses_absolute_laptop_paths_and_defaults_to_bare_names(self):
+        custom_settings = {
+            **SETTINGS,
+            'harness_bins': {
+                'claude': '/opt/local/bin/claude',
+                'codex': '/Users/laptop-owner/.nvm/versions/node/v22.0.0/bin/codex',
+            },
+        }
+        transport = LaptopTransport(
+            self.repos, settings=custom_settings, command=self.fake,
+            state_root=self.root / 'custom-bins', handoff_root=self.root / 'handoff-custom',
+            sleep=self.sleeps.append, environ={},
+        )
+        transport.start(task())
+        transport.start(task(harness='codex', model='gpt-5.3-codex'))
+        launches = [argv[argv.index('--') + 1:] for argv, _ in self.fake.calls if argv[1] == 'run']
+        self.assertEqual(launches[0][0], '/opt/local/bin/claude')
+        self.assertEqual(launches[1][:6], [
+            '/Users/laptop-owner/.nvm/versions/node/v22.0.0/bin/codex', '--no-daemon',
+            '-c', 'features.computer_use=false', '-c', 'features.browser_use=false',
+        ])
+        with self.assertRaisesRegex(ExecutorError, 'EXECUTOR_CONFIG_INVALID'):
+            LaptopTransport(self.repos, settings=SETTINGS, harness_bins={'codex': '~/.nvm/bin/codex'}, command=self.fake)
+
+    def test_harness_not_found_on_hc_run_failure_missing_terminal_or_screen_error(self):
+        # (a) hc run fails with spawn_failed -> HARNESS_NOT_FOUND naming binary (not outcome_unknown).
+        spec = task(harness='codex', model='gpt-5.3-codex')
+        self.fake.run_handler = lambda argv: completed(
+            argv, 1, stderr=b'{"error":{"kind":"spawn_failed","message":"No such file or directory"}}',
+        )
+        with self.assertRaises(ExecutorError) as ctx:
+            self.transport.start(spec)
+        self.assertEqual(ctx.exception.code, 'HARNESS_NOT_FOUND')
+        self.assertIn('codex', str(ctx.exception))
+        stored = self.transport.store.read(spec.run_id)
+        self.assertEqual(stored['state'], 'failed')
+        self.assertEqual(stored['outcome'], 'harness_not_found')
+        self.assertEqual(stored['error_code'], 'HARNESS_NOT_FOUND')
+        self.assertIsNone(stored['terminal'])
+        self.assertIn('codex', stored['error_detail'])
+
+        # (b) hc run returns 0 without a terminal address and terminal never appears -> HARNESS_NOT_FOUND.
+        spec2 = task(harness='codex', model='gpt-5.3-codex')
+        self.fake.run_handler = lambda argv: completed(argv, 0, stdout=b'{}')
+        self.fake.rows = []
+        with self.assertRaises(ExecutorError) as ctx2:
+            self.transport.start(spec2)
+        self.assertEqual(ctx2.exception.code, 'HARNESS_NOT_FOUND')
+        self.assertEqual(self.transport.store.read(spec2.run_id)['outcome'], 'harness_not_found')
+
+        # (c) Live terminal with status null showing "command not found" -> failed with harness_not_found.
+        self.fake.run_handler = None
+        spec3 = task(harness='codex', model='gpt-5.3-codex')
+        handle3 = self.transport.start(spec3)
+        self.fake.screen = b'zsh: command not found: codex\n'
+        self.set_terminal(spec3, state='live', agent_state=None)
+        events3 = list(self.transport.stream(handle3))
+        self.assertEqual(events3[-1]['state'], 'failed')
+        self.assertEqual(events3[-1]['outcome'], 'harness_not_found')
+        self.assertIn('codex', events3[-1]['error_detail'])
+        self.assertEqual(self.transport.store.read(spec3.run_id)['error_code'], 'HARNESS_NOT_FOUND')
+
+        # (d) Finished terminal with exit code 127 -> failed with harness_not_found.
+        spec4 = task(harness='codex', model='gpt-5.3-codex')
+        handle4 = self.transport.start(spec4)
+        self.fake.screen = b'exec: codex: not found\n'
+        self.set_terminal(spec4, state='finished', agent_state=None, exit_code=127)
+        self.assertEqual(self.transport.status(handle4), RunState.FAILED)
+        stored4 = self.transport.store.read(spec4.run_id)
+        self.assertEqual(stored4['outcome'], 'harness_not_found')
+        self.assertEqual(stored4['error_code'], 'HARNESS_NOT_FOUND')
+        self.assertIn('codex', stored4['error_detail'])
+
+    def test_cleanup_handles_no_terminal_for_launch_failed_and_outcome_unknown_and_refuses_non_exec(self):
+        # Launch-failed (terminal=None, worktree_created=True) cleans up worktree + exec/* branch.
+        spec = task(harness='codex', model='gpt-5.3-codex')
+        self.fake.run_handler = lambda argv: completed(argv, 1, stderr=b'spawn_failed')
+        with self.assertRaises(ExecutorError):
+            self.transport.start(spec)
+        handle = self.transport.store.handle(spec.run_id)
+        with self.assertRaisesRegex(ExecutorError, 'KEEP_FAILED_WORKTREE'):
+            self.transport.cleanup(handle)
+        before = len(self.fake.calls)
+        self.transport.cleanup(handle, dismiss_failed=True)
+        self.assertTrue(self.transport.store.read(spec.run_id)['cleaned'])
+        cleanup_calls = [argv for argv, _ in self.fake.calls[before:]]
+        self.assertFalse(any(argv[1] in ('kill', 'rm') for argv in cleanup_calls))
+        self.assertTrue(any('worktree' in argv and 'remove' in argv and '--force' not in argv for argv in cleanup_calls))
+        self.assertTrue(any('branch' in argv and '-D' in argv and argv[-1] == spec.branch for argv in cleanup_calls))
+
+        # outcome_unknown with no terminal (e.g. drop during hc run) cleans up worktree + exec/* branch.
+        self.fake.run_handler = None
+        self.fake.drop_run = True
+        self.fake.rows = []
+        spec2 = task()
+        handle2 = self.transport.start(spec2)
+        self.fake.drop_run = False
+        self.assertEqual(self.transport.store.read(spec2.run_id)['state'], 'outcome_unknown')
+        self.assertIsNone(self.transport.store.read(spec2.run_id)['terminal'])
+        with self.assertRaisesRegex(ExecutorError, 'KEEP_FAILED_WORKTREE'):
+            self.transport.cleanup(handle2)
+        before2 = len(self.fake.calls)
+        self.transport.cleanup(handle2, dismiss_failed=True)
+        self.assertTrue(self.transport.store.read(spec2.run_id)['cleaned'])
+        cleanup_calls2 = [argv for argv, _ in self.fake.calls[before2:]]
+        self.assertFalse(any(argv[1] in ('kill', 'rm') for argv in cleanup_calls2))
+        self.assertTrue(any('worktree' in argv and 'remove' in argv and '--force' not in argv for argv in cleanup_calls2))
+        self.assertTrue(any('branch' in argv and '-D' in argv and argv[-1] == spec2.branch for argv in cleanup_calls2))
+
+        # Still refuses non-exec/* branch on outcome_unknown no-terminal cleanup.
+        self.fake.drop_run = True
+        spec3 = task()
+        handle3 = self.transport.start(spec3)
+        self.fake.drop_run = False
+        stored3 = self.transport.store.read(spec3.run_id)
+        stored3['task']['branch'] = 'main'
+        self.transport.store.update(spec3.run_id, task=stored3['task'])
+        before3 = len(self.fake.calls)
+        with self.assertRaisesRegex(ExecutorError, 'REFUSE_NON_EXEC_BRANCH'):
+            self.transport.cleanup(handle3, dismiss_failed=True)
+        self.assertEqual(len(self.fake.calls), before3)

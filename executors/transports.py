@@ -2,19 +2,20 @@
 from __future__ import annotations
 
 import dataclasses
-import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import time
+import tomllib
 
 from .cloud_transport import CloudTransport
 from .contract import ExecutorTransport, RunHandle, RunState, StateStore
-from .exec_runner import (ExecutorError, GIT_FLAGS, Git, MAX_PATCH, MAX_REPORT, RunResult,
-                          TaskSpec, TERMINAL, atomic_json, clean_report, private_write, valid_traceparent,
-                          verify_trust, load_executor_settings, validate_executor_settings)
+from .exec_runner import (ExecutorError, GIT_FLAGS, Git, MAX_REPORT, RunResult, TaskSpec, TERMINAL,
+                          atomic_json, clean_report, hex_value, iso_now, load_executor_settings,
+                          local_telemetry_environment, private_write, valid_traceparent,
+                          validate_executor_settings, validate_harness_bins, verify_trust)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -25,7 +26,8 @@ class Repository:
 
 def repositories_from_settings(settings):
     paths = settings.get('repository_paths')
-    if not isinstance(paths, dict): raise ExecutorError('REPOSITORY_PATHS_REQUIRED')
+    if not isinstance(paths, dict):
+        raise ExecutorError('REPOSITORY_PATHS_REQUIRED')
     try:
         return {name: Repository(Path(value['mini_path']).expanduser(), value['laptop_path']) for name, value in paths.items()}
     except (KeyError, TypeError):
@@ -41,21 +43,132 @@ def absolute_remote(home, value):
     return str(path if path.is_absolute() else PurePosixPath(home) / path)
 
 
+TRUST_PROMPT_RE = re.compile(
+    r'(?:is this a directory you trust'
+    r'|do you trust (?:the )?(?:files|contents) in this (?:folder|directory)'
+    r'|yes,\s*i trust this (?:folder|directory|workspace)'
+    r'|quick safety check'
+    r'|adding a new directory)',
+    re.IGNORECASE,
+)
+DIALOG_PROMPT_RE = re.compile(
+    r'(?:enter to confirm'
+    r'|press enter to (?:confirm|continue)'
+    r'|do you want to (?:proceed|allow|run|continue)'
+    r'|yes,\s*(?:proceed|allow)'
+    r'|no,\s*exit'
+    r'|esc to cancel'
+    r'|(?:\[y/n\]|\(y/n\))'
+    r'|select an option'
+    r'|choose an option)',
+    re.IGNORECASE,
+)
+
+
+SPAWN_NOT_FOUND_RE = re.compile(
+    r'(?:spawn_failed'
+    r'|command not found'
+    r'|executable file not found'
+    r'|no such file or directory'
+    r'|enoent)',
+    re.IGNORECASE,
+)
+
+
+def detect_screen_prompt(screen: str) -> str | None:
+    if not screen:
+        return None
+    if TRUST_PROMPT_RE.search(screen):
+        return 'trust'
+    if DIALOG_PROMPT_RE.search(screen):
+        return 'dialog'
+    return None
+
+
+def terminal_turn(terminal: dict) -> int | None:
+    turn = terminal.get('turn')
+    if type(turn) is not int:
+        status = terminal.get('status')
+        turn = status.get('turn') if isinstance(status, dict) else None
+    return turn if type(turn) is int else None
+
+
+def screen_excerpt(text: str) -> str:
+    # Retain recent prompt context without persisting unrelated terminal output.
+    text = clean_report(text)
+    excerpt = '\n'.join(line[:200] for line in text.splitlines()[-5:])
+    return excerpt + ('\n' if excerpt and text.endswith(('\n', '\r')) else '')
+
+
+def first_message(task: TaskSpec, run_dir: str, orch_address: str) -> str:
+    brief_path = f'{run_dir}/brief.md'
+    report_path = f'{run_dir}/report.md'
+    return (
+        f'Read {brief_path} and complete the task in this worktree. '
+        f'Never commit files under .exec/. '
+        f'Commit your work on branch {task.branch} with no AI trailers; '
+        f'never run git push or open a PR before the operator completes a walkthrough in the Herdr Changes panel. '
+        f'Write your final summary to {report_path} and report back with: '
+        f'hc send {orch_address} "exec {task.run_id[:8]} done: <summary>"'
+    )
+
+
+def interactive_harness_argv(task: TaskSpec, run_dir: str, orch_address: str, *, binary: str | None = None) -> list[str]:
+    message = first_message(task, run_dir, orch_address)
+    if task.harness not in ('claude', 'codex'):
+        raise ExecutorError('HARNESS_NOT_SUPPORTED')
+    if binary is None or binary == task.harness:
+        bin_path = task.harness
+    else:
+        bin_path = validate_harness_bins({task.harness: binary})[task.harness]
+    if task.harness == 'claude':
+        return [bin_path, '--model', task.model, message]
+    return [bin_path, '--no-daemon', '-c', 'features.computer_use=false',
+            '-c', 'features.browser_use=false', '-m', task.model, message]
+
+
 class LaptopTransport(ExecutorTransport):
-    def __init__(self, repositories, *, python_path, machine=None, hc_bin='hc', settings=None,
-                 state_root=None, handoff_root=None, command=subprocess.run, exec_timeout_s=600):
+    def __init__(self, repositories, *, machine=None, orch_address=None, hc_bin='hc', settings=None,
+                 state_root=None, handoff_root=None, command=subprocess.run, exec_timeout_s=600,
+                 environ=None, sleep=time.sleep, harness_bins=None):
         if not 1 <= exec_timeout_s <= 600:
             raise ExecutorError('INVALID_EXEC_TIMEOUT')
         self.settings = validate_executor_settings(settings) if settings is not None else load_executor_settings()
         machine = machine or self.settings.get('laptop_machine')
         if not isinstance(machine, str) or not re.fullmatch(r'[A-Za-z0-9_-]+', machine):
             raise ExecutorError('LAPTOP_MACHINE_REQUIRED')
-        self.repositories = repositories; self.python_path = python_path
-        self.machine = machine; self.hc_bin = hc_bin; self.command = command; self.exec_timeout_s = exec_timeout_s
+        env = os.environ if environ is None else environ
+        self.environ = env
+        if orch_address is None:
+            orch_address = self.settings.get('orch_address')
+            if orch_address is None and self.settings.get('mini_machine'):
+                target = self.settings.get('orch_terminal') or env.get('HC_TERMINAL_ID') or 'orch'
+                orch_address = f"{self.settings['mini_machine']}/{target}"
+        if not isinstance(orch_address, str) or not re.fullmatch(r'[A-Za-z0-9_-]+/[A-Za-z0-9_-]+', orch_address):
+            raise ExecutorError('ORCH_ADDRESS_REQUIRED')
+        raw_bins = harness_bins if harness_bins is not None else self.settings.get('harness_bins')
+        self.harness_bins = validate_harness_bins(raw_bins)
+        self.repositories = repositories
+        self.machine = machine
+        self.orch_address = orch_address
+        self.hc_bin = hc_bin
+        self.command = command
+        self.exec_timeout_s = exec_timeout_s
+        self.sleep = sleep
         self.store = StateStore(state_root or Path.home() / '.local/state/executors/runs')
         self.handoff = Path(handoff_root or Path.home() / 'handoff/executors')
-        self.home = None; self.python = None
-        self.runner_path = Path(__file__).with_name('exec_runner.py')
+        self.home = None
+
+    def harness_bin(self, harness: str) -> str:
+        return self.harness_bins.get(harness, harness)
+
+    def find_task_terminals(self, run_id: str) -> list[dict]:
+        listing = json.loads(self.hc('ls', '--all', '--json', '--label', f'task={run_id}').stdout)
+        rows = listing['terminals']
+        # The server-side task filter is authoritative. Remote rows omit
+        # labels or return null, so do not re-filter using local row labels.
+        return [row for row in rows
+                if row.get('address', '').startswith(self.machine + '/') or row.get('machine') == self.machine]
 
     def hc(self, *args, input=None, check=True):
         try:
@@ -84,31 +197,97 @@ class LaptopTransport(ExecutorTransport):
     def resolve_home(self):
         if self.home is None:
             home = self.exec('printenv', 'HOME').stdout.decode().strip()
-            if not home.startswith('/') or '\n' in home or '~' in home or '..' in PurePosixPath(home).parts:
+            if not home.startswith('/') or any(ch in home for ch in '\0\n\r~') or '..' in PurePosixPath(home).parts:
                 raise ExecutorError('INVALID_REMOTE_HOME')
-            python = absolute_remote(home, self.python_path)
-            version = self.exec(python, '--version', cwd=home).stdout.decode().strip()
-            match = re.fullmatch(r'Python (\d+)\.(\d+)\..+', version)
-            if not match or tuple(map(int, match.groups())) < (3, 11):
-                raise ExecutorError('PYTHON_VERSION', 'Configure a pinned Python 3.11+ interpreter on the laptop')
-            self.home = home; self.python = python
+            self.home = str(PurePosixPath(home))
         return self.home
 
     def paths(self, task):
         home = self.resolve_home()
         repo = absolute_remote(home, self.repositories[task.repo].laptop_path)
         worktree = absolute_remote(home, f'.worktrees/{task.repo}/{task.branch}')
-        out = absolute_remote(home, f'.local/state/executors/runs/{task.run_id}')
-        runner = absolute_remote(home, '.local/bin/exec-runner')
-        return repo, worktree, out, runner
+        # Store brief.md and report.md inside the worktree (.exec/, excluded via
+        # git info/exclude) so interactive harnesses never need --add-dir.
+        out = absolute_remote(home, f'.worktrees/{task.repo}/{task.branch}/.exec')
+        return repo, worktree, out
 
-    def sync_runner(self, runner):
-        source = self.runner_path.read_bytes(); expected = hashlib.sha256(source).hexdigest()
-        remote = self.hc('file', 'read', '--on', self.machine, runner, check=False)
-        if remote.returncode or hashlib.sha256(remote.stdout).hexdigest() != expected:
-            self.hc('file', 'write', '--on', self.machine, runner, input=source)
-            if hashlib.sha256(self.hc('file', 'read', '--on', self.machine, runner).stdout).hexdigest() != expected:
-                raise ExecutorError('RUNNER_VERSION_MISMATCH')
+    def ensure_worktree_exclude(self, worktree: str):
+        exclude = self.remote_git(worktree, 'rev-parse', '--path-format=absolute', '--git-path', 'info/exclude').stdout.decode().strip()
+        if not exclude.startswith('/') or any(ch in exclude for ch in '\0\n\r~') or '..' in PurePosixPath(exclude).parts:
+            raise ExecutorError('INVALID_REMOTE_PATH')
+        response = self.hc('file', 'read', '--on', self.machine, exclude, check=False)
+        if response.returncode == 0:
+            existing = response.stdout.decode('utf-8', 'replace')
+        elif response.returncode == 3:
+            existing = ''
+        else:
+            raise ExecutorError('HC_FAILED')
+        lines = [line.strip() for line in existing.splitlines()]
+        if '/.exec/' in lines or '.exec/' in lines:
+            return
+        prefix = existing if (not existing or existing.endswith('\n')) else existing + '\n'
+        self.hc('file', 'write', '--on', self.machine, exclude, input=(prefix + '/.exec/\n').encode('utf-8'))
+
+    def verify_main_checkout_trusted(self, harness: str, main_checkout: str):
+        home = self.resolve_home()
+        target = str(PurePosixPath(main_checkout))
+        if harness == 'claude':
+            config_path = absolute_remote(home, '.claude.json')
+            response = self.hc('file', 'read', '--on', self.machine, config_path, check=False)
+            if response.returncode == 3:
+                raise ExecutorError(
+                    'MAIN_CHECKOUT_UNTRUSTED',
+                    f'Main checkout {target} is not trusted in Claude Code on {self.machine}. '
+                    f'Open claude once in {target} and accept the trust dialog manually.',
+                )
+            if response.returncode:
+                raise ExecutorError('HC_FAILED')
+            try:
+                data = json.loads(response.stdout.decode('utf-8'))
+            except (ValueError, UnicodeDecodeError):
+                data = None
+            projects = data.get('projects') if isinstance(data, dict) else None
+            trusted = isinstance(projects, dict) and any(
+                isinstance(key, str) and str(PurePosixPath(key)) == target
+                and isinstance(entry, dict) and entry.get('hasTrustDialogAccepted') is True
+                for key, entry in projects.items()
+            )
+            if not trusted:
+                raise ExecutorError(
+                    'MAIN_CHECKOUT_UNTRUSTED',
+                    f'Main checkout {target} is not trusted in Claude Code on {self.machine}. '
+                    f'Open claude once in {target} and accept the trust dialog manually.',
+                )
+            return
+        if harness == 'codex':
+            config_path = absolute_remote(home, '.codex/config.toml')
+            response = self.hc('file', 'read', '--on', self.machine, config_path, check=False)
+            if response.returncode == 3:
+                raise ExecutorError(
+                    'MAIN_CHECKOUT_UNTRUSTED',
+                    f'Main checkout {target} is not trusted in Codex on {self.machine}. '
+                    f'Open codex once in {target} and accept trust manually.',
+                )
+            if response.returncode:
+                raise ExecutorError('HC_FAILED')
+            try:
+                data = tomllib.loads(response.stdout.decode('utf-8'))
+            except (tomllib.TOMLDecodeError, UnicodeDecodeError):
+                data = None
+            projects = data.get('projects') if isinstance(data, dict) else None
+            trusted = isinstance(projects, dict) and any(
+                isinstance(key, str) and str(PurePosixPath(key)) == target
+                and isinstance(entry, dict) and entry.get('trust_level') == 'trusted'
+                for key, entry in projects.items()
+            )
+            if not trusted:
+                raise ExecutorError(
+                    'MAIN_CHECKOUT_UNTRUSTED',
+                    f'Main checkout {target} is not trusted in Codex on {self.machine}. '
+                    f'Open codex once in {target} and accept trust manually.',
+                )
+            return
+        raise ExecutorError('HARNESS_NOT_SUPPORTED')
 
     def start(self, task):
         task = TaskSpec.from_dict(task.to_dict())
@@ -118,40 +297,79 @@ class LaptopTransport(ExecutorTransport):
         state = self.store.create(task)
         if state['state'] != 'queued' or not self.connected():
             return self.store.handle(task.run_id)
-        repo, worktree, out, runner = self.paths(task)
+        repo, worktree, out = self.paths(task)
+        # Read-only trust check before any remote mutation; never auto-seed trust.
+        self.verify_main_checkout_trusted(task.harness, repo)
+        name = 'exec-' + task.run_id[:8]
+        binary = self.harness_bin(task.harness)
         # Persist before any remote mutation, including preparation. A drop must
         # be reconciled, never turned into a second launch.
         try:
-            self.store.update(task.run_id, 'starting', expected='queued', worktree=worktree, repo_path=repo, out=out)
+            self.store.update(task.run_id, 'starting', expected='queued',
+                              worktree=worktree, repo_path=repo, out=out, name=name,
+                              harness_bin=binary, started_at=iso_now(), turn_advanced=False,
+                              reported=False, worktree_created=False, out_created=False,
+                              agent_status=None)
         except ExecutorError as error:
             if error.code == 'STATE_CONFLICT':
                 return self.store.handle(task.run_id)
             raise
         try:
-            self.sync_runner(runner)
             self.remote_git(repo, 'fetch', 'origin', '+refs/heads/main:refs/remotes/origin/main', task.base_sha)
             remote = Git(repo)
             remote.run = lambda *args, input=None, check=True: self.remote_git(repo, *args, check=check)
             verify_trust(task, remote, settings=self.settings)
             self.remote_git(repo, 'worktree', 'add', '-b', task.branch, worktree, task.base_sha)
-            self.exec(self.python, '-c', 'import os,pathlib,sys; p=pathlib.Path(sys.argv[1]); p.mkdir(parents=True,exist_ok=True,mode=0o700); os.chmod(p,0o700)', out)
-            self.hc('file', 'write', '--on', self.machine, out + '/task.json', input=json.dumps(task.to_dict()).encode())
-            self.hc('file', 'write', '--on', self.machine, out + '/config.json', input=json.dumps(self.settings).encode())
-            self.exec(self.python, '-c', 'import os,sys; os.chmod(sys.argv[1],0o600)', out + '/config.json')
+            self.store.update(task.run_id, worktree_created=True)
+            self.ensure_worktree_exclude(worktree)
+            brief_path = out + '/brief.md'
+            self.exec('mkdir', '-p', '-m', '0700', out)
+            self.store.update(task.run_id, out_created=True)
+            self.hc('file', 'write', '--on', self.machine, brief_path, input=task.brief.encode('utf-8'))
+            self.exec('chmod', '0600', brief_path)
             labels = {'role': 'executor', 'executor': 'laptop', 'task': task.run_id, 'repo': task.repo,
                       'branch': task.branch, 'worktree': worktree}
+            # Keep default --parent (orch) and omit --no-notify so the session is
+            # visible under orch in Herdr and auto-notifies on blocked/error/exit.
             args = ['run', '--bg', '--json', '--on', self.machine, '--cwd', worktree,
-                    '--name', 'exec-' + task.run_id[:8], '--outlive-parent', '--no-notify']
+                    '--name', name, '--outlive-parent']
             for key, value in labels.items():
                 args += ['--label', f'{key}={value}']
             if self.store.read(task.run_id)['cancel_requested']:
                 self.store.update(task.run_id, 'cancelled')
                 return self.store.handle(task.run_id)
-            result = json.loads(self.hc(*args, '--', self.python, runner, '--config', out + '/config.json', '--task', out + '/task.json', '--out', out).stdout)
-            terminal = self.address(result['address'])
-            self.store.update(task.run_id, 'running', terminal=terminal)
+            harness_cmd = interactive_harness_argv(task, out, self.orch_address, binary=binary)
+            telemetry_env = local_telemetry_environment(self.environ)
+            if valid_traceparent(task.traceparent):
+                telemetry_env['TRACEPARENT'] = task.traceparent
+            if telemetry_env:
+                harness_cmd = ['/usr/bin/env', *(f'{key}={value}' for key, value in sorted(telemetry_env.items())), *harness_cmd]
+            run_resp = self.hc(*args, '--', *harness_cmd, check=False)
+            combined = (run_resp.stderr + b'\n' + run_resp.stdout).decode('utf-8', 'replace').strip()
+            if run_resp.returncode != 0:
+                if SPAWN_NOT_FOUND_RE.search(combined) or (self.connected() and not self.find_task_terminals(task.run_id)):
+                    detail = f"Harness binary '{binary}' could not be launched on {self.machine}: {combined or f'exit {run_resp.returncode}'}"
+                    self.store.update(task.run_id, 'failed', outcome='harness_not_found',
+                                      error_code='HARNESS_NOT_FOUND', error_detail=detail, terminal=None)
+                    raise ExecutorError('HARNESS_NOT_FOUND', detail)
+                raise ExecutorError('HC_FAILED')
+            try:
+                result = json.loads(run_resp.stdout)
+                terminal = self.address(result['address'])
+            except (ValueError, KeyError, TypeError, ExecutorError):
+                if SPAWN_NOT_FOUND_RE.search(combined) or (self.connected() and not self.find_task_terminals(task.run_id)):
+                    detail = f"Harness binary '{binary}' did not start a terminal on {self.machine}: {combined or 'missing terminal address'}"
+                    self.store.update(task.run_id, 'failed', outcome='harness_not_found',
+                                      error_code='HARNESS_NOT_FOUND', error_detail=detail, terminal=None)
+                    raise ExecutorError('HARNESS_NOT_FOUND', detail)
+                raise
+            launch_turn = terminal_turn(result)
+            self.store.update(task.run_id, 'running', terminal=terminal,
+                              launch_turn=launch_turn if type(launch_turn) is int else 0)
         except ExecutorError as error:
-            if error.code in {'UNTRUSTED_REF', 'DIRTY_WORKTREE', 'RUNNER_VERSION_MISMATCH'}:
+            if error.code == 'HARNESS_NOT_FOUND':
+                raise
+            if error.code in {'UNTRUSTED_REF', 'DIRTY_WORKTREE', 'HARNESS_NOT_SUPPORTED'}:
                 self.store.update(task.run_id, 'failed', error_code=error.code)
                 raise
             self.store.update(task.run_id, 'outcome_unknown')
@@ -164,16 +382,40 @@ class LaptopTransport(ExecutorTransport):
             raise ExecutorError('INVALID_TERMINAL')
         return address if '/' in address else f'{self.machine}/{address}'
 
-    def remote_result(self, state):
-        response = self.hc('file', 'read', '--on', self.machine, state['out'] + '/result.json', check=False)
+    def report_exists(self, out: str) -> bool:
+        response = self.hc('file', 'read', '--on', self.machine, out + '/report.md', '--limit', '1', check=False)
+        if response.returncode == 0:
+            return True
+        if response.returncode == 3:
+            return False
+        raise ExecutorError('HC_FAILED')
+
+    def read_report(self, path: str) -> bytes:
+        response = self.hc('file', 'read', '--on', self.machine, path, check=False)
+        if response.returncode == 3:
+            raise ExecutorError('REPORT_MISSING')
         if response.returncode:
+            raise ExecutorError('HC_FAILED')
+        if len(response.stdout) > MAX_REPORT:
+            raise ExecutorError('ARTIFACT_TOO_LARGE')
+        return response.stdout
+
+    def mark_reported(self, handle: RunHandle, message: str | None = None):
+        state = self.store.read(handle.run_id)
+        if state['state'] in TERMINAL:
+            return
+        self.store.update(handle.run_id, reported=True, turn_advanced=True, report_message=message)
+
+    def blocked_prompt(self, handle: RunHandle):
+        state = self.store.read(handle.run_id)
+        if state['state'] != 'blocked':
             return None
-        if len(response.stdout) > 64 * 1024:
-            raise ExecutorError('INVALID_RESULT')
-        result = RunResult.from_dict(json.loads(response.stdout))
-        if result.run_id != state['task']['run_id'] or result.base_sha != state['task']['base_sha']:
-            raise ExecutorError('RESULT_ID_MISMATCH')
-        return result
+        return {
+            'terminal': state['terminal'],
+            'name': state.get('terminal_name') or state.get('name'),
+            'kind': state.get('blocked_kind'),
+            'screen': screen_excerpt(state.get('blocked_screen') or ''),
+        }
 
     def status(self, handle):
         state = self.store.read(handle.run_id)
@@ -181,97 +423,231 @@ class LaptopTransport(ExecutorTransport):
             return RunState(state['state'])
         try:
             if not self.connected():
-                self.store.update(handle.run_id, 'outcome_unknown'); return RunState.OUTCOME_UNKNOWN
-            # Reconcile starting as well as running. Never infer completion from
-            # the agent's idle/done status word; only the terminal process exit.
-            listing = json.loads(self.hc('ls', '--all', '--json', '--label', f'task={handle.run_id}').stdout)
-            rows = listing['terminals']
-            # The server-side task filter is authoritative. Remote rows omit
-            # labels or return null, so do not re-filter using local row labels.
-            matches = [row for row in rows
-                       if row.get('address', '').startswith(self.machine + '/') or row.get('machine') == self.machine]
+                self.store.update(handle.run_id, 'outcome_unknown')
+                return RunState.OUTCOME_UNKNOWN
+            matches = self.find_task_terminals(handle.run_id)
             if len(matches) != 1:
-                self.store.update(handle.run_id, 'outcome_unknown'); return RunState.OUTCOME_UNKNOWN
-            terminal = matches[0]; address = self.address(terminal['address'])
-            if terminal['state'] == 'live':
-                self.store.update(handle.run_id, 'running', terminal=address); return RunState.RUNNING
-            if terminal['state'] != 'finished':
-                self.store.update(handle.run_id, 'outcome_unknown'); return RunState.OUTCOME_UNKNOWN
-            result = self.remote_result(state)
-            final = result.status if result else 'cancelled' if state['cancel_requested'] else 'failed'
-            self.store.update(handle.run_id, final, terminal=address,
-                              error_code=None if result else 'RESULT_MISSING', exit_code=terminal.get('exit_code'))
+                self.store.update(handle.run_id, 'outcome_unknown')
+                return RunState.OUTCOME_UNKNOWN
+            address = self.address(matches[0]['address'])
+            terminal = json.loads(self.hc('get', address, '--json').stdout)
+            term_state = terminal.get('state')
+            term_name = terminal.get('name') or state.get('name')
+            binary = state.get('harness_bin') or state['task']['harness']
+            if term_state == 'live':
+                agent_status = terminal.get('status') if isinstance(terminal.get('status'), dict) else {}
+                status_state = agent_status.get('state')
+                if status_state == 'blocked':
+                    # Non-scrolling read; orch surfaces this to the operator and never answers prompts.
+                    screen = clean_report(self.hc('read', '--lines', '0', address).stdout.decode('utf-8', 'replace'))
+                    kind = agent_status.get('kind') or agent_status.get('blocked_kind')
+                    self.store.update(handle.run_id, 'blocked', terminal=address, terminal_name=term_name,
+                                      agent_status='blocked', blocked_kind=kind, blocked_screen=screen_excerpt(screen))
+                    return RunState.BLOCKED
+                if status_state == 'working':
+                    self.store.update(handle.run_id, 'running', terminal=address, terminal_name=term_name,
+                                      agent_status='working', turn_advanced=True,
+                                      blocked_kind=None, blocked_screen=None, agent_error=False)
+                    return RunState.RUNNING
+                turn = terminal_turn(terminal)
+                advanced = bool(
+                    status_state == 'done'
+                    or state.get('turn_advanced')
+                    or state.get('reported')
+                    or (type(turn) is int and turn > state.get('launch_turn', 0))
+                )
+                if status_state is None or not advanced:
+                    # Pre-first-turn launch errors (command not found) or modal dialogs
+                    # (trust/directory prompts) can appear while hc get reports status
+                    # null or idle at turn 0; inspect screen non-scrolling.
+                    screen = clean_report(self.hc('read', '--lines', '0', address).stdout.decode('utf-8', 'replace'))
+                    if status_state in (None, 'error') and not advanced and SPAWN_NOT_FOUND_RE.search(screen):
+                        detail = f"Harness binary '{binary}' not found on {self.machine}"
+                        self.store.update(handle.run_id, 'failed', terminal=address, terminal_name=term_name,
+                                          agent_status=status_state, outcome='harness_not_found',
+                                          error_code='HARNESS_NOT_FOUND', error_detail=detail,
+                                          blocked_kind=None, blocked_screen=None)
+                        return RunState.FAILED
+                    prompt_kind = detect_screen_prompt(screen)
+                    if prompt_kind is not None:
+                        self.store.update(handle.run_id, 'blocked', terminal=address, terminal_name=term_name,
+                                          agent_status=status_state, blocked_kind=prompt_kind, blocked_screen=screen_excerpt(screen))
+                        return RunState.BLOCKED
+                if status_state in ('done', 'idle'):
+                    if advanced and self.report_exists(state['out']):
+                        self.store.update(handle.run_id, 'succeeded', terminal=address, terminal_name=term_name,
+                                          agent_status=status_state, turn_advanced=True,
+                                          blocked_kind=None, blocked_screen=None, error_code=None)
+                        return RunState.SUCCEEDED
+                    self.store.update(handle.run_id, 'running', terminal=address, terminal_name=term_name,
+                                      agent_status=status_state, turn_advanced=advanced,
+                                      blocked_kind=None, blocked_screen=None)
+                    return RunState.RUNNING
+                if status_state == 'error':
+                    screen = clean_report(self.hc('read', '--lines', '0', address).stdout.decode('utf-8', 'replace'))
+                    self.store.update(handle.run_id, 'running', terminal=address, terminal_name=term_name,
+                                      agent_status='error', blocked_kind=None, blocked_screen=None,
+                                      agent_error=True, last_screen=screen_excerpt(screen))
+                    return RunState.RUNNING
+                if state.get('reported') and self.report_exists(state['out']):
+                    self.store.update(handle.run_id, 'succeeded', terminal=address, terminal_name=term_name,
+                                      agent_status=status_state, blocked_kind=None, blocked_screen=None, error_code=None)
+                    return RunState.SUCCEEDED
+                self.store.update(handle.run_id, 'running', terminal=address, terminal_name=term_name,
+                                  agent_status=status_state, blocked_kind=None, blocked_screen=None)
+                return RunState.RUNNING
+            if term_state != 'finished':
+                self.store.update(handle.run_id, 'outcome_unknown')
+                return RunState.OUTCOME_UNKNOWN
+            exit_code = terminal.get('exit_code')
+            outcome = None
+            error_detail = None
+            if state['cancel_requested']:
+                final, error_code = 'cancelled', None
+            elif exit_code == 0 and self.report_exists(state['out']):
+                final, error_code = 'succeeded', None
+            else:
+                final = 'failed'
+                if exit_code == 0:
+                    error_code = 'REPORT_MISSING'
+                else:
+                    screen_resp = self.hc('read', '--lines', '0', address, check=False)
+                    screen = clean_report(screen_resp.stdout.decode('utf-8', 'replace')) if screen_resp.returncode == 0 else ''
+                    err_text = str(terminal.get('error', ''))
+                    if exit_code == 127 or SPAWN_NOT_FOUND_RE.search(screen) or SPAWN_NOT_FOUND_RE.search(err_text):
+                        error_code = 'HARNESS_NOT_FOUND'
+                        outcome = 'harness_not_found'
+                        error_detail = f"Harness binary '{binary}' not found on {self.machine}"
+                    else:
+                        error_code = 'HARNESS_FAILED'
+            self.store.update(handle.run_id, final, terminal=address, terminal_name=term_name,
+                              agent_status=None, exit_code=exit_code, error_code=error_code,
+                              outcome=outcome, error_detail=error_detail,
+                              blocked_kind=None, blocked_screen=None)
             return RunState(final)
-        except (ExecutorError, ValueError, KeyError):
-            self.store.update(handle.run_id, 'outcome_unknown'); return RunState.OUTCOME_UNKNOWN
+        except (ExecutorError, ValueError, KeyError, TypeError):
+            self.store.update(handle.run_id, 'outcome_unknown')
+            return RunState.OUTCOME_UNKNOWN
 
     def stream(self, handle):
         previous = None
+        previous_blocked = None
+        backoff = 5.0
+        prev_wait_nonzero = False
         while True:
             state = self.status(handle)
             if state == RunState.OUTCOME_UNKNOWN or state.value in TERMINAL or state == RunState.QUEUED:
-                yield {'type': 'state', 'run_id': handle.run_id, 'state': state.value}; return
-            terminal = self.store.handle(handle.run_id).terminal
+                stored = self.store.read(handle.run_id)
+                event = {'type': 'state', 'run_id': handle.run_id, 'state': state.value}
+                if stored.get('outcome'):
+                    event['outcome'] = stored['outcome']
+                if stored.get('error_detail'):
+                    event['error_detail'] = stored['error_detail']
+                yield event
+                return
+            stored = self.store.read(handle.run_id)
+            terminal = stored['terminal']
+            agent_status = stored.get('agent_status')
             try:
-                text = clean_report(self.hc('read', '--lines', '100', terminal).stdout.decode('utf-8', 'replace'))
+                if state == RunState.BLOCKED:
+                    prev_wait_nonzero = False
+                    event = {
+                        'type': 'blocked',
+                        'run_id': handle.run_id,
+                        'terminal': terminal,
+                        'name': stored.get('terminal_name') or stored.get('name'),
+                        'kind': stored.get('blocked_kind'),
+                        'screen': screen_excerpt(stored.get('blocked_screen') or ''),
+                    }
+                    if event != previous_blocked:
+                        yield event
+                        previous_blocked = event
+                    self.sleep(backoff)
+                    backoff = min(backoff * 2, 30.0)
+                    continue
+                previous_blocked = None
+                text = clean_report(self.hc('read', '--lines', '0', terminal).stdout.decode('utf-8', 'replace'))
                 if text != previous:
-                    yield {'type': 'snapshot', 'run_id': handle.run_id, 'text': text}; previous = text
-                self.hc('wait', '--json', '--timeout', '30', terminal)
+                    yield {'type': 'snapshot', 'run_id': handle.run_id, 'text': text}
+                    previous = text
+                if agent_status == 'working':
+                    # hc wait returns the program's exit code (9 = blocked, 11 = finished,
+                    # 124 = timeout, or non-zero program exit); never check=True.
+                    wait_resp = self.hc('wait', '--json', '--timeout', '30', terminal, check=False)
+                    if wait_resp.returncode in (0, 9, 3, 11, 124):
+                        backoff = 5.0
+                        prev_wait_nonzero = False
+                    else:
+                        if prev_wait_nonzero:
+                            self.sleep(backoff)
+                            backoff = min(backoff * 2, 30.0)
+                        prev_wait_nonzero = True
+                else:
+                    # Session is idle/done/error/unknown; back off instead of polling hc wait.
+                    prev_wait_nonzero = False
+                    self.sleep(backoff)
+                    backoff = min(backoff * 2, 30.0)
             except ExecutorError:
                 self.store.update(handle.run_id, 'outcome_unknown')
-                yield {'type': 'state', 'run_id': handle.run_id, 'state': 'outcome_unknown'}; return
-            time.sleep(0.1)  # Avoid a hot loop if a status notification precedes exit.
+                yield {'type': 'state', 'run_id': handle.run_id, 'state': 'outcome_unknown'}
+                return
 
     def cancel(self, handle):
         state = self.store.read(handle.run_id)
         if state['state'] in TERMINAL:
             return
         if state['state'] == 'queued':
-            self.store.update(handle.run_id, 'cancelled', cancel_requested=True); return
+            self.store.update(handle.run_id, 'cancelled', cancel_requested=True)
+            return
         self.store.update(handle.run_id, cancel_requested=True)
-        if self.status(handle) == RunState.RUNNING:
+        current = self.status(handle)
+        if current in (RunState.RUNNING, RunState.BLOCKED):
             self.hc('kill', self.store.handle(handle.run_id).terminal)
-        else:
+        elif current.value not in TERMINAL:
             self.store.update(handle.run_id, 'outcome_unknown')
-
-    def read_artifact(self, path, limit):
-        # hc file read rejects non-text. Keep cat binary-safe, but bound the
-        # remote stream before it reaches hc (one extra byte detects overflow).
-        response = self.exec('/bin/bash', '-o', 'pipefail', '-c',
-                             '/bin/cat "$1" | /usr/bin/head -c "$2"',
-                             'executor-artifact', path, str(limit + 1), check=False)
-        if len(response.stdout) > limit:
-            raise ExecutorError('ARTIFACT_TOO_LARGE')
-        if response.returncode:
-            raise ExecutorError('HC_FAILED')
-        return response.stdout
 
     def collect(self, handle):
         if self.status(handle).value not in TERMINAL:
             raise ExecutorError('RUN_NOT_FINISHED')
         state = self.store.read(handle.run_id)
-        result = self.remote_result(state)
-        if result is None:
-            raise ExecutorError('RESULT_MISSING')
-        if result.status != state['state']:
-            raise ExecutorError('RESULT_STATE_MISMATCH')
-        report = self.read_artifact(state['out'] + '/report.md', MAX_REPORT)
-        patch = self.read_artifact(state['out'] + '/changes.patch', MAX_PATCH)
-        if len(report) > MAX_REPORT or len(patch) > MAX_PATCH or len(patch) != result.patch_bytes:
-            raise ExecutorError('ARTIFACT_TOO_LARGE')
-        if hashlib.sha256(patch).hexdigest() != result.patch_sha256:
-            raise ExecutorError('PATCH_HASH_MISMATCH')
+        task = state['task']
+        base_sha = task['base_sha']
+        worktree = state['worktree']
+        raw_report = self.read_report(state['out'] + '/report.md')
+        cleaned = clean_report(raw_report.decode('utf-8', 'replace'))
+        head_sha = self.remote_git(worktree, 'rev-parse', 'HEAD').stdout.decode().strip()
+        if not hex_value(head_sha, 40):
+            raise ExecutorError('INVALID_HEAD')
+        diff_stat = self.remote_git(worktree, 'diff', '--stat', f'{base_sha}..HEAD').stdout.decode('utf-8', 'replace').strip()
+        result = RunResult(
+            run_id=handle.run_id,
+            status=state['state'],
+            exit_code=state.get('exit_code'),
+            base_sha=base_sha,
+            head_sha=head_sha,
+            patch_sha256=None,
+            patch_bytes=None,
+            report_path='report.md',
+            patch_path=None,
+            usage=None,
+            error_code=state.get('error_code'),
+            retry_after_s=None,
+            started_at=state.get('started_at') or iso_now(),
+            finished_at=iso_now(),
+            diff_stat=diff_stat,
+        )
+        # Keep terminal, worktree, and branch open for walkthrough in the Herdr Changes panel.
         for directory in (self.store.root / handle.run_id, self.handoff / handle.run_id):
             directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-            private_write(directory / 'report.md', clean_report(report.decode('utf-8', 'replace')).encode())
-            private_write(directory / 'changes.patch', patch)
+            private_write(directory / 'report.md', cleaned.encode('utf-8'))
             atomic_json(directory / 'result.json', result.to_dict())
-        self.store.update(handle.run_id, collected=True)
+        self.store.update(handle.run_id, collected=True, head_sha=head_sha, diff_stat=diff_stat)
         return result
 
     def cleanup(self, handle, *, dismiss_failed=False):
         state = self.store.read(handle.run_id)
-        if state['state'] not in TERMINAL:
+        no_terminal_unknown = state['state'] == 'outcome_unknown' and not state.get('terminal')
+        if state['state'] not in TERMINAL and not no_terminal_unknown:
             raise ExecutorError('RUN_NOT_FINISHED')
         if state['state'] != 'succeeded' and not dismiss_failed:
             raise ExecutorError('KEEP_FAILED_WORKTREE')
@@ -279,18 +655,68 @@ class LaptopTransport(ExecutorTransport):
             raise ExecutorError('COLLECT_FIRST')
         if state.get('cleaned'):
             return
-        if state['terminal']:
-            if self.hc('rm', state['terminal'], check=False).returncode not in (0, 3):
+        worktree_created = state.get('worktree_created', bool(state.get('worktree')))
+        branch = state['task'].get('branch')
+        if worktree_created:
+            if not isinstance(branch, str) or not branch.startswith('exec/'):
+                raise ExecutorError('REFUSE_NON_EXEC_BRANCH')
+            if state.get('worktree'):
+                dirty = self.remote_git(state['worktree'], 'status', '--porcelain', '--untracked-files=normal', check=False)
+                if dirty.returncode == 0 and dirty.stdout.strip():
+                    files = dirty.stdout.decode('utf-8', 'replace').strip()
+                    raise ExecutorError(
+                        'DIRTY_WORKTREE',
+                        f"Worktree {state['worktree']} has uncommitted changes; commit or discard them before cleanup:\n{files}",
+                    )
+        terminal = state.get('terminal')
+        if not terminal and no_terminal_unknown:
+            # If a launch drop actually created a terminal, kill/rm it before
+            # removing the worktree; if none exists, proceed cleanly.
+            matches = self.find_task_terminals(handle.run_id)
+            if len(matches) == 1:
+                terminal = self.address(matches[0]['address'])
+        if terminal:
+            info_resp = self.hc('get', terminal, '--json', check=False)
+            if info_resp.returncode == 0:
+                info = json.loads(info_resp.stdout)
+                if info.get('state') == 'live':
+                    kill_resp = self.hc('kill', terminal, check=False)
+                    if kill_resp.returncode not in (0, 3, 11):
+                        raise ExecutorError('HC_FAILED')
+                    confirm = self.hc('get', terminal, '--json', check=False)
+                    if confirm.returncode == 0 and json.loads(confirm.stdout).get('state') == 'live':
+                        self.hc('wait', '--json', '--timeout', '30', terminal, check=False)
+                        confirm = self.hc('get', terminal, '--json', check=False)
+                        if confirm.returncode == 0 and json.loads(confirm.stdout).get('state') == 'live':
+                            raise ExecutorError('TERMINAL_STILL_LIVE')
+                    elif confirm.returncode not in (0, 3):
+                        raise ExecutorError('HC_FAILED')
+            elif info_resp.returncode != 3:
                 raise ExecutorError('HC_FAILED')
-        if state['worktree']:
-            self.remote_git(state['repo_path'], 'worktree', 'remove', '--force', state['worktree'])
+            if self.hc('rm', terminal, check=False).returncode not in (0, 3):
+                raise ExecutorError('HC_FAILED')
+        if worktree_created:
+            if state.get('worktree'):
+                remove_resp = self.remote_git(state['repo_path'], 'worktree', 'remove', state['worktree'], check=False)
+                if remove_resp.returncode:
+                    detail = remove_resp.stderr.decode('utf-8', 'replace').strip()
+                    if 'modified or untracked' in detail.lower() or 'dirty' in detail.lower():
+                        raise ExecutorError(
+                            'DIRTY_WORKTREE',
+                            f"Worktree {state['worktree']} has uncommitted changes; commit or discard them before cleanup: {detail}",
+                        )
+                    raise ExecutorError('GIT_FAILED', detail)
+            self.remote_git(state['repo_path'], 'branch', '-D', branch)
         self.store.update(handle.run_id, cleaned=True)
 
 
 class ExecutorRouter:
     def __init__(self, repositories, laptop, cloud=None, command=subprocess.run, settings=None, *, environ=None):
         self.settings = validate_executor_settings(settings) if settings is not None else load_executor_settings()
-        self.repositories = repositories; self.laptop = laptop; self.cloud = cloud or CloudTransport(); self.command = command
+        self.repositories = repositories
+        self.laptop = laptop
+        self.cloud = cloud or CloudTransport()
+        self.command = command
         self.environ = os.environ if environ is None else environ
 
     def start(self, task):

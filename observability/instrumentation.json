@@ -688,6 +688,14 @@
       "reason": "Application lifecycle point has no OTLP span or log; producer wiring is pending."
     },
     {
+      "id": "executor.state.blocked",
+      "component": "executor.state",
+      "kind": "state_entered",
+      "source": "executors/contract.py",
+      "status": "pending",
+      "reason": "Application lifecycle point has no OTLP span or log; producer wiring is pending."
+    },
+    {
       "id": "executor.state.outcome_unknown",
       "component": "executor.state",
       "kind": "state_entered",

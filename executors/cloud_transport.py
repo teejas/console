@@ -203,6 +203,6 @@ class CloudTransport(ExecutorTransport):
         if state['state'] != 'succeeded' or not state.get('collected'): raise ExecutorError('KEEP_FAILED_WORKTREE')
         if state.get('cleaned'): return
         if state['terminal']: self.hc('rm', self.address(state['terminal']))
-        # Keep the quarantine for Tejas's walkthrough; only remove it explicitly
-        # via QuarantineApply.cleanup after review, just like laptop collection.
+        # Keep the quarantine for the operator walkthrough; only remove it explicitly
+        # via QuarantineApply.cleanup after review.
         self.store.update(handle.run_id, cleaned=True)
