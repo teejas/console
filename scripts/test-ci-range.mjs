@@ -19,16 +19,20 @@ test('event range uses PR head rather than synthetic merge; push and initial pus
   };
   const base = commit('base');
   const head = commit('head');
-  const run = event => {
+  const run = (event, eventName = 'pull_request') => {
     const eventFile = path.join(dir, 'event.json');
     writeFileSync(eventFile, JSON.stringify(event));
-    return spawnSync(process.execPath, [script], { cwd: dir, encoding: 'utf8', env: { ...process.env, GITHUB_EVENT_PATH: eventFile } });
+    return spawnSync(process.execPath, [script], { cwd: dir, encoding: 'utf8', env: { ...process.env, GITHUB_EVENT_NAME: eventName, GITHUB_EVENT_PATH: eventFile } });
   };
   for (const event of [{ before: base, after: head }, { pull_request: { base: { sha: base }, head: { sha: head } }, after: 'f'.repeat(40) }]) {
     const result = run(event);
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout, `base=${base}\nhead=${head}\ntrufflehog_base=${base}\n`);
   }
+  git(['update-ref', 'refs/remotes/origin/main', base]);
+  const manual = run({}, 'workflow_dispatch');
+  assert.equal(manual.status, 0, manual.stderr);
+  assert.equal(manual.stdout, `base=${base}\nhead=${head}\ntrufflehog_base=\n`);
   const initial = run({ before: '0'.repeat(40), after: head });
   assert.equal(initial.status, 0, initial.stderr);
   assert.ok(initial.stdout.endsWith('trufflehog_base=\n'));

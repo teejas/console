@@ -1,6 +1,7 @@
 # CI gates
 
-Every pull request and every push to `main` runs the checks below. CI does not
+Every pull request reports the checks below. Component work is path-filtered;
+every push to `main` and manual full run executes all of it. CI does not
 contact model providers, invoke live executors, deploy the worker, or start the
 observability stack. Mock servers bind ephemeral loopback ports.
 
@@ -16,9 +17,74 @@ checkout credentials, and job timeouts. Range checks use full Git history and
 validate event SHAs before using them. PR scans end at the PR head, not GitHub's
 synthetic merge commit. Push scans start at `before`; an initial push scans all
 reachable history. Other suites run against the checked-out PR merge result.
-There are no path filters that could leave a required job waiting indefinitely.
+Filtering happens inside jobs, never in workflow `paths:` triggers or matrix
+job conditions, so every required check reports on every PR.
 To make CI enforce merges, configure repository rules to require the job checks;
 these files do not change GitHub repository rules or prevent direct writes to main.
+
+## Change detection and required checks
+
+Tests, coverage, and quality each start with a `changes` job calling the local
+reusable `changes.yml` workflow on Ubuntu. It checks out full history and runs
+`scripts/ci-changes.mjs`, which validates PR base/head commits, finds their merge
+base, and uses `git diff --name-only -z --no-renames <base> <head>`. This measures
+the whole PR, handles deleted/renamed files, and ignores changes that landed only
+on the base branch. Event values are passed as Git arguments, never shell code.
+Missing/invalid commits, failed diffs, and unclassified paths run everything.
+
+| Paths | Selected work |
+| --- | --- |
+| `voice/**` | Voice tests/coverage, desktop canvas tests, typecheck, monitoring coverage |
+| `desktop/**` | Desktop tests/canvas/coverage, typecheck, monitoring coverage |
+| `executors/**`, `cloud-worker/**`, `.coveragerc`, `pytest.ini`, `pyrightconfig.json` | Python tests/coverage, typecheck, monitoring coverage |
+| `observability/**` | Observability policy tests, typecheck, monitoring coverage |
+| Root `Makefile`, `package.json`, lockfiles, `requirements-ci.txt`/`.in`, `.python-version`, `.github/**`, `scripts/**`, any `jsconfig*.json`/`tsconfig*.json` | Everything, including CI fixtures and actionlint |
+| `docs/**`, `README.md` at any depth, root `LICENSE` | No component work |
+| Any other path | Everything (conservative fallback) |
+
+Shared inputs take precedence over documentation paths. Actionlint is needed
+for `.github/**`; shared or unknown inputs also select it conservatively.
+TruffleHog stays unconditional because any file can contain a secret.
+
+All 13 protected names remain: `Test ci`, `Test desktop`, `Test desktop-canvas`,
+`Test observability`, `Test python`, `Test voice`, `Coverage desktop`,
+`Coverage python`, `Coverage voice`, `monitoring-coverage`, `typecheck`,
+`actionlint`, and `trufflehog`. Required jobs always start, expand their matrices,
+and gate checkout, setup, installation, and execution with step-level `if:`.
+A no-op prints `skipped: no relevant changes`. If the deciding job fails, the
+required checks still start and explicitly fail instead of silently skipping.
+
+Desktop jobs use
+`runs-on: ${{ needs.changes.outputs.desktop == 'true' && 'macos-15' || 'ubuntu-latest' }}`.
+A docs-only PR therefore completes all desktop checks on Ubuntu without waiting
+for macOS. Voice-only canvas tests also run on Ubuntu; they need no Swift helper.
+Desktop changes still use macOS for the native helper and desktop coverage.
+
+GitHub documents that [skipped workflows leave required checks pending](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/skip-workflow-runs),
+while [skipped jobs report success](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-jobs-with-conditions).
+Keeping the required jobs running also preserves their expanded matrix names.
+
+To force a full run, select **Run workflow** (`workflow_dispatch`) on each of
+Tests, Coverage, Quality, and Secrets, choosing the desired branch. From the CLI:
+
+```sh
+for workflow in tests coverage quality security; do
+  gh workflow run "$workflow.yml" --ref your-branch
+done
+```
+
+Manual secret scans cover all history; manual ratchets use `origin/main` as the
+base. Normal PR/push monitoring ratchets keep using the event base. Typecheck
+also compares committed type allowances and coverage floors against that base,
+rejecting increased allowances or reduced/missing floors before checking code.
+No no-op step reads, regenerates, or writes any baseline or coverage report.
+The local equivalents are `make test-ci` and
+`CI_BASE_REF=origin/main node scripts/check-ci-baselines.mjs`.
+
+A docs follow-up on a PR that already changes source or shared inputs still runs
+that PR's selected suites. Verifying docs-only no-ops before this change lands
+requires a docs-only PR based on the implementation branch; filtering only the
+latest push could hide earlier untested code.
 
 ## Local use
 
@@ -73,8 +139,9 @@ containers. These optional validation skips are not claims of runtime stack heal
 
 The baseline is measured on main `f5fb338`, which includes desktop, durable
 voice inbox delivery, canvas, and live settings. Cloud-worker tests live under
-`executors/tests/` and run with the Python suite. Desktop checks run on macOS;
-the conditional skip remains available for branches without `desktop/`.
+`executors/tests/` and run with the Python suite. Selected native desktop checks run on macOS;
+no-op desktop checks and voice-only canvas tests run on Ubuntu. The directory
+existence skip remains available for branches without `desktop/`.
 
 Measured on 2026-12-03 with Node 22.22.2 and Python 3.12.15:
 
@@ -206,7 +273,7 @@ are installed with lifecycle scripts disabled and `ELECTRON_SKIP_BINARY_DOWNLOAD
 the package supplies Electron declarations without downloading its runtime.
 A present directory with missing dependencies fails explicitly.
 
-Native tests and coverage run on `macos-15` because `make test` compiles the Swift
+When desktop inputs change, native tests and coverage run on `macos-15` because `make test` compiles the Swift
 push-to-talk helper. The canvas target calls the component's `make test-canvas`
 when the sibling voice canvas suite exists. Otherwise it runs the desktop canvas
 suite and explicitly reports the absent voice suite. JS type checking runs on
