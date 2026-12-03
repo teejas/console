@@ -474,37 +474,81 @@ function updateUsage(seconds) {
   $('usage').textContent = String(seconds); $('sessionTime').textContent = formatSeconds(seconds);
   $('estimatedCost').textContent = liveUsdPerMinute === null ? '—' : `$${(seconds / 60 * liveUsdPerMinute).toFixed(2)}`;
 }
-function finishCaptionTurn(current, role) {
-  const turn = current.captionTurn;
-  if (!turn || (role && turn.role !== role)) return;
+function captionIdentity(event) {
+  const id = value => typeof value === 'string' && value ? value : null;
+  return { responseId: id(event.response_id) || id(event.response?.id), itemId: id(event.item_id) || id(event.item?.id) };
+}
+function matchesCaptionIdentity(turn, { responseId, itemId }) {
+  if (responseId && turn.responseId) return responseId === turn.responseId;
+  return !!itemId && turn.itemIds.includes(itemId);
+}
+// Pure grouping policy: upstream identities win; Live's id-less streams use
+// independent speaker timelines so overlapping speech never cuts a bubble.
+function findCaptionTurn(turns, role, event) {
+  const identity = captionIdentity(event);
+  const candidates = turns.filter(turn => turn.role === role);
+  if (identity.responseId || identity.itemId) return candidates.find(turn => matchesCaptionIdentity(turn, identity)) || null;
+  const previous = candidates.at(-1);
+  const pause = previous && Number.isFinite(event.start_ms) && Number.isFinite(previous.endMs)
+    && event.start_ms - previous.endMs >= 5000;
+  return previous && !previous.finished && !pause ? previous : null;
+}
+function finishCaption(turn) {
+  turn.finished = true;
   turn.row.className = `message ${turn.role}`; turn.stamp.className = 'stamp';
   turn.stamp.textContent = `${turn.name} · ${turn.time}`;
-  current.captionTurn = null;
+}
+function finishCaptionTurn(current, role, event = {}) {
+  const identity = captionIdentity(event);
+  for (const turn of current.captionTurns || []) {
+    if (role && turn.role !== role) continue;
+    if ((identity.responseId || identity.itemId) && !matchesCaptionIdentity(turn, identity)) continue;
+    finishCaption(turn);
+    if (current.captionTurn === turn) current.captionTurn = null;
+  }
+}
+function tagOrchestratorCaption(current, event) {
+  if (serverMode !== 'client') return;
+  const identity = captionIdentity(event);
+  const turns = current.captionTurns || [];
+  const turn = identity.responseId || identity.itemId
+    ? turns.find(turn => turn.role === 'output' && matchesCaptionIdentity(turn, identity))
+    : turns.findLast(turn => turn.role === 'output' && !turn.finished);
+  if (!turn) { current.nextCaptionViaOrchestrator = identity; return; }
+  turn.name = 'Assistant · via orchestrator';
+  turn.stamp.textContent = `${turn.name} · ${turn.finished ? turn.time : 'speaking…'}`;
 }
 function caption(current, role, event) {
   if (typeof event.delta !== 'string' || !event.delta) return;
-  const target = $('conversation'), previous = current.captionTurn;
-  const pause = previous && Number.isFinite(event.start_ms) && Number.isFinite(previous.endMs)
-    && event.start_ms - previous.endMs >= 5000;
-  if (previous && (previous.role !== role || pause)) finishCaptionTurn(current);
-  if (!current.captionTurn) {
+  const target = $('conversation'), turns = current.captionTurns ||= [];
+  let turn = findCaptionTurn(turns, role, event);
+  if (!turn) {
+    finishCaptionTurn(current, role);
     const row = document.createElement('div'); row.className = `message ${role} speaking`;
     const segment = document.createElement('div'); segment.className = 'bubble';
     const stamp = document.createElement('span'); stamp.className = 'stamp speaking';
-    const viaOrchestrator = role === 'output' && current.nextCaptionViaOrchestrator;
+    const identity = captionIdentity(event), pending = current.nextCaptionViaOrchestrator;
+    const viaOrchestrator = role === 'output' && pending && ((!pending.responseId && !pending.itemId)
+      || (pending.responseId && pending.responseId === identity.responseId) || (pending.itemId && pending.itemId === identity.itemId));
     const name = role === 'input' ? 'You' : `Assistant${viaOrchestrator ? ' · via orchestrator' : ''}`;
     const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     stamp.textContent = `${name} · speaking…`;
-    row.append(segment, stamp); target.append(row);
-    current.captionTurn = { role, row, segment, stamp, name, time, endMs: null };
-    if (role === 'output') current.nextCaptionViaOrchestrator = false;
+    row.append(segment, stamp);
+    turn = { role, row, segment, stamp, name, time, startMs: null, endMs: null, responseId: null, itemIds: [], finished: false };
+    turns.push(turn);
+    if (viaOrchestrator) current.nextCaptionViaOrchestrator = null;
     $('conversationEmpty').hidden = true;
   }
-  const turn = current.captionTurn;
+  current.captionTurn = turn;
+  const { responseId, itemId } = captionIdentity(event);
+  if (responseId) turn.responseId = responseId;
+  if (itemId && !turn.itemIds.includes(itemId)) turn.itemIds.push(itemId);
   turn.segment.textContent += event.delta;
+  if (Number.isFinite(event.start_ms)) turn.startMs = Math.min(turn.startMs ?? event.start_ms, event.start_ms);
   const end = Number.isFinite(event.end_ms) ? event.end_ms : event.start_ms;
   if (Number.isFinite(end)) turn.endMs = Math.max(turn.endMs ?? end, end);
   current.captions[role].set(Number.isFinite(event.start_ms) ? event.start_ms : 0, turn.segment);
+  reconcileList(target, [...turns].sort((a, b) => (a.startMs ?? Infinity) - (b.startMs ?? Infinity)).map(turn => turn.row));
   target.scrollTop = target.scrollHeight;
 }
 function sendEvent(current, type) {
@@ -563,15 +607,14 @@ function onEvent(current, event) {
   }
   if (event.type === 'session.delegation.created') $('delegation').textContent = serverMode === 'client' ? 'Checking with orchestrator…' : 'Checking…';
   if (event.type === 'session.commentary.appended') {
-    $('delegation').textContent = 'Reply ready'; finishCaptionTurn(current, 'output');
-    current.nextCaptionViaOrchestrator = serverMode === 'client';
+    $('delegation').textContent = 'Reply ready'; tagOrchestratorCaption(current, event);
   }
   if (event.type === 'session.thinking.appended') $('delegation').textContent = 'Request updated';
   if (event.type === 'session.input_transcript.delta') caption(current, 'input', event);
   if (event.type === 'session.output_transcript.delta') caption(current, 'output', event);
-  if (event.type === 'session.input_transcript.done') finishCaptionTurn(current, 'input');
-  if (['session.output_transcript.done', 'session.output_audio.done'].includes(event.type)) finishCaptionTurn(current, 'output');
-  if (['response.done', 'session.response.done', 'session.closed'].includes(event.type)) finishCaptionTurn(current);
+  if (event.type === 'session.input_transcript.done') finishCaptionTurn(current, 'input', event);
+  if (['session.output_transcript.done', 'session.output_audio.done', 'response.done', 'session.response.done'].includes(event.type)) finishCaptionTurn(current, 'output', event);
+  if (event.type === 'session.closed') finishCaptionTurn(current);
   const seconds = event.usage?.seconds;
   if (typeof seconds === 'number' && Number.isFinite(seconds)) updateUsage(seconds);
   if (event.type === 'error') $('notice').textContent = `Voice error: code=${safeErrorTag(event.error?.code)}, type=${safeErrorTag(event.error?.type)}`;
