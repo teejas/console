@@ -82,7 +82,7 @@ Measured on 2026-12-03 with Node 22.22.2 and Python 3.12.15:
 | --- | ---: | ---: | ---: | ---: |
 | Voice | 429 | 97.10% | 88.03% | 97% / 88% |
 | Desktop | 74 | 56.64% | 81.54% | 56% / 81% |
-| Executors | Python suite: 84 total | 84.58% | 71.04% | 84% / 71% |
+| Executors | Python suite: 85 total | 84.97% | 71.54% | 84% / 71% |
 | Cloud-worker | Included in Python suite | 52.14% | 48.21% | 52% / 48% |
 | Observability policy | 4 | Configuration assertions, no separate producer | Not applicable | Policy assertions |
 
