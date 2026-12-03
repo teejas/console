@@ -500,3 +500,22 @@ test('inbox-check reads pending TTL from settings and falls back to defaults wit
   const recent = JSON.parse((await checkInbox(['--recent'], { env, now: () => f.time })).output);
   assert.equal(recent.find(entry => entry.id === 'v-captured').state, 'pending');
 });
+
+
+test('request trace context survives delivery requeue, disk recovery, compaction and acknowledgement', t => {
+  const f = fixture(t);
+  const context = { traceparent: `00-${'a'.repeat(32)}-${'b'.repeat(16)}-01`, correlation_id: 'v-1' };
+  f.create('v-1', context);
+  f.inbox.deliver('v-1', 'hc-send');
+  assert.equal(f.inbox.requeue('v-1').state, 'pending');
+  const recovered = new VoiceInbox({ stateDir: f.dir, now: () => f.time });
+  recovered.compact();
+  for (const entry of [recovered.oldestPending(), readInbox(f.dir).get('v-1')]) {
+    assert.equal(entry.traceparent, context.traceparent);
+    assert.equal(entry.correlation_id, context.correlation_id);
+  }
+  recovered.deliver('v-1', 'hook-inject', identity);
+  recovered.ack('v-1', identity);
+  assert.equal(readInbox(f.dir).get('v-1').traceparent, context.traceparent);
+  assert.equal(readInbox(f.dir).get('v-1').orchSessionId, identity.sessionId);
+});

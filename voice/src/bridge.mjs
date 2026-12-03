@@ -124,10 +124,10 @@ export class VoiceBridge {
   constructor({ sessionId, sendSideband, sendToOrchestrator, writePendingRequest = () => {},
     clearPendingRequest = () => {}, now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout,
     config = {}, getSettings, log = () => {}, notifyBlocked, createRequest, retireRequest, answerRequest,
-    markAnswerSpoken, isOrchestratorBlocked }) {
+    markAnswerSpoken, isOrchestratorBlocked, telemetry, requestAttributes = () => ({}) }) {
     Object.assign(this, { sessionId, sendSideband, sendToOrchestrator, writePendingRequest,
       clearPendingRequest, now, setTimer, clearTimer, log, notifyBlocked, createRequest, retireRequest,
-      answerRequest, markAnswerSpoken, isOrchestratorBlocked, getSettings });
+      answerRequest, markAnswerSpoken, isOrchestratorBlocked, getSettings, telemetry, requestAttributes });
     this.config = { transcriptGraceMs: 350, transcriptMaxGraceMs: 700, stillWorkingMs: 6000,
       ...DEFAULT_SETTINGS, maxCommentaryChars: 1400, maxAnswerRetries: 2, ...config };
     this.config.answerRetryMs ??= this.config.transcriptGraceMs;
@@ -162,7 +162,9 @@ export class VoiceBridge {
   }
 
   record(event, requestId, details = {}) {
-    try { this.log({ event, sessionId: this.sessionId, requestId: requestId ?? null, ...details }); } catch {}
+    const span = this.inFlight && this.inFlight.requestId === requestId ? this.inFlight.span : null;
+    try { this.log({ event, sessionId: this.sessionId, requestId: requestId ?? null,
+      ...(span ? { trace_id: span.traceId, span_id: span.spanId, correlation_id: requestId } : {}), ...details }); } catch {}
   }
 
   emit(type, delegationId, content, eventId) {
@@ -181,9 +183,21 @@ export class VoiceBridge {
 
   protected(active = this.inFlight) { return Boolean(active && (active.sent || active.sending)); }
 
-  retire(reason = 'superseded') {
+  endRequestSpan(active, outcome) {
+    if (!active?.span || active.spanEnded) return;
+    active.spanEnded = true;
+    const duration_ms = Math.max(0, this.now() - active.startedAtMs);
+    active.span.end({ ...this.requestAttributes(active.requestId), 'event.name': outcome, duration_ms });
+    this.record('request.finished', active.requestId, { outcome, duration_ms });
+  }
+
+  retire(reason = 'superseded', outcome) {
     const active = this.inFlight;
     if (!active) return null;
+    this.endRequestSpan(active, outcome ?? (reason === 'timeout' ? 'timed_out'
+      : reason === 'closed' ? active.sent ? 'delivered' : 'failed'
+        : reason === 'delivery_failed' || reason === 'session_changed' ? 'failed'
+          : reason ? 'superseded' : 'answered'));
     this.inFlight = null;
     this.clearTimer(active.stillTimer); this.clearTimer(active.timeoutTimer);
     if (reason) { this.supersededIds.add(active.requestId); this.retiredReasons.set(active.requestId, reason); }
@@ -288,6 +302,7 @@ export class VoiceBridge {
     const active = this.inFlight;
     if (current.empty) {
       this.emptyDelegations++;
+      this.telemetry?.counter('empty_transcript');
       const newest = this.transcript.newestUserTiming();
       this.record('empty_transcript', active?.requestId, { offsetMs,
         afterMs: Number.isFinite(pending.afterMs) ? pending.afterMs : null,
@@ -398,8 +413,12 @@ export class VoiceBridge {
           lastSegmentEndMs: transcript.lastSegmentEndMs } };
     }
     const startedAtMs = this.now();
+    const span = this.telemetry?.startSpan('voice.request', {
+      attributes: { 'voice.request_id': job.requestId, correlation_id: job.requestId },
+    });
+    const context = span ? { traceparent: span.traceparent, correlation_id: job.requestId } : {};
     const active = { ...job, answerContext: job.answerContext || { spoken: false },
-      sessionId: this.sessionId,
+      sessionId: this.sessionId, startedAtMs, span, context,
       answerTimeoutMs: job.settings.answerTimeoutMs,
       queueTimeoutMs: job.settings.pendingTtlMs,
       sentAtMs: startedAtMs, sent: false, sending: false,
@@ -409,8 +428,8 @@ export class VoiceBridge {
         ...(job.supersedesId ? { supersedesId: job.supersedesId } : {}) });
     try {
       this.createRequest?.({ id: active.requestId, sessionId: this.sessionId, transcript: job.promptText,
-        supersedesId: job.supersedesId, followUpTo: job.followUpTo, settings: active.settings });
-      this.writePendingRequest({ id: active.requestId, sentAtMs: active.sentAtMs });
+        supersedesId: job.supersedesId, followUpTo: job.followUpTo, settings: active.settings, ...context });
+      this.writePendingRequest({ id: active.requestId, sentAtMs: active.sentAtMs, ...context });
     }
     catch { this.deliveryFailed(active); return; }
     this.armTimers(active);
@@ -440,7 +459,7 @@ export class VoiceBridge {
       // Unsent jobs never consume speech, so supersede/failure keeps their text available.
       this.consumedThroughMs = Math.max(this.consumedThroughMs, active.transcriptEndMs ?? -Infinity);
       const sentAtMs = this.now();
-      try { this.writePendingRequest({ id: active.requestId, sentAtMs }); active.sentAtMs = sentAtMs; }
+      try { this.writePendingRequest({ id: active.requestId, sentAtMs, ...active.context }); active.sentAtMs = sentAtMs; }
       catch { this.record('pending_write_failed', active.requestId); }
       this.record('sent', active.requestId); this.armTimers(active);
     }
@@ -504,7 +523,8 @@ export class VoiceBridge {
       active.deferredReply = { id, message, hookEvent, failed }; return { accepted: true, deferred: true };
     }
     if (this.pending) this.pending.protectedId = active.requestId;
-    this.deliveredIds.add(id); this.record('hook_accepted', id); this.retire(false);
+    this.deliveredIds.add(id); this.record('hook_accepted', id);
+    this.retire(false, failed === true || hookEvent === 'StopFailure' ? 'failed' : 'answered');
     const content = failed === true || hookEvent === 'StopFailure'
       ? 'The orchestrator hit an error handling that request — check chat for details.' : spokenReply(message, this.config.maxCommentaryChars);
     this.answerRequest?.({ id, message, spokenText: content, failed: failed === true || hookEvent === 'StopFailure' });

@@ -96,7 +96,7 @@ export class VoiceInbox {
     }
   }
 
-  create({ id, sessionId, transcript, supersedesId = null, followUpTo = null, settings }) {
+  create({ id, sessionId, transcript, supersedesId = null, followUpTo = null, settings, traceparent, correlation_id }) {
     this.expire();
     if (this.entries.has(id)) throw new Error('Duplicate voice request');
     for (const entry of this.entries.values()) {
@@ -105,7 +105,8 @@ export class VoiceInbox {
       }
     }
     return this.append({ op: 'create', id, seq: ++this.sequence, sessionId, createdAtMs: this.now(),
-      state: 'pending', transcript, supersedesId, followUpTo, ...(settings ? { settings } : {}), replyText: null, spokenText: null,
+      state: 'pending', transcript, supersedesId, followUpTo, ...(settings ? { settings } : {}),
+      ...(traceparent ? { traceparent, correlation_id } : {}), replyText: null, spokenText: null,
       replySpoken: false, late: false, lateSurfacedAtMs: null, failed: false, error: null, reason: null });
   }
 
