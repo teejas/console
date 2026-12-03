@@ -1,0 +1,146 @@
+import { timingSafeEqual } from 'node:crypto';
+import { unlinkSync } from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { ensureHookToken, loadPrivateFile, voiceStateDir } from '../src/config.mjs';
+import { PrivateStateError, writePrivateJson } from '../src/private-state.mjs';
+import { OrchestratorTransport, sanitizeHcStderr } from '../src/orchestrator-transport.mjs';
+
+export class SpikeError extends Error {
+  constructor(code, hc, terminalState) { super(code); this.code = code; this.hc = hc; this.terminalState = terminalState; }
+}
+
+const transportFailures = new Map([
+  'invalid_request', 'orchestrator_unavailable', 'orchestrator_not_deliverable',
+  'hc_delivery_unconfirmed', 'cancelled_or_timed_out', 'busy_timeout', 'send_timeout',
+].map(reason => [reason, `transport_${reason}`]));
+
+export function formatSpikeFailure(error) {
+  const known = new Set(['invalid_options', 'listener_unavailable',
+    'listener_address_in_use', 'listener_permission_denied', 'pending_request_exists', 'pending_request_write_failed',
+    'transport_failed', 'hook_timeout', 'hook_token_unreadable', 'hook_token_create_failed', 'hook_token_invalid',
+    'state_directory_not_directory', 'state_directory_unavailable', 'state_directory_wrong_owner',
+    'state_directory_insecure_mode', ...transportFailures.values()]);
+  const code = (error instanceof SpikeError || error instanceof PrivateStateError) && known.has(error.code)
+    ? error.code : 'unexpected_failure';
+  const hints = {
+    state_directory_insecure_mode: 'State directory must have mode 0700. For the default location run: chmod 700 ~/.config/console-voice. If VOICE_STATE_DIR is set, apply chmod 700 to that directory instead.',
+    state_directory_wrong_owner: 'Choose a state directory owned by the current user with VOICE_STATE_DIR.',
+    state_directory_not_directory: 'VOICE_STATE_DIR must name a real directory, not a file or symlink.',
+    hook_token_invalid: 'hook-token must be an owner-only regular file with mode 0600 and valid token contents.',
+  };
+  // Never interpolate the original error message, a configured path, or file contents.
+  const hc = error instanceof SpikeError && ['get', 'send'].includes(error.hc?.command) ? error.hc : null;
+  const diagnostic = hc ? `hc ${hc.command} exit_code=${Number.isInteger(hc.exitCode) ? hc.exitCode : 'unavailable'}`
+    + (typeof hc.errorCode === 'string' && /^(?:E[A-Z0-9_]+|ABORT_ERR)$/.test(hc.errorCode) ? ` error_code=${hc.errorCode}` : '')
+    + (['idle', 'working', 'done', 'blocked', 'error', 'status_mismatch'].includes(error.terminalState) ? ` last_state=${error.terminalState}` : '')
+    + ` stderr=${JSON.stringify(sanitizeHcStderr(hc.stderr))}\n` : '';
+  return `Voice round-trip spike failed: ${code}\n${diagnostic}${hints[code] ? `${hints[code]}\n` : ''}`;
+}
+
+function authorized(req, token) {
+  if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress)) return false;
+  if (Object.keys(req.headers).some(name => name.startsWith('tailscale-user-') || name.startsWith('x-forwarded-'))) return false;
+  const expected = Buffer.from(`Bearer ${token}`);
+  const supplied = Buffer.from(req.headers.authorization || '');
+  return expected.length === supplied.length && timingSafeEqual(expected, supplied);
+}
+
+export async function runSpike({ stateDir = voiceStateDir(), port = Number(process.env.PORT || 4791),
+  transportMode = 'hc', transport, timeoutMs = 60_000, onListening = () => {} } = {}) {
+  if (transportMode !== 'hc' || !Number.isInteger(port) || port < 0 || port > 65535
+      || !Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new SpikeError('invalid_options');
+  const token = ensureHookToken(stateDir);
+  const selected = transport || new OrchestratorTransport({ requestTimeoutMs: timeoutMs, redactValues: [token, stateDir] });
+  const controller = new AbortController();
+  const pendingPath = path.join(stateDir, 'pending-request.json');
+  const pending = { id: 'spike-1', sentAtMs: Date.now() };
+  let ownPending = false, timer, matched;
+  const hook = new Promise(resolve => { matched = resolve; });
+  const server = http.createServer(async (req, res) => {
+    const reply = (status, body) => { res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(body)); };
+    if (!authorized(req, token)) { req.resume(); reply(403, { error: 'forbidden' }); return; }
+    if (req.url !== '/internal/hook/stop') { req.resume(); reply(404, { error: 'not found' }); return; }
+    if (req.method !== 'POST') { req.resume(); res.setHeader('Allow', 'POST'); reply(405, { error: 'method not allowed' }); return; }
+    try {
+      let body = '', bytes = 0;
+      for await (const chunk of req) {
+        bytes += chunk.length;
+        if (bytes > 64 * 1024) { reply(413, { error: 'body too large' }); return; }
+        body += chunk;
+      }
+      const value = JSON.parse(body);
+      if (value?.id !== pending.id || value?.message !== 'pong' || value.hookEvent !== 'Stop' || value.failed === true) {
+        reply(200, { ok: true, accepted: false }); return;
+      }
+      // Only the exact successful spike reply is printed; discard extra fields.
+      const payload = { id: value.id, message: value.message, hookEvent: 'Stop', matchedBy: 'tag', failed: false, error: null };
+      reply(200, { ok: true, accepted: true }); matched(payload);
+    } catch { if (!res.writableEnded && !res.destroyed) reply(400, { error: 'invalid body' }); }
+  });
+  server.requestTimeout = 10_000;
+  try {
+    await new Promise((resolve, reject) => {
+      server.once('error', error => reject(new SpikeError(error.code === 'EADDRINUSE' ? 'listener_address_in_use'
+        : ['EACCES', 'EPERM'].includes(error.code) ? 'listener_permission_denied' : 'listener_unavailable')));
+      server.listen(port, '127.0.0.1', resolve);
+    });
+    onListening(server.address());
+    try { writePrivateJson(pendingPath, pending, { exclusive: true }); ownPending = true; }
+    catch (error) {
+      if (error instanceof PrivateStateError) throw error;
+      throw new SpikeError(error.code === 'EEXIST' ? 'pending_request_exists' : 'pending_request_write_failed');
+    }
+    const started = performance.now();
+    const deadlineMs = Date.now() + timeoutMs;
+    let delivered = false, progress = { phase: 'checking' };
+    const timeout = new Promise((resolve, reject) => {
+      timer = setTimeout(() => {
+        reject(new SpikeError(delivered ? 'hook_timeout' : progress.phase === 'busy' ? 'transport_busy_timeout' : 'transport_send_timeout', progress.hc, progress.terminalState));
+        controller.abort(new DOMException('Spike deadline expired', 'TimeoutError'));
+      }, timeoutMs);
+    });
+    const delivery = (async () => {
+      let result = await selected.send({ requestId: pending.id, signal: controller.signal, deadlineMs,
+        onProgress: event => { progress = event; },
+        text: '[voice:spike-1] Reply with exactly "[voice-reply:spike-1] pong" and nothing else.' });
+      if (result.status === 'busy') result = await result.completion;
+      if (result?.status !== 'sent') throw new SpikeError(transportFailures.get(result?.reason) || 'transport_failed', result?.hc, result?.terminalState);
+      delivered = true;
+      return result;
+    })();
+    const [result, payload] = await Promise.race([Promise.all([delivery, hook]), timeout]);
+    return { latencyMs: Math.round(performance.now() - started), transport: result.transport, payload };
+  } finally {
+    clearTimeout(timer); controller.abort(); selected.close?.();
+    await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
+    if (ownPending) {
+      try {
+        const current = JSON.parse(loadPrivateFile(pendingPath, { exactMode: 0o600, requireOwner: true }));
+        if (current.id === pending.id && current.sentAtMs === pending.sentAtMs) unlinkSync(pendingPath);
+      } catch {}
+    }
+  }
+}
+
+async function main(args) {
+  if (args.length === 1 && args[0] === '--help') {
+    process.stdout.write('Usage: node scripts/spike-orch-roundtrip.mjs --transport hc\n');
+    return;
+  }
+  const options = {};
+  for (let i = 0; i < args.length; i += 2) {
+    if (args[i] === '--transport' && args[i + 1]) options.transportMode = args[i + 1];
+    else throw new SpikeError('invalid_options');
+  }
+  if (!options.transportMode) throw new SpikeError('invalid_options');
+  process.stdout.write(`${JSON.stringify(await runSpike(options))}\n`);
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  try { await main(process.argv.slice(2)); } catch (error) {
+    process.stderr.write(formatSpikeFailure(error));
+    process.exitCode = 1;
+  }
+}

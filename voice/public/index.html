@@ -1,0 +1,588 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Console Voice</title>
+  <style>
+    :root { color-scheme: dark; font: 15px/1.5 Inter, system-ui, sans-serif; background: #0d1219; color: #e6edf6; }
+    * { box-sizing: border-box; } body { max-width: 1228px; margin: 0 auto; padding: 32px 24px 48px; }
+    h1, h2, p { margin: 0; } h1 { font-size: 26px; letter-spacing: -.01em; } h2 { font-size: 15px; font-weight: 600; color: #b9c9dc; }
+    button, input { font: inherit; } button { min-height: 44px; padding: 0 18px; border: 1px solid #3a4d66; border-radius: 10px; background: #18212e; color: inherit; font-weight: 600; cursor: pointer; }
+    button:disabled { opacity: .45; cursor: default; } button:focus-visible, input:focus-visible, summary:focus-visible { outline: 2px solid #8fb8ff; outline-offset: 3px; }
+    [hidden] { display: none !important; } #connect { background: #1f5a46; border-color: #2f7a5e; color: #fff; }
+    #disconnect { background: #3a1f22; border-color: #7a3b3b; color: #ffd9d9; }
+    header, .heading, .actions, .panel-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+    header, .panel-heading { justify-content: space-between; } header { margin-bottom: 20px; gap: 16px; }
+    header p { margin-top: 4px; color: #9fb2c8; } .actions { gap: 10px; }
+    .status-pill { display: inline-flex; align-items: center; gap: 8px; border-radius: 999px; padding: 4px 12px; background: #2a2f38; color: #b4c0ce; font-size: 13px; font-weight: 600; }
+    .status-pill::before { content: ''; width: 8px; height: 8px; border-radius: 50%; background: currentColor; flex-shrink: 0; }
+    .status-pill.connected { background: #173a2e; color: #6ee7b7; } .status-pill.connecting, .status-pill.closing { background: #3b3020; color: #f3c98b; }
+    .stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+    .stat, .panel { background: #141c27; border: 1px solid #263447; border-radius: 12px; }
+    .stat { padding: 14px 16px; } .stat-label { color: #8da2bb; font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .06em; }
+    .stat-value { margin-top: 2px; font-size: 17px; font-weight: 600; overflow-wrap: anywhere; } .muted { color: #8da2bb; font-weight: 500; }
+    .stat small { display: block; margin-top: 3px; color: #8da2bb; font-size: 12px; }
+    .numeric { font-variant-numeric: tabular-nums; } .panel { padding: 18px; }
+    #blockedBanner { margin: 16px 0; padding: 12px 16px; border: 1px solid #a94d55; border-radius: 10px; background: #3a1f22; color: #ffd9d9; }
+    #notice { min-height: 22px; margin: 16px 0; color: #f3c98b; font-size: 14px; }
+    .conversation-panel h2 { margin-bottom: 12px; } #conversation { display: flex; flex-direction: column; gap: 14px; min-height: 220px; max-height: 420px; overflow: auto; padding-right: 4px; }
+    #conversationEmpty { color: #7f95ae; font-size: 14px; margin-bottom: 10px; }
+    .message { display: flex; flex-direction: column; gap: 4px; align-items: flex-start; } .message.input { align-items: flex-end; }
+    .bubble { max-width: min(80%, 640px); background: #1d2836; border: 1px solid #2c3b50; padding: 10px 14px; border-radius: 16px 16px 16px 4px; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .input .bubble { background: #24456f; border-color: #24456f; color: #f2f7ff; border-radius: 16px 16px 4px 16px; }
+    .stamp { font-size: 12px; color: #7f95ae; } .message.speaking .bubble { opacity: .85; }
+    .stamp.speaking { display: inline-flex; align-items: center; gap: 6px; color: #9fc4ff; }
+    .stamp.speaking::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: #9fc4ff; } .session-details { margin-top: 12px; font-size: 12px; color: #7f95ae; overflow-wrap: anywhere; }
+    .lower-grid { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr); gap: 16px; align-items: start; margin-top: 20px; }
+    .lower-grid > * { min-width: 0; } .panel-heading .actions { gap: 8px; } .panel-heading button { padding: 0 14px; border-radius: 8px; background: transparent; font-size: 14px; }
+    .explanation { margin: 6px 0 14px; color: #8da2bb; font-size: 14px; }
+    .metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-bottom: 16px; }
+    .metric { border: 1px solid #263447; border-radius: 10px; padding: 12px 14px; color: #8da2bb; font-size: 13px; }
+    .metric-value { font-size: 24px; font-weight: 700; color: #e6edf6; } .metric-value small { color: #8da2bb; font-size: 14px; font-weight: 500; }
+    .sliders { display: flex; flex-wrap: wrap; gap: 20px; margin-bottom: 12px; } label { flex: 1 1 210px; color: #b9c9dc; font-size: 14px; }
+    input[type=range] { display: block; width: 100%; min-height: 24px; margin-top: 6px; accent-color: #8fb8ff; }
+    .rms { display: flex; flex-wrap: wrap; gap: 20px; color: #8da2bb; font-size: 14px; } .rms b { color: #e6edf6; }
+    details { margin-top: 16px; color: #8da2bb; font-size: 13px; } summary { cursor: pointer; } #trials { max-height: 230px; overflow: auto; }
+    table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; } th, td { padding: 6px 10px; border-bottom: 1px solid #263447; text-align: left; }
+    .events-panel h2 { margin-bottom: 10px; } #events { max-height: 420px; min-height: 140px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.7 'JetBrains Mono', ui-monospace, monospace; color: #b9c9dc; }
+    @media (max-width: 900px) { .lower-grid { grid-template-columns: 1fr; } }
+    @media (max-width: 720px) { body { padding: 20px 16px 32px; } .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } .bubble { max-width: 92%; } }
+    @media (max-width: 420px) { .metrics { grid-template-columns: 1fr; } .panel { padding: 14px; } .stat { padding: 12px; } }
+  </style>
+</head>
+<body>
+  <header>
+    <div><div class="heading"><h1>Console Voice</h1><span id="status" class="status-pill idle" role="status" aria-live="polite">Disconnected</span></div>
+      <p>Speak naturally. Interrupt to change direction. Disconnect when finished.</p></div>
+    <div class="actions"><button id="connect" disabled>Connect</button><button id="mute" disabled hidden>Mute Mic</button><button id="disconnect" disabled hidden>Disconnect</button></div>
+  </header>
+  <section class="stats" aria-label="Session">
+    <div class="stat"><div class="stat-label">Mode</div><div id="mode" class="stat-value">Loading mode…</div></div>
+    <div class="stat"><div class="stat-label">Orchestrator</div><div id="delegation" class="stat-value" aria-live="polite">Ready</div></div>
+    <div class="stat numeric"><div class="stat-label">Session time</div><div class="stat-value"><span id="sessionTime">00:00</span> <span class="muted">of <span id="sessionLimit">30:00</span></span></div><small><span id="usage">0</span> active seconds</small></div>
+    <div class="stat numeric"><div class="stat-label">Est. cost</div><div id="estimatedCost" class="stat-value">—</div><small id="rateLabel">Loading rate…</small></div>
+  </section>
+  <div id="blockedBanner" role="alert" hidden></div>
+  <div id="notice" role="status" aria-live="polite"></div>
+  <audio id="remoteAudio" autoplay playsinline></audio>
+  <section class="panel conversation-panel" aria-labelledby="conversationTitle">
+    <h2 id="conversationTitle">Conversation</h2><p id="conversationEmpty">Your conversation will appear here.</p>
+    <div id="conversation" role="log" aria-live="off" aria-label="Conversation thread"></div>
+    <p class="session-details">Session: <span id="session">—</span></p>
+  </section>
+  <div class="lower-grid">
+    <section class="panel" aria-labelledby="metricsTitle">
+      <div class="panel-heading"><h2 id="metricsTitle">Trial metrics</h2><div class="actions"><button id="reset">Reset trials</button><button id="copy">Copy JSON</button></div></div>
+      <p class="explanation">Targets over 10 trials each: median ack below 1,000 ms, interruption stop below 500 ms. Headphones reduce speaker bleed.</p>
+      <div class="metrics numeric">
+        <div class="metric"><div>Ack latency · median</div><div class="metric-value"><span id="ackMedian">—</span> <small>ms · target &lt; 1,000</small></div><div><span id="ackCount">0</span> trials · max <span id="ackMax">—</span> ms</div></div>
+        <div class="metric"><div>Interruption stop · median</div><div class="metric-value"><span id="stopMedian">—</span> <small>ms · target &lt; 500</small></div><div><span id="stopCount">0</span> trials · max <span id="stopMax">—</span> ms</div></div>
+      </div>
+      <div class="sliders">
+        <label>Speech RMS threshold · <output id="thresholdValue">0.020</output><input id="threshold" type="range" min="0.005" max="0.1" step="0.005" value="0.02"></label>
+        <label>Silence hang · <output id="hangValue">150</output> ms<input id="hang" type="range" min="50" max="500" step="10" value="150"></label>
+      </div>
+      <div class="rms numeric"><span>Mic RMS <b id="micRms">0.000</b></span><span>Assistant RMS <b id="remoteRms">0.000</b></span></div>
+      <details><summary>Individual trials</summary><div id="trials"><table><thead><tr><th>#</th><th>Type</th><th>Latency (ms)</th></tr></thead><tbody id="trialRows"></tbody></table></div></details>
+    </section>
+    <section class="panel events-panel" aria-labelledby="eventsTitle"><h2 id="eventsTitle">Events</h2><div id="events" role="log" aria-live="polite"></div></section>
+  </div>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const audio = $('remoteAudio');
+let call = null;
+let healthReady = false;
+let serverMode = 'responses';
+let liveUsdPerMinute = null;
+let phase = 'idle';
+let trialSessionId = null;
+const trials = [];
+
+function eventLog(type, detail = '') {
+  const row = document.createElement('div');
+  row.textContent = `${new Date().toLocaleTimeString()} ${type}${detail ? ` · ${detail}` : ''}`;
+  $('events').append(row);
+  while ($('events').childElementCount > 100) $('events').firstElementChild.remove();
+  $('events').scrollTop = $('events').scrollHeight;
+}
+function setPhase(value, label) {
+  phase = value;
+  $('status').textContent = label; $('status').className = `status-pill ${value}`;
+  $('connect').hidden = value === 'connected' || value === 'closing';
+  $('disconnect').hidden = value === 'idle'; $('mute').hidden = value !== 'connected';
+  $('connect').disabled = value !== 'idle' || !healthReady;
+  $('disconnect').disabled = value !== 'connecting' && value !== 'connected';
+  $('mute').disabled = value !== 'connected';
+}
+function summary(values) {
+  if (!values.length) return { count: 0, median: null, max: null };
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return { count: sorted.length, median: sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2, max: sorted.at(-1) };
+}
+function renderTrials() {
+  for (const [type, field] of [['ack', 'ackMs'], ['stop', 'stopMs']]) {
+    const stats = summary(trials.filter(trial => field in trial).map(trial => trial[field]));
+    $(type + 'Count').textContent = stats.count;
+    $(type + 'Median').textContent = stats.median === null ? '—' : stats.median.toFixed(0);
+    $(type + 'Max').textContent = stats.max === null ? '—' : stats.max.toFixed(0);
+  }
+  $('trialRows').replaceChildren();
+  trials.forEach((trial, index) => {
+    const row = document.createElement('tr');
+    for (const value of [index + 1, 'ackMs' in trial ? 'Ack' : 'Interruption stop', (trial.ackMs ?? trial.stopMs).toFixed(0)]) {
+      const cell = document.createElement('td'); cell.textContent = value; row.append(cell);
+    }
+    $('trialRows').append(row);
+  });
+}
+function recordTrial(field, value) {
+  trials.push({ [field]: value, sessionId: trialSessionId, recordedAt: new Date().toISOString() });
+  renderTrials();
+}
+
+class SpeechGate {
+  speaking = false;
+  lastLoud = -Infinity;
+  update(rms, now, threshold, hang) {
+    if (rms > threshold) {
+      this.lastLoud = now;
+      if (!this.speaking) { this.speaking = true; return { type: 'start', at: now }; }
+    } else if (this.speaking && now - this.lastLoud >= hang) {
+      this.speaking = false;
+      return { type: 'stop', at: now - hang };
+    }
+    return null;
+  }
+}
+class LatencyMeter {
+  constructor(record) { this.record = record; this.reset(); }
+  reset() { this.mic = new SpeechGate(); this.remote = new SpeechGate(); this.ackEnd = null; this.remoteStart = null; this.barge = null; }
+  sample(micRms, remoteRms, now, threshold, hang) {
+    const remoteWasSpeaking = this.remote.speaking;
+    const micEvent = this.mic.update(micRms, now, threshold, hang);
+    const remoteEvent = this.remote.update(remoteRms, now, threshold, hang);
+    if (remoteEvent?.type === 'start') this.remoteStart = remoteEvent.at;
+    if (micEvent?.type === 'start') {
+      this.ackEnd = null;
+      this.barge = remoteWasSpeaking ? { at: micEvent.at, confirmed: false, stopAt: null } : null;
+    }
+    if (this.barge && this.mic.lastLoud - this.barge.at >= 100) this.barge.confirmed = true;
+    if (remoteEvent?.type === 'stop' && this.barge) this.barge.stopAt = remoteEvent.at;
+    if (this.barge?.confirmed && this.barge.stopAt !== null) {
+      this.record('stopMs', Math.max(0, this.barge.stopAt - this.barge.at));
+      this.barge = null;
+    }
+    if (micEvent?.type === 'stop') {
+      if (!this.barge?.confirmed) this.barge = null;
+      // Continuous remote speech is not an acknowledgement of a new turn.
+      if (this.remote.speaking && this.remoteStart >= micEvent.at) {
+        this.record('ackMs', Math.max(0, this.remoteStart - micEvent.at));
+        this.ackEnd = null;
+      } else this.ackEnd = this.remote.speaking ? null : micEvent.at;
+    }
+    if (remoteEvent?.type === 'start' && this.ackEnd !== null && !this.mic.speaking) {
+      const elapsed = remoteEvent.at - this.ackEnd;
+      if (elapsed <= 5000) this.record('ackMs', Math.max(0, elapsed));
+      this.ackEnd = null;
+    }
+    if (this.ackEnd !== null && now - this.ackEnd > 5000) this.ackEnd = null;
+  }
+}
+const meter = new LatencyMeter(recordTrial);
+function analyserFor(current, stream) {
+  const source = current.context.createMediaStreamSource(stream);
+  const analyser = current.context.createAnalyser(); analyser.fftSize = 256;
+  const silent = current.context.createGain(); silent.gain.value = 0;
+  source.connect(analyser); analyser.connect(silent); silent.connect(current.context.destination);
+  current.nodes.push(source, analyser, silent);
+  return { analyser, samples: new Float32Array(analyser.fftSize) };
+}
+function rms(input) {
+  if (!input) return 0;
+  input.analyser.getFloatTimeDomainData(input.samples);
+  let sum = 0;
+  for (const value of input.samples) sum += value * value;
+  return Math.sqrt(sum / input.samples.length);
+}
+function pollAudio(current) {
+  const mic = current.muted ? 0 : rms(current.localAnalyser);
+  const remote = rms(current.remoteAnalyser);
+  $('micRms').textContent = mic.toFixed(3); $('remoteRms').textContent = remote.toFixed(3);
+  if (phase !== 'connected' || current.muted || !current.remoteAnalyser) { meter.reset(); return; }
+  meter.sample(mic, remote, performance.now(), Number($('threshold').value), Number($('hang').value));
+}
+
+function formatSeconds(seconds) {
+  const whole = Math.floor(Math.max(0, seconds));
+  return `${Math.floor(whole / 60).toString().padStart(2, '0')}:${(whole % 60).toString().padStart(2, '0')}`;
+}
+function updateUsage(seconds) {
+  if (!Number.isFinite(seconds) || seconds < 0) return;
+  $('usage').textContent = String(seconds); $('sessionTime').textContent = formatSeconds(seconds);
+  $('estimatedCost').textContent = liveUsdPerMinute === null ? '—' : `$${(seconds / 60 * liveUsdPerMinute).toFixed(2)}`;
+}
+function finishCaptionTurn(current, role) {
+  const turn = current.captionTurn;
+  if (!turn || (role && turn.role !== role)) return;
+  turn.row.className = `message ${turn.role}`; turn.stamp.className = 'stamp';
+  turn.stamp.textContent = `${turn.name} · ${turn.time}`;
+  current.captionTurn = null;
+}
+function caption(current, role, event) {
+  if (typeof event.delta !== 'string' || !event.delta) return;
+  const target = $('conversation'), previous = current.captionTurn;
+  const pause = previous && Number.isFinite(event.start_ms) && Number.isFinite(previous.endMs)
+    && event.start_ms - previous.endMs >= 5000;
+  if (previous && (previous.role !== role || pause)) finishCaptionTurn(current);
+  if (!current.captionTurn) {
+    const row = document.createElement('div'); row.className = `message ${role} speaking`;
+    const segment = document.createElement('div'); segment.className = 'bubble';
+    const stamp = document.createElement('span'); stamp.className = 'stamp speaking';
+    const viaOrchestrator = role === 'output' && current.nextCaptionViaOrchestrator;
+    const name = role === 'input' ? 'You' : `Assistant${viaOrchestrator ? ' · via orchestrator' : ''}`;
+    const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    stamp.textContent = `${name} · speaking…`;
+    row.append(segment, stamp); target.append(row);
+    current.captionTurn = { role, row, segment, stamp, name, time, endMs: null };
+    if (role === 'output') current.nextCaptionViaOrchestrator = false;
+    $('conversationEmpty').hidden = true;
+  }
+  const turn = current.captionTurn;
+  turn.segment.textContent += event.delta;
+  const end = Number.isFinite(event.end_ms) ? event.end_ms : event.start_ms;
+  if (Number.isFinite(end)) turn.endMs = Math.max(turn.endMs ?? end, end);
+  current.captions[role].set(Number.isFinite(event.start_ms) ? event.start_ms : 0, turn.segment);
+  target.scrollTop = target.scrollHeight;
+}
+function sendEvent(current, type) {
+  if (!current.started || current.closedEvent || current.dc?.readyState !== 'open') return false;
+  try { current.dc.send(JSON.stringify({ type })); return true; } catch { return false; }
+}
+function safeErrorTag(value) {
+  return typeof value === 'string' && /^[a-z0-9_.-]{1,64}$/.test(value) ? value : 'unknown';
+}
+function closeViaServer(current, beacon = false) {
+  if (serverMode !== 'client' || !current.sessionId || current.closedEvent) return;
+  const url = `/api/session/${encodeURIComponent(current.sessionId)}/close`;
+  try { if (beacon && navigator.sendBeacon?.(url)) return; } catch {}
+  void fetch(url, { method: 'POST', keepalive: true }).catch(() => eventLog('close.backup_failed', 'Server close could not be reached'));
+}
+function renderBlockedBanner(status) {
+  const blocked = status?.state === 'blocked';
+  $('blockedBanner').hidden = !blocked;
+  $('blockedBanner').textContent = blocked
+    ? `Heads up: your orchestrator is waiting on ${status.kind === 'question' ? 'a question' : 'a permission prompt'} in its terminal. Please clear it.` : '';
+}
+async function pollServerStatus(current) {
+  if (serverMode !== 'client' || call !== current || !current.sessionId || current.serverEnded) return;
+  try {
+    const response = await fetch(`/api/session/${encodeURIComponent(current.sessionId)}/status`);
+    if (!response.ok && ![404, 409].includes(response.status)) return;
+    const status = response.ok ? await response.json() : { state: 'ended', closed: false };
+    if (call === current && status.orchestrator) renderBlockedBanner(status.orchestrator);
+    if (call === current && status.state === 'closing' && status.reason === 'sideband_lost' && phase !== 'closing') {
+      current.cancelled = true;
+      setPhase('closing', 'Server connection lost · closing…');
+      $('notice').textContent = 'The server connection was lost. Closing this voice session…';
+      sendEvent(current, 'session.close');
+    }
+    if (call !== current || status.state !== 'ended') return;
+    current.serverEnded = true;
+    if (!status.closed) sendEvent(current, 'session.close');
+    cleanup(current);
+    if (Number.isFinite(status.usageSeconds)) updateUsage(status.usageSeconds);
+    setPhase('idle', status.closed ? 'Disconnected · server closure confirmed' : 'Disconnected · closure unconfirmed');
+    $('delegation').textContent = 'Closed';
+    $('notice').textContent = status.closed ? 'The server ended this voice session. You can connect again.'
+      : 'The server connection ended. You can connect again; billing closure is unconfirmed.';
+    eventLog('server.session_ended', status.closed ? 'Closure confirmed' : 'Closure unconfirmed');
+  } catch {}
+}
+function onEvent(current, event) {
+  if (call !== current || !event || typeof event.type !== 'string') return;
+  if (event.type === 'session.started') {
+    current.started = true;
+    for (const resolve of current.startedWaiters) resolve(event);
+    current.startedWaiters.clear();
+    if (phase === 'connecting' && !current.cancelled) setPhase('connected', 'Connected');
+    $('delegation').textContent = 'Listening';
+  }
+  if (event.type === 'session.delegation.created') $('delegation').textContent = serverMode === 'client' ? 'Checking with orchestrator…' : 'Checking…';
+  if (event.type === 'session.commentary.appended') {
+    $('delegation').textContent = 'Reply ready'; finishCaptionTurn(current, 'output');
+    current.nextCaptionViaOrchestrator = serverMode === 'client';
+  }
+  if (event.type === 'session.thinking.appended') $('delegation').textContent = 'Request updated';
+  if (event.type === 'session.input_transcript.delta') caption(current, 'input', event);
+  if (event.type === 'session.output_transcript.delta') caption(current, 'output', event);
+  if (event.type === 'session.input_transcript.done') finishCaptionTurn(current, 'input');
+  if (['session.output_transcript.done', 'session.output_audio.done'].includes(event.type)) finishCaptionTurn(current, 'output');
+  if (['response.done', 'session.response.done', 'session.closed'].includes(event.type)) finishCaptionTurn(current);
+  const seconds = event.usage?.seconds;
+  if (typeof seconds === 'number' && Number.isFinite(seconds)) updateUsage(seconds);
+  if (['session.started', 'session.delegation.created', 'session.commentary.appended', 'session.thinking.appended', 'session.usage.updated', 'session.closed', 'error'].includes(event.type)) {
+    const detail = event.type === 'session.closed' ? `reason=${event.reason || 'unknown'}, usage.seconds=${seconds ?? 'unknown'}`
+      : event.type === 'error' ? `code=${safeErrorTag(event.error?.code)}, type=${safeErrorTag(event.error?.type)}` : (seconds === undefined ? '' : `usage.seconds=${seconds}`);
+    eventLog(event.type, detail);
+  }
+  if (event.type === 'session.closed') {
+    current.closedEvent = event;
+    for (const resolve of current.startedWaiters) resolve(event);
+    current.startedWaiters.clear();
+    for (const resolve of current.closedWaiters) resolve(event);
+    current.closedWaiters.clear();
+    cleanup(current);
+    setPhase('idle', 'Disconnected · session.closed confirmed');
+    $('notice').textContent = `Session closed: ${event.reason || 'unknown'}. Final usage: ${seconds ?? 'unknown'} seconds.`;
+    $('delegation').textContent = 'Closed';
+  }
+}
+function waitForStarted(current, timeoutMs) {
+  if (current.started || current.closedEvent) return Promise.resolve(current.closedEvent || { type: 'session.started' });
+  if (current.cleaned) return Promise.resolve(null);
+  return new Promise(resolve => {
+    const done = event => { clearTimeout(timer); current.startedWaiters.delete(done); resolve(event); };
+    const timer = setTimeout(() => done(null), timeoutMs);
+    current.startedWaiters.add(done);
+  });
+}
+function waitForClosed(current, timeoutMs) {
+  if (current.closedEvent) return Promise.resolve(current.closedEvent);
+  return new Promise(resolve => {
+    const done = event => { clearTimeout(timer); current.closedWaiters.delete(done); resolve(event); };
+    const timer = setTimeout(() => done(null), timeoutMs);
+    current.closedWaiters.add(done);
+  });
+}
+function waitForIce(current) {
+  if (current.pc.iceGatheringState === 'complete') return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const done = error => {
+      clearTimeout(timer); current.pc.removeEventListener('icegatheringstatechange', changed);
+      current.cancelIce = null;
+      error ? reject(error) : resolve();
+    };
+    const changed = () => { if (current.pc.iceGatheringState === 'complete') done(); };
+    const timer = setTimeout(() => done(new Error('ICE gathering timed out')), 10000);
+    current.cancelIce = () => done(new Error('Connection cancelled'));
+    current.pc.addEventListener('icegatheringstatechange', changed);
+    changed();
+  });
+}
+function waitForChannel(current) {
+  if (current.dc.readyState === 'open') return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => done(new Error('Data channel timed out')), 10000);
+    const done = error => {
+      clearTimeout(timer); current.channelReady = null;
+      error ? reject(error) : resolve();
+    };
+    current.channelReady = done;
+  });
+}
+function cleanup(current) {
+  if (current.cleaned) return;
+  current.cleaned = true; finishCaptionTurn(current);
+  clearInterval(current.meterTimer);
+  clearInterval(current.statusTimer);
+  current.cancelIce?.();
+  current.channelReady?.(new Error('Connection cancelled'));
+  current.abortController?.abort();
+  for (const resolve of current.startedWaiters) resolve(null);
+  current.startedWaiters.clear();
+  for (const resolve of current.closedWaiters) resolve(null);
+  current.closedWaiters.clear();
+  for (const track of current.mic?.getTracks() || []) track.stop();
+  for (const track of current.unlockStream?.getTracks() || []) track.stop();
+  for (const track of current.remoteStream?.getTracks() || []) track.stop();
+  for (const node of current.nodes) node.disconnect();
+  try { current.unlockSource?.stop(); } catch {}
+  if (current.dc) { current.dc.onclose = null; current.dc.close(); }
+  if (current.pc) { current.pc.onconnectionstatechange = null; current.pc.ontrack = null; current.pc.close(); }
+  if (current.context) void current.context.close().catch(() => {});
+  if (call === current) { audio.pause(); audio.srcObject = null; call = null; meter.reset(); renderBlockedBanner({ state: 'idle' }); }
+  $('micRms').textContent = '0.000'; $('remoteRms').textContent = '0.000';
+}
+async function disconnect() {
+  const current = call;
+  if (!current || phase === 'closing') return;
+  current.cancelled = true;
+  if (!current.sessionId) {
+    cleanup(current); setPhase('idle', 'Connection cancelled');
+    $('notice').textContent = current.creatingSession ? 'Connection cancelled during session creation; upstream closure is unconfirmed.' : '';
+    return;
+  }
+  setPhase('closing', current.started ? 'Closing · waiting for session.closed…' : 'Closing · waiting for session.started…');
+  if (!current.started && !current.closedEvent) await waitForStarted(current, 10000);
+  let event = current.closedEvent;
+  if (current.started && !event && call === current) {
+    // Install the waiter before sending; the acknowledgement may arrive immediately.
+    const closed = waitForClosed(current, 10000);
+    const sent = sendEvent(current, 'session.close');
+    if (!sent) { closeViaServer(current); eventLog('close.pending', 'Data channel unavailable; requesting server close'); }
+    event = await closed;
+  }
+  if (!event) closeViaServer(current);
+  cleanup(current);
+  if (!call && !current.serverEnded) {
+    setPhase('idle', event ? 'Disconnected · session.closed confirmed' : 'Disconnected · close unconfirmed');
+    if (!event) $('notice').textContent = 'Session start or close acknowledgement timed out. Local audio stopped; billing termination is unconfirmed.';
+  }
+}
+async function connect() {
+  if (call || !healthReady) return;
+  const current = { pc: null, dc: null, context: null, mic: null, nodes: [], captions: { input: new Map(), output: new Map() },
+    startedWaiters: new Set(), closedWaiters: new Set(), abortController: new AbortController(), started: false, cancelled: false, muted: false, cleaned: false };
+  call = current;
+  setPhase('connecting', 'Connecting…'); $('notice').textContent = '';
+  $('session').textContent = '—'; updateUsage(0);
+  $('conversation').replaceChildren(); $('conversationEmpty').hidden = false;
+  $('mute').textContent = 'Mute Mic'; meter.reset();
+  try {
+    // Unlock audio synchronously in the tap, before awaiting microphone permission.
+    const AudioContextImpl = window.AudioContext || window.webkitAudioContext;
+    current.context = new AudioContextImpl();
+    void current.context.resume().catch(() => eventLog('audio.resume', 'Tap the page if audio is paused'));
+    const silent = current.context.createGain(); silent.gain.value = 0;
+    const destination = current.context.createMediaStreamDestination();
+    current.unlockSource = current.context.createOscillator();
+    current.unlockSource.connect(silent); silent.connect(destination); current.unlockSource.start();
+    current.nodes.push(silent, destination); current.unlockStream = destination.stream;
+    audio.srcObject = destination.stream;
+    void audio.play().catch(() => eventLog('audio.play', 'Audio playback needs a tap'));
+    const mic = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+    if (call !== current || current.cancelled) { for (const track of mic.getTracks()) track.stop(); return; }
+    current.mic = mic;
+    current.localAnalyser = analyserFor(current, mic);
+    current.pc = new RTCPeerConnection();
+    current.pc.ontrack = event => {
+      if (call !== current) return;
+      current.remoteStream = new MediaStream([event.track]);
+      audio.srcObject = current.remoteStream;
+      void audio.play().catch(() => { $('notice').textContent = 'Tap anywhere on the page to play assistant audio.'; });
+      current.remoteAnalyser = analyserFor(current, current.remoteStream);
+      try { current.unlockSource.stop(); } catch {}
+      for (const track of current.unlockStream.getTracks()) track.stop();
+    };
+    for (const track of mic.getTracks()) current.pc.addTrack(track, mic);
+    current.dc = current.pc.createDataChannel('oai-events');
+    current.dc.onmessage = message => {
+      try { onEvent(current, JSON.parse(message.data)); } catch { eventLog('event.invalid', 'Ignored unreadable voice event'); }
+    };
+    current.dc.onopen = () => {
+      current.channelReady?.();
+    };
+    current.dc.onclose = () => {
+      if (call !== current || current.closedEvent || phase === 'closing') return;
+      $('notice').textContent = 'Data channel closed before session.closed. Billing termination is unconfirmed.';
+      closeViaServer(current);
+      cleanup(current); setPhase('idle', 'Disconnected · close unconfirmed');
+    };
+    current.pc.onconnectionstatechange = () => {
+      if (call === current && current.pc.connectionState === 'failed' && phase !== 'closing') {
+        eventLog('connection.failed'); void disconnect();
+      }
+    };
+    await current.pc.setLocalDescription(await current.pc.createOffer());
+    if (call !== current || current.cancelled) return;
+    await waitForIce(current);
+    if (call !== current || current.cancelled) return;
+    current.creatingSession = true;
+    const response = await fetch('/api/session', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sdp: current.pc.localDescription.sdp }), signal: AbortSignal.any([current.abortController.signal, AbortSignal.timeout(25000)]) });
+    if (!response.ok) {
+      let body;
+      try { body = await response.json(); } catch {}
+      current.brokerFailure = `Session broker HTTP ${response.status}`
+        + (Number.isInteger(body?.upstreamStatus) ? `; upstream HTTP ${body.upstreamStatus}` : '')
+        + `; code=${safeErrorTag(body?.upstreamCode)}`;
+      throw new Error('Session broker rejected the request');
+    }
+    const result = await response.json();
+    if (call !== current || current.cancelled) return;
+    current.creatingSession = false;
+    current.sessionId = result.session.id; trialSessionId = result.session.id;
+    if (serverMode === 'client') current.statusTimer = setInterval(() => { void pollServerStatus(current); }, 1000);
+    $('session').textContent = result.session.id;
+    await current.pc.setRemoteDescription({ type: 'answer', sdp: result.transport.sdp });
+    if (call !== current || current.cancelled) return;
+    await waitForChannel(current);
+    if (call !== current || current.cancelled) return;
+    const started = await waitForStarted(current, 10000);
+    if (call !== current || current.cancelled) return;
+    if (started?.type !== 'session.started') throw new Error('Session start timed out');
+    current.meterTimer = setInterval(() => pollAudio(current), 10);
+  } catch {
+    if (call !== current || current.cancelled) return;
+    eventLog('connection.error', current.brokerFailure || 'Could not establish voice session');
+    if (current.sessionId) {
+      $('notice').textContent = 'Connection failed after session creation. Attempting graceful close…';
+      await disconnect();
+    } else {
+      cleanup(current); setPhase('idle', 'Connection failed');
+      $('notice').textContent = current.brokerFailure || 'Could not connect. Check microphone permission, browser WebRTC support, and the local server. If session creation timed out, upstream closure is unconfirmed.';
+    }
+  }
+}
+$('connect').addEventListener('click', connect);
+$('disconnect').addEventListener('click', () => { void disconnect(); });
+$('mute').addEventListener('click', () => {
+  if (!call || phase !== 'connected') return;
+  call.muted = !call.muted;
+  for (const track of call.mic.getAudioTracks()) track.enabled = !call.muted;
+  sendEvent(call, call.muted ? 'session.input_audio.mute' : 'session.input_audio.unmute');
+  $('mute').textContent = call.muted ? 'Unmute Mic' : 'Mute Mic';
+  $('notice').textContent = call.muted ? 'Mic muted. Session usage continues until Disconnect.' : '';
+  meter.reset();
+});
+$('reset').addEventListener('click', () => { trials.length = 0; meter.reset(); renderTrials(); });
+$('copy').addEventListener('click', async () => {
+  const ack = summary(trials.filter(t => 'ackMs' in t).map(t => t.ackMs));
+  const stop = summary(trials.filter(t => 'stopMs' in t).map(t => t.stopMs));
+  const data = JSON.stringify({ mode: $('mode').textContent, sessionId: trialSessionId,
+    threshold: Number($('threshold').value), silenceHangMs: Number($('hang').value), ack, stop, trials }, null, 2);
+  try { await navigator.clipboard.writeText(data); $('notice').textContent = 'Trials JSON copied.'; }
+  catch { $('notice').textContent = 'Clipboard unavailable. Trials JSON is shown below for copying.'; eventLog('trials.json', data); }
+});
+for (const id of ['threshold', 'hang']) $(id).addEventListener('input', () => {
+  $(id + 'Value').textContent = id === 'threshold' ? Number($(id).value).toFixed(3) : $(id).value;
+  meter.reset();
+});
+window.addEventListener('pointerdown', () => {
+  if (call?.context?.state === 'suspended') void call.context.resume().catch(() => {});
+  if (call && audio.paused) void audio.play().catch(() => {});
+});
+window.addEventListener('pagehide', () => {
+  if (!call) return;
+  const current = call;
+  sendEvent(current, 'session.close');
+  closeViaServer(current, true);
+  current.cancelled = true;
+  clearInterval(current.meterTimer);
+  clearInterval(current.statusTimer);
+  for (const track of current.mic?.getTracks() || []) track.stop();
+  // Leave dc/pc open here so the queued session.close can flush during unload.
+  // The browser owns teardown; client mode also requests server-side closure.
+});
+async function loadHealth() {
+  try {
+    const response = await fetch('/api/health');
+    if (!response.ok) throw new Error();
+    const health = await response.json();
+    serverMode = health.mode;
+    liveUsdPerMinute = Number.isFinite(health.liveUsdPerMinute) && health.liveUsdPerMinute >= 0 ? health.liveUsdPerMinute : null;
+    $('rateLabel').textContent = liveUsdPerMinute === null ? 'Rate unavailable' : `at $${liveUsdPerMinute.toFixed(2)}/active min`;
+    if (Number.isFinite(health.maxSessionMs) && health.maxSessionMs > 0) $('sessionLimit').textContent = formatSeconds(health.maxSessionMs / 1000);
+    updateUsage(Number($('usage').textContent) || 0);
+    $('mode').textContent = serverMode === 'responses' ? 'M4a: Built-in' : 'M4b: Orchestrator';
+    healthReady = serverMode === 'responses' || serverMode === 'client';
+    setPhase('idle', 'Disconnected');
+  } catch { $('mode').textContent = 'Server unavailable'; $('notice').textContent = 'Could not read server health. Reload after starting the local server.'; }
+}
+void loadHealth();
+</script>
+</body>
+</html>

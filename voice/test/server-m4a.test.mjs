@@ -1,0 +1,724 @@
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import http from 'node:http';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { spawnSync } from 'node:child_process';
+import { test } from 'node:test';
+import vm from 'node:vm';
+import { loadConfig } from '../src/config.mjs';
+import { createAppServer } from '../src/server.mjs';
+
+const apiKey = 'obviously-fake-test-key-not-a-credential';
+const offer = 'v=0\r\ns=fake-offer\r\n';
+const answer = 'v=0\r\ns=fake-answer\r\n';
+
+async function fixture(t, fetchImpl, env = {}) {
+  const logs = [];
+  const calls = [];
+  const config = loadConfig({ ...env, PORT: '0' });
+  const server = createAppServer({ config, apiKey, log: entry => logs.push(entry),
+    fetchImpl: async (...args) => {
+      calls.push(args);
+      return fetchImpl ? fetchImpl(...args) : new Response(JSON.stringify({ session: { id: 'live_fake' },
+        transport: { type: 'webrtc', sdp: answer }, private_field: apiKey }), { status: 201 });
+    } });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise((resolve, reject) => {
+    server.close(error => error ? reject(error) : resolve());
+    server.closeAllConnections();
+  }));
+  const url = `http://127.0.0.1:${server.address().port}`;
+  const post = (body, options = {}) => fetch(`${url}/api/session`, { method: 'POST', body,
+    headers: { Origin: url, 'Content-Type': 'application/json', ...options.headers } });
+  return { url, post, logs, calls };
+}
+
+test('GET / serves uncached HTML with a WebRTC-compatible CSP', async t => {
+  const { url } = await fixture(t);
+  const response = await fetch(url);
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get('content-type'), /text\/html; charset=utf-8/);
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  assert.ok(response.headers.get('content-security-policy').includes("connect-src 'self'"));
+  assert.ok(response.headers.get('content-security-policy').includes("media-src 'self' blob:"));
+  assert.match(await response.text(), /<!doctype html>/i);
+});
+
+test('health and session routes return only public fields; logs omit all sensitive input', async t => {
+  const { url, post, logs, calls } = await fixture(t);
+  const health = await fetch(`${url}/api/health`);
+  assert.equal(health.status, 200);
+  assert.deepEqual(await health.json(), { ok: true, mode: 'responses', voice: 'meridian', liveUsdPerMinute: 0.05, maxSessionMs: 1_800_000 });
+  const session = await post(JSON.stringify({ sdp: offer }));
+  assert.equal(session.status, 201);
+  assert.equal(session.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(await session.json(), { session: { id: 'live_fake' }, transport: { type: 'webrtc', sdp: answer } });
+  assert.equal(calls.length, 1);
+  assert.equal(logs.length, 2);
+  for (const log of logs) assert.deepEqual(Object.keys(log).sort(), ['event', 'ms', 'sessionId', 'status', 'ts']);
+  const serialized = JSON.stringify(logs);
+  for (const forbidden of [apiKey, offer, answer, 'Authorization', 'sdp']) assert.ok(!serialized.includes(forbidden));
+});
+
+test('malformed JSON, invalid body shapes and missing SDP return 400 without upstream calls', async t => {
+  const { post, calls } = await fixture(t);
+  for (const body of ['{', '{}', 'null', '[]', '"string"', '{"sdp":"not-sdp"}']) {
+    assert.equal((await post(body)).status, 400);
+  }
+  assert.equal(calls.length, 0);
+});
+
+test('body limit handles both declared and chunked requests', async t => {
+  const { url, post, calls } = await fixture(t);
+  assert.equal((await post('a'.repeat(64 * 1024 + 1))).status, 413);
+  const status = await new Promise((resolve, reject) => {
+    const req = http.request(`${url}/api/session`, { method: 'POST', headers: { Origin: url } }, res => {
+      res.resume();
+      res.on('end', () => resolve(res.statusCode));
+    });
+    req.on('error', reject);
+    req.write('a'.repeat(32 * 1024));
+    req.end('b'.repeat(32 * 1024 + 1));
+  });
+  assert.equal(status, 413);
+  assert.equal(calls.length, 0);
+});
+
+test('authorization happens before routing or upstream calls', async t => {
+  const { url, post, calls } = await fixture(t);
+  assert.equal((await post(JSON.stringify({ sdp: offer }), { headers: { Origin: 'https://evil.example' } })).status, 403);
+  // Node's fetch replaces Host; use raw HTTP to exercise a forged Host header.
+  const forgedHostStatus = await new Promise((resolve, reject) => {
+    http.get(`${url}/api/health`, { headers: { Host: 'evil.example' } }, res => {
+      res.resume();
+      res.on('end', () => resolve(res.statusCode));
+    }).on('error', reject);
+  });
+  assert.equal(forgedHostStatus, 403);
+  assert.equal((await fetch(`${url}/missing`, { headers: { 'Tailscale-User-Login': 'user@example.com' } })).status, 403);
+  assert.equal(calls.length, 0);
+});
+
+test('unknown routes return 404 and known routes reject wrong methods with Allow', async t => {
+  const { url } = await fixture(t);
+  assert.equal((await fetch(`${url}/missing`)).status, 404);
+  const response = await fetch(`${url}/api/session`);
+  assert.equal(response.status, 405);
+  assert.equal(response.headers.get('allow'), 'POST');
+  assert.equal((await fetch(`${url}/api/health`, { method: 'POST', headers: { Origin: url } })).status, 405);
+});
+
+test('upstream failures return sanitized errors and logs', async t => {
+  const { post, logs } = await fixture(t, async () => { throw new Error(apiKey); });
+  const response = await post(JSON.stringify({ sdp: offer }));
+  assert.equal(response.status, 502);
+  const body = await response.text();
+  assert.ok(!body.includes(apiKey));
+  assert.ok(!JSON.stringify(logs).includes(apiKey));
+});
+
+test('CLI rejects an insecure fake key before starting a listener', t => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'console-voice-cli-fixture-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const keyPath = path.join(dir, 'fake-key');
+  writeFileSync(keyPath, apiKey, { mode: 0o644 });
+  const result = spawnSync(process.execPath, ['src/server.mjs'], { cwd: new URL('..', import.meta.url),
+    env: { ...process.env, OPENAI_KEY_FILE: keyPath, HOST: '127.0.0.1', PORT: '0' }, encoding: 'utf8' });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /mode 0644/);
+  assert.ok(!`${result.stderr}${result.stdout}`.includes(apiKey));
+  assert.ok(!result.stdout.includes('server.listening'));
+});
+
+const clientHtml = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
+const clientScript = clientHtml.match(/<script>([\s\S]*?)<\/script>/)?.[1];
+
+test('browser script passes node --check without a bundler', () => {
+  assert.ok(clientScript);
+  const result = spawnSync(process.execPath, ['--check', '--input-type=commonjs'], { input: clientScript, encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+});
+
+function browserFixture() {
+  class Element {
+    textContent = ''; children = []; listeners = {}; value = ''; paused = true;
+    append(...children) { this.children.push(...children); }
+    replaceChildren(...children) { this.children = children; }
+    addEventListener(type, listener) { this.listeners[type] = listener; }
+    get childElementCount() { return this.children.length; }
+    play() { this.paused = false; return Promise.resolve(); }
+    pause() { this.paused = true; }
+  }
+  const elements = new Map();
+  const get = id => { if (!elements.has(id)) elements.set(id, new Element()); return elements.get(id); };
+  get('threshold').value = '0.02'; get('hang').value = '150';
+  const timers = new Map(); let nextTimer = 0;
+  const listeners = {};
+  const context = vm.createContext({
+    document: { getElementById: get, createElement: () => new Element() },
+    window: { addEventListener: (type, listener) => { listeners[type] = listener; } },
+    navigator: {}, fetch: () => new Promise(() => {}), AbortSignal, AbortController,
+    performance: { now: () => 0 },
+    setTimeout: (fn, ms) => { timers.set(++nextTimer, { fn, ms }); return nextTimer; },
+    clearTimeout: id => timers.delete(id), setInterval: () => 0, clearInterval: () => {},
+  });
+  vm.runInContext(clientScript, context);
+  return { context, get, timers, listeners, run: script => vm.runInContext(script, context) };
+}
+
+test('audio meter measures ack from waveform silence, including replies inside the hang window', () => {
+  const browser = browserFixture();
+  browser.run(`
+    var recorded = [];
+    var measured = new LatencyMeter((field, value) => recorded.push({ field, value }));
+    measured.sample(.1, 0, 0, .02, 150);
+    measured.sample(.1, 0, 100, .02, 150);
+    measured.sample(0, 0, 250, .02, 150);
+    measured.sample(0, .1, 400, .02, 150);
+  `);
+  assert.deepEqual(JSON.parse(browser.run('JSON.stringify(recorded)')), [{ field: 'ackMs', value: 300 }]);
+  browser.run(`
+    recorded.length = 0; measured.reset();
+    measured.sample(.1, 0, 0, .02, 150);
+    measured.sample(.1, 0, 100, .02, 150);
+    measured.sample(0, .1, 180, .02, 150);
+    measured.sample(0, .1, 250, .02, 150);
+  `);
+  assert.deepEqual(JSON.parse(browser.run('JSON.stringify(recorded)')), [{ field: 'ackMs', value: 80 }]);
+});
+
+test('audio meter ignores late acknowledgements and speech already playing before the mic ended', () => {
+  const browser = browserFixture();
+  browser.run(`
+    var recorded = [];
+    var measured = new LatencyMeter((field, value) => recorded.push({ field, value }));
+    measured.sample(.1, 0, 0, .02, 150);
+    measured.sample(0, 0, 150, .02, 150);
+    measured.sample(0, .1, 5100, .02, 150);
+    measured.reset();
+    measured.sample(0, .1, 0, .02, 150);
+    measured.sample(.1, .1, 100, .02, 150);
+    measured.sample(.1, .1, 200, .02, 150);
+    measured.sample(0, .1, 350, .02, 150);
+  `);
+  assert.equal(browser.run('recorded.filter(value => value.field === "ackMs").length'), 0);
+});
+
+test('interruption meter requires 100 ms of speech and keeps a short barge-in until audio stops', () => {
+  const browser = browserFixture();
+  browser.run(`
+    var recorded = [];
+    var measured = new LatencyMeter((field, value) => recorded.push({ field, value }));
+    measured.sample(0, .1, 0, .02, 150);
+    measured.sample(.1, .1, 100, .02, 150);
+    measured.sample(.1, .1, 200, .02, 150);
+    measured.sample(0, .1, 350, .02, 150);
+    measured.sample(0, .1, 600, .02, 150);
+    measured.sample(0, 0, 750, .02, 150);
+  `);
+  assert.deepEqual(JSON.parse(browser.run('JSON.stringify(recorded)')), [{ field: 'stopMs', value: 500 }]);
+  browser.run(`
+    recorded.length = 0; measured.reset();
+    measured.sample(0, .1, 0, .02, 150);
+    measured.sample(.1, .1, 100, .02, 150);
+    measured.sample(0, .1, 150, .02, 150);
+    measured.sample(0, .1, 250, .02, 150);
+    measured.sample(0, 0, 400, .02, 150);
+  `);
+  assert.equal(browser.run('recorded.length'), 0);
+});
+
+test('a fast interruption stop is recorded after the mic speech is confirmed', () => {
+  const browser = browserFixture();
+  browser.run(`
+    var recorded = [];
+    var measured = new LatencyMeter((field, value) => recorded.push({ field, value }));
+    measured.sample(0, .1, 0, .02, 150);
+    measured.sample(.1, .1, 100, .02, 150);
+    measured.sample(.1, .1, 140, .02, 150);
+    measured.sample(.1, 0, 200, .02, 150);
+    measured.sample(.1, 0, 290, .02, 150);
+  `);
+  assert.deepEqual(JSON.parse(browser.run('JSON.stringify(recorded)')), [{ field: 'stopMs', value: 40 }]);
+});
+
+function fakeActiveCall(browser) {
+  browser.run(`
+    var operations = [];
+    healthReady = true;
+    var active = { nodes: [], closedWaiters: new Set(), startedWaiters: new Set(), started: true, sessionId: 'live_active_fake',
+      captions: { input: new Map(), output: new Map() },
+      mic: { getTracks: () => [{ stop: () => operations.push('mic.stop') }] },
+      pc: { close: () => operations.push('pc.close') },
+      dc: { readyState: 'open', close: () => operations.push('dc.close'),
+        send: value => operations.push(JSON.parse(value).type) } };
+    call = active; setPhase('connected', 'Connected');
+  `);
+}
+
+test('graceful disconnect registers its waiter before sending and keeps mic until session.closed', async () => {
+  const browser = browserFixture(); fakeActiveCall(browser);
+  const closing = browser.run('disconnect()');
+  assert.equal(browser.run('phase'), 'closing');
+  assert.deepEqual(JSON.parse(browser.run('JSON.stringify(operations)')), ['session.close']);
+  assert.equal(browser.timers.size, 1);
+  browser.run('onEvent(active, { type: "session.closed", usage: { seconds: 25 }, reason: "close_requested" })');
+  await closing;
+  assert.deepEqual(JSON.parse(browser.run('JSON.stringify(operations)')), ['session.close', 'mic.stop', 'dc.close', 'pc.close']);
+  assert.equal(browser.run('call'), null);
+  assert.equal(browser.get('usage').textContent, '25');
+  assert.match(browser.get('status').textContent, /session.closed confirmed/);
+  assert.equal(browser.timers.size, 0);
+});
+
+test('immediate close acknowledgement and close timeout both release local resources', async () => {
+  const browser = browserFixture(); fakeActiveCall(browser);
+  browser.run('active.dc.send = () => onEvent(active, { type: "session.closed", usage: { seconds: 1 }, reason: "close_requested" })');
+  await browser.run('disconnect()');
+  assert.equal(browser.run('call'), null);
+  assert.equal(browser.timers.size, 0);
+  fakeActiveCall(browser);
+  const closing = browser.run('disconnect()');
+  const [timer] = browser.timers.values();
+  assert.equal(timer.ms, 10000);
+  timer.fn(); await closing;
+  assert.match(browser.get('notice').textContent, /billing termination is unconfirmed/);
+  assert.ok(browser.run('operations.includes("mic.stop")'));
+  assert.equal(browser.run('call'), null);
+});
+
+test('pagehide sends session.close and stops the mic without closing the data channel or peer', () => {
+  const browser = browserFixture(); fakeActiveCall(browser);
+  browser.listeners.pagehide();
+  assert.deepEqual(JSON.parse(browser.run('JSON.stringify(operations)')), ['session.close', 'mic.stop']);
+  assert.equal(browser.run('active.cancelled'), true);
+});
+
+test('consecutive transcript deltas append verbatim into one bubble per speaker turn', () => {
+  const browser = browserFixture(); fakeActiveCall(browser);
+  browser.run(`
+    onEvent(active, { type: 'session.input_transcript.delta', start_ms: 100, end_ms: 150, delta: 'Hello ' });
+    onEvent(active, { type: 'session.input_transcript.delta', start_ms: 200, end_ms: 250, delta: '<there>' });
+    onEvent(active, { type: 'session.output_transcript.delta', start_ms: 300, delta: 'Hi' });
+    onEvent(active, { type: 'session.output_transcript.delta', start_ms: 400, delta: ' Tejas.' });
+  `);
+  assert.equal(browser.run('active.captions.input.get(100).textContent'), 'Hello <there>');
+  assert.equal(browser.run('active.captions.output.get(300).textContent'), 'Hi Tejas.');
+  const rows = browser.get('conversation').children;
+  assert.equal(rows.length, 2); assert.equal(rows[0].className, 'message input');
+  assert.equal(rows[1].className, 'message output speaking');
+  assert.match(rows[0].children[1].textContent, /^You · /);
+  assert.equal(rows[1].children[1].textContent, 'Assistant · speaking…');
+});
+
+test('statistics report median and max for even and odd sample counts', () => {
+  const browser = browserFixture();
+  assert.deepEqual(JSON.parse(browser.run('JSON.stringify(summary([800, 100, 200, 300]))')), { count: 4, median: 250, max: 800 });
+  assert.deepEqual(JSON.parse(browser.run('JSON.stringify(summary([800, 100, 200]))')), { count: 3, median: 200, max: 800 });
+  assert.deepEqual(JSON.parse(browser.run('JSON.stringify(summary([]))')), { count: 0, median: null, max: null });
+});
+
+function installWebRtcMocks(browser) {
+  browser.run(`
+    var flow = [];
+    var autoStartSession = true;
+    var posted;
+    var stopped = [];
+    var micTrack = { enabled: true, stop: () => stopped.push('mic') };
+    var remoteTrack = { stop: () => stopped.push('remote') };
+    var unlockTrack = { stop: () => stopped.push('unlock') };
+    var micStream = { getTracks: () => [micTrack], getAudioTracks: () => [micTrack] };
+    function audioNode() { return { gain: { value: 1 }, connect(node) { return node; }, disconnect() {},
+      start() {}, stop() {}, getFloatTimeDomainData(samples) { samples.fill(0); } }; }
+    window.AudioContext = class {
+      constructor() { flow.push('context.created'); this.destination = audioNode(); }
+      resume() { flow.push('context.resumed'); return Promise.resolve(); }
+      close() { flow.push('context.closed'); return Promise.resolve(); }
+      createGain() { return audioNode(); }
+      createOscillator() { return audioNode(); }
+      createAnalyser() { return audioNode(); }
+      createMediaStreamSource() { return audioNode(); }
+      createMediaStreamDestination() { return { ...audioNode(), stream: { getTracks: () => [unlockTrack] } }; }
+    };
+    navigator.mediaDevices = { getUserMedia: async options => { flow.push('mic.permission'); return micStream; } };
+    var MediaStream = class { constructor(tracks) { this.tracks = tracks; } getTracks() { return this.tracks; } };
+    var RTCPeerConnection = class {
+      iceGatheringState = 'complete';
+      addTrack() { flow.push('track.added'); }
+      createDataChannel(name) {
+        flow.push('channel:' + name);
+        this.channel = { readyState: 'connecting', close() { flow.push('channel.closed'); },
+          send(value) { flow.push(JSON.parse(value).type); } };
+        return this.channel;
+      }
+      async createOffer() { flow.push('offer.created'); return { type: 'offer', sdp: 'v=0-fake-offer' }; }
+      async setLocalDescription(offer) { this.localDescription = offer; flow.push('offer.set'); }
+      async setRemoteDescription(answer) {
+        flow.push('answer.set:' + answer.sdp);
+        this.ontrack({ track: remoteTrack });
+        this.channel.readyState = 'open'; this.channel.onopen();
+        if (autoStartSession) this.channel.onmessage({ data: JSON.stringify({ type: 'session.started' }) });
+      }
+      close() { flow.push('peer.closed'); }
+    };
+    fetch = async (url, options) => {
+      flow.push('broker:' + url); posted = options;
+      return { ok: true, json: async () => ({ session: { id: 'live_browser_fake' }, transport: { sdp: 'v=0-fake-answer' } }) };
+    };
+    healthReady = true;
+  `);
+}
+
+test('mocked WebRTC flow unlocks audio in the tap, sends SDP, opens events and supports mute', async () => {
+  const browser = browserFixture(); installWebRtcMocks(browser);
+  const connecting = browser.run('connect()');
+  assert.deepEqual(JSON.parse(browser.run('JSON.stringify(flow)')), ['context.created', 'context.resumed', 'mic.permission']);
+  await connecting;
+  assert.equal(browser.run('phase'), 'connected');
+  const flow = JSON.parse(browser.run('JSON.stringify(flow)'));
+  assert.ok(flow.indexOf('channel:oai-events') < flow.indexOf('offer.created'));
+  assert.ok(flow.indexOf('offer.set') < flow.indexOf('broker:/api/session'));
+  assert.ok(flow.includes('answer.set:v=0-fake-answer'));
+  assert.ok(!flow.includes('session.start'));
+  assert.deepEqual(JSON.parse(browser.run('posted.body')), { sdp: 'v=0-fake-offer' });
+  assert.equal(browser.run('posted.headers.Authorization'), undefined);
+  assert.equal(browser.get('session').textContent, 'live_browser_fake');
+  browser.get('mute').listeners.click();
+  assert.equal(browser.run('micTrack.enabled'), false);
+  assert.ok(browser.run('flow.includes("session.input_audio.mute")'));
+  browser.get('mute').listeners.click();
+  assert.equal(browser.run('micTrack.enabled'), true);
+  assert.ok(browser.run('flow.includes("session.input_audio.unmute")'));
+  browser.run('call.dc.send = () => onEvent(call, { type: "session.closed", reason: "close_requested", usage: { seconds: 25 } })');
+  await browser.run('disconnect()');
+  assert.ok(browser.run('stopped.includes("mic")'));
+  assert.ok(browser.run('stopped.includes("remote")'));
+  assert.ok(browser.run('flow.includes("context.closed")'));
+  assert.equal(browser.get('remoteAudio').srcObject, null);
+});
+
+test('closing the page while microphone permission is pending stops any late microphone stream', async () => {
+  const browser = browserFixture(); installWebRtcMocks(browser);
+  browser.run('var allowMic; navigator.mediaDevices.getUserMedia = () => new Promise(resolve => { allowMic = resolve; })');
+  const connecting = browser.run('connect()');
+  browser.listeners.pagehide();
+  browser.run('allowMic(micStream)');
+  await connecting;
+  assert.ok(browser.run('stopped.includes("mic")'));
+  assert.ok(!browser.run('flow.includes("broker:/api/session")'));
+  assert.equal(browser.run('call.cancelled'), true);
+});
+
+test('upstream 401 diagnosis reaches logs and response without the echoed fake key', async t => {
+  const { post, logs } = await fixture(t, async () => new Response(JSON.stringify({ error: {
+    code: 'invalid_api_key', type: 'authentication_error', message: apiKey,
+  } }), { status: 401, headers: { 'x-request-id': 'req_fake_401' } }));
+  const response = await post(JSON.stringify({ sdp: offer }));
+  assert.equal(response.status, 502);
+  const body = await response.json();
+  assert.equal(body.upstreamStatus, 401);
+  assert.equal(body.upstreamCode, 'invalid_api_key');
+  assert.equal(logs[0].upstreamStatus, 401);
+  assert.equal(logs[0].upstreamCode, 'invalid_api_key');
+  assert.equal(logs[0].type, 'authentication_error');
+  assert.equal(logs[0].requestId, 'req_fake_401');
+  assert.ok(!JSON.stringify({ body, logs }).includes(apiKey));
+});
+
+test('data-channel errors display code and type without copying error.message', () => {
+  const browser = browserFixture(); fakeActiveCall(browser);
+  browser.run(`onEvent(active, { type: 'error', error: { code: 'responses_validation_failed', type: 'invalid_request_error', message: 'do-not-copy-this-message' } })`);
+  const log = browser.get('events').children.at(-1).textContent;
+  assert.match(log, /code=responses_validation_failed, type=invalid_request_error/);
+  assert.ok(!log.includes('do-not-copy-this-message'));
+});
+
+test('broker rejection displays upstream status and code without copying error text', async () => {
+  const browser = browserFixture(); installWebRtcMocks(browser);
+  browser.run(`fetch = async () => ({ ok: false, status: 502, json: async () => ({ upstreamStatus: 401, upstreamCode: 'invalid_api_key', error: 'do-not-copy-this-message' }) })`);
+  await browser.run('connect()');
+  assert.match(browser.get('notice').textContent, /upstream HTTP 401; code=invalid_api_key/);
+  assert.ok(!browser.get('notice').textContent.includes('do-not-copy-this-message'));
+});
+
+async function browserUntil(condition) {
+  for (let i = 0; i < 30 && !condition(); i++) await Promise.resolve();
+  assert.ok(condition(), 'Browser did not reach the expected asynchronous state');
+}
+
+test('an open channel stays connecting until session.started; Mute sends no commands early', async () => {
+  const browser = browserFixture(); installWebRtcMocks(browser);
+  browser.run('autoStartSession = false');
+  const connecting = browser.run('connect()');
+  await browserUntil(() => browser.run('call.startedWaiters.size === 1'));
+  assert.equal(browser.run('call.dc.readyState'), 'open');
+  assert.equal(browser.run('phase'), 'connecting');
+  assert.equal(browser.get('mute').disabled, true);
+  // N5 explicitly keeps Disconnect enabled as Cancel while connecting.
+  assert.equal(browser.get('disconnect').disabled, false);
+  browser.get('mute').listeners.click();
+  assert.equal(browser.run('sendEvent(call, "session.input_audio.mute")'), false);
+  assert.equal(browser.run('flow.some(value => value.startsWith("session."))'), false);
+  browser.run('call.dc.onmessage({ data: JSON.stringify({ type: "session.started" }) })');
+  await connecting;
+  assert.equal(browser.run('phase'), 'connected');
+  assert.equal(browser.get('mute').disabled, false);
+  assert.equal(browser.get('disconnect').disabled, false);
+  browser.run('cleanup(call)');
+  assert.equal(browser.timers.size, 0);
+});
+
+test('Disconnect before session.started waits before sending session.close', async () => {
+  const browser = browserFixture(); installWebRtcMocks(browser);
+  browser.run('autoStartSession = false');
+  const connecting = browser.run('connect()');
+  await browserUntil(() => browser.run('call.startedWaiters.size === 1'));
+  const closing = browser.run('disconnect()');
+  assert.equal(browser.run('phase'), 'closing');
+  assert.equal(browser.run('flow.includes("session.close")'), false);
+  browser.run('onEvent(call, { type: "session.started" })');
+  await browserUntil(() => browser.run('flow.includes("session.close")'));
+  assert.equal(browser.run('phase'), 'closing');
+  browser.run('onEvent(call, { type: "session.closed", reason: "close_requested", usage: { seconds: 1 } })');
+  await Promise.all([closing, connecting]);
+  assert.equal(browser.run('call'), null);
+  assert.equal(browser.timers.size, 0);
+  assert.match(browser.get('status').textContent, /session.closed confirmed/);
+});
+
+test('session.closed before session.started ends cancellation without sending commands', async () => {
+  const browser = browserFixture(); installWebRtcMocks(browser);
+  browser.run('autoStartSession = false');
+  const connecting = browser.run('connect()');
+  await browserUntil(() => browser.run('call.startedWaiters.size === 1'));
+  const closing = browser.run('disconnect()');
+  browser.run('onEvent(call, { type: "session.closed", reason: "connection_lost", usage: { seconds: 0 } })');
+  await Promise.all([closing, connecting]);
+  assert.equal(browser.run('flow.some(value => value.startsWith("session."))'), false);
+  assert.equal(browser.run('call'), null);
+  assert.equal(browser.timers.size, 0);
+});
+
+test('session.started waits are bounded in both connect and disconnect', async () => {
+  const browser = browserFixture(); installWebRtcMocks(browser);
+  browser.run('autoStartSession = false');
+  const connecting = browser.run('connect()');
+  await browserUntil(() => browser.run('call.startedWaiters.size === 1'));
+  const [startTimer] = browser.timers.values();
+  assert.equal(startTimer.ms, 10000);
+  startTimer.fn();
+  await browserUntil(() => browser.run('phase === "closing"'));
+  const [cancelTimer] = browser.timers.values();
+  assert.equal(cancelTimer.ms, 10000);
+  cancelTimer.fn();
+  await connecting;
+  assert.equal(browser.run('call'), null);
+  assert.equal(browser.run('flow.includes("session.close")'), false);
+  assert.ok(browser.run('stopped.includes("mic")'));
+  assert.match(browser.get('notice').textContent, /billing termination is unconfirmed/);
+  assert.equal(browser.timers.size, 0);
+});
+
+test('Disconnect cancels a microphone prompt immediately and stops the late stream', async () => {
+  const browser = browserFixture(); installWebRtcMocks(browser);
+  browser.run('var allowMic; navigator.mediaDevices.getUserMedia = () => new Promise(resolve => { allowMic = resolve; })');
+  const connecting = browser.run('connect()');
+  assert.equal(browser.get('disconnect').disabled, false);
+  await browser.run('disconnect()');
+  assert.equal(browser.run('call'), null);
+  assert.match(browser.get('status').textContent, /Connection cancelled/);
+  browser.run('allowMic(micStream)');
+  await connecting;
+  assert.ok(browser.run('stopped.includes("mic")'));
+  assert.equal(browser.run('flow.includes("broker:/api/session")'), false);
+  assert.equal(browser.run('flow.includes("session.close")'), false);
+});
+
+test('Disconnect aborts a pending session POST and reports unconfirmed upstream closure', async () => {
+  const browser = browserFixture(); installWebRtcMocks(browser);
+  browser.run(`fetch = (url, options) => { posted = options; return new Promise((resolve, reject) => {
+    options.signal.addEventListener('abort', () => reject(new Error('cancelled')));
+  }); }`);
+  const connecting = browser.run('connect()');
+  await browserUntil(() => browser.run('posted !== undefined'));
+  await browser.run('disconnect()');
+  await connecting;
+  assert.equal(browser.run('posted.signal.aborted'), true);
+  assert.equal(browser.run('call'), null);
+  assert.ok(browser.run('stopped.includes("mic")'));
+  assert.match(browser.get('notice').textContent, /upstream closure is unconfirmed/);
+});
+
+test('pagehide before session.started stops the microphone without sending an early command', () => {
+  const browser = browserFixture(); fakeActiveCall(browser);
+  browser.run('active.started = false; setPhase("connecting", "Connecting")');
+  browser.listeners.pagehide();
+  assert.deepEqual(JSON.parse(browser.run('JSON.stringify(operations)')), ['mic.stop']);
+});
+
+test('responses-mode rejects sideband close and preserves method and Origin checks', async t => {
+  const { url } = await fixture(t);
+  const endpoint = `${url}/api/session/live_fake/close`;
+  assert.equal((await fetch(endpoint)).status, 405);
+  assert.equal((await fetch(endpoint, { method: 'POST', headers: { Origin: url } })).status, 409);
+  assert.equal((await fetch(endpoint, { method: 'POST', headers: { Origin: 'https://evil.example' } })).status, 403);
+});
+
+test('client-mode health enables Connect and displays the Orchestrator badge', async () => {
+  const browser = browserFixture();
+  browser.run(`fetch = async () => ({ ok: true, json: async () => ({ mode: 'client' }) })`);
+  await browser.run('loadHealth()');
+  assert.equal(browser.run('serverMode'), 'client'); assert.equal(browser.get('connect').disabled, false);
+  assert.equal(browser.get('mode').textContent, 'M4b: Orchestrator');
+});
+
+test('client-mode pagehide uses sendBeacon for the encoded session close fallback', () => {
+  const browser = browserFixture(); fakeActiveCall(browser);
+  browser.run(`serverMode = 'client'; active.sessionId = 'live_fake/id'; var beacons = [];
+    navigator.sendBeacon = url => { beacons.push(url); return true; };`);
+  browser.listeners.pagehide();
+  assert.deepEqual(JSON.parse(browser.run('JSON.stringify(beacons)')), ['/api/session/live_fake%2Fid/close']);
+  assert.deepEqual(JSON.parse(browser.run('JSON.stringify(operations)')), ['session.close', 'mic.stop']);
+});
+
+test('client-mode disconnect falls back to HTTP close when the data channel cannot send', async () => {
+  const browser = browserFixture(); fakeActiveCall(browser);
+  browser.run(`serverMode = 'client'; active.dc.readyState = 'closed'; var backups = [];
+    fetch = async (url, options) => { backups.push({ url, options }); return { ok: true }; };`);
+  const closing = browser.run('disconnect()');
+  assert.equal(browser.run('backups[0].url'), '/api/session/live_active_fake/close');
+  assert.equal(browser.run('backups[0].options.keepalive'), true);
+  const [timer] = browser.timers.values(); timer.fn(); await closing;
+  assert.equal(browser.run('call'), null);
+});
+
+test('commentary and thinking acknowledgements update the delegation indicator and event log', () => {
+  const browser = browserFixture(); fakeActiveCall(browser);
+  browser.run(`onEvent(active, { type: 'session.delegation.created' });`);
+  assert.match(browser.get('delegation').textContent, /Checking/);
+  browser.run(`onEvent(active, { type: 'session.commentary.appended' });`);
+  assert.equal(browser.get('delegation').textContent, 'Reply ready');
+  browser.run(`onEvent(active, { type: 'session.thinking.appended' });`);
+  assert.equal(browser.get('delegation').textContent, 'Request updated');
+  assert.match(browser.get('events').children.at(-1).textContent, /session.thinking.appended/);
+});
+
+for (const confirmed of [false, true]) test(`server-ended status cleans up the browser and enables reconnect (confirmed=${confirmed})`, async () => {
+  const browser = browserFixture(); fakeActiveCall(browser);
+  browser.run(`serverMode = 'client'; active.statusTimer = 123; var cleared = [];
+    clearInterval = id => cleared.push(id);
+    fetch = async () => ({ ok: true, json: async () => ({ state: 'ended', closed: ${confirmed}, usageSeconds: 12 }) });`);
+  await browser.run('pollServerStatus(active)');
+  assert.equal(browser.run('call'), null); assert.equal(browser.run('phase'), 'idle');
+  assert.equal(browser.get('connect').disabled, false);
+  assert.ok(browser.run('operations.includes("mic.stop") && operations.includes("pc.close")'));
+  assert.ok(browser.run('cleared.includes(123)')); assert.equal(browser.get('usage').textContent, '12');
+  assert.match(browser.get('status').textContent, confirmed ? /server closure confirmed/ : /closure unconfirmed/);
+});
+
+test('server status does not get overwritten by a concurrent disconnect waiter', async () => {
+  const browser = browserFixture(); fakeActiveCall(browser);
+  browser.run(`serverMode = 'client'; active.dc.readyState = 'closed';
+    fetch = async () => ({ ok: true, json: async () => ({ state: 'ended', closed: true }) });`);
+  const closing = browser.run('disconnect()');
+  await browser.run('pollServerStatus(active)'); await closing;
+  assert.match(browser.get('status').textContent, /server closure confirmed/);
+  assert.equal(browser.get('connect').disabled, false);
+});
+
+test('server sideband loss displays closing state before final cleanup', async () => {
+  const browser = browserFixture(); fakeActiveCall(browser);
+  browser.run(`serverMode = 'client'; fetch = async () => ({ ok: true,
+    json: async () => ({ state: 'closing', closed: false, reason: 'sideband_lost' }) });`);
+  await browser.run('pollServerStatus(active)');
+  assert.equal(browser.run('phase'), 'closing');
+  assert.match(browser.get('status').textContent, /Server connection lost/);
+  assert.ok(browser.run('operations.includes("session.close")'));
+  browser.run('cleanup(active)');
+});
+
+
+test('conversation bubbles stay in first-arrival order with late deltas and untrusted text', () => {
+  const browser = browserFixture(); fakeActiveCall(browser);
+  browser.run(`
+    onEvent(active, { type: 'session.input_transcript.delta', start_ms: 900, delta: 'Question one?' });
+    onEvent(active, { type: 'session.output_transcript.delta', start_ms: 200, delta: 'Checking.' });
+    onEvent(active, { type: 'session.input_transcript.delta', start_ms: 1200, delta: 'Question two?' });
+    onEvent(active, { type: 'session.output_transcript.delta', start_ms: 200, delta: ' <img src=x onerror=alert(1)>' });
+  `);
+  const rows = browser.get('conversation').children;
+  assert.deepEqual(rows.map(row => row.className), ['message input', 'message output', 'message input', 'message output speaking']);
+  assert.deepEqual(rows.map(row => row.children[0].textContent), ['Question one?', 'Checking.', 'Question two?', ' <img src=x onerror=alert(1)>']);
+  assert.equal(rows[3].children[0].children.length, 0);
+  assert.match(rows[0].children[1].textContent, /^You · /); assert.match(rows[1].children[1].textContent, /^Assistant · /);
+  assert.equal(browser.get('conversationEmpty').hidden, true);
+});
+
+test('dashboard usage and cost use the server rate and usage seconds without a client price default', async () => {
+  const browser = browserFixture(); fakeActiveCall(browser);
+  browser.run(`updateUsage(90)`); assert.equal(browser.get('estimatedCost').textContent, '—');
+  browser.run(`fetch = async () => ({ ok: true, json: async () => ({ mode: 'client', liveUsdPerMinute: 0.12, maxSessionMs: 1800000 }) })`);
+  await browser.run('loadHealth()');
+  assert.equal(browser.get('sessionTime').textContent, '01:30'); assert.equal(browser.get('sessionLimit').textContent, '30:00');
+  assert.equal(browser.get('estimatedCost').textContent, '$0.18'); assert.equal(browser.get('rateLabel').textContent, 'at $0.12/active min');
+  browser.run(`onEvent(active, { type: 'session.usage.updated', usage: { seconds: 125 } })`);
+  assert.equal(browser.get('sessionTime').textContent, '02:05'); assert.equal(browser.get('estimatedCost').textContent, '$0.25');
+});
+
+
+test('an unfinished turn stays in place and completes with the time of its first delta', () => {
+  const browser = browserFixture(); fakeActiveCall(browser);
+  browser.run(`onEvent(active, { type: 'session.input_transcript.delta', start_ms: 10, delta: 'First ' }); var firstTurnTime = active.captionTurn.time;`);
+  const first = browser.get('conversation').children[0];
+  browser.run(`onEvent(active, { type: 'session.input_transcript.delta', start_ms: 500, delta: 'second.' });`);
+  assert.equal(browser.get('conversation').children.length, 1); assert.equal(browser.get('conversation').children[0], first);
+  assert.equal(first.children[0].textContent, 'First second.'); assert.equal(first.children[1].textContent, 'You · speaking…');
+  browser.run(`onEvent(active, { type: 'session.input_transcript.done' });`);
+  assert.equal(first.className, 'message input'); assert.equal(first.children[1].textContent, 'You · ' + browser.run('firstTurnTime'));
+  browser.run(`onEvent(active, { type: 'session.input_transcript.delta', start_ms: 600, delta: 'A new turn.' });`);
+  assert.equal(browser.get('conversation').children.length, 2);
+});
+
+test('orchestrator reply turns keep their source label and response.done finalizes the bubble', () => {
+  const browser = browserFixture(); fakeActiveCall(browser);
+  browser.run(`serverMode = 'client';
+    onEvent(active, { type: 'session.output_transcript.delta', start_ms: 0, delta: 'Checking.' });
+    onEvent(active, { type: 'session.commentary.appended' });
+    onEvent(active, { type: 'session.output_transcript.delta', start_ms: 100, delta: 'Full ' });
+    onEvent(active, { type: 'session.output_transcript.delta', start_ms: 200, delta: 'answer.' });
+    var replyTime = active.captionTurn.time;
+  `);
+  const rows = browser.get('conversation').children;
+  assert.equal(rows.length, 2); assert.equal(rows[1].children[0].textContent, 'Full answer.');
+  assert.equal(rows[1].children[1].textContent, 'Assistant · via orchestrator · speaking…');
+  browser.run(`onEvent(active, { type: 'response.done' });`);
+  assert.equal(rows[1].className, 'message output');
+  assert.equal(rows[1].children[1].textContent, 'Assistant · via orchestrator · ' + browser.run('replyTime'));
+});
+
+test('a clear transcript pause starts a new turn without fragmenting continuous deltas', () => {
+  const browser = browserFixture(); fakeActiveCall(browser);
+  browser.run(`
+    onEvent(active, { type: 'session.input_transcript.delta', start_ms: 0, end_ms: 100, delta: 'One ' });
+    onEvent(active, { type: 'session.input_transcript.delta', start_ms: 300, end_ms: 400, delta: 'thought.' });
+    onEvent(active, { type: 'session.input_transcript.delta', start_ms: 6000, end_ms: 6100, delta: 'Another thought.' });
+  `);
+  const rows = browser.get('conversation').children;
+  assert.deepEqual(rows.map(row => row.children[0].textContent), ['One thought.', 'Another thought.']);
+  assert.equal(rows[0].className, 'message input'); assert.equal(rows[1].className, 'message input speaking');
+});
+
+
+test('blocked banner uses only fixed kind text and clears when the session ends', async () => {
+  const browser = browserFixture(); fakeActiveCall(browser);
+  browser.run(`serverMode = 'client'; active.sessionId = 'live_test'; fetch = async () => ({ ok: true,
+    json: async () => ({ state: 'active', orchestrator: { state: 'blocked', kind: 'question', contents: '<secret>' } }) });`);
+  await browser.run('pollServerStatus(active)');
+  assert.equal(browser.get('blockedBanner').hidden, false); assert.match(browser.get('blockedBanner').textContent, /a question/);
+  assert.ok(!browser.get('blockedBanner').textContent.includes('<secret>'));
+  browser.run(`renderBlockedBanner({ state: 'working' })`); assert.equal(browser.get('blockedBanner').hidden, true);
+  browser.run(`renderBlockedBanner({ state: 'blocked' }); cleanup(active);`); assert.equal(browser.get('blockedBanner').hidden, true);
+});
