@@ -22,7 +22,7 @@ these files do not change GitHub repository rules or prevent direct writes to ma
 
 ## Local use
 
-Requirements: Node 22 (CI pins 22.22.2), Python 3.12, Ruby for the existing YAML
+Requirements: Node 22 (CI pins 22.22.2), Python 3.12.15 (pinned in `.python-version`), Ruby for the existing YAML
 policy tests, and TruffleHog 3.99.9. Local `make ci` runs actionlint when it is
 already on `PATH`; otherwise it prints one warning and skips that check. No
 local actionlint installation is needed. CI installs actionlint 1.7.11 and
@@ -37,10 +37,14 @@ make ci
 
 `make setup` runs `npm ci --ignore-scripts` and installs `requirements-ci.txt`
 with the selected Python. JavaScript tools are development dependencies in the
-root lockfile. Python tools are pinned in `requirements-ci.txt`. Coverage tooling
+root lockfile. Python tools and SDK dependencies are locked in `requirements-ci.txt` from
+`requirements-ci.in`; use `uv pip compile requirements-ci.in --python-version
+3.12 --universal --no-header --no-annotate --output-file requirements-ci.txt`
+to regenerate the lock. Coverage tooling
 pins patched glob/minimatch overrides; `npm audit` reports zero advisories for
 this lockfile. `PYTHON` defaults to `.venv/bin/python` when present, then `python3`;
-set it explicitly to use a different Python 3.12 installation.
+set it explicitly for test commands if needed. Typecheck always uses `.venv`
+and requires the exact Python version in `.python-version`.
 
 | Target | Purpose |
 | --- | --- |
@@ -98,10 +102,16 @@ JavaScript configs use `tsc --noEmit`, `allowJs`, and `checkJs`; Node declaratio
 are a dev dependency and new instrumentation code uses JSDoc. Desktop's config
 is `scripts/desktop-jsconfig.json` so adding it never creates a false placeholder
 `desktop/` directory. `pyrightconfig.json` checks executor/worker production code
-on Python 3.12/Linux. Optional cloud SDK imports remain part of the debt.
+on Python 3.12/Linux. Typecheck uses `.venv` with Python 3.12.15 and
+boto3/botocore 1.44.18, and the npm lockfile pins Pyright 1.1.414. It prints and
+checks the environment before running. The earlier local check resolved system
+Python 3.9 without these SDKs, while CI resolved the SDK imports and exposed a
+nullable frozen token. The token result now has an explicit None guard.
+[Pyright import resolution](https://github.com/microsoft/pyright/blob/main/docs/import-resolution.md)
+explains why pinning only the target `pythonVersion` did not fix package lookup.
 
-The root baseline in `scripts/typecheck-baseline.json` is **203 errors**:
-**190 voice, 13 executors, zero additional observability/worker errors**. The
+The root baseline in `scripts/typecheck-baseline.json` is **200 errors**:
+**190 voice, 10 executors, zero additional observability/worker errors**. The
 separate desktop baseline is **52 errors**: 51 in `desktop/src/` and one in
 `desktop/scripts/`. Shared imported files are counted once. The ratchet compares
 file, diagnostic code, message, and multiplicity without line numbers. New
@@ -118,9 +128,16 @@ Voice line/statement floors deliberately decrease **98 -> 97**, and its branch
 floor decreases **89 -> 88**. Its function floor increases **94 -> 96**. All
 executor, worker, and desktop floors stay unchanged. These are disclosed resets
 to today's measured code, not extra margin below the rounded measurements.
+PR #2's pinned SDK environment and token guard subsequently reduced the root
+baseline **203 -> 200** by resolving three missing-import diagnostics.
 The earlier scratch integration failure is superseded by this approved reset.
 
 ## Secret scanning
+
+Python test and coverage jobs also install TruffleHog 3.99.9 from its official
+Linux release tarball. `scripts/install-trufflehog.sh` verifies the embedded
+SHA-256 checksum from the published release manifest before installing it.
+This supplies the real scanner required by the quarantine regression.
 
 TruffleHog uses its official action pinned to v3.99.9's commit and an explicit
 binary image version. It runs `git --since-commit BASE --branch HEAD --fail
@@ -195,7 +212,7 @@ when the sibling voice canvas suite exists. Otherwise it runs the desktop canvas
 suite and explicitly reports the absent voice suite. JS type checking runs on
 the normal quality job after dependency setup, using
 `scripts/desktop-jsconfig.json` and a separate **52-error** desktop baseline.
-This keeps the 203-error root baseline separate. Updating the desktop baseline uses
+This keeps the 200-error root baseline separate. Updating the desktop baseline uses
 `node scripts/typecheck.mjs --update-desktop-baseline`.
 
 The desktop source on the rebased main was measured directly in this checkout.
@@ -207,7 +224,7 @@ assertions. The GitHub macOS runner itself has not been run locally.
 ## Follow-ups
 
 Work down type debt by package, largest first: voice (190), desktop (52), then
-executors (13). Fix the cause, reduce the relevant baseline, and keep new
+executors (10). Fix the cause, reduce the relevant baseline, and keep new
 occurrences blocked. Observability and cloud-worker have no additional type debt.
 
 Add tests for the unexercised desktop entry points and worker deployment code,
@@ -215,6 +232,6 @@ then raise each component's coverage floors as the tests land. Wire pending
 instrumentation points into OTLP and promote them to covered only after their
 real-path emission scenarios pass.
 
-Investigate the observed local settings file-watcher timeout: the live-reload
-test failed once in the full suite, then passed in isolation and in the next
-full voice run without changes. No retry policy or test assertion was changed.
+The settings live-reload test polls observed state until a monotonic deadline
+instead of counting fixed sleeps. File mutations run once; tests are not retried.
+This handles delayed filesystem notifications under parallel test load.

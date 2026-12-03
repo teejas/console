@@ -34,7 +34,20 @@ function typescriptDiagnostics(configPaths) {
 }
 
 const diagnostics = typescriptDiagnostics(['voice/jsconfig.json', 'observability/jsconfig.json']);
-const python = spawnSync(process.execPath, ['node_modules/pyright/index.js', '--outputjson'], { encoding: 'utf8' });
+const interpreter = path.join(root, '.venv/bin/python');
+if (!existsSync(interpreter)) throw new Error('Create the pinned .venv and run make setup before typecheck');
+const environment = spawnSync(interpreter, ['-c',
+  'import json,sys,importlib.metadata as m; print(json.dumps({"python":sys.version.split()[0],"boto3":m.version("boto3"),"botocore":m.version("botocore")}))'], { encoding: 'utf8' });
+if (environment.status !== 0) throw new Error('Install the pinned requirements-ci.txt into .venv before typecheck');
+const versions = JSON.parse(environment.stdout);
+const pinnedPython = readFileSync('.python-version', 'utf8').trim();
+if (versions.python !== pinnedPython) throw new Error(`Typecheck requires Python ${pinnedPython}; .venv uses ${versions.python}`);
+const pinnedPackages = new Map([...readFileSync('requirements-ci.txt', 'utf8').matchAll(/^([a-z0-9-]+)==([^\s;]+)/gm)].map(match => [match[1], match[2]]));
+for (const name of ['boto3', 'botocore']) {
+  if (versions[name] !== pinnedPackages.get(name)) throw new Error(`Install pinned ${name} from requirements-ci.txt into .venv`);
+}
+console.log(`Typecheck environment: Python ${versions.python}, boto3 ${versions.boto3}, botocore ${versions.botocore}, Pyright ${JSON.parse(readFileSync('node_modules/pyright/package.json', 'utf8')).version}`);
+const python = spawnSync(process.execPath, ['node_modules/pyright/index.js', '--pythonpath', interpreter, '--outputjson'], { encoding: 'utf8' });
 if (python.error || ![0, 1].includes(python.status ?? -1)) throw new Error('Pyright could not run');
 const report = JSON.parse(python.stdout);
 if (!report.summary || !Array.isArray(report.generalDiagnostics)) throw new Error('Invalid Pyright report');
