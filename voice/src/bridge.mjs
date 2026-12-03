@@ -800,35 +800,12 @@ export class VoiceBridge {
 
   dropOutboxRepliesForWithdrawal(targetIds, fallbackLatest) {
     let droppedId = null;
-    if (this.drainingReply && targetIds.has(this.drainingReply.id)) {
-      droppedId = this.dropOutboxReplyById(this.drainingReply.id, 'withdrawn');
-    }
-    for (let i = this.replyOutbox.length - 1; i >= 0; i--) {
-      const entry = this.replyOutbox[i];
-      if (entry.kind === 'reply' && targetIds.has(entry.id)) {
-        this.replyOutbox.splice(i, 1);
-        this.markReplyState?.(entry.id, 'withdrawn');
-        this.record('reply_dropped', entry.id, { reason: 'withdrawn' });
-        droppedId ||= entry.id;
-      }
-    }
+    for (const id of targetIds) droppedId ||= this.dropOutboxReplyById(id, 'withdrawn');
     if (!droppedId && fallbackLatest) {
-      if (this.drainingReply) {
-        droppedId = this.dropOutboxReplyById(this.drainingReply.id, 'withdrawn');
-      } else {
-        let latestIdx = -1;
-        for (let i = 0; i < this.replyOutbox.length; i++) {
-          if (this.replyOutbox[i].kind === 'reply' && (latestIdx < 0 || this.replyOutbox[i].seq > this.replyOutbox[latestIdx].seq)) {
-            latestIdx = i;
-          }
-        }
-        if (latestIdx >= 0) {
-          const [entry] = this.replyOutbox.splice(latestIdx, 1);
-          this.markReplyState?.(entry.id, 'withdrawn');
-          this.record('reply_dropped', entry.id, { reason: 'withdrawn' });
-          droppedId = entry.id;
-        }
-      }
+      const latest = this.drainingReply ?? this.replyOutbox
+        .filter(entry => entry.kind === 'reply')
+        .sort((a, b) => b.seq - a.seq)[0];
+      if (latest) droppedId = this.dropOutboxReplyById(latest.id, 'withdrawn');
     }
     return droppedId;
   }
@@ -854,33 +831,18 @@ export class VoiceBridge {
     if (!this.replyOutbox.length) return;
     const waitMs = this.floor.msUntilIdle(now);
     if (waitMs === 0 && !deferImmediate) {
-      this.tryDrainReply();
+      this.drainNext(now);
       return;
     }
     if (Number.isFinite(waitMs)) {
       this.drainTimer = this.setTimer(() => {
         this.drainTimer = null;
-        this.tryDrainReply();
+        this.scheduleDrain();
       }, waitMs);
     }
   }
 
-  tryDrainReply() {
-    this.clearTimer(this.drainTimer); this.drainTimer = null;
-    if (this.closed || this.drainingReply || !this.replyOutbox.length) return;
-    const now = this.now();
-    this.pruneStaleOutbox(now);
-    if (!this.replyOutbox.length) return;
-    const waitMs = this.floor.msUntilIdle(now);
-    if (waitMs > 0) {
-      if (Number.isFinite(waitMs)) {
-        this.drainTimer = this.setTimer(() => {
-          this.drainTimer = null;
-          this.tryDrainReply();
-        }, waitMs);
-      }
-      return;
-    }
+  drainNext(now) {
     const item = this.replyOutbox.shift();
     if (item.kind === 'notice') {
       this.emit('session.commentary.append', item.delegationId ?? null, item.content, item.eventId);

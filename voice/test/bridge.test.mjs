@@ -1019,9 +1019,18 @@ test('bridge rehydrates persisted queued replies on restart and respects topic-a
   g.time.advance(2000);
   transcript(g, 'user', 'Second topic', 3500, 3600, 'u-topic');
   g.bridge.onHookReply({ id: req.requestId, message: 'Long answer word '.repeat(20) });
+  // Duplicate enqueue and invalid inputs are rejected cleanly.
+  assert.equal(g.bridge.enqueueReply({ id: req.requestId, spokenText: 'Duplicate.' }), false);
+  assert.equal(g.bridge.enqueueReply({ id: '', spokenText: 'Bad id.' }), false);
+  assert.equal(g.bridge.enqueueNotice({ content: '   ' }), false);
+  assert.equal(g.bridge.dropOutboxReplyById('missing-id', 'superseded'), null);
   g.time.advance(1500);
   assert.ok(g.events[0].content.startsWith('Regarding your earlier request: '));
   assert.ok(g.events[0].content.length <= 80);
+  // Direct drop of draining reply marks superseded and clears draining slot.
+  assert.equal(g.bridge.dropOutboxReplyById(req.requestId, 'superseded'), req.requestId);
+  assert.equal(g.bridge.drainingReply, null);
+  assert.ok(g.replyStates.some(item => item.id === req.requestId && item.state === 'superseded'));
 });
 
 test('a first delegation stores all 60 seconds of an utterance, starting at its first word', () => {

@@ -353,7 +353,7 @@ for (const sendMs of [4000, 10_000]) {
 
 function unconfirmedFixture(t, { earlyAck = false } = {}) {
   const f = fixture(t), events = [], logs = [], timers = new Map();
-  let sends = 0, completion, queue;
+  let sends = 0, completion, queue, bridgeTime = Date.now();
   const transport = new OrchestratorTransport({ execFileImpl(bin, args, options, callback) {
     if (args[0] === 'get') callback(null, JSON.stringify({ state: 'live', status: { app: 'claude-code', state: 'idle' } }), '');
     else {
@@ -366,12 +366,12 @@ function unconfirmedFixture(t, { earlyAck = false } = {}) {
   queue = new InboxDelivery({ inbox: f.inbox, transport, log: event => logs.push(event),
     setTimer(fn, ms) { const timer = { fn, ms }; timers.set(timer, timer); return timer; },
     clearTimer(timer) { timers.delete(timer); } });
-  const bridge = new VoiceBridge({ sessionId: 'fake-live', sendSideband: event => events.push(event),
+  const bridge = new VoiceBridge({ sessionId: 'fake-live', now: () => bridgeTime, sendSideband: event => events.push(event),
     createRequest: request => f.inbox.create(request), log: event => logs.push(event),
     sendToOrchestrator: request => (completion = queue.send(request)) });
   t.after(() => { queue.close(); bridge.onSidebandEvent({ type: 'session.closed' }); });
   bridge.start({ requestId: 'v-unconfirmed', delegationId: 'fake-delegation', promptText: 'User: fake request' });
-  return { ...f, queue, bridge, events, logs, timers, completion, get sends() { return sends; } };
+  return { ...f, queue, bridge, events, logs, timers, completion, advanceBridge: ms => { bridgeTime += ms; }, get sends() { return sends; } };
 }
 
 test('a timed-out send waits for an exact hook ack, delivers once, and never resends', async t => {
@@ -421,7 +421,7 @@ test('a timed-out send with no ack fails once after 15 seconds and logs the reas
   await new Promise(setImmediate);
   assert.equal(f.inbox.entries.get('v-unconfirmed').state, 'delivered');
   assert.ok(!f.logs.some(event => event.event === 'delivery_failed'));
-  const timer = [...f.timers.values()][0]; assert.equal(timer.ms, 15_000); timer.fn();
+  const timer = [...f.timers.values()][0]; assert.equal(timer.ms, 15_000); f.advanceBridge(15_000); timer.fn();
   assert.equal((await f.completion).reason, 'send_timeout');
   await Promise.resolve();
   const entry = f.inbox.entries.get('v-unconfirmed');
