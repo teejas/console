@@ -36,16 +36,23 @@ test('missing file and missing keys use the approved defaults', t => {
   assert.deepEqual(validateSettings({}), DEFAULT_SETTINGS);
   assert.deepEqual(DEFAULT_SETTINGS, { presendMs: 5000, sendMs: 15000, ackWaitMs: 15000,
     settleMs: 2000, stabilityGapMs: 1000, requestTimeoutMs: 45000, answerTimeoutMs: 120000, pendingTtlMs: 900000,
-    transcriptWindowMs: 600000, transcriptCapChars: 4000 });
+    transcriptWindowMs: 600000, transcriptCapChars: 4000,
+    userHoldOffMs: 1500, pttUserHoldOffMs: 500, assistantHoldOffMs: 800,
+    userRmsThreshold: 0.015, assistantRmsThreshold: 0.008 });
   assert.equal(Object.isFrozen(f.settings.snapshot()), true);
 });
 
 test('every setting rejects invalid types, fractions and values outside its range', () => {
-  for (const [key, { min, max }] of Object.entries(SETTINGS_RANGES)) {
-    for (const value of [min - 1, max + 1, min + 0.5, String(min), null, true, NaN, Infinity]) {
+  for (const [key, range] of Object.entries(SETTINGS_RANGES)) {
+    const { min, max } = range;
+    const isFloat = range.step !== undefined && !Number.isInteger(range.step);
+    const badValues = isFloat
+      ? [min - 0.0001, max + 0.0001, String(min), null, true, NaN, Infinity, -Infinity]
+      : [min - 1, max + 1, min + 0.5, String(min), null, true, NaN, Infinity];
+    for (const value of badValues) {
       assert.throws(() => validateSettings({ [key]: value }), SettingsValidationError);
     }
-    for (const value of [min, max]) {
+    for (const value of [min, max, ...(isFloat ? [0.025] : [])]) {
       const base = { ...DEFAULT_SETTINGS, presendMs: 2000, sendMs: 5000, ackWaitMs: 5000, requestTimeoutMs: 180000 };
       assert.equal(validateSettings({ [key]: value }, base)[key], value);
     }

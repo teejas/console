@@ -201,6 +201,8 @@ const settingLabels = {
   presendMs: 'Pre-send checks', sendMs: 'Send timeout', ackWaitMs: 'Hook acknowledgement',
   settleMs: 'Stop settle time', stabilityGapMs: 'Screen read gap', requestTimeoutMs: 'Request transport timeout', answerTimeoutMs: 'Answer timeout',
   pendingTtlMs: 'Queued request lifetime', transcriptWindowMs: 'Transcript window', transcriptCapChars: 'Prompt character cap',
+  userHoldOffMs: 'User silence hold-off', pttUserHoldOffMs: 'Muted PTT hold-off', assistantHoldOffMs: 'Assistant silence hold-off',
+  userRmsThreshold: 'User audio RMS threshold', assistantRmsThreshold: 'Assistant audio RMS threshold',
 };
 const settingsControls = new Map();
 let settingsSchema = null, settingsLoading = false, settingsRevision = 0;
@@ -210,10 +212,17 @@ function showSettingsErrors(errors = {}) {
     input.setAttribute('aria-invalid', errors[key] ? 'true' : 'false');
   }
 }
+function isFloatRange(range) {
+  return typeof range?.step === 'number' && Number.isFinite(range.step) && !Number.isInteger(range.step);
+}
+function validSettingNumber(value, isFloat) {
+  return isFloat ? typeof value === 'number' && Number.isFinite(value) : Number.isInteger(value);
+}
 function renderSettings(schema) {
   for (const key of Object.keys(settingLabels)) {
-    if (!Number.isInteger(schema?.values?.[key]) || !Number.isInteger(schema?.defaults?.[key])
-        || !Number.isInteger(schema?.ranges?.[key]?.min) || !Number.isInteger(schema?.ranges?.[key]?.max)) throw new Error('Invalid settings');
+    const range = schema?.ranges?.[key], isFloat = isFloatRange(range);
+    if (!validSettingNumber(schema?.values?.[key], isFloat) || !validSettingNumber(schema?.defaults?.[key], isFloat)
+        || !validSettingNumber(range?.min, isFloat) || !validSettingNumber(range?.max, isFloat)) throw new Error('Invalid settings');
   }
   settingsSchema = schema;
   for (const [key, labelText] of Object.entries(settingLabels)) {
@@ -232,9 +241,12 @@ function renderSettings(schema) {
       field.append(label, input, hint, error); $('settingsFields').append(field);
       control = { input, hint, error }; settingsControls.set(key, control);
     }
-    const { min, max } = schema.ranges[key];
-    control.input.min = String(min); control.input.max = String(max); control.input.value = String(schema.values[key]);
-    control.hint.textContent = `${min.toLocaleString()}–${max.toLocaleString()} ${key === 'transcriptCapChars' ? 'characters' : 'ms'} · default ${schema.defaults[key].toLocaleString()}`;
+    const range = schema.ranges[key], { min, max } = range, isFloat = isFloatRange(range);
+    const fmt = v => isFloat ? String(v) : v.toLocaleString();
+    const unit = key === 'transcriptCapChars' ? 'characters' : isFloat ? 'RMS' : 'ms';
+    control.input.min = String(min); control.input.max = String(max); control.input.step = String(range.step ?? 1);
+    control.input.value = String(schema.values[key]);
+    control.hint.textContent = `${fmt(min)}–${fmt(max)} ${unit} · default ${fmt(schema.defaults[key])}`;
   }
   settingsDirty = false; showSettingsErrors(); $('saveSettings').disabled = true;
 }
@@ -257,8 +269,10 @@ async function saveSettings(event) {
   if (!settingsSchema || settingsSaving) return;
   const values = {}, errors = {};
   for (const [key, { input }] of settingsControls) {
-    const value = input.value.trim() === '' ? NaN : Number(input.value), { min, max } = settingsSchema.ranges[key];
-    if (!Number.isInteger(value) || value < min || value > max) errors[key] = `Use a whole number from ${min} to ${max}.`;
+    const value = input.value.trim() === '' ? NaN : Number(input.value);
+    const range = settingsSchema.ranges[key], { min, max } = range, isFloat = isFloatRange(range);
+    const valid = isFloat ? Number.isFinite(value) && value >= min && value <= max : Number.isInteger(value) && value >= min && value <= max;
+    if (!valid) errors[key] = isFloat ? `Use a number from ${min} to ${max}.` : `Use a whole number from ${min} to ${max}.`;
     values[key] = value;
   }
   if (!Object.keys(errors).length && values.presendMs + values.sendMs + values.ackWaitMs >= values.requestTimeoutMs) {

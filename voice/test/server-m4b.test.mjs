@@ -801,7 +801,9 @@ test('file reload in a live session applies to the next request and preserves th
   assert.equal(first.settings.requestTimeoutMs, 45000); assert.equal(first.settings.pendingTtlMs, 900000);
   const changed = { presendMs: 8000, sendMs: 20000, ackWaitMs: 10000, settleMs: 3000,
     stabilityGapMs: 2000, requestTimeoutMs: 60000, answerTimeoutMs: 180000, pendingTtlMs: 1200000,
-    transcriptWindowMs: 900000, transcriptCapChars: 1000 };
+    transcriptWindowMs: 900000, transcriptCapChars: 1000,
+    userHoldOffMs: 1200, pttUserHoldOffMs: 400, assistantHoldOffMs: 600,
+    userRmsThreshold: 0.02, assistantRmsThreshold: 0.01 };
   writePrivateJson(path.join(f.stateDir, 'settings.json'), changed);
   await until(f.bus, () => f.logs.some(entry => entry.event === 'settings.changed'));
   assert.equal(first.settings.requestTimeoutMs, 45000); assert.equal(first.settings.settleMs, 2000);

@@ -574,14 +574,15 @@ function changeSetting(browser, key, value) {
   const { input } = setting(browser, key); input.value = value; input.listeners.input();
 }
 
-test('Settings renders all ten effective values, ranges and defaults in a collapsible form', async () => {
+test('Settings renders all fifteen effective values, ranges and defaults in a collapsible form', async () => {
   const b = await browserFixture();
-  assert.equal(b.get('settingsFields').children.length, 10);
+  assert.equal(b.get('settingsFields').children.length, Object.keys(DEFAULT_SETTINGS).length);
   assert.equal(b.get('saveSettings').disabled, true);
   for (const [key, value] of Object.entries(DEFAULT_SETTINGS)) {
     const control = setting(b, key);
     assert.equal(control.input.value, String(value)); assert.equal(control.input.min, String(SETTINGS_RANGES[key].min));
-    assert.equal(control.input.max, String(SETTINGS_RANGES[key].max)); assert.equal(control.input.step, '1');
+    assert.equal(control.input.max, String(SETTINGS_RANGES[key].max));
+    assert.equal(control.input.step, String(SETTINGS_RANGES[key].step ?? 1));
     assert.match(control.hint.textContent, /default/);
     assert.equal(control.input['aria-describedby'], `${control.hint.id} ${control.error.id}`);
   }
@@ -597,7 +598,11 @@ test('Settings rejects range, integer, empty and sum errors inline before POST',
     assert.match(setting(b, 'settleMs').error.textContent, /whole number/);
     assert.equal(setting(b, 'settleMs').input['aria-invalid'], 'true');
   }
-  changeSetting(b, 'settleMs', '2000'); changeSetting(b, 'requestTimeoutMs', '35000');
+  changeSetting(b, 'settleMs', '2000');
+  changeSetting(b, 'userRmsThreshold', '0'); await vm.runInContext('saveSettings()', b.context);
+  assert.match(setting(b, 'userRmsThreshold').error.textContent, /Use a number/);
+  changeSetting(b, 'userRmsThreshold', '0.015');
+  changeSetting(b, 'requestTimeoutMs', '35000');
   await vm.runInContext('saveSettings()', b.context);
   assert.match(setting(b, 'requestTimeoutMs').error.textContent, /Must exceed/);
   assert.equal(posts.length, 0); assert.match(b.get('settingsStatus').textContent, /highlighted/);
