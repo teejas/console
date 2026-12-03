@@ -10,13 +10,13 @@ use console_queue::Actor;
 use console_store::{DecisionOrigin, DecisionRecord, EventKeys};
 
 use crate::task_machine::Input;
-use crate::{App, engine, queue_ops};
+use crate::{App, engine, hub, queue_ops};
 
 /// Handles worker messages from an executor.
 pub async fn on_message(app: &App, eid: ExecutorId, msg: ExecutorMsg) {
     match msg {
         ExecutorMsg::Progress { command_id, update } => {
-            let Ok(Some(cmd)) = app.store.command(command_id).await else {
+            let Some(cmd) = hub::owned_command(app, eid, command_id).await else {
                 return;
             };
             let Some(task_id) = cmd.task_id else { return };
@@ -56,7 +56,7 @@ pub async fn on_message(app: &App, eid: ExecutorId, msg: ExecutorMsg) {
             question,
             options,
         } => {
-            let Ok(Some(cmd)) = app.store.command(command_id).await else {
+            let Some(cmd) = hub::owned_command(app, eid, command_id).await else {
                 return;
             };
             let Some(task_id) = cmd.task_id else { return };
@@ -87,9 +87,13 @@ pub async fn on_message(app: &App, eid: ExecutorId, msg: ExecutorMsg) {
             tool,
             args,
         } => {
-            let (result, is_error) = match mcp_call(app, command_id, &tool, &args).await {
-                Ok(text) => (serde_json::Value::String(text), false),
-                Err(e) => (serde_json::Value::String(e), true),
+            let (result, is_error) = if hub::owned_command(app, eid, command_id).await.is_none() {
+                (serde_json::Value::String("unknown command".into()), true)
+            } else {
+                match mcp_call(app, command_id, &tool, &args).await {
+                    Ok(text) => (serde_json::Value::String(text), false),
+                    Err(e) => (serde_json::Value::String(e), true),
+                }
             };
             app.hub.send_to(
                 eid,

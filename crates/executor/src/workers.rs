@@ -126,6 +126,19 @@ pub async fn run(
             error: format!("no harness {harness:?} configured on this executor"),
         };
     };
+    // Claude harnesses (by name) get the Claude token; other harnesses never see it.
+    let mut env = Vec::new();
+    if harness.starts_with("claude") {
+        match exec.config.claude_oauth_token() {
+            Ok(Some(token)) => env.push((console_config::CLAUDE_OAUTH_TOKEN_ENV.into(), token)),
+            Ok(None) => {}
+            Err(e) => {
+                return CommandOutcome::Failed {
+                    error: e.to_string(),
+                };
+            }
+        }
+    }
     let base = run_capture(root, "git", &["rev-parse", "HEAD"], Duration::from_secs(10))
         .await
         .ok()
@@ -157,7 +170,7 @@ pub async fn run(
     });
     let cfg = WorkerConfig {
         command,
-        env: Vec::new(),
+        env,
         cwd: root.to_path_buf(),
         mcp,
     };

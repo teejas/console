@@ -404,3 +404,37 @@ async fn the_inline_budget_denies_lookups_but_not_delegation() {
         .unwrap();
     assert_eq!(deny["hookSpecificOutput"]["permissionDecision"], "deny");
 }
+
+#[tokio::test]
+async fn the_orchestrator_agent_gets_the_claude_token() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut rig = rig(false);
+    let token = rig.dir.path().join("claude-oauth-token");
+    std::fs::write(&token, "tok-orch\n").unwrap();
+    std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+    rig.config.claude_oauth_token_file = Some(token);
+    let app = App::new(
+        rig.config.clone(),
+        Store::open_in_memory().await.unwrap(),
+        "t".into(),
+    )
+    .await
+    .unwrap();
+    let cfg = agent_runner::cc_config(&app, None).unwrap();
+    assert!(
+        cfg.env
+            .iter()
+            .any(|(k, v)| k == "CLAUDE_CODE_OAUTH_TOKEN" && v == "tok-orch")
+    );
+
+    rig.config.claude_oauth_token_file = None;
+    let app = App::new(
+        rig.config.clone(),
+        Store::open_in_memory().await.unwrap(),
+        "t".into(),
+    )
+    .await
+    .unwrap();
+    let cfg = agent_runner::cc_config(&app, None).unwrap();
+    assert!(!cfg.env.iter().any(|(k, _)| k == "CLAUDE_CODE_OAUTH_TOKEN"));
+}

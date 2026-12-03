@@ -11,6 +11,7 @@ The brief (first prompt) selects a mode with a `MODE:<name>` marker:
   slow        keep running until cancelled
   followup    call `propose_followup`, then complete
   slowonce    run until cancelled the first time (leaving a marker); complete on a retry
+  env         write whether CLAUDE_CODE_OAUTH_TOKEN is set (and to what) to env.txt; complete
 """
 import json
 import os
@@ -83,7 +84,7 @@ def handle_prompt(rid, params):
     sid = params["sessionId"]
     text = "".join(b.get("text", "") for b in params["prompt"])
     if state["mode"] is None:
-        for m in ["complete", "ask", "permission", "silent", "slowonce", "followup", "slow"]:
+        for m in ["complete", "ask", "permission", "silent", "slowonce", "followup", "slow", "env"]:
             if "MODE:" + m in text and state["mode"] is None:
                 state["mode"] = m
         first = True
@@ -127,6 +128,9 @@ def handle_prompt(rid, params):
             while not state["cancelled"]:
                 time.sleep(0.05)
             stop = "cancelled"
+    elif mode == "env":
+        write("env.txt", os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "<unset>") + "\n")
+        tool("complete", {"summary": "Reported the environment"})
     elif mode == "slow":
         while not state["cancelled"]:
             time.sleep(0.05)

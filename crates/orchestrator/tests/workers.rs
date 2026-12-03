@@ -59,6 +59,18 @@ async fn rig() -> Rig {
         vec!["python3".into(), agent.display().to_string()],
     );
     config.executor.default_harness = "fakeacp".into();
+    // A Claude harness (by name) gets the Claude token; other harnesses don't.
+    config.executor.harnesses.insert(
+        "claude-fake".into(),
+        vec!["python3".into(), agent.display().to_string()],
+    );
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let token = dir.path().join("claude-oauth-token");
+        std::fs::write(&token, "tok-worker\n").unwrap();
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+        config.claude_oauth_token_file = Some(token);
+    }
     let token = config.token().unwrap();
     let app = App::new(
         config.clone(),
@@ -275,4 +287,27 @@ async fn follow_ups_land_in_the_queue() {
         "{:?}",
         todos.iter().map(|t| &t.title).collect::<Vec<_>>()
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_claude_harnesses_get_the_claude_token() {
+    let rig = rig().await;
+    for (harness, expected) in [("claude-fake", "tok-worker"), ("fakeacp", "<unset>")] {
+        let mut b = brief("env");
+        b.title = format!("Env check on {harness}");
+        b.harness = Some(harness.into());
+        work::delegate(&rig.app, b, None).await.unwrap();
+        let t = rig
+            .app
+            .store
+            .tasks(false)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|t| t.title.contains(harness))
+            .unwrap();
+        until(&rig, t.id, "success", |t| t.state == TaskState::Succeeded).await;
+        let seen = std::fs::read_to_string(rig.ws.join("env.txt")).unwrap();
+        assert_eq!(seen.trim(), expected, "harness {harness}");
+    }
 }

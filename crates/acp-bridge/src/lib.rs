@@ -134,7 +134,7 @@ impl Bridge {
         self.send(updates);
     }
 
-    async fn pump(self: Arc<Self>) {
+    async fn relay_io(self: Arc<Self>) {
         let Some(mut rx) = lock(&self.events).take() else {
             return;
         };
@@ -621,7 +621,7 @@ fn session_opened(
             ),
         )]);
         b.refresh_plan().await;
-        b.pump().await;
+        b.relay_io().await;
         Ok(())
     })
 }

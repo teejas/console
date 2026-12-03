@@ -59,3 +59,43 @@ fn config_path_honours_env() {
         .success()
         .stdout("/tmp/elsewhere.toml\n");
 }
+
+#[test]
+fn services_refuse_to_start_without_a_private_claude_token_file() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let token = dir.path().join("claude-oauth-token");
+    let file = dir.path().join("config.toml");
+    std::fs::write(
+        &file,
+        format!(
+            "data_dir = {:?}\nclaude_oauth_token_file = {:?}\n",
+            dir.path().join("data"),
+            token
+        ),
+    )
+    .unwrap();
+    for role in ["orchestrator", "executor"] {
+        console()
+            .arg("--config")
+            .arg(&file)
+            .arg(role)
+            .timeout(std::time::Duration::from_secs(20))
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("claude_oauth_token_file"));
+    }
+    std::fs::write(&token, "sekret-value").unwrap();
+    std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o644)).unwrap();
+    for role in ["orchestrator", "executor"] {
+        console()
+            .arg("--config")
+            .arg(&file)
+            .arg(role)
+            .timeout(std::time::Duration::from_secs(20))
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("chmod 600"))
+            .stderr(predicate::str::contains("sekret-value").not());
+    }
+}

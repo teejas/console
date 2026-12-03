@@ -211,6 +211,8 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             ExitCode::SUCCESS
         }
         Command::Up { svc } => {
+            // Don't install services that would refuse to start.
+            config.claude_oauth_token()?;
             let path = Config::file_path(cli.config.as_deref())?;
             ops::up(
                 &config,

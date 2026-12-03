@@ -633,6 +633,8 @@ pub(crate) async fn capture_patch(dir: &std::path::Path, base_rev: &str) -> Comm
 
 /// Runs the executor until interrupted.
 pub async fn run(config: Config) -> anyhow::Result<()> {
+    // Refuse to start with an unusable Claude token rather than fail every Claude worker.
+    config.claude_oauth_token()?;
     let exec = Executor::open(config).await?;
     exec.start_worker_tools().await?;
     tracing::info!(executor = %exec.id, workspaces = exec.registry.all().count(), "executor starting");

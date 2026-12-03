@@ -1,6 +1,6 @@
 # Design
 
-The living architecture of console. Each bullet is a design choice and its purpose; the linked specs go deeper. Background research is in [docs/research](docs/research/). The build order is in [PLAN.md](PLAN.md).
+The living architecture of console. Each bullet is a design choice and its purpose; the linked specs go deeper. The build order is in [PLAN.md](PLAN.md).
 
 ## Scope
 
@@ -104,5 +104,5 @@ Spec: [progressive-disclosure](docs/specs/progressive-disclosure.md)
 
 ## Open decisions
 
-- **Cloud executor host** (needed for cloud executors): where they run, and how credentials and repos are provisioned.
+- **Cloud executor host** (needed for cloud executors): where they run, and how credentials and repos are provisioned. The [executor specification](docs/specs/executors.md#cloud-executors) defines the transport boundary; deployment choices are maintained separately.
 - **Event stream transport** (needed for inbound events): when to move from a SQLite table to a broker, and which one.

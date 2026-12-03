@@ -27,12 +27,18 @@ pub const CONFIG_ENV: &str = "CONSOLE_CONFIG";
 /// the config file path, and what the Orchestrator passes to its hook commands.
 pub const RESERVED_ENV: &[&str] = &["config", "hook_url", "hook_token"];
 
+/// The variable Claude Code reads an OAuth token from (`claude setup-token`).
+pub const CLAUDE_OAUTH_TOKEN_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
+
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("could not determine the home directory; set `data_dir` explicitly")]
     NoHome,
     #[error(transparent)]
     Invalid(#[from] Box<figment::Error>),
+    /// The Claude token file is unusable. Never carries the token itself.
+    #[error("claude_oauth_token_file {}: {reason}", path.display())]
+    ClaudeToken { path: PathBuf, reason: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -40,6 +46,12 @@ pub enum ConfigError {
 pub struct Config {
     /// Where all durable state lives (store, artifacts, journal, logs).
     pub data_dir: PathBuf,
+    /// A file holding a Claude Code OAuth token from `claude setup-token`. When set, its
+    /// contents are passed as `CLAUDE_CODE_OAUTH_TOKEN` to every Claude process console
+    /// starts: the Orchestrator agent, and workers whose harness name starts with `claude`.
+    /// It must be private (mode 0600). A leading `~/` means your home directory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claude_oauth_token_file: Option<PathBuf>,
     pub orchestrator: OrchestratorConfig,
     pub executor: ExecutorConfig,
     pub agent: AgentConfig,
@@ -129,6 +141,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             data_dir: default_data_dir().unwrap_or_else(|| PathBuf::from(".console")),
+            claude_oauth_token_file: None,
             orchestrator: OrchestratorConfig::default(),
             executor: ExecutorConfig::default(),
             agent: AgentConfig::default(),
@@ -247,6 +260,56 @@ impl Config {
         let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
         write_private(&path, &token)?;
         Ok(token)
+    }
+
+    /// [`Config::claude_oauth_token_file`] with a leading `~` expanded.
+    #[must_use]
+    pub fn claude_oauth_token_path(&self) -> Option<PathBuf> {
+        let path = self.claude_oauth_token_file.as_ref()?;
+        Some(match path.strip_prefix("~") {
+            Ok(rest) => directories::BaseDirs::new()
+                .map_or_else(|| path.clone(), |d| d.home_dir().join(rest)),
+            Err(_) => path.clone(),
+        })
+    }
+
+    /// The Claude OAuth token, if a token file is configured. Fails, without ever including
+    /// the token, when the file is missing, empty, or readable by anyone but you.
+    pub fn claude_oauth_token(&self) -> Result<Option<String>, ConfigError> {
+        let Some(path) = self.claude_oauth_token_path() else {
+            return Ok(None);
+        };
+        let fail = |reason: String| ConfigError::ClaudeToken {
+            path: path.clone(),
+            reason,
+        };
+        let meta = std::fs::metadata(&path).map_err(|e| {
+            fail(if e.kind() == io::ErrorKind::NotFound {
+                "does not exist; create it with `claude setup-token` (see the README)".into()
+            } else {
+                e.to_string()
+            })
+        })?;
+        if !meta.is_file() {
+            return Err(fail("is not a regular file".into()));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                return Err(fail(format!(
+                    "is mode {mode:03o}, readable by others; run `chmod 600 {}`",
+                    path.display()
+                )));
+            }
+        }
+        let contents = std::fs::read_to_string(&path).map_err(|e| fail(e.to_string()))?;
+        let token = contents.trim();
+        if token.is_empty() {
+            return Err(fail("is empty".into()));
+        }
+        Ok(Some(token.to_owned()))
     }
 
     /// The configuration rendered as TOML, for `console config show`.
@@ -400,6 +463,86 @@ mod tests {
             assert_eq!(c.executor.workspaces[0].name, "console");
             assert_eq!(c.executor.default_harness, "codex");
             assert!(c.executor.harnesses.contains_key("claude"), "defaults kept");
+            Ok(())
+        });
+    }
+
+    fn token_file(dir: &Path, mode: u32, contents: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = dir.join("claude-oauth-token");
+        std::fs::write(&path, contents).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        path
+    }
+
+    #[test]
+    fn no_token_file_configured_means_no_token() {
+        assert_eq!(Config::default().claude_oauth_token().unwrap(), None);
+    }
+
+    #[test]
+    fn a_private_token_file_is_read_and_trimmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = Config {
+            claude_oauth_token_file: Some(token_file(dir.path(), 0o600, "tok-123\n")),
+            ..Config::default()
+        };
+        assert_eq!(c.claude_oauth_token().unwrap().as_deref(), Some("tok-123"));
+    }
+
+    #[test]
+    fn a_missing_token_file_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = Config {
+            claude_oauth_token_file: Some(dir.path().join("nope")),
+            ..Config::default()
+        };
+        let e = c.claude_oauth_token().unwrap_err().to_string();
+        assert!(
+            e.contains("claude_oauth_token_file") && e.contains("nope"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_token_file_readable_by_others_is_refused_without_leaking_it() {
+        let dir = tempfile::tempdir().unwrap();
+        for mode in [0o644, 0o640, 0o604] {
+            let c = Config {
+                claude_oauth_token_file: Some(token_file(dir.path(), mode, "sekret-value")),
+                ..Config::default()
+            };
+            let e = c.claude_oauth_token().unwrap_err().to_string();
+            assert!(e.contains("chmod 600"), "{e}");
+            assert!(!e.contains("sekret-value"), "{e}");
+        }
+    }
+
+    #[test]
+    fn an_empty_token_file_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = Config {
+            claude_oauth_token_file: Some(token_file(dir.path(), 0o600, " \n")),
+            ..Config::default()
+        };
+        assert!(
+            c.claude_oauth_token()
+                .unwrap_err()
+                .to_string()
+                .contains("empty")
+        );
+    }
+
+    #[test]
+    fn the_token_file_path_may_start_with_a_tilde() {
+        Jail::expect_with(|jail| {
+            jail.create_file("c.toml", r#"claude_oauth_token_file = "~/.console/t""#)?;
+            let c = Config::load(Some(&jail.directory().join("c.toml"))).unwrap();
+            let home = directories::BaseDirs::new()
+                .unwrap()
+                .home_dir()
+                .to_path_buf();
+            assert_eq!(c.claude_oauth_token_path(), Some(home.join(".console/t")));
             Ok(())
         });
     }

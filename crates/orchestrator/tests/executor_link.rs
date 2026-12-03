@@ -440,3 +440,85 @@ async fn dispatch_while_offline_waits_and_runs_on_connect() {
     })
     .await;
 }
+
+/// A second executor (same token, its own id) must not be able to settle, or raise
+/// decisions on, a command dispatched to someone else.
+#[tokio::test]
+async fn an_executor_cannot_act_on_another_executors_commands() {
+    use console_proto::link::{CommandOutcome, ExecutorMsg};
+    use futures::SinkExt as _;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let rig = rig().await;
+    let (_exec, _h) = start_executor(&rig.config).await;
+    let wid = workspace_id(&rig.app).await;
+    let t = task(&rig.app, wid).await;
+    let cmd = rig
+        .app
+        .hub
+        .start(
+            &rig.app,
+            &t,
+            Op::Exec {
+                workspace_id: wid,
+                argv: sh("sleep 30"),
+                timeout_ms: 60_000,
+            },
+        )
+        .await
+        .unwrap();
+    eventually("running", || async {
+        state(&rig.app, t.id).await == TaskState::Running
+    })
+    .await;
+
+    let url = format!(
+        "{}?token={}",
+        rig.config.executor.orchestrator_url,
+        rig.config.token().unwrap()
+    );
+    let (mut rogue, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    let send = |m: &ExecutorMsg| Message::Text(serde_json::to_string(m).unwrap().into());
+    rogue
+        .send(send(&ExecutorMsg::Hello {
+            executor_id: console_proto::ExecutorId::generate(),
+            name: "rogue".into(),
+            protocol: console_proto::link::LINK_PROTOCOL_VERSION,
+            max_epoch_seen: console_orchestrator::hub::EPOCH,
+            capabilities: vec![],
+            workspaces: vec![],
+            journal: vec![],
+        }))
+        .await
+        .unwrap();
+    rogue
+        .send(send(&ExecutorMsg::DecisionRequest {
+            command_id: cmd.id,
+            decision_id: console_proto::DecisionId::generate(),
+            question: "Approve git push --force?".into(),
+            options: vec![],
+        }))
+        .await
+        .unwrap();
+    rogue
+        .send(send(&ExecutorMsg::Result {
+            command_id: cmd.id,
+            outcome: CommandOutcome::Succeeded {
+                summary: Some("forged".into()),
+                patch: None,
+            },
+        }))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let now = rig.app.store.task(t.id).await.unwrap().unwrap();
+    assert_eq!(
+        now.state,
+        TaskState::Running,
+        "a forged result settled the task"
+    );
+    assert_eq!(now.blocked, None, "a forged question blocked the task");
+    assert_ne!(now.summary.as_deref(), Some("forged"));
+    assert!(rig.app.store.open_decisions().await.unwrap().is_empty());
+}

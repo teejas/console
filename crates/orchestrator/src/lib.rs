@@ -332,6 +332,8 @@ pub fn db_path(config: &Config) -> PathBuf {
 
 /// Runs the service until interrupted.
 pub async fn run(config: Config) -> anyhow::Result<()> {
+    // Refuse to start with an unusable Claude token rather than fail on the first turn.
+    config.claude_oauth_token()?;
     let token = config.token()?;
     let store = Store::open(&db_path(&config)).await?;
     let listener = TcpListener::bind(config.orchestrator.listen).await?;

@@ -11,6 +11,8 @@ npm install -g @agentclientprotocol/claude-agent-acp@0.109.1 @agentclientprotoco
 cargo install --path crates/console
 ```
 
+`cargo install` puts `console` in `~/.cargo/bin`. Toad starts the agent with `/bin/sh -c`, so `console` must be on the PATH Toad sees; otherwise Toad only reports "Agent returned a failure code". Add `~/.cargo/bin` to your PATH, or link it into a directory that is already there (`ln -s ~/.cargo/bin/console ~/.local/bin/console`).
+
 Tell the executor which workspaces it owns in `~/.console/config.toml`:
 
 ```toml
@@ -19,6 +21,14 @@ name = "console"
 path = "/path/to/console"
 ```
 
+For unattended use (launchd services on a machine you mostly reach over ssh), give console a long-lived Claude token instead of relying on the login keychain. Create it with `claude setup-token`, save it to a file with mode 0600, and point console at it:
+
+```toml
+claude_oauth_token_file = "~/.console/claude-oauth-token"
+```
+
+Console passes it as `CLAUDE_CODE_OAUTH_TOKEN` to the Orchestrator agent and to workers whose harness name starts with `claude`. The services and `console up` refuse to start if the file is missing, empty, or readable by others.
+
 Start the Orchestrator and executor as launchd agents, then talk to the Orchestrator in Toad:
 
 ```sh
@@ -26,6 +36,17 @@ console up                      # start at login, restart on crash; `console dow
 toad acp "console acp"          # the Orchestrator conversation (slash commands: /queue /tasks /decisions …)
 console status                  # services, workspaces, tasks, what's waiting on you
 ```
+
+If console runs on another machine, run Toad locally and carry `console acp` over ssh:
+
+```sh
+ssh <user>@<host> true      # once, in a normal terminal: accept the host key and finish any login check
+toad acp "ssh -T -o BatchMode=yes <user>@<host> console acp"
+```
+
+- **Name the remote user**; ssh defaults to your local username.
+- **`console` must be on the remote's non-interactive PATH**, for example linked into `~/.local/bin`. A full path also works if you single-quote it (`'~/.cargo/bin/console'`), because Toad's local shell would otherwise expand `~` to your local home.
+- **`BatchMode=yes` makes ssh fail instead of waiting.** Toad hides ssh's prompts, so a pending host-key or login prompt would otherwise leave Toad at "Initializing…".
 
 Everything is also available from the CLI: `console ask`, `console queue`, `console todo`, `console tasks`, `console decide`, `console logs -f`, `console inspect`, `console retry`, `console resolve`. See [DESIGN.md](DESIGN.md) for how it works and [PLAN.md](PLAN.md) for what's next.
 
@@ -62,3 +83,21 @@ Everything is also available from the CLI: `console ask`, `console queue`, `cons
     ├── orchestrator-cc/       # Claude Code CLI as the Orchestrator (hooks, config)
     └── pty-reattach/          # PTY detach/reattach and headless TUI driver
 ```
+
+## Local deployment settings
+
+This is a personal, public repository. Deployment identities, repository trust
+bindings and host names belong in ignored local configuration, not source:
+
+- Rust keeps its existing TOML / `CONSOLE_CONFIG` mechanism.
+- Voice uses `voice/config.example.env` → `voice/.env.local` (mode 0600), with
+  environment overrides and optional `VOICE_CONFIG_FILE` selection.
+- Python executors use JSON: `executors/config.example.json` →
+  `executors/config.local.json` (mode 0600), selected by `EXECUTOR_CONFIG_FILE`.
+  Cloud invocation/deployment examples use the same JSON mechanism in ignored
+  `*.local.json` files. Fill every placeholder before enabling a target.
+
+Keep credentials in the provider's private store. Runtime logs stay in the
+configured state directory. For filesystem secret scans, use a `CARGO_TARGET_DIR`
+outside the checkout so generated compiler objects and dependency fixtures do
+not become part of the public working copy being scanned.

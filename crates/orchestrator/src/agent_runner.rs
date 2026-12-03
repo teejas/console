@@ -120,14 +120,22 @@ pub fn cc_config(app: &App, resume: Option<String>) -> std::io::Result<CcConfig>
         "--permission-prompts".into(),
         "none".into(),
     ];
+    let mut env = vec![
+        ("CONSOLE_HOOK_URL".into(), app.config.client_url()),
+        ("CONSOLE_HOOK_TOKEN".into(), app.token.clone()),
+    ];
+    if let Some(token) = app
+        .config
+        .claude_oauth_token()
+        .map_err(std::io::Error::other)?
+    {
+        env.push((console_config::CLAUDE_OAUTH_TOKEN_ENV.into(), token));
+    }
     Ok(CcConfig {
         bin: agent.claude_bin.clone(),
         args,
         cwd: dir.join("home"),
-        env: vec![
-            ("CONSOLE_HOOK_URL".into(), app.config.client_url()),
-            ("CONSOLE_HOOK_TOKEN".into(), app.token.clone()),
-        ],
+        env,
         resume,
     })
 }

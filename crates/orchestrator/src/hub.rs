@@ -378,12 +378,12 @@ async fn resend_cancel_if_requested(app: &App, cmd: &CommandRecord, task_id: Tas
 async fn handle(app: &App, eid: ExecutorId, msg: ExecutorMsg) {
     match msg {
         ExecutorMsg::Accepted { command_id } => {
-            if let Ok(Some(cmd)) = app.store.command(command_id).await {
+            if let Some(cmd) = owned_command(app, eid, command_id).await {
                 apply_status(app, &cmd, CommandStatus::Accepted, None).await;
             }
         }
         ExecutorMsg::Duplicate { command_id, status } => {
-            if let Ok(Some(cmd)) = app.store.command(command_id).await {
+            if let Some(cmd) = owned_command(app, eid, command_id).await {
                 apply_status(app, &cmd, status, None).await;
             }
         }
@@ -391,7 +391,7 @@ async fn handle(app: &App, eid: ExecutorId, msg: ExecutorMsg) {
             command_id,
             outcome,
         } => {
-            if let Ok(Some(cmd)) = app.store.command(command_id).await {
+            if let Some(cmd) = owned_command(app, eid, command_id).await {
                 let status = match &outcome {
                     CommandOutcome::Succeeded { .. } => CommandStatus::Succeeded,
                     CommandOutcome::Failed { .. } => CommandStatus::Failed,
@@ -403,7 +403,7 @@ async fn handle(app: &App, eid: ExecutorId, msg: ExecutorMsg) {
         }
         ExecutorMsg::ReconcileReport { entries } => {
             for e in entries {
-                if let Ok(Some(cmd)) = app.store.command(e.command_id).await {
+                if let Some(cmd) = owned_command(app, eid, e.command_id).await {
                     if e.status == CommandStatus::Unknown && cmd.status.is_none() {
                         app.hub.dispatch(&cmd);
                     } else {
@@ -425,6 +425,26 @@ async fn handle(app: &App, eid: ExecutorId, msg: ExecutorMsg) {
         }
         other => app.on_worker_message(eid, other).await,
     }
+}
+
+/// Loads a command an executor is reporting on. Commands dispatched to a different
+/// executor are ignored, so one executor can't settle or steer another's work.
+pub(crate) async fn owned_command(
+    app: &App,
+    eid: ExecutorId,
+    command_id: CommandId,
+) -> Option<CommandRecord> {
+    let cmd = app.store.command(command_id).await.ok()??;
+    if cmd.executor_id != eid {
+        tracing::warn!(
+            executor = %eid,
+            command = %command_id,
+            owner = %cmd.executor_id,
+            "ignoring a report about another executor's command"
+        );
+        return None;
+    }
+    Some(cmd)
 }
 
 /// Records a command's status and moves its task accordingly.
