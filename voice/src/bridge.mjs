@@ -124,10 +124,11 @@ export class VoiceBridge {
   constructor({ sessionId, sendSideband, sendToOrchestrator, writePendingRequest = () => {},
     clearPendingRequest = () => {}, now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout,
     config = {}, getSettings, log = () => {}, notifyBlocked, createRequest, retireRequest, answerRequest,
-    markAnswerSpoken, isOrchestratorBlocked, telemetry, requestAttributes = () => ({}) }) {
+    markAnswerSpoken, isOrchestratorBlocked, telemetry, requestAttributes = (_id) => ({}) }) {
     Object.assign(this, { sessionId, sendSideband, sendToOrchestrator, writePendingRequest,
-      clearPendingRequest, now, setTimer, clearTimer, log, notifyBlocked, createRequest, retireRequest,
-      answerRequest, markAnswerSpoken, isOrchestratorBlocked, getSettings, telemetry, requestAttributes });
+      clearPendingRequest, setTimer, clearTimer, log, notifyBlocked, createRequest, retireRequest,
+      answerRequest, markAnswerSpoken, isOrchestratorBlocked, getSettings });
+    this.now = now; this.telemetry = telemetry; this.requestAttributes = requestAttributes;
     this.config = { transcriptGraceMs: 350, transcriptMaxGraceMs: 700, stillWorkingMs: 6000,
       ...DEFAULT_SETTINGS, maxCommentaryChars: 1400, maxAnswerRetries: 2, ...config };
     this.config.answerRetryMs ??= this.config.transcriptGraceMs;

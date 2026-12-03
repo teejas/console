@@ -66,6 +66,14 @@ function json(res, status, body, extraHeaders = {}) {
   res.end(JSON.stringify(body));
 }
 
+/**
+ * @param {{ config: any, apiKey: string, fetchImpl?: typeof fetch, WebSocketImpl?: typeof WebSocket,
+ *   transport?: any, hcExecFileImpl?: any, hookToken?: string, canvasToken?: string, canvasStore?: CanvasStore,
+ *   todoitExecFileImpl?: any, dashboardAssets?: DashboardAssets, stateDir?: string, now?: () => number,
+ *   closeTimeoutMs?: number, closeRetryMs?: number, statusRetentionMs?: number, hookIdleSettleMs?: any,
+ *   screenStabilityMs?: any, readOrchestratorStatus?: any, log?: (entry: any) => void,
+ *   telemetry?: ReturnType<typeof createTelemetry> }} options
+ */
 export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketImpl = WebSocket,
   transport, hcExecFileImpl, hookToken, canvasToken, canvasStore, todoitExecFileImpl, dashboardAssets = new DashboardAssets({ file: indexUrl }), stateDir = config.stateDir, now = Date.now, closeTimeoutMs = 10_000,
   closeRetryMs = 10_000, statusRetentionMs = 30_000, hookIdleSettleMs, screenStabilityMs, readOrchestratorStatus,
@@ -345,7 +353,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     return results.every(Boolean);
   }
 
-  const server = http.createServer(async (req, res) => {
+  const server = Object.assign(http.createServer(async (req, res) => {
     const started = performance.now();
     let sessionId = null, requestId = null;
     let upstreamDetails = {};
@@ -403,6 +411,8 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
             || orchSessionId !== body.sessionId)) {
           orchSessionId = undefined;
           requestLog({ event: 'hook.orch_session_id_invalid', requestId });
+          telemetry.log('hook.orch_session_id_invalid', requestAttributes(requestId),
+            { traceparent: inbox.entries.get(requestId)?.traceparent });
         }
         inbox.expire();
         const entry = inbox.entries.get(body.id);
@@ -442,9 +452,8 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
             late: true, lateSurfacedAtMs: null, failed: body.failed === true, error: body.failed ? body.error || 'unknown' : null });
           if (result.accepted) {
             if (bridge?.inFlight?.requestId === entry.id) bridge.endRequestSpan(bridge.inFlight, 'timed_out');
-            const replySpan = telemetry.startSpan('voice.reply', {
-              parent: entry.traceparent, attributes: requestAttributes(entry.id),
-            });
+            const replyContext = { parent: entry.traceparent, attributes: requestAttributes(entry.id) };
+            const replySpan = telemetry.startSpan('voice.reply', replyContext);
             replySpan.end({ 'event.name': body.failed ? 'failed' : 'answered' });
             requestLog({ event: 'hook_late_accepted', sessionId, requestId: entry.id,
               trace_id: replySpan.traceId, span_id: replySpan.spanId });
@@ -570,7 +579,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
           upstreamStatus: error.upstreamStatus, upstreamCode: error.upstreamCode });
       } else json(res, 500, { error: 'Internal server error' });
     }
-  });
+  }), { shutdown });
   if (canvasEnabled) {
     canvasHandler = createCanvasHandler({
       store: resolvedCanvasStore,
@@ -580,7 +589,6 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
   }
   server.requestTimeout = 30_000;
   server.headersTimeout = 15_000;
-  server.shutdown = shutdown;
   server.once('listening', () => {
     try { inbox?.initialize(); resolvedCanvasStore?.initialize(); inboxReady = true; syncOrchIdleFlag(false); void delivery?.poll(); }
     catch (error) { server.close(); server.emit('error', error); }

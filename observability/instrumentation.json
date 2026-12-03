@@ -136,8 +136,16 @@
       "component": "voice.http",
       "kind": "route",
       "source": "voice/src/server.mjs",
-      "status": "pending",
-      "reason": "HTTP route has no OTLP span or log; telemetry producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-hook-join",
+      "signal": {
+        "type": "span",
+        "name": "voice.request",
+        "attributes": {
+          "orch.session_id": "fake-orch-session",
+          "event.name": "answered"
+        }
+      }
     },
     {
       "id": "voice.http.POST /internal/hook/state",
@@ -224,19 +232,29 @@
       "component": "voice.delivery",
       "kind": "delivery_transition",
       "source": "voice/src/bridge.mjs",
-      "status": "pending",
-      "reason": "Application lifecycle point has no OTLP span or log; producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-request-failed",
+      "signal": {
+        "type": "span",
+        "name": "voice.request",
+        "attributes": {
+          "event.name": "failed"
+        }
+      }
     },
     {
       "id": "voice.delivery.dispatch",
       "component": "voice.delivery",
       "kind": "delivery_transition",
       "source": "voice/src/bridge.mjs",
-      "status": "pending",
-      "reason": "Application lifecycle point has no OTLP span or log; producer wiring is pending.",
-      "target": {
+      "status": "covered",
+      "scenario": "voice-request-answered",
+      "signal": {
         "type": "span",
-        "name": "voice.request"
+        "name": "voice.request",
+        "attributes": {
+          "event.name": "answered"
+        }
       }
     },
     {
@@ -244,9 +262,9 @@
       "component": "voice.delivery",
       "kind": "delivery_transition",
       "source": "voice/src/bridge.mjs",
-      "status": "pending",
-      "reason": "Application lifecycle point has no OTLP span or log; producer wiring is pending.",
-      "target": {
+      "status": "covered",
+      "scenario": "voice-empty-transcript",
+      "signal": {
         "type": "counter",
         "name": "empty_transcript"
       }
@@ -264,11 +282,15 @@
       "component": "voice.delivery",
       "kind": "delivery_transition",
       "source": "voice/src/bridge.mjs",
-      "status": "pending",
-      "reason": "Application lifecycle point has no OTLP span or log; producer wiring is pending.",
-      "target": {
-        "type": "log",
-        "name": "hook.accepted"
+      "status": "covered",
+      "scenario": "voice-hook-join",
+      "signal": {
+        "type": "span",
+        "name": "voice.request",
+        "attributes": {
+          "orch.session_id": "fake-orch-session",
+          "event.name": "answered"
+        }
       }
     },
     {
@@ -296,6 +318,21 @@
       "reason": "Application lifecycle point has no OTLP span or log; producer wiring is pending."
     },
     {
+      "id": "voice.delivery.request.finished",
+      "component": "voice.delivery",
+      "kind": "delivery_transition",
+      "source": "voice/src/bridge.mjs",
+      "status": "covered",
+      "scenario": "voice-request-answered",
+      "signal": {
+        "type": "span",
+        "name": "voice.request",
+        "attributes": {
+          "event.name": "answered"
+        }
+      }
+    },
+    {
       "id": "voice.delivery.sent",
       "component": "voice.delivery",
       "kind": "delivery_transition",
@@ -316,8 +353,15 @@
       "component": "voice.delivery",
       "kind": "delivery_transition",
       "source": "voice/src/bridge.mjs",
-      "status": "pending",
-      "reason": "Application lifecycle point has no OTLP span or log; producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-request-timed-out",
+      "signal": {
+        "type": "span",
+        "name": "voice.request",
+        "attributes": {
+          "event.name": "timed_out"
+        }
+      }
     },
     {
       "id": "voice.delivery.transcript_rejected",
@@ -342,6 +386,34 @@
       "source": "voice/src/bridge.mjs",
       "status": "pending",
       "reason": "Application lifecycle point has no OTLP span or log; producer wiring is pending."
+    },
+    {
+      "id": "voice.session.hook.orch_session_id_invalid",
+      "component": "voice.session",
+      "kind": "session_transition",
+      "source": "voice/src/server.mjs",
+      "status": "covered",
+      "scenario": "voice-hook-invalid-session",
+      "signal": {
+        "type": "log",
+        "name": "hook.orch_session_id_invalid"
+      }
+    },
+    {
+      "id": "voice.session.hook_late_accepted",
+      "component": "voice.session",
+      "kind": "session_transition",
+      "source": "voice/src/server.mjs",
+      "status": "covered",
+      "scenario": "voice-hook-late-reply",
+      "signal": {
+        "type": "span",
+        "name": "voice.reply",
+        "attributes": {
+          "orch.session_id": "fake-orch-session",
+          "event.name": "answered"
+        }
+      }
     },
     {
       "id": "voice.session.orch.hook_state",
@@ -472,8 +544,16 @@
       "component": "voice.hook",
       "kind": "hook",
       "source": "voice/hooks/stop-voice-reply.mjs",
-      "status": "pending",
-      "reason": "Application lifecycle point has no OTLP span or log; producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-hook-join",
+      "signal": {
+        "type": "span",
+        "name": "voice.request",
+        "attributes": {
+          "orch.session_id": "fake-orch-session",
+          "event.name": "answered"
+        }
+      }
     },
     {
       "id": "voice.hook.injectVoiceInbox",

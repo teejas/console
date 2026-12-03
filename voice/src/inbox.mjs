@@ -96,7 +96,7 @@ export class VoiceInbox {
     }
   }
 
-  create({ id, sessionId, transcript, supersedesId = null, followUpTo = null, settings, traceparent, correlation_id }) {
+  create({ id, sessionId, transcript, supersedesId = null, followUpTo = null, settings = undefined, traceparent = undefined, correlation_id = undefined }) {
     this.expire();
     if (this.entries.has(id)) throw new Error('Duplicate voice request');
     for (const entry of this.entries.values()) {

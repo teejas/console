@@ -503,7 +503,8 @@ the inbox after the voice session ends. Duplicate answers create no new span.
 Every empty-transcript dispatch increments `empty_transcript`, including the
 stalled-transcript path. Only allowlisted metadata reaches OTLP; transcript and
 reply text stay in the private inbox. JSONL remains a local file; this wiring
-exports request/reply spans and the empty counter, without forwarding JSONL.
+exports request/reply spans, the empty counter and a blank-body invalid-session
+diagnostic, without forwarding JSONL.
 
 To enable exports after deploying this code, restart the voice server with
 `OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318` in its process environment and

@@ -837,9 +837,9 @@ async function mockTelemetry(t) {
     let text = '';
     req.on('data', chunk => { text += chunk; });
     req.on('end', () => {
-      assert.equal(req.url, '/v1/traces');
+      assert.ok(['/v1/traces', '/v1/logs'].includes(req.url));
       const payload = JSON.parse(text); payloads.push(payload);
-      spans.push(...payload.resourceSpans[0].scopeSpans[0].spans);
+      if (req.url === '/v1/traces') spans.push(...payload.resourceSpans[0].scopeSpans[0].spans);
       res.end('{}'); bus.emit('change');
     });
   });
