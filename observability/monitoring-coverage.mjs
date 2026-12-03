@@ -2,21 +2,30 @@
 // observability/instrumentation.json, and prove every `covered` entry emits through an
 // in-memory OTLP/HTTP receiver. Offline: loopback only, no collector or live service.
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import os from 'node:os';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createTelemetry } from '../voice/src/telemetry.mjs';
+import { VoiceBridge } from '../voice/src/bridge.mjs';
+import { createAppServer } from '../voice/src/server.mjs';
+import { loadConfig } from '../voice/src/config.mjs';
+import { DEFAULT_SETTINGS } from '../voice/src/settings-schema.mjs';
+import { readInbox } from '../voice/src/inbox.mjs';
+import { stopVoiceReply } from '../voice/hooks/stop-voice-reply.mjs';
 
 export const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const manifestPath = 'observability/instrumentation.json';
 /**
  * @typedef {{ id: string, component: string, kind: string, source: string }} Point
- * @typedef {{ type: 'span' | 'counter' | 'log', name: string }} Signal
+ * @typedef {{ type: 'span' | 'counter' | 'log', name: string, attributes?: Record<string, string | number | boolean> }} Signal
  * @typedef {Point & { status: 'covered' | 'pending', scenario?: string, signal?: Signal, reason?: string, target?: Signal }} Entry
  * @typedef {{ version: number, description?: string, allowed_downgrades?: { id: string, reason: string }[], entries: Entry[] }} Manifest
  * @typedef {{ states: string[], phases: string[], quarantine: string[] }} ExecutorPoints
- * @typedef {{ type: string, name: string | undefined }} Received
+ * @typedef {{ type: string, name: string | undefined, record: any }} Received
  */
 
 /** @param {string} file */
@@ -329,14 +338,14 @@ export function loadBaseManifest(env = process.env, git = runGit) {
 
 // --- In-memory OTLP/HTTP receiver and covered scenarios -------------------------------
 
-/** @param {string} signal @param {any} body @returns {[string, string | undefined][]} */
+/** @param {string} signal @param {any} body @returns {[string, string | undefined, any][]} */
 function namesFrom(signal, body) {
   const out = [];
   const each = (list, fn) => { for (const item of list ?? []) fn(item); };
-  if (signal === 'traces') each(body.resourceSpans, r => each(r.scopeSpans, s => each(s.spans, x => out.push(['span', x.name]))));
-  if (signal === 'metrics') each(body.resourceMetrics, r => each(r.scopeMetrics, s => each(s.metrics, x => out.push(['counter', x.name]))));
+  if (signal === 'traces') each(body.resourceSpans, r => each(r.scopeSpans, s => each(s.spans, x => out.push(['span', x.name, x]))));
+  if (signal === 'metrics') each(body.resourceMetrics, r => each(r.scopeMetrics, s => each(s.metrics, x => out.push(['counter', x.name, x]))));
   if (signal === 'logs') each(body.resourceLogs, r => each(r.scopeLogs, s => each(s.logRecords, x => out.push(['log',
-    x.attributes?.find(a => a.key === 'event.name')?.value?.stringValue]))));
+    x.attributes?.find(a => a.key === 'event.name')?.value?.stringValue, x]))));
   return out;
 }
 
@@ -350,7 +359,7 @@ export async function startReceiver() {
     req.on('data', c => chunks.push(c));
     req.on('end', () => {
       const signal = /\/v1\/(traces|metrics|logs)$/.exec(req.url)?.[1];
-      try { if (signal) for (const [type, name] of namesFrom(signal, JSON.parse(Buffer.concat(chunks).toString('utf8')))) received.push({ type, name }); } catch {}
+      try { if (signal) for (const [type, name, record] of namesFrom(signal, JSON.parse(Buffer.concat(chunks).toString('utf8')))) received.push({ type, name, record }); } catch {}
       res.writeHead(200, { 'content-type': 'application/json' }); res.end('{}');
     });
   });
@@ -360,12 +369,128 @@ export async function startReceiver() {
     close: () => new Promise(resolve => { server.closeAllConnections(); server.close(() => resolve()); }) };
 }
 
+// These scenarios drive production paths; only external IO and clocks are fake.
+/** @param {NodeJS.ProcessEnv} env @param {string} outcome */
+function bridgeScenario(env, outcome) {
+  const telemetry = createTelemetry({ env });
+  let now = 0;
+  const timers = new Map();
+  const bridge = new VoiceBridge(/** @type {any} */ ({
+    sessionId: 'fake-monitoring-session', telemetry, now: () => now,
+    setTimer: (fn, ms) => { timers.set(fn, ms); return fn; }, clearTimer: fn => timers.delete(fn),
+    sendSideband: () => {}, sendToOrchestrator: () => ({ status: outcome === 'failed' ? 'error' : 'sent' }),
+  }));
+  if (outcome === 'empty') {
+    bridge.dispatch({ delegationId: 'fake-empty', offsetMs: 0, afterMs: -Infinity, settings: DEFAULT_SETTINGS });
+  } else {
+    bridge.start({ requestId: 'v-monitoring', delegationId: 'fake-delegation', promptText: 'User: fake request',
+      transcriptEndMs: 0, settings: DEFAULT_SETTINGS });
+    if (outcome === 'answered') bridge.onHookReply({ id: 'v-monitoring', message: 'Fake answer.' });
+    if (outcome === 'delivered') bridge.onSidebandEvent({ type: 'session.closed' });
+    if (outcome === 'superseded') bridge.retire('superseded');
+    if (outcome === 'timed_out') {
+      now = DEFAULT_SETTINGS.answerTimeoutMs;
+      const callback = [...timers].find(([, ms]) => ms === DEFAULT_SETTINGS.answerTimeoutMs)?.[0];
+      assert.ok(callback, 'the real answer deadline must be armed'); callback();
+    }
+  }
+  return () => { bridge.onSidebandEvent({ type: 'session.closed' }); telemetry.close(); };
+}
+
+/** @param {() => boolean} predicate */
+async function waitFor(predicate) {
+  const deadline = Date.now() + 2000;
+  while (!predicate()) {
+    if (Date.now() >= deadline) throw new Error('Mock voice scenario did not complete');
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+}
+
+/** @param {NodeJS.ProcessEnv} env @param {'join' | 'invalid' | 'late'} mode */
+async function hookScenario(env, mode) {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'console-monitoring-'));
+  const token = 'fake-monitoring-hook-token';
+  writeFileSync(path.join(stateDir, 'hook-token'), token, { mode: 0o600 });
+  const identity = { sessionId: 'fake-orch-session', terminalId: 'fake-terminal', interactivePid: 42 };
+  let now = 1000;
+  /** @type {FakeSideband} */
+  let socket;
+  /** @type {any[]} */
+  const requests = [];
+  /** @type {any[]} */
+  const logs = [];
+  class FakeSideband extends EventTarget {
+    readyState = 0;
+    constructor() {
+      super(); socket = this;
+      queueMicrotask(() => { this.readyState = 1; this.dispatchEvent(new Event('open')); this.emit({ type: 'session.started' }); });
+    }
+    emit(event) { this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(event) })); }
+    send(text) { if (JSON.parse(text).type === 'session.close') queueMicrotask(() => this.emit({ type: 'session.closed' })); }
+    close() { this.readyState = 3; }
+  }
+  const telemetry = createTelemetry({ env });
+  const server = createAppServer({
+    config: { ...loadConfig({ PORT: '0', VOICE_MODE: 'client', VOICE_STATE_DIR: stateDir,
+      VOICE_SETTINGS_PATH: path.join(stateDir, 'settings.json') }), transcriptGraceMs: 0, transcriptMaxGraceMs: 0 },
+    apiKey: 'fake-monitoring-api-key', hookToken: token, telemetry, now: () => now,
+    WebSocketImpl: /** @type {typeof WebSocket} */ (/** @type {unknown} */ (FakeSideband)),
+    log: entry => logs.push(entry), readOrchestratorStatus: async () => ({ state: 'idle' }),
+    transport: { send: async request => { requests.push(request); return { status: 'sent' }; } },
+    fetchImpl: async () => new Response(JSON.stringify({ session: { id: 'live_monitoring' },
+      transport: { type: 'webrtc', sdp: 'v=0\r\ns=fake-answer\r\n' } }), { status: 201 }),
+  });
+  const cleanup = async () => {
+    await server.shutdown();
+    await new Promise(resolve => { server.close(() => resolve(undefined)); server.closeAllConnections(); });
+    rmSync(stateDir, { recursive: true, force: true });
+  };
+  try {
+    server.listen(0, '127.0.0.1'); await once(server, 'listening');
+    const port = /** @type {import('node:net').AddressInfo} */ (server.address()).port;
+    const origin = `http://127.0.0.1:${port}`;
+    const created = await fetch(`${origin}/api/session`, { method: 'POST', headers: { Origin: origin },
+      body: JSON.stringify({ sdp: 'v=0\r\ns=fake-offer\r\n' }) });
+    assert.equal(created.status, 201); await created.arrayBuffer();
+    socket.emit({ type: 'session.input_transcript.delta', start_ms: 1000, end_ms: 1000, delta: 'Fake request.' });
+    socket.emit({ type: 'session.delegation.created', offset_ms: 1000, delegation: { id: 'fake-delegation', target: 'client' } });
+    await waitFor(() => requests.length === 1 && logs.some(row => row.event === 'sent'));
+    const id = requests[0].requestId;
+    if (mode === 'late') now += DEFAULT_SETTINGS.answerTimeoutMs + 1;
+    if (mode === 'invalid') {
+      const response = await fetch(`${origin}/internal/hook/stop`, { method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id, message: 'Fake answer.', ...identity, orch_session_id: null }) });
+      assert.equal(response.status, 200); assert.equal((await response.json()).accepted, true);
+      assert.ok(logs.some(row => row.event === 'hook.orch_session_id_invalid'));
+    } else {
+      assert.equal(await stopVoiceReply({ input: { session_id: identity.sessionId, hook_event_name: 'Stop',
+        stop_hook_active: true, last_assistant_message: `[voice-reply:${id}] Fake answer.` },
+        env: { VOICE_STATE_DIR: stateDir, PORT: String(port) }, identityImpl: async () => identity }), true);
+    }
+    const entry = readInbox(stateDir).get(id);
+    assert.equal(entry.state, 'answered');
+    assert.equal(entry.orch_session_id, mode === 'invalid' ? undefined : identity.sessionId);
+    assert.equal(entry.late, mode === 'late');
+    return cleanup;
+  } catch (error) { await cleanup(); throw error; }
+}
+
 // Each scenario drives real code with the given environment.
-/** @type {Record<string, (env: NodeJS.ProcessEnv) => void | Promise<void>>} */
+/** @type {Record<string, (env: NodeJS.ProcessEnv) => void | (() => void | Promise<void>) | Promise<void | (() => void | Promise<void>)>>} */
 export const scenarios = {
   'telemetry-span': env => { createTelemetry({ env }).startSpan('monitoring.coverage.probe').end(); },
   'telemetry-counter': env => { createTelemetry({ env }).counter('monitoring.coverage.probe'); },
   'telemetry-log': env => { createTelemetry({ env }).log('monitoring.coverage.probe'); },
+  'voice-request-answered': env => bridgeScenario(env, 'answered'),
+  'voice-request-delivered': env => bridgeScenario(env, 'delivered'),
+  'voice-request-superseded': env => bridgeScenario(env, 'superseded'),
+  'voice-request-failed': env => bridgeScenario(env, 'failed'),
+  'voice-request-timed-out': env => bridgeScenario(env, 'timed_out'),
+  'voice-empty-transcript': env => bridgeScenario(env, 'empty'),
+  'voice-hook-join': env => hookScenario(env, 'join'),
+  'voice-hook-invalid-session': env => hookScenario(env, 'invalid'),
+  'voice-hook-late-reply': env => hookScenario(env, 'late'),
 };
 
 /**
@@ -377,11 +502,14 @@ export async function verifyCovered(manifest, { env, received, waitMs = 2000 }) 
   const results = [];
   for (const entry of manifest.entries.filter(e => e.status === 'covered')) {
     received.length = 0;
-    let error = null;
-    try { await scenarios[entry.scenario](env); } catch (e) { error = `scenario threw: ${e.message}`; }
+    let error = null, cleanup;
+    try { cleanup = await scenarios[entry.scenario](env); } catch (e) { error = `scenario threw: ${e.message}`; }
     const deadline = Date.now() + waitMs;
-    const hit = () => received.some(r => r.type === entry.signal.type && r.name === entry.signal.name);
+    const hit = () => received.some(r => r.type === entry.signal.type && r.name === entry.signal.name
+      && Object.entries(entry.signal.attributes ?? {}).every(([key, value]) => r.record.attributes?.some(attribute =>
+        attribute.key === key && Object.values(attribute.value)[0] === value)));
     while (!error && !hit() && Date.now() < deadline) await new Promise(r => setTimeout(r, 10));
+    if (typeof cleanup === 'function') await cleanup();
     results.push({ id: entry.id, ok: !error && hit(),
       error: error ?? (hit() ? null : `no ${entry.signal.type} "${entry.signal.name}" reached the in-memory receiver`) });
   }

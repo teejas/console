@@ -173,3 +173,53 @@ test('durable inbox states and settings events are enumerated and ratcheted', ()
     'missing manifest entry: voice.settings.settings.saved (voice/src/settings.mjs)',
   ]);
 });
+
+
+for (const outcome of ['answered', 'delivered', 'superseded', 'failed', 'timed_out']) {
+  test(`the real bridge lifecycle emits a request span with outcome ${outcome}`, async () => {
+    const receiver = await startReceiver();
+    const scenario = `voice-request-${outcome.replace('_', '-')}`;
+    const point = manifest.entries.find(entry => entry.id === 'voice.delivery.request.finished');
+    try {
+      const results = await verifyCovered({ ...manifest, entries: [{ ...point, scenario,
+        signal: { type: 'span', name: 'voice.request', attributes: { 'event.name': outcome } },
+      }] }, { env: { OTEL_EXPORTER_OTLP_ENDPOINT: receiver.endpoint }, received: receiver.received });
+      assert.deepEqual(results.map(result => result.ok), [true]);
+      assert.equal(receiver.received.filter(signal => signal.type === 'span').length, 1);
+    } finally { await receiver.close(); }
+  });
+}
+
+test('the real Stop hook joins the request at the HTTP endpoint, and the assertion requires that join', async () => {
+  const receiver = await startReceiver();
+  const point = manifest.entries.find(entry => entry.id === 'voice.hook.stopVoiceReply');
+  try {
+    const results = await verifyCovered({ ...manifest, entries: [point] }, {
+      env: { OTEL_EXPORTER_OTLP_ENDPOINT: receiver.endpoint }, received: receiver.received,
+    });
+    assert.deepEqual(results.map(result => result.ok), [true]);
+    const wrongJoin = { ...point, signal: { ...point.signal, attributes: { 'orch.session_id': 'wrong-session' } } };
+    const missing = await verifyCovered({ ...manifest, entries: [wrongJoin] }, {
+      env: { OTEL_EXPORTER_OTLP_ENDPOINT: receiver.endpoint }, received: receiver.received, waitMs: 100,
+    });
+    assert.equal(missing[0].ok, false);
+  } finally { await receiver.close(); }
+});
+
+test('the real late-reply endpoint emits a child span in the stored request trace', async () => {
+  const receiver = await startReceiver();
+  const point = manifest.entries.find(entry => entry.id === 'voice.session.hook_late_accepted');
+  try {
+    const results = await verifyCovered({ ...manifest, entries: [point] }, {
+      env: { OTEL_EXPORTER_OTLP_ENDPOINT: receiver.endpoint }, received: receiver.received,
+    });
+    assert.equal(results[0].ok, true);
+    const original = receiver.received.find(signal => signal.name === 'voice.request').record;
+    const reply = receiver.received.find(signal => signal.name === 'voice.reply').record;
+    assert.equal(reply.traceId, original.traceId); assert.equal(reply.parentSpanId, original.spanId);
+    const wire = JSON.stringify(receiver.received);
+    for (const text of ['Fake request.', 'Fake answer.', 'fake-monitoring-api-key', 'fake-monitoring-hook-token']) {
+      assert.equal(wire.includes(text), false);
+    }
+  } finally { await receiver.close(); }
+});

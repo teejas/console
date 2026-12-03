@@ -6,6 +6,7 @@ import { authorizeClientRequest, authorizeInternalHook } from './auth.mjs';
 import { ensureHookToken, loadApiKey, loadConfig } from './config.mjs';
 import { BlockedAlerts } from './blocked-alerts.mjs';
 import { createJsonlLogger } from './log.mjs';
+import { createTelemetry, parseTraceparent, safeAttributes } from './telemetry.mjs';
 import { VoiceInbox, sameSession } from './inbox.mjs';
 import { InboxDelivery } from './inbox-delivery.mjs';
 import { VoiceBridge, spokenReply } from './bridge.mjs';
@@ -65,10 +66,18 @@ function json(res, status, body, extraHeaders = {}) {
   res.end(JSON.stringify(body));
 }
 
+/**
+ * @param {{ config: any, apiKey: string, fetchImpl?: typeof fetch, WebSocketImpl?: typeof WebSocket,
+ *   transport?: any, hcExecFileImpl?: any, hookToken?: string, canvasToken?: string, canvasStore?: CanvasStore,
+ *   todoitExecFileImpl?: any, dashboardAssets?: DashboardAssets, stateDir?: string, now?: () => number,
+ *   closeTimeoutMs?: number, closeRetryMs?: number, statusRetentionMs?: number, hookIdleSettleMs?: any,
+ *   screenStabilityMs?: any, readOrchestratorStatus?: any, log?: (entry: any) => void,
+ *   telemetry?: ReturnType<typeof createTelemetry> }} options
+ */
 export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketImpl = WebSocket,
   transport, hcExecFileImpl, hookToken, canvasToken, canvasStore, todoitExecFileImpl, dashboardAssets = new DashboardAssets({ file: indexUrl }), stateDir = config.stateDir, now = Date.now, closeTimeoutMs = 10_000,
   closeRetryMs = 10_000, statusRetentionMs = 30_000, hookIdleSettleMs, screenStabilityMs, readOrchestratorStatus,
-  log = createJsonlLogger(config) }) {
+  log = createJsonlLogger(config), telemetry = createTelemetry() }) {
   if (config.host !== '127.0.0.1') throw new Error('Server must bind to 127.0.0.1');
   if (Object.keys(config.removedSettingsEnv ?? {}).length) {
     log({ ts: new Date().toISOString(), event: 'settings.removed_env', level: 'warn',
@@ -123,7 +132,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     }
     if (prevState !== state) {
       log({ ts: new Date().toISOString(), event: 'orch.hook_state', sessionId: active?.id ?? null,
-        status: 200, ms: 0, state, hookEvent });
+        status: 200, ms: 0, state, hookEvent, ...safeAttributes({ 'orch.session_id': sessionId }) });
     }
     return state;
   };
@@ -140,11 +149,22 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
   })) : null;
   const inbox = clientMode ? new VoiceInbox({ stateDir, now, pendingTtlMs: getSettings().pendingTtlMs,
     deliveredTtlMs: config.inboxDeliveredTtlMs, initialize: false }) : null;
+  const requestAttributes = id => {
+    const entry = inbox?.entries.get(id);
+    return safeAttributes({ 'voice.request_id': id, correlation_id: entry?.correlation_id ?? id,
+      'orch.session_id': entry?.orch_session_id ?? entry?.orchSessionId });
+  };
+  const requestLog = value => {
+    const context = parseTraceparent(inbox?.entries.get(value.requestId)?.traceparent);
+    log({ ts: new Date().toISOString(),
+      ...(context ? { trace_id: context.traceId, span_id: context.spanId } : {}),
+      ...requestAttributes(value.requestId), ...value });
+  };
   const sessions = new Map();
   const record = (event, sessionId, status = 200) => log({ ts: new Date().toISOString(), event, sessionId, status, ms: 0 });
 
   const delivery = clientMode ? new InboxDelivery({ inbox, transport: orchestrator, now, getSettings,
-    log: entry => log({ ts: new Date().toISOString(), sessionId: active?.id ?? null,
+    log: entry => requestLog({ sessionId: active?.id ?? null,
       hookState: orchTurnState?.state ?? null, ...entry }),
     onDelivered: (entry, state) => {
       if (entry.deliveryMethod === 'hc-send') recordOrchEvent('hc-send');
@@ -279,6 +299,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
       closeAttempts: 0, retryDeadlineMs: sessionStartMs + config.maxSessionMs };
     session.whenClosed = new Promise(resolve => { session.resolveClosed = resolve; });
     session.bridge = new VoiceBridge({ sessionId: id, config: { ...config, sessionStartMs }, getSettings, now,
+      telemetry, requestAttributes,
       sendSideband: event => { if (!session.sideband?.send(event)) throw new Error('Sideband unavailable'); },
       sendToOrchestrator: request => delivery.send(request),
       createRequest: value => inbox.create(value),
@@ -292,7 +313,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
         const entry = inbox.entries.get(id);
         if (entry?.state === 'answered' && !entry.replySpoken) inbox.transition(id, 'answered', { replySpoken: true });
       },
-      log: entry => log({ ts: new Date().toISOString(), ...entry }),
+      log: requestLog,
       notifyBlocked: kind => session.alerts?.observe({ state: 'blocked', kind }),
       isOrchestratorBlocked: () => session.alerts?.snapshot().state === 'blocked',
     });
@@ -328,19 +349,20 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     const results = await Promise.all(tracked.map(session => closeSession(session, 'server_shutdown')));
     for (const session of tracked) forgetSession(session);
     orchestrator?.close?.();
+    telemetry.close();
     return results.every(Boolean);
   }
 
-  const server = http.createServer(async (req, res) => {
+  const server = Object.assign(http.createServer(async (req, res) => {
     const started = performance.now();
-    let sessionId = null;
+    let sessionId = null, requestId = null;
     let upstreamDetails = {};
     let quietStatusPoll = false;
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.once('finish', () => {
       if (quietStatusPoll && res.statusCode === 200) return;
-      log({ ts: new Date().toISOString(), event: 'request.completed', sessionId,
+      requestLog({ event: 'request.completed', sessionId, ...(requestId ? { requestId } : {}),
         status: res.statusCode, ms: Math.round(performance.now() - started), ...upstreamDetails });
     });
     try {
@@ -381,6 +403,17 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
         if (typeof body.id !== 'string' || !/^[A-Za-z0-9_-]+$/.test(body.id) || typeof body.message !== 'string') {
           throw new RequestError(400, 'Invalid hook reply');
         }
+        // Invalid telemetry metadata must not interfere with reply delivery.
+        requestId = body.id;
+        let orchSessionId = body.orch_session_id;
+        if (Object.hasOwn(body, 'orch_session_id') && (typeof orchSessionId !== 'string'
+            || safeAttributes({ 'orch.session_id': orchSessionId })['orch.session_id'] !== orchSessionId
+            || orchSessionId !== body.sessionId)) {
+          orchSessionId = undefined;
+          requestLog({ event: 'hook.orch_session_id_invalid', requestId });
+          telemetry.log('hook.orch_session_id_invalid', requestAttributes(requestId),
+            { traceparent: inbox.entries.get(requestId)?.traceparent });
+        }
         inbox.expire();
         const entry = inbox.entries.get(body.id);
         if (entry?.state === 'answered') { json(res, 200, { accepted: false, duplicate: true }); return; }
@@ -403,6 +436,9 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
           json(res, 409, { accepted: false, error: 'No matching active request' }); return;
         }
         sessionId = entry.sessionId;
+        if (orchSessionId && entry.orch_session_id !== orchSessionId) {
+          inbox.transition(entry.id, entry.state, { orch_session_id: orchSessionId });
+        }
         const spokenText = body.failed ? 'The orchestrator hit an error handling that request — check chat for details.'
           : spokenReply(body.message, config.maxCommentaryChars);
         const bridge = active?.bridge;
@@ -414,6 +450,14 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
         } else {
           result = inbox.answer(entry.id, { replyText: body.message, spokenText, replySpoken: false,
             late: true, lateSurfacedAtMs: null, failed: body.failed === true, error: body.failed ? body.error || 'unknown' : null });
+          if (result.accepted) {
+            if (bridge?.inFlight?.requestId === entry.id) bridge.endRequestSpan(bridge.inFlight, 'timed_out');
+            const replyContext = { parent: entry.traceparent, attributes: requestAttributes(entry.id) };
+            const replySpan = telemetry.startSpan('voice.reply', replyContext);
+            replySpan.end({ 'event.name': body.failed ? 'failed' : 'answered' });
+            requestLog({ event: 'hook_late_accepted', sessionId, requestId: entry.id,
+              trace_id: replySpan.traceId, span_id: replySpan.spanId });
+          }
           surfaceLate({ allowSpoken: true });
         }
         void delivery.poll();
@@ -535,7 +579,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
           upstreamStatus: error.upstreamStatus, upstreamCode: error.upstreamCode });
       } else json(res, 500, { error: 'Internal server error' });
     }
-  });
+  }), { shutdown });
   if (canvasEnabled) {
     canvasHandler = createCanvasHandler({
       store: resolvedCanvasStore,
@@ -545,7 +589,6 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
   }
   server.requestTimeout = 30_000;
   server.headersTimeout = 15_000;
-  server.shutdown = shutdown;
   server.once('listening', () => {
     try { inbox?.initialize(); resolvedCanvasStore?.initialize(); inboxReady = true; syncOrchIdleFlag(false); void delivery?.poll(); }
     catch (error) { server.close(); server.emit('error', error); }

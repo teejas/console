@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { VoiceBridge } from '../src/bridge.mjs';
+import { createTelemetry, parseTraceparent } from '../src/telemetry.mjs';
 import { DEFAULT_SETTINGS, validateSettings } from '../src/settings-schema.mjs';
 
 function clock() {
@@ -24,10 +25,10 @@ function clock() {
   };
 }
 
-function fixture({ transport, config, getSettings, writePendingRequest, markAnswerSpoken } = {}) {
+function fixture({ transport, config, getSettings, writePendingRequest, markAnswerSpoken, telemetry, requestAttributes } = {}) {
   const time = clock(), events = [], requests = [], storedRequests = [], logs = [], writes = [], spokenIds = [];
   let pending = null, clears = 0;
-  const bridge = new VoiceBridge({ sessionId: 'live_test', ...time, config, getSettings,
+  const bridge = new VoiceBridge({ sessionId: 'live_test', ...time, config, getSettings, telemetry, requestAttributes,
     sendSideband: event => events.push(event),
     sendToOrchestrator: request => { requests.push(request); return transport ? transport(request) : { status: 'sent' }; },
     writePendingRequest: value => { writePendingRequest?.(value); pending = value; writes.push(value); },
@@ -1071,4 +1072,98 @@ test('delegations capture window settings without overwriting shared retention',
   assert.equal(f.bridge.transcript.maxWindowMs, 600000);
   assert.equal(next.settings.transcriptWindowMs, 600000); // The first request is still active.
   f.bridge.onSidebandEvent({ type: 'session.closed' });
+});
+
+// A disabled real emitter supplies W3C IDs; the wrapper observes lifecycle calls.
+function telemetryProbe() {
+  const disabled = createTelemetry({ env: {} }), spans = [], counters = [];
+  return { spans, counters,
+    startSpan(name, options) {
+      const span = disabled.startSpan(name, options);
+      const record = { name, options, span, ends: [] }; spans.push(record);
+      return { ...span, end: attrs => { record.ends.push(attrs); return span.end(attrs); } };
+    },
+    counter: (...args) => counters.push(args),
+  };
+}
+
+for (const outcome of ['answered', 'delivered', 'superseded', 'failed', 'timed_out']) {
+  test(`request telemetry ends once with ${outcome}, without changing reply behavior`, () => {
+    const telemetry = telemetryProbe();
+    const f = fixture({ telemetry,
+      transport: () => outcome === 'superseded' ? deferred().promise
+        : { status: outcome === 'failed' ? 'error' : 'sent' },
+      requestAttributes: () => ({ 'orch.session_id': 'fake-orch-session' }),
+    });
+    const request = ask(f);
+    const trace = telemetry.spans[0];
+    assert.equal(trace.name, 'voice.request');
+    assert.deepEqual(trace.options.attributes, {
+      'voice.request_id': request.requestId, correlation_id: request.requestId,
+    });
+    if (outcome === 'answered') f.bridge.onHookReply({ id: request.requestId, message: 'Fake answer.' });
+    if (outcome === 'delivered') f.bridge.onSidebandEvent({ type: 'session.closed' });
+    if (outcome === 'superseded') {
+      transcript(f, 'user', 'Actually check the other item.', 6000); delegate(f, 'replacement', 6000);
+    }
+    if (outcome === 'timed_out') f.time.advance(DEFAULT_SETTINGS.answerTimeoutMs);
+    assert.equal(trace.ends.length, 1);
+    assert.equal(trace.ends[0]['event.name'], outcome);
+    assert.equal(trace.ends[0]['orch.session_id'], 'fake-orch-session');
+    assert.ok(trace.ends[0].duration_ms >= 0);
+    f.bridge.onHookReply({ id: request.requestId, message: 'Duplicate or stale answer.' });
+    f.bridge.onSidebandEvent({ type: 'session.closed' });
+    assert.equal(trace.ends.length, 1);
+    assert.equal(f.logs.find(entry => entry.event === 'request.finished').outcome, outcome);
+    const dispatch = f.logs.find(entry => entry.event === 'dispatch');
+    assert.equal(dispatch.trace_id, trace.span.traceId); assert.equal(dispatch.span_id, trace.span.spanId);
+  });
+}
+
+test('StopFailure, pending-write failure and closure before delivery end the request as failed', () => {
+  for (const failure of ['StopFailure', 'pending_write', 'closed']) {
+    const telemetry = telemetryProbe();
+    const f = fixture({ telemetry,
+      ...(failure === 'pending_write' ? { writePendingRequest: () => { throw new Error('fake failure'); } } : {}),
+      ...(failure === 'closed' ? { transport: () => deferred().promise } : {}),
+    });
+    const request = ask(f);
+    if (failure === 'StopFailure') f.bridge.onHookReply({ id: request.requestId, hookEvent: 'StopFailure', message: 'Fake failure.' });
+    f.bridge.onSidebandEvent({ type: 'session.closed' });
+    assert.equal(telemetry.spans[0].ends.length, 1);
+    assert.equal(telemetry.spans[0].ends[0]['event.name'], 'failed');
+  }
+});
+
+test('pending writes and inbox creation retain the same context before and after delivery', () => {
+  const telemetry = telemetryProbe(), delivery = deferred();
+  const f = fixture({ telemetry, transport: () => ({ status: 'busy', completion: delivery.promise }) });
+  const request = ask(f), initial = f.writes[0];
+  const context = parseTraceparent(initial.traceparent);
+  assert.equal(initial.correlation_id, request.requestId);
+  assert.equal(f.storedRequests[0].traceparent, initial.traceparent);
+  assert.equal(f.storedRequests[0].correlation_id, initial.correlation_id);
+  assert.equal(context.traceId, telemetry.spans[0].span.traceId);
+  f.time.advance(100); f.bridge.markSent(f.bridge.inFlight);
+  assert.equal(f.writes[1].traceparent, initial.traceparent);
+  assert.equal(f.writes[1].correlation_id, initial.correlation_id);
+  assert.equal(telemetry.spans.length, 1); assert.equal(telemetry.spans[0].ends.length, 0);
+  f.bridge.onSidebandEvent({ type: 'session.closed' });
+});
+
+test('each empty transcript increments the counter, including the stalled path, without starting a span', () => {
+  const telemetry = telemetryProbe(), f = fixture({ telemetry });
+  for (let i = 0; i < 4; i++) { delegate(f, `empty-${i}`, 1000); f.time.advance(350); }
+  assert.deepEqual(telemetry.counters, Array.from({ length: 4 }, () => ['empty_transcript']));
+  assert.equal(telemetry.spans.length, 0); assert.equal(f.requests.length, 0);
+});
+
+test('an unset telemetry endpoint preserves dispatch, correlation and replies as a silent no-op', () => {
+  const telemetry = createTelemetry({ env: {} }), f = fixture({ telemetry });
+  const request = ask(f);
+  assert.ok(parseTraceparent(f.pending.traceparent));
+  assert.equal(f.pending.correlation_id, request.requestId);
+  assert.equal(f.bridge.onHookReply({ id: request.requestId, message: 'Fake answer.' }).accepted, true);
+  assert.equal(f.events.at(-1).content, 'Fake answer.');
+  telemetry.close();
 });

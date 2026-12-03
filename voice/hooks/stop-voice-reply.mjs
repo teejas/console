@@ -30,7 +30,7 @@ export async function stopVoiceReply({ input, env = process.env, fetchImpl = fet
     }
     if (id) {
       const result = await hookPost('stop', { id, message, spokenText: spokenReply(message), hookEvent,
-        matchedBy: failed ? 'inbox' : 'tag', failed, ...identity,
+        matchedBy: failed ? 'inbox' : 'tag', failed, ...identity, orch_session_id: input.session_id,
         error: failed ? (failureTypes.has(input.error) ? input.error : 'unknown') : null }, { env, fetchImpl, signal });
       answered = result.ok;
     }
