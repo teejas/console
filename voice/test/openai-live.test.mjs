@@ -187,6 +187,44 @@ test('sideband connection errors expose only a fixed safe error', async () => {
   assert.equal(errors.length, 1); assert.ok(!JSON.stringify(errors).includes(apiKey));
 });
 
+test('sideband computes RMS audio activity without leaking frames into onEvent or dedup', async () => {
+  let socket; const events = [], activities = [];
+  class MockWebSocket extends EventTarget {
+    readyState = 1;
+    constructor() { super(); socket = this; }
+    send() {}
+    close() {}
+    message(event) { this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(event) })); }
+  }
+  const loudBuf = Buffer.alloc(480);
+  for (let i = 0; i < 240; i++) loudBuf.writeInt16LE(Math.round(Math.sin(i / 4) * 16000), i * 2);
+  const loudBase64 = loudBuf.toString('base64');
+  const silentBase64 = Buffer.alloc(480).toString('base64');
+
+  const sideband = attachSideband({ sessionId: 'live_test', apiKey, WebSocketImpl: MockWebSocket,
+    onEvent: event => events.push(event),
+    onAudioActivity: sample => activities.push(sample) });
+  socket.dispatchEvent(new Event('open')); await sideband.ready;
+
+  socket.message({ type: 'session.input_audio.append', event_id: 'shared-id', audio: loudBase64 });
+  socket.message({ type: 'session.output_audio.delta', delta: silentBase64, start_ms: 100, end_ms: 120 });
+  socket.message({ type: 'session.input_audio.append', data: 'malformed' });
+  socket.message({ type: 'session.input_transcript.delta', event_id: 'shared-id', delta: 'still arrives' });
+
+  assert.equal(events.length, 1);
+  assert.equal(events[0].type, 'session.input_transcript.delta');
+  assert.equal(events[0].delta, 'still arrives');
+  assert.equal(activities.length, 3);
+  assert.equal(activities[0].role, 'user');
+  assert.ok(activities[0].rms > 0.3);
+  assert.equal(activities[0].startMs, null);
+  assert.deepEqual(activities[1], { role: 'assistant', rms: 0, startMs: 100, endMs: 120 });
+  assert.deepEqual(activities[2], { role: 'user', rms: 0, startMs: null, endMs: null });
+  // Ensure no raw audio payload leaked onto activity objects.
+  assert.ok(!JSON.stringify(activities).includes(loudBase64));
+  sideband.dispose();
+});
+
 test('pending lookup guidance reassures filler without delegating it and preserves sent answers', () => {
   const instructions = buildSessionPayload({ mode: 'client', sdp: offer, config }).session.instructions;
   assert.match(instructions, /filler such as "hello", "go ahead", "okay", or "you there\?"/);

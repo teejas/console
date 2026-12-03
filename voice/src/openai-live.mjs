@@ -1,3 +1,4 @@
+import { pcm16Rms } from './floor-gate.mjs';
 import { buildM4aBackendInstructions, buildM4aInstructions, buildM4bInstructions } from './prompts.mjs';
 
 export class InvalidSessionInput extends Error {}
@@ -86,7 +87,7 @@ export async function createLiveWebRTCSession({ apiKey, mode, sdp, config, fetch
 }
 
 export function attachSideband({ sessionId, apiKey, onEvent = () => {}, onClose = () => {},
-  onError = () => {}, WebSocketImpl = WebSocket, sessionStarted = false }) {
+  onError = () => {}, onAudioActivity = null, WebSocketImpl = WebSocket, sessionStarted = false }) {
   const socket = new WebSocketImpl(`wss://api.openai.com/v1/live/sessions/${encodeURIComponent(sessionId)}/attach`,
     { headers: { Authorization: `Bearer ${apiKey}` } });
   let opened = false, started = sessionStarted, disposed = false, closed = false, closing = false, closeSent = false;
@@ -117,8 +118,22 @@ export function attachSideband({ sessionId, apiKey, onEvent = () => {}, onClose 
     if (disposed) return;
     let event;
     try { event = JSON.parse(message.data); } catch { return; }
-    if (!event || typeof event.type !== 'string'
-        || ['session.input_audio.append', 'session.output_audio.delta'].includes(event.type)) return;
+    if (!event || typeof event.type !== 'string') return;
+    if (event.type === 'session.input_audio.append' || event.type === 'session.output_audio.delta') {
+      if (onAudioActivity) {
+        const role = event.type === 'session.input_audio.append' ? 'user' : 'assistant';
+        const payload = role === 'user'
+          ? (typeof event.audio === 'string' ? event.audio : typeof event.data === 'string' ? event.data : typeof event.delta === 'string' ? event.delta : '')
+          : (typeof event.delta === 'string' ? event.delta : typeof event.data === 'string' ? event.data : typeof event.audio === 'string' ? event.audio : '');
+        onAudioActivity({
+          role,
+          rms: pcm16Rms(payload),
+          startMs: Number.isFinite(event.start_ms) ? event.start_ms : null,
+          endMs: Number.isFinite(event.end_ms) ? event.end_ms : null,
+        });
+      }
+      return;
+    }
     if (typeof event.event_id === 'string' && event.event_id) {
       if (seen.has(event.event_id)) return;
       seen.add(event.event_id);
