@@ -29,7 +29,7 @@ test('missing file and missing keys use the approved defaults', t => {
   assert.deepEqual(f.settings.describe(), { values: DEFAULT_SETTINGS, defaults: DEFAULT_SETTINGS, ranges: SETTINGS_RANGES });
   assert.deepEqual(validateSettings({}), DEFAULT_SETTINGS);
   assert.deepEqual(DEFAULT_SETTINGS, { presendMs: 5000, sendMs: 15000, ackWaitMs: 15000,
-    settleMs: 2000, stabilityGapMs: 1000, requestTimeoutMs: 45000, pendingTtlMs: 900000,
+    settleMs: 2000, stabilityGapMs: 1000, requestTimeoutMs: 45000, answerTimeoutMs: 120000, pendingTtlMs: 900000,
     transcriptWindowMs: 600000, transcriptCapChars: 4000 });
   assert.equal(Object.isFrozen(f.settings.snapshot()), true);
 });
@@ -123,4 +123,23 @@ test('watcher discovers a settings directory created after startup', async t => 
   const settings = new VoiceSettings({ file, debounceMs: 10 }); t.after(() => settings.close());
   mkdirSync(path.dirname(file), { mode: 0o700 }); replace(file, { settleMs: 3000 });
   await until(() => settings.snapshot().settleMs === 3000);
+});
+
+test('answer timeout is independent of the transport sum rule', () => {
+  assert.equal(validateSettings({ answerTimeoutMs: 30000 }).requestTimeoutMs, 45000);
+  assert.equal(validateSettings({ answerTimeoutMs: 600000 }).answerTimeoutMs, 600000);
+  assert.throws(() => validateSettings({ answerTimeoutMs: 600000, requestTimeoutMs: 35000 }), SettingsValidationError);
+});
+
+test('settings subscribers receive accepted reloads and API changes, never rejected files', async t => {
+  const f = fixture(t), updates = [];
+  const unsubscribe = f.settings.subscribe(values => updates.push(values));
+  replace(f.file, { transcriptWindowMs: 900000 });
+  await until(() => updates.length === 1);
+  assert.equal(updates[0].transcriptWindowMs, 900000);
+  replace(f.file, { transcriptWindowMs: 0 }); f.settings.reload();
+  assert.equal(updates.length, 1);
+  f.settings.update({ transcriptWindowMs: 120000 });
+  assert.equal(updates.length, 2); assert.equal(updates[1].transcriptWindowMs, 120000);
+  unsubscribe(); f.settings.update({ transcriptWindowMs: 600000 }); assert.equal(updates.length, 2);
 });

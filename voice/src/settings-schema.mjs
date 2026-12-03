@@ -1,13 +1,13 @@
 export const SETTINGS_RANGES = Object.freeze(Object.fromEntries(Object.entries({
   presendMs: [2000, 20000], sendMs: [5000, 60000], ackWaitMs: [5000, 60000],
   settleMs: [500, 10000], stabilityGapMs: [300, 5000], requestTimeoutMs: [15000, 180000],
-  pendingTtlMs: [60000, 3600000], transcriptWindowMs: [120000, 1800000],
+  answerTimeoutMs: [30000, 600000], pendingTtlMs: [60000, 3600000], transcriptWindowMs: [120000, 1800000],
   transcriptCapChars: [1000, 20000],
 }).map(([key, [min, max]]) => [key, Object.freeze({ min, max })])));
 
 export const DEFAULT_SETTINGS = Object.freeze({
   presendMs: 5000, sendMs: 15000, ackWaitMs: 15000, settleMs: 2000, stabilityGapMs: 1000,
-  requestTimeoutMs: 45000, pendingTtlMs: 900000, transcriptWindowMs: 600000, transcriptCapChars: 4000,
+  requestTimeoutMs: 45000, answerTimeoutMs: 120000, pendingTtlMs: 900000, transcriptWindowMs: 600000, transcriptCapChars: 4000,
 });
 
 export class SettingsValidationError extends Error {

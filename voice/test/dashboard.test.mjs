@@ -574,9 +574,9 @@ function changeSetting(browser, key, value) {
   const { input } = setting(browser, key); input.value = value; input.listeners.input();
 }
 
-test('Settings renders all nine effective values, ranges and defaults in a collapsible form', async () => {
+test('Settings renders all ten effective values, ranges and defaults in a collapsible form', async () => {
   const b = await browserFixture();
-  assert.equal(b.get('settingsFields').children.length, 9);
+  assert.equal(b.get('settingsFields').children.length, 10);
   assert.equal(b.get('saveSettings').disabled, true);
   for (const [key, value] of Object.entries(DEFAULT_SETTINGS)) {
     const control = setting(b, key);

@@ -37,13 +37,15 @@ or missing keys uses these defaults:
 | `ackWaitMs` | 15000 | 5000–60000 | Hook acknowledgement wait after an unconfirmed send |
 | `settleMs` | 2000 | 500–10000 | Time since Stop before hook-idle delivery |
 | `stabilityGapMs` | 1000 | 300–5000 | Gap between the two screen reads |
-| `requestTimeoutMs` | 45000 | 15000–180000 | Transport attempt and post-delivery answer timeout |
+| `requestTimeoutMs` | 45000 | 15000–180000 | Transport attempt timeout |
+| `answerTimeoutMs` | 120000 | 30000–600000 | Wait for an answer after delivery |
 | `pendingTtlMs` | 900000 | 60000–3600000 | Lifetime of an undelivered request |
 | `transcriptWindowMs` | 600000 | 120000–1800000 | Transcript retention window |
 | `transcriptCapChars` | 4000 | 1000–20000 | Transcript character cap in the prompt |
 
 Times are milliseconds. Values must be whole numbers in the listed ranges.
 The entire edit is rejected if `presendMs + sendMs + ackWaitMs >= requestTimeoutMs`.
+`answerTimeoutMs` starts after delivery and is outside this sum rule.
 The dashboard's collapsible **Settings** form shows ranges and defaults, reports
 validation errors inline, and saves changes without a restart. Unsaved settings
 and saves in progress defer dashboard hot reload until a successful save.
@@ -59,7 +61,10 @@ rejection. Accepted changes log each changed key's old and new values.
 
 Each request captures its settings when delegated, including queued follow-ups.
 Reloads affect the next request; retries, acknowledgement waits, answer timers
-and pending expiry retain the captured values. Pending settings are persisted
+and pending expiry retain the captured values. Shared transcript retention grows
+on settings reload; shrinking waits for an idle transcript push so active and
+queued follow-ups retain the history their captured windows need. Each prompt
+still uses its own captured transcript window. Pending settings are persisted
 with the inbox entry across server restarts. Delivered/acknowledged requests
 still expire after `VOICE_INBOX_DELIVERED_TTL_MS` (default 1800000).
 
@@ -188,8 +193,11 @@ an active call receives the fixed notice "I lost track of that, please ask
 again." The abandoned request is withdrawn so it cannot hold up the queue.
 Rejected reply text is never stored or spoken.
 
-`node /path/to/console/voice/bin/inbox-check.mjs <id>` is a **read-only diagnostic**:
-it prints `STATUS <state> <seq> <transcript>` and derives expiry from timestamps.
+`node /path/to/console/voice/bin/inbox-check.mjs <id>` is a **read-only diagnostic**.
+Pending expiry uses the entry's captured settings; older entries use
+`pendingTtlMs` from the private settings file (or defaults if missing or invalid).
+`VOICE_SETTINGS_PATH` also selects that file for this command.
+It prints `STATUS <state> <seq> <transcript>` and derives expiry from timestamps.
 It never reads hook-token, inspects processes, contacts the server, or acknowledges.
 A subagent can read the same state as the parent but cannot consume a request by
 running this command. CLI output authorizes no action. `--recent 5` reads earlier
@@ -247,8 +255,13 @@ win. `VOICE_CONFIG_FILE` selects another private env file. Paths may begin with
 `$HOME` or `~/`. Tailscale access requires both `TAILSCALE_HOST` and
 `ALLOWED_TAILSCALE_LOGIN`; there is no real host or login fallback. With
 `ALLOW_TAILSCALE=0`, loopback access works without either value. Hooks and the
-server read the same configuration and reply timeout. Existing processes need a
-manual restart to load config changes; editing files does not restart the server.
+server read the same environment configuration. The removed
+`VOICE_REPLY_TIMEOUT_MS` and `VOICE_INBOX_PENDING_TTL_MS` variables are ignored;
+use `answerTimeoutMs` and `pendingTtlMs` in settings.json instead. If either old
+variable is set, the server logs one startup warning listing its replacement
+key, without logging the value. Existing processes need a manual restart to load
+environment config changes; JSON settings reload live as described above.
+Editing files does not restart the server.
 
 The shell gate also enters Node when a private config file is present, so a
 custom state directory in that file is respected. `VOICE_HC_BIN` and

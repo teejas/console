@@ -640,7 +640,7 @@ test('subagent Bash cannot consume the request; only top-level PostToolUse claim
   const f = await fixture(t, { sendResult: { status: 'busy' } }); await f.create(); const request = await f.delegate();
   await until(f.bus, () => f.upstream.clients[0].received.some(event => event.content?.startsWith('Got it')));
   const before = readFileSync(path.join(f.stateDir, 'inbox.jsonl'), 'utf8');
-  const cli = await checkInbox([request.requestId], { env: { VOICE_STATE_DIR: f.stateDir, HC_TERMINAL_ID: 'fake-orch',
+  const cli = await checkInbox([request.requestId], { env: { VOICE_SETTINGS_PATH: path.join(f.stateDir, 'settings.json'), VOICE_STATE_DIR: f.stateDir, HC_TERMINAL_ID: 'fake-orch',
     CLAUDE_CODE_SESSION_ID: 'fake-hook-session', CLAUDECODE: '1', AI_AGENT: 'claude-code_fake_agent' } });
   assert.match(cli.output, /^STATUS pending /);
   const input = { hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: { command: 'echo fake' }, tool_response: 'fake' };
@@ -799,7 +799,7 @@ test('file reload in a live session applies to the next request and preserves th
   const f = await fixture(t); await f.create(); const first = await f.delegate();
   assert.equal(first.settings.requestTimeoutMs, 45000); assert.equal(first.settings.pendingTtlMs, 900000);
   const changed = { presendMs: 8000, sendMs: 20000, ackWaitMs: 10000, settleMs: 3000,
-    stabilityGapMs: 2000, requestTimeoutMs: 60000, pendingTtlMs: 1200000,
+    stabilityGapMs: 2000, requestTimeoutMs: 60000, answerTimeoutMs: 180000, pendingTtlMs: 1200000,
     transcriptWindowMs: 900000, transcriptCapChars: 1000 };
   writePrivateJson(path.join(f.stateDir, 'settings.json'), changed);
   await until(f.bus, () => f.logs.some(entry => entry.event === 'settings.changed'));
@@ -816,4 +816,15 @@ test('file reload in a live session applies to the next request and preserves th
   assert.deepEqual(second.settings, changed);
   assert.ok(second.text.length < 1100); assert.match(second.text, /truncated/);
   assert.deepEqual(readInbox(f.stateDir).get(second.requestId).settings, changed);
+});
+
+test('a 60-second orchestrator answer stays on the spoken commentary path', async t => {
+  let time = 1000;
+  const f = await fixture(t, { now: () => time }); await f.create(); const request = await f.delegate();
+  time += 60000;
+  const response = await f.hook({ id: request.requestId, message: 'The answer after a minute.' });
+  assert.equal(response.status, 200); assert.equal((await response.json()).accepted, true);
+  await until(f.bus, () => f.upstream.clients[0].received.some(event => event.type === 'session.commentary.append' && event.content === 'The answer after a minute.'));
+  assert.equal(readInbox(f.stateDir).get(request.requestId).late, false);
+  assert.ok(!f.upstream.clients[0].received.some(event => event.event_id === `late_${request.requestId}`));
 });

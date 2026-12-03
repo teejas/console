@@ -70,6 +70,11 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
   closeRetryMs = 10_000, statusRetentionMs = 30_000, hookIdleSettleMs, screenStabilityMs, readOrchestratorStatus,
   log = createJsonlLogger(config) }) {
   if (config.host !== '127.0.0.1') throw new Error('Server must bind to 127.0.0.1');
+  if (Object.keys(config.removedSettingsEnv ?? {}).length) {
+    log({ ts: new Date().toISOString(), event: 'settings.removed_env', level: 'warn',
+      message: 'Removed environment settings are ignored; use the replacement settings.json keys.',
+      replacements: config.removedSettingsEnv });
+  }
   const clientMode = config.mode === 'client';
   const token = clientMode ? (hookToken ?? ensureHookToken(stateDir)) : null;
   const canvasEnabled = clientMode || Boolean(canvasStore);
@@ -84,6 +89,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
   const orchIdleFlag = clientMode ? path.join(stateDir, 'orch-idle.flag') : null;
   let active = null, creating = null, stopping = false, inboxReady = false;
   let orchTurnState = null, idleSettleTimer = null;
+  settings.subscribe(() => active?.bridge?.onSettingsReload(getSettings()));
   const syncOrchIdleFlag = isIdle => {
     if (!orchIdleFlag || !inboxReady) return;
     try {

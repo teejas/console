@@ -19,7 +19,7 @@ function fixture(t, config = {}) {
   const inbox = new VoiceInbox({ stateDir: dir, now: () => time, ...config });
   writeFileSync(path.join(dir, 'hook-token'), 'fake-hook-token', { mode: 0o600 });
   const create = (id = 'v-1', fields = {}) => inbox.create({ id, sessionId: 'fake-live', transcript: 'User: fake request', ...fields });
-  return { dir, inbox, create, env: { VOICE_STATE_DIR: dir }, get time() { return time; }, set time(value) { time = value; } };
+  return { dir, inbox, create, env: { VOICE_STATE_DIR: dir, VOICE_SETTINGS_PATH: path.join(dir, 'settings.json') }, get time() { return time; }, set time(value) { time = value; } };
 }
 
 test('inbox folds pending → delivered → acked → answered, with same-session idempotent verification', t => {
@@ -478,4 +478,25 @@ test('an unconfirmed delivery uses its captured ack budget after settings change
   const completion = queue.poll(); await Promise.resolve();
   assert.equal(timer.ms, 5000); timer.fn(); await completion;
   assert.equal(f.inbox.entries.get('v-ack-settings').state, 'withdrawn'); queue.close();
+});
+
+test('inbox-check reads pending TTL from settings and falls back to defaults without using the removed env var', async t => {
+  const f = fixture(t); f.create(); f.time += 60000;
+  const env = { ...f.env, VOICE_INBOX_PENDING_TTL_MS: '1' };
+  const status = async () => (await checkInbox(['v-1'], { env, now: () => f.time })).output;
+  assert.match(await status(), /^STATUS pending/); // Missing file uses the default, not the old env value.
+  writeFileSync(f.env.VOICE_SETTINGS_PATH, '{"pendingTtlMs":60000}', { mode: 0o600 });
+  assert.match(await status(), /^STATUS expired/);
+  for (const content of ['{invalid', '{"pendingTtlMs":1}', '{"requestTimeoutMs":35000}']) {
+    writeFileSync(f.env.VOICE_SETTINGS_PATH, content);
+    assert.match(await status(), /^STATUS pending/);
+  }
+  writeFileSync(f.env.VOICE_SETTINGS_PATH, '{"pendingTtlMs":60000}'); chmodSync(f.env.VOICE_SETTINGS_PATH, 0o644);
+  assert.match(await status(), /^STATUS pending/);
+  chmodSync(f.env.VOICE_SETTINGS_PATH, 0o600);
+  f.create('v-captured', { settings: validateSettings({ pendingTtlMs: 120000 }) });
+  f.time += 60000;
+  assert.match((await checkInbox(['v-captured'], { env, now: () => f.time })).output, /^STATUS pending/);
+  const recent = JSON.parse((await checkInbox(['--recent'], { env, now: () => f.time })).output);
+  assert.equal(recent.find(entry => entry.id === 'v-captured').state, 'pending');
 });

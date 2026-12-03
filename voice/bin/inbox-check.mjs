@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 import { pathToFileURL } from 'node:url';
-import { voiceEnv, voiceStateDir } from '../src/config.mjs';
+import { voiceEnv, voiceSettingsPath, voiceStateDir } from '../src/config.mjs';
 import { effectiveState, readInbox, RETENTION_MS } from '../src/inbox.mjs';
+import { readSettingsFile } from '../src/settings.mjs';
 
 // This command is diagnostic only. It never acknowledges, authenticates a voice
 // instruction, reads hook-token, inspects processes, or contacts the server.
@@ -9,7 +10,7 @@ export async function checkInbox(args, { env = process.env, now = Date.now } = {
   try {
     env = voiceEnv(env);
     const entries = readInbox(voiceStateDir(env));
-    const ttl = { pendingTtlMs: Number(env.VOICE_INBOX_PENDING_TTL_MS || 900_000),
+    const ttl = { pendingTtlMs: readSettingsFile(voiceSettingsPath(env)).pendingTtlMs,
       deliveredTtlMs: Number(env.VOICE_INBOX_DELIVERED_TTL_MS || 1_800_000) };
     if (args[0] === '--recent') {
       const requested = Number(args[1] ?? 5);

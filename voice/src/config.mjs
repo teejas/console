@@ -73,7 +73,10 @@ export function loadConfig(env = process.env) {
     allowedTailscaleLogin,
     orchestratorTerminal: env.VOICE_ORCH_TERMINAL || 'orch', hcBin: env.VOICE_HC_BIN || 'hc',
     tailscaleHost: tailscaleHost.toLowerCase(),
-    settingsPath: env.VOICE_SETTINGS_PATH || path.join(os.homedir(), '.config/console-voice/settings.json'),
+    settingsPath: voiceSettingsPath(env),
+    removedSettingsEnv: Object.fromEntries(Object.entries({
+      VOICE_REPLY_TIMEOUT_MS: 'answerTimeoutMs', VOICE_INBOX_PENDING_TTL_MS: 'pendingTtlMs',
+    }).filter(([key]) => Object.hasOwn(env, key))),
     stateDir, maxSessionMs, logPath, liveUsdPerMinute, blockedPollMs, transcriptFutureMarginMs,
     inboxDeliveredTtlMs: positiveTimer(env.VOICE_INBOX_DELIVERED_TTL_MS, 1_800_000),
   };
@@ -121,6 +124,11 @@ export function loadApiKey(keyPath) {
 export function loadHookToken(tokenPath) {
   return loadPrivateFile(tokenPath, { label: 'hook token', exactMode: 0o600, requireOwner: true,
     validate: content => /^[\x21-\x7e]+$/.test(content.trim()) }).trim();
+}
+
+export function voiceSettingsPath(env = process.env) {
+  env = voiceEnv(env);
+  return env.VOICE_SETTINGS_PATH || path.join(os.homedir(), '.config/console-voice/settings.json');
 }
 
 export function voiceStateDir(env = process.env) {

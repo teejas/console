@@ -9,12 +9,12 @@ import { loadConfig } from '../src/config.mjs';
 import { createAppServer } from '../src/server.mjs';
 import { DEFAULT_SETTINGS, SETTINGS_RANGES } from '../src/settings-schema.mjs';
 
-async function fixture(t, { tailscale = false, content, mode = 0o600 } = {}) {
+async function fixture(t, { tailscale = false, content, mode = 0o600, env = {} } = {}) {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'voice-settings-api-'));
   const file = path.join(dir, 'settings.json'), logs = [];
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   if (content !== undefined) { writeFileSync(file, content, { mode }); chmodSync(file, mode); }
-  const config = loadConfig({ PORT: '0', VOICE_STATE_DIR: dir, VOICE_SETTINGS_PATH: file,
+  const config = loadConfig({ ...env, PORT: '0', VOICE_STATE_DIR: dir, VOICE_SETTINGS_PATH: file,
     ALLOW_TAILSCALE: tailscale ? '1' : '0', TAILSCALE_HOST: 'voice.example.test', ALLOWED_TAILSCALE_LOGIN: 'owner@example.test' });
   const server = createAppServer({ config, apiKey: 'fake-settings-test-key', log: entry => logs.push(entry) });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
@@ -85,3 +85,22 @@ for (const [label, content, mode] of [['JSON', '{invalid', 0o600], ['mode', '{"s
     assert.ok(!JSON.stringify(f.logs).includes(f.file));
   });
 }
+
+test('answer timeout is exposed and updated independently of transport budgets', async t => {
+  const f = await fixture(t); const initial = (await f.request()).body;
+  assert.equal(initial.defaults.answerTimeoutMs, 120000);
+  assert.deepEqual(initial.ranges.answerTimeoutMs, { min: 30000, max: 600000 });
+  const response = await f.request('POST', { answerTimeoutMs: 30000 });
+  assert.equal(response.status, 200); assert.equal(response.body.values.answerTimeoutMs, 30000);
+  assert.equal(response.body.values.requestTimeoutMs, 45000);
+});
+
+test('removed environment settings produce one startup warning with replacement keys and no values', async t => {
+  const f = await fixture(t, { env: { VOICE_REPLY_TIMEOUT_MS: 'old-answer-value', VOICE_INBOX_PENDING_TTL_MS: 'old-pending-value' } });
+  const warnings = () => f.logs.filter(entry => entry.event === 'settings.removed_env');
+  assert.equal(warnings().length, 1); assert.equal(warnings()[0].level, 'warn');
+  assert.deepEqual(warnings()[0].replacements, { VOICE_REPLY_TIMEOUT_MS: 'answerTimeoutMs', VOICE_INBOX_PENDING_TTL_MS: 'pendingTtlMs' });
+  await f.request(); await f.request('POST', { answerTimeoutMs: 180000 }); await f.request();
+  assert.equal(warnings().length, 1);
+  assert.ok(!JSON.stringify(f.logs).includes('old-answer-value')); assert.ok(!JSON.stringify(f.logs).includes('old-pending-value'));
+});

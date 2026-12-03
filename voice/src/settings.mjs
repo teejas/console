@@ -4,14 +4,30 @@ import { loadPrivateFile } from './config.mjs';
 import { ensureStateDirectory, writePrivateJson } from './private-state.mjs';
 import { DEFAULT_SETTINGS, SETTINGS_RANGES, SettingsValidationError, validateSettings } from './settings-schema.mjs';
 
+// One-shot readers use defaults on missing/invalid files. A running store can
+// retain its last good snapshot and report why a reload was rejected.
+export function readSettingsFile(file, { previous = DEFAULT_SETTINGS, onRejected = () => {} } = {}) {
+  try {
+    try { lstatSync(file); }
+    catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      return DEFAULT_SETTINGS;
+    }
+    ensureStateDirectory(path.dirname(file), { create: false });
+    const content = loadPrivateFile(file, { label: 'voice settings', exactMode: 0o600, requireOwner: true });
+    return validateSettings(JSON.parse(content));
+  } catch (error) { onRejected(error); return previous; }
+}
+
 export class VoiceSettings {
   constructor({ file, log = () => {}, debounceMs = 150 }) {
     this.file = path.resolve(file); this.log = log; this.debounceMs = debounceMs;
-    this.values = DEFAULT_SETTINGS; this.closed = false;
+    this.values = DEFAULT_SETTINGS; this.closed = false; this.listeners = new Set();
     this.reload(); this.startWatching();
   }
 
   snapshot() { return this.values; }
+  subscribe(listener) { this.listeners.add(listener); return () => this.listeners.delete(listener); }
   describe() { return { values: this.values, defaults: DEFAULT_SETTINGS, ranges: SETTINGS_RANGES }; }
 
   reportRejected(source, error) {
@@ -28,19 +44,12 @@ export class VoiceSettings {
     if (!Object.keys(changes).length) return;
     this.values = values;
     this.log({ event: 'settings.changed', source, changes });
+    for (const listener of this.listeners) listener(values);
   }
 
   reload() {
-    try {
-      try { lstatSync(this.file); }
-      catch (error) {
-        if (error.code !== 'ENOENT') throw error;
-        this.swap(DEFAULT_SETTINGS, 'file'); return;
-      }
-      ensureStateDirectory(path.dirname(this.file), { create: false });
-      const content = loadPrivateFile(this.file, { label: 'voice settings', exactMode: 0o600, requireOwner: true });
-      this.swap(validateSettings(JSON.parse(content)), 'file');
-    } catch (error) { this.reportRejected('file', error); }
+    this.swap(readSettingsFile(this.file, { previous: this.values,
+      onRejected: error => this.reportRejected('file', error) }), 'file');
   }
 
   update(patch) {
@@ -74,7 +83,7 @@ export class VoiceSettings {
   }
 
   close() {
-    this.closed = true; this.watcher?.close(); this.watcher = null;
+    this.closed = true; this.listeners.clear(); this.watcher?.close(); this.watcher = null;
     clearTimeout(this.timer); clearTimeout(this.retryTimer);
   }
 }

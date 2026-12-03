@@ -135,11 +135,25 @@ export class VoiceBridge {
     this.transcript = new TranscriptBuffer({ now, sessionStartMs: this.config.sessionStartMs ?? now(),
       maxWindowMs: this.snapshotSettings().transcriptWindowMs,
       maxTimestampMs: 2 * (this.config.maxSessionMs ?? 1_800_000), futureMarginMs: this.config.transcriptFutureMarginMs });
+    this.transcriptWindowMs = this.transcript.maxWindowMs;
     this.seenIds = new Set(); this.supersededIds = new Set(); this.deliveredIds = new Set();
     this.retiredReasons = new Map(); this.followUps = []; this.followUpTimer = null;
     this.unspokenAnswers = [];
     this.seq = 0; this.pending = null; this.inFlight = null; this.closed = false;
     this.consumedThroughMs = -Infinity; this.emptyDelegations = 0; this.transcriptRejectReasons = new Set();
+  }
+
+  onSettingsReload(settings) {
+    this.transcriptWindowMs = settings.transcriptWindowMs;
+    this.updateTranscriptRetention();
+  }
+
+  updateTranscriptRetention() {
+    const busy = this.pending || this.inFlight || this.followUps.length || this.followUpTimer !== null;
+    // Keep queued snapshots usable. Shrinking is deferred until the next idle
+    // transcript push, which is the point at which retention can prune data.
+    const windowMs = busy ? Math.max(this.transcript.maxWindowMs, this.transcriptWindowMs) : this.transcriptWindowMs;
+    if (windowMs !== this.transcript.maxWindowMs) this.transcript.maxWindowMs = windowMs;
   }
 
   snapshotSettings() {
@@ -198,6 +212,7 @@ export class VoiceBridge {
       return;
     }
     if (['session.input_transcript.delta', 'session.output_transcript.delta'].includes(event.type)) {
+      this.updateTranscriptRetention();
       const result = this.transcript.push(event);
       if (!result.accepted && !this.transcriptRejectReasons.has(result.reason)) {
         this.transcriptRejectReasons.add(result.reason);
@@ -227,7 +242,6 @@ export class VoiceBridge {
     const answerContext = this.inFlight?.answerContext || this.pending?.answerContext || this.followUps[0]?.answerContext;
     if (this.pending) this.clearTimer(this.pending.timer);
     const settings = this.snapshotSettings();
-    this.transcript.maxWindowMs = settings.transcriptWindowMs;
     this.pending = { settings, delegationId: event.delegation.id, offsetMs: event.offset_ms,
       createdAt: this.now(), supersedesId, protectedId, followUpTo, answerContext, afterMs: this.consumedThroughMs };
     this.supersedeForSpeech(this.pending); this.debounce(this.pending);
@@ -386,7 +400,7 @@ export class VoiceBridge {
     const startedAtMs = this.now();
     const active = { ...job, answerContext: job.answerContext || { spoken: false },
       sessionId: this.sessionId,
-      answerTimeoutMs: job.settings.requestTimeoutMs,
+      answerTimeoutMs: job.settings.answerTimeoutMs,
       queueTimeoutMs: job.settings.pendingTtlMs,
       sentAtMs: startedAtMs, sent: false, sending: false,
       stillWorkingSent: false, controller: new AbortController() };

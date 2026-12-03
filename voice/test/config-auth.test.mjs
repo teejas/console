@@ -25,7 +25,7 @@ test('configuration defaults and explicit overrides', () => {
     host: '127.0.0.1', port: 0, mode: 'client', todoitBin: 'todoit', todoitTimeoutMs: 5000, voice: 'test-voice', responsesModel: 'test-model',
     keyPath: '/fake/key', allowTailscale: true, allowedTailscaleLogin: 'user@example.com', orchestratorTerminal: 'orch', hcBin: 'hc',
     tailscaleHost: 'voice.example.test',
-    settingsPath: path.join(os.homedir(), '.config/console-voice/settings.json'),
+    settingsPath: path.join(os.homedir(), '.config/console-voice/settings.json'), removedSettingsEnv: {},
     stateDir: '/fake/state', maxSessionMs: 60_000, logPath: '/fake/state/server.jsonl', liveUsdPerMinute: 0.05, blockedPollMs: 3000, inboxDeliveredTtlMs: 1_800_000, transcriptFutureMarginMs: 120000,
   });
   assert.throws(() => loadConfig({ HOST: '0.0.0.0' }));

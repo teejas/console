@@ -648,7 +648,7 @@ for (const phrase of ['never mind…', 'never mind -', 'never mind, never mind.'
 
 test('delivery while working speaks one receipt and waits the configured reply window from delivery', async () => {
   const completion = deferred(); let sent;
-  const f = fixture({ config: { requestTimeoutMs: 120_000 }, transport: request => {
+  const f = fixture({ config: { answerTimeoutMs: 120_000 }, transport: request => {
     sent = request; return completion.promise;
   } });
   const request = ask(f); f.time.advance(20_000);
@@ -664,7 +664,7 @@ test('delivery while working speaks one receipt and waits the configured reply w
 });
 
 test('a custom short reply timeout starts at delivery and does not extend the send deadline', () => {
-  const f = fixture({ config: { requestTimeoutMs: 2000 }, transport: () => ({ status: 'sent', terminalState: 'working' }) });
+  const f = fixture({ config: { answerTimeoutMs: 2000 }, transport: () => ({ status: 'sent', terminalState: 'working' }) });
   const request = ask(f); assert.equal(request.deadlineMs, 900_350);
   f.time.advance(1999); assert.equal(f.pending.id, request.requestId);
   f.time.advance(1); assert.equal(f.pending, null);
@@ -992,10 +992,11 @@ test('settings reload preserves the active queue and answer timers, then applies
   const f = fixture({ getSettings: () => settings, transport: () => ({ status: 'busy' }) });
   const first = ask(f); const active = f.bridge.inFlight;
   assert.equal(first.deadlineMs, 900350); assert.equal(active.queueTimeoutMs, 900000);
-  settings = validateSettings({ requestTimeoutMs: 60000, pendingTtlMs: 120000, transcriptCapChars: 1000 });
+  settings = validateSettings({ requestTimeoutMs: 60000, answerTimeoutMs: 60000, pendingTtlMs: 120000, transcriptCapChars: 1000 });
   f.bridge.markSent(active);
   assert.equal(active.settings.requestTimeoutMs, 45000);
-  f.time.advance(44999); assert.equal(f.bridge.inFlight, active);
+  assert.equal(active.settings.answerTimeoutMs, 120000);
+  f.time.advance(119999); assert.equal(f.bridge.inFlight, active);
   f.time.advance(1); assert.equal(f.bridge.inFlight, null);
   const second = ask(f, 'Next request. ' + 'detail '.repeat(400), 'second', 50000);
   assert.equal(second.settings.requestTimeoutMs, 60000); assert.equal(second.settings.pendingTtlMs, 120000);
@@ -1011,7 +1012,63 @@ test('a new request uses the reloaded transcript window without reusing expired 
   ask(f, 'Old unsent context.', 'first', 1000);
   f.time.advance(200000);
   settings = validateSettings({ transcriptWindowMs: 120000 });
+  f.bridge.onSettingsReload(settings);
   const next = ask(f, 'Recent question.', 'second', 200350);
   assert.match(next.text, /Recent question/); assert.ok(!next.text.includes('Old unsent context'));
+  f.bridge.onSidebandEvent({ type: 'session.closed' });
+});
+
+test('an answer at 60 seconds is spoken with the separate default answer timeout', () => {
+  const f = fixture(); const request = ask(f);
+  assert.equal(request.settings.requestTimeoutMs, 45000);
+  assert.equal(request.settings.answerTimeoutMs, 120000);
+  f.time.advance(60000);
+  assert.equal(f.bridge.onHookReply({ id: request.requestId, message: 'The answer after a minute.' }).accepted, true);
+  assert.equal(f.events.at(-1).type, 'session.commentary.append');
+  assert.equal(f.events.at(-1).content, 'The answer after a minute.');
+  assert.ok(!f.logs.some(entry => entry.event === 'timeout'));
+});
+
+test('retention grows on reload and defers shrinking until idle without losing a queued follow-up', () => {
+  let settings = DEFAULT_SETTINGS;
+  const delivery = deferred();
+  const f = fixture({ getSettings: () => settings, transport: () => delivery.promise });
+  const first = ask(f, 'First question.', 'first', 1000);
+  first.onProgress({ phase: 'sending' });
+  f.time.advance(200000);
+  ask(f, 'Queued follow-up that must survive.', 'queued', 200350);
+  assert.equal(f.bridge.followUps.length, 1);
+  settings = validateSettings({ transcriptWindowMs: 120000 });
+  f.bridge.onSettingsReload(settings);
+  assert.equal(f.bridge.transcript.maxWindowMs, 600000);
+  assert.equal(f.bridge.followUps[0].settings.transcriptWindowMs, 600000);
+  f.time.advance(150000);
+  transcript(f, 'assistant', 'A more recent transcript event.', 350700);
+  f.bridge.markSent(f.bridge.inFlight);
+  f.bridge.onHookReply({ id: first.requestId, message: 'First answer.' });
+  f.time.advance(0);
+  assert.equal(f.requests.length, 2);
+  assert.match(f.requests[1].text, /Queued follow-up that must survive/);
+  assert.ok(!f.requests[1].text.includes('First question'));
+  assert.equal(f.bridge.transcript.maxWindowMs, 600000);
+  f.bridge.onHookReply({ id: f.requests[1].requestId, message: 'Second answer.' });
+  assert.equal(f.bridge.followUps.length, 0); assert.equal(f.bridge.inFlight, null);
+  transcript(f, 'assistant', 'Idle transcript event.', 350800);
+  assert.equal(f.bridge.transcript.maxWindowMs, 120000);
+  assert.ok(!f.bridge.transcript.assembleForDelegation(350800, { maxWindowMs: 600000 }).promptText.includes('Queued follow-up'));
+  settings = validateSettings({ transcriptWindowMs: 900000 });
+  f.bridge.onSettingsReload(settings);
+  assert.equal(f.bridge.transcript.maxWindowMs, 900000);
+  f.bridge.onSidebandEvent({ type: 'session.closed' });
+});
+
+test('delegations capture window settings without overwriting shared retention', () => {
+  let settings = DEFAULT_SETTINGS;
+  const f = fixture({ getSettings: () => settings, transport: () => ({ status: 'sent' }) });
+  ask(f); settings = validateSettings({ transcriptWindowMs: 120000 }); f.bridge.onSettingsReload(settings);
+  const next = ask(f, 'Next question.', 'next', 2000);
+  assert.equal(f.bridge.followUps[0].settings.transcriptWindowMs, 120000);
+  assert.equal(f.bridge.transcript.maxWindowMs, 600000);
+  assert.equal(next.settings.transcriptWindowMs, 600000); // The first request is still active.
   f.bridge.onSidebandEvent({ type: 'session.closed' });
 });
