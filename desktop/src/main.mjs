@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, nativeTheme, protocol, session, systemPreferences, Tray, View, WebContentsView } from 'electron';
+import { app, BaseWindow, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, nativeTheme, protocol, screen, session, systemPreferences, Tray, WebContentsView } from 'electron';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,6 +17,7 @@ import { helperPath, startHelper } from './ptt-helper.mjs';
 protocol.registerSchemesAsPrivileged([{ scheme: 'app', privileges: { standard: true, secure: true } }]);
 
 let window;
+let voiceView;
 let settingsWindow;
 let settingsSession;
 let tray;
@@ -43,7 +44,7 @@ let canvasController;
 let canvasClient;
 let saveQueue = Promise.resolve();
 
-function contents() { return window && !window.isDestroyed() ? window.webContents : null; }
+function contents() { return window && !window.isDestroyed() ? voiceView.webContents : null; }
 function settingsContents() { return settingsWindow && !settingsWindow.isDestroyed() ? settingsWindow.webContents : null; }
 function trusted(event) { return isTrustedIpc(event, contents(), config.allowedOrigin); }
 function trustedSettings(event) { return isTrustedSettingsIpc(event, settingsContents()); }
@@ -303,14 +304,14 @@ function renderTray() {
 async function offline() {
   if (state.quitting || !contents()) return;
   dispatch({ type: 'unavailable' });
-  if (!offlineLoading) offlineLoading = window.loadURL(OFFLINE_URL).catch(() => {}).finally(() => { offlineLoading = null; });
+  if (!offlineLoading) offlineLoading = contents().loadURL(OFFLINE_URL).catch(() => {}).finally(() => { offlineLoading = null; });
   await offlineLoading;
 }
 async function loadDashboard() {
   if (state.quitting || state.phase !== 'idle') return;
   const url = `${config.allowedOrigin}/`;
   if (!isAllowedUrl(url, config.allowedOrigin)) throw new Error('Invalid dashboard destination');
-  try { await window.loadURL(url); } catch { await offline(); }
+  try { await contents().loadURL(url); } catch { await offline(); }
 }
 async function requestMicrophone() {
   const status = systemPreferences.getMediaAccessStatus('microphone');
@@ -381,12 +382,16 @@ if (!app.requestSingleInstanceLock()) {
       const asset = settingsAssets.get(request.url);
       return asset ? new Response(asset.body, { headers: asset.headers }) : new Response('Not found', { status: 404 });
     });
-    window = new BrowserWindow({
+    window = new BaseWindow({
       width: savedBounds?.width ?? 1100, height: savedBounds?.height ?? 800,
       ...(savedBounds ? { x: savedBounds.x, y: savedBounds.y } : {}),
       title: 'Console Voice',
       transparent: true, backgroundColor: '#00000000',
       titleBarStyle: 'hiddenInset',
+    });
+    // BrowserWindow's primary renderer fills the native window independently
+    // of contentView. Own both views so the dashboard can keep its bounds.
+    voiceView = new WebContentsView({
       webPreferences: {
         session: voiceSession,
         preload: fileURLToPath(new URL('./preload.cjs', import.meta.url)),
@@ -395,16 +400,21 @@ if (!app.requestSingleInstanceLock()) {
         backgroundThrottling: false,
       },
     });
-    installGuards(voiceSession, window.webContents, config.allowedOrigin, requestMicrophone);
+    voiceView.setBackgroundColor('#00000000');
+    window.contentView.addChildView(voiceView);
+    installGuards(voiceSession, contents(), config.allowedOrigin, requestMicrophone);
     applyAppearance(config.appearance.translucency);
     window.on('close', event => { if (!readyToQuit) { event.preventDefault(); window.hide(); renderTray(); } });
-    window.webContents.on('did-navigate', () => {
+    window.on('closed', () => {
+      if (!voiceView.webContents.isDestroyed()) voiceView.webContents.close();
+    });
+    contents().on('did-navigate', () => {
       pendingClose?.resolve(false);
       dispatch({ type: 'unavailable' });
     });
-    window.webContents.on('did-finish-load', () => { applyAppearance(config.appearance.translucency); });
-    window.webContents.on('render-process-gone', () => { pendingClose?.resolve(false); void offline(); });
-    window.webContents.on('did-fail-load', (_event, code, _description, url, isMainFrame) => {
+    contents().on('did-finish-load', () => { applyAppearance(config.appearance.translucency); });
+    contents().on('render-process-gone', () => { pendingClose?.resolve(false); void offline(); });
+    contents().on('did-fail-load', (_event, code, _description, url, isMainFrame) => {
       if (isMainFrame && code !== -3 && isAllowedUrl(url, config.allowedOrigin)) void offline();
     });
     ipcMain.handle('voice:capabilities', event => {
@@ -449,7 +459,7 @@ if (!app.requestSingleInstanceLock()) {
         { type: 'separator' }, { role: 'hide' }, { role: 'quit' },
       ] },
       { role: 'editMenu' },
-      ...(!app.isPackaged ? [{ label: 'View', submenu: [{ role: 'toggleDevTools' }] }] : []),
+      ...(!app.isPackaged ? [{ label: 'View', submenu: [{ label: 'Toggle Developer Tools', click: () => contents()?.toggleDevTools() }] }] : []),
       { label: 'Window', submenu: [{ label: 'Show Console Voice', click: show }, { role: 'minimize' }] },
     ]));
     tray = new Tray(nativeImage.createFromPath(fileURLToPath(new URL('../assets/mic-offTemplate.png', import.meta.url))));
@@ -486,7 +496,15 @@ if (!app.requestSingleInstanceLock()) {
       parentWindow: window,
       canvasSession,
       WebContentsViewClass: WebContentsView,
-      ViewClass: View,
+      voiceView,
+      screen,
+      panelWidth: config.canvas.panelWidth,
+      onPanelWidthChange: panelWidth => {
+        const job = saveQueue.then(() => {
+          config = saveConfig(configPath, { ...config, canvas: { panelWidth } });
+        });
+        saveQueue = job.catch(() => console.warn('[canvas] Could not save panel width.'));
+      },
       preloadPath: fileURLToPath(new URL('./preload-canvas.cjs', import.meta.url)),
       ipcMain,
       getAppMetrics: () => app.getAppMetrics(),

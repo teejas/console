@@ -300,6 +300,29 @@ npx --no-install @electron/fuses read --app "$HOME/Applications/Console Desktop.
   microphone permission remains usable and the installed entitlements/fuses
   have the expected values.
 
+### Canvas window layout
+
+Opening a canvas extends the normal window to the right while keeping the
+dashboard's previous content bounds. Closing the last canvas restores the
+original window width and position. Collapse also restores that width, with a
+32 px expansion rail reserved inside it. Drag the panel's left edge to resize
+(or focus the edge and use Left/Right). The preferred width defaults to 480 DIP,
+with a 280 DIP minimum and 1200 DIP maximum, and is saved as
+`canvas.panelWidth` in the existing desktop config across restarts. Display
+caps do not replace the saved preference. Settings saves preserve it.
+
+The window uses the work area of its current display: it shifts left only as
+needed, then caps panel width. If there is insufficient room beside the original
+dashboard for the minimum panel, the dashboard narrows in a side-by-side split.
+Overlay is the last resort when the combined minimums cannot fit (normally
+360 DIP dashboard plus 280 DIP panel; an already smaller dashboard keeps its
+width). **Maximized and full-screen
+windows always split inside their existing bounds**, narrowing the dashboard;
+they cannot extend. Native resize and both view layouts run synchronously with
+animation disabled. The main window uses `BaseWindow` with two explicit
+`WebContentsView`s because Electron's `BrowserWindow.contentView` is a separate
+layer above its full-window primary renderer.
+
 ### Sandboxed Canvas (M3a)
 
 - [ ] Render a "Top 5 Todos" view via `voice/bin/canvas.mjs render` and update
@@ -318,8 +341,11 @@ npx --no-install @electron/fuses read --app "$HOME/Applications/Console Desktop.
   renderer process while a Voice call is active: the canvas recovers
   automatically without waiting for the next render and the Voice call stays up
   without dropping audio.
-- [ ] Verify the canvas panel shrinks the Voice view side-by-side (never
-  overlaying Voice controls), keeps the user's selected tab across snapshots,
+- [ ] Verify opening the canvas extends the normal window while preserving the
+  dashboard bounds; collapse and last close restore its previous width. Check
+  left shifts at the screen edge, width caps on small/secondary displays,
+  maximized/full-screen splits, drag resizing, and the saved width after restart.
+  Verify the panel keeps the user's selected tab across snapshots,
   and restores pinned canvases on reload from `GET /api/canvas` and SSE
   `/api/canvas/events`. If the server does not yet expose `/api/canvas` (404),
   the canvas panel remains hidden (0 px) and quiet.

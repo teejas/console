@@ -81,6 +81,10 @@ contextBridge.exposeInMainWorld('consoleCanvasHost', Object.freeze({
     if (typeof collapsed !== 'boolean') return;
     ipcRenderer.send('canvas:collapse', { collapsed });
   },
+  setPanelWidth(width) {
+    if (!Number.isFinite(width)) return;
+    ipcRenderer.send('canvas:resize', { width });
+  },
   togglePin(id) {
     if (typeof id !== 'string' || !CANVAS_ID_RE.test(id)) return;
     ipcRenderer.send('canvas:pin', { id });

@@ -13,9 +13,11 @@ test('config is explicit, frozen and defaults muteShortcut, ptt, appearance and 
     ptt: DEFAULT_PTT,
     appearance: DEFAULT_APPEARANCE,
     devReload: false,
+    canvas: { panelWidth: 480 },
   });
   assert.equal(Object.isFrozen(config), true);
   assert.equal(Object.isFrozen(config.appearance), true);
+  assert.equal(Object.isFrozen(config.canvas), true);
   assert.equal(parseConfig({ allowedOrigin: 'https://voice.example', devReload: true }).devReload, true);
   assert.throws(() => parseConfig({ allowedOrigin: 'https://voice.example', devReload: 'yes' }));
   assert.equal(parseConfig({ allowedOrigin: 'http://127.0.0.1:4791', muteShortcut: 'Control+Alt+F12' }).muteShortcut, 'Control+Alt+F12');
@@ -92,6 +94,7 @@ test('mergeSettings updates editable subset while preserving origin, maxHoldMs a
     ptt: { modifier: 'either', holdDelayMs: 180, doubleTapMs: 300, maxHoldMs: 45000 },
     appearance: { translucency: 0.7 },
     devReload: true,
+    canvas: { panelWidth: 640 },
   });
   const next = mergeSettings(current, {
     appearance: { translucency: 0.45 },
@@ -101,6 +104,7 @@ test('mergeSettings updates editable subset while preserving origin, maxHoldMs a
   assert.equal(next.allowedOrigin, 'https://voice.example');
   assert.equal(next.ptt.maxHoldMs, 45000);
   assert.equal(next.devReload, true);
+  assert.equal(next.canvas.panelWidth, 640);
   assert.equal(next.ptt.modifier, 'right');
   assert.equal(next.ptt.holdDelayMs, 220);
   assert.equal(next.ptt.doubleTapMs, 300);
@@ -115,7 +119,7 @@ test('mergeSettings updates editable subset while preserving origin, maxHoldMs a
 test('saveConfig writes atomically with 0600 permissions, respects 0755 parent, and rejects unsafe parents/targets', t => {
   const root = mkdtempSync(join(tmpdir(), 'console-desktop-save-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const sample = parseConfig({ allowedOrigin: 'https://voice.example', appearance: { translucency: 0.8 } });
+  const sample = parseConfig({ allowedOrigin: 'https://voice.example', appearance: { translucency: 0.8 }, canvas: { panelWidth: 640 } });
 
   const newDir = join(root, 'created');
   const createdFile = join(newDir, 'config.json');
@@ -123,6 +127,7 @@ test('saveConfig writes atomically with 0600 permissions, respects 0755 parent, 
   assert.equal(lstatSync(newDir).mode & 0o777, 0o700);
   assert.equal(lstatSync(createdFile).mode & 0o777, 0o600);
   assert.deepEqual(loadConfig(createdFile), sample);
+  assert.equal(loadConfig(createdFile).canvas.panelWidth, 640, 'a restart loads the chosen panel width from existing settings storage');
   assert.deepEqual(readdirSync(newDir), ['config.json']);
 
   const existing755 = join(root, 'existing755');
@@ -156,4 +161,11 @@ test('saveConfig writes atomically with 0600 permissions, respects 0755 parent, 
 
   const wrongUid = (typeof process.getuid === 'function' ? process.getuid() : 1000) + 1;
   assert.throws(() => saveConfig(existingFile, sample, { uid: wrongUid }), /owner is invalid/);
+});
+
+test('canvas settings reject malformed and out-of-range panel widths', () => {
+  for (const canvas of [null, [], { extra: true }, { panelWidth: 279 }, { panelWidth: 1201 },
+    { panelWidth: '600' }, { panelWidth: NaN }, { panelWidth: 480.5 }]) {
+    assert.throws(() => parseConfig({ allowedOrigin: 'https://voice.example', canvas }));
+  }
 });
