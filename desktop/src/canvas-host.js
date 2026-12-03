@@ -16,6 +16,7 @@
   const expandBtn = document.getElementById('expandButton');
   const tabBarEl = document.getElementById('tabBar');
   const stageEl = document.getElementById('stage');
+  const resizeHandle = document.getElementById('resizeHandle');
 
   let canvases = [];
   let selectedId = null;
@@ -240,6 +241,29 @@
   reloadBtn?.addEventListener('click', () => remountFrame({ manual: true }));
   collapseBtn.addEventListener('click', () => api.setCollapsed(true));
   expandBtn.addEventListener('click', () => api.setCollapsed(false));
+
+  let drag = null;
+  resizeHandle.addEventListener('pointerdown', event => {
+    if (event.button !== 0 || collapsed) return;
+    event.preventDefault();
+    resizeHandle.setPointerCapture(event.pointerId);
+    drag = { pointerId: event.pointerId, x: event.screenX, width: window.innerWidth };
+  });
+  resizeHandle.addEventListener('pointermove', event => {
+    if (!drag || event.pointerId !== drag.pointerId) return;
+    // In normal windows the outer right edge moves with the panel width;
+    // screen coordinates keep this stable as the native view is relaid out.
+    api.setPanelWidth(drag.width + drag.x - event.screenX);
+  });
+  const stopDrag = () => { drag = null; };
+  resizeHandle.addEventListener('pointerup', stopDrag);
+  resizeHandle.addEventListener('pointercancel', stopDrag);
+  resizeHandle.addEventListener('lostpointercapture', stopDrag);
+  resizeHandle.addEventListener('keydown', event => {
+    if (!['ArrowLeft', 'ArrowRight'].includes(event.key)) return;
+    event.preventDefault();
+    api.setPanelWidth(window.innerWidth + (event.key === 'ArrowLeft' ? 20 : -20));
+  });
 
   api.onCanvasUpdate(applyUpdate);
   void api.getSnapshot().then(applyUpdate).catch(() => {});

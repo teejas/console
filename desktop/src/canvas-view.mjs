@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises';
+import { computePanelLayout, createCanvasWindowLayout, DEFAULT_PANEL_WIDTH, normalizePanelWidth } from './canvas-layout.mjs';
 import {
   CANVAS_FRAME_CSP,
   CANVAS_HOST_CSP,
@@ -11,36 +12,7 @@ import {
   wrapCanvasFrameHtml,
 } from './canvas-security.mjs';
 
-export const COLLAPSED_WIDTH = 32;
-export const MIN_PANEL_WIDTH = 280;
-export const MAX_PANEL_WIDTH = 560;
-export const MIN_VOICE_WIDTH = 360;
-
-export function computePanelLayout({ width, height, openCount, collapsed }) {
-  const safeWidth = Number.isFinite(width) && width > 0 ? Math.floor(width) : 0;
-  const safeHeight = Number.isFinite(height) && height > 0 ? Math.floor(height) : 0;
-  if (!openCount || openCount <= 0 || safeWidth === 0 || safeHeight === 0) {
-    return {
-      canvasVisible: false,
-      voiceBounds: { x: 0, y: 0, width: safeWidth, height: safeHeight },
-      canvasBounds: { x: safeWidth, y: 0, width: 0, height: safeHeight },
-    };
-  }
-  let panelWidth;
-  if (collapsed) {
-    panelWidth = Math.min(COLLAPSED_WIDTH, safeWidth);
-  } else {
-    const ideal = Math.min(MAX_PANEL_WIDTH, Math.max(MIN_PANEL_WIDTH, Math.round(safeWidth * 0.42)));
-    const maxAllowed = Math.max(0, safeWidth - MIN_VOICE_WIDTH);
-    panelWidth = maxAllowed > 0 ? Math.min(ideal, maxAllowed) : Math.min(ideal, safeWidth);
-  }
-  const voiceWidth = Math.max(0, safeWidth - panelWidth);
-  return {
-    canvasVisible: panelWidth > 0,
-    voiceBounds: { x: 0, y: 0, width: voiceWidth, height: safeHeight },
-    canvasBounds: { x: voiceWidth, y: 0, width: panelWidth, height: safeHeight },
-  };
-}
+export { COLLAPSED_WIDTH, MIN_PANEL_WIDTH, MAX_PANEL_WIDTH, MIN_VOICE_WIDTH, computePanelLayout } from './canvas-layout.mjs';
 
 export function computeCanvasBounds({ width, height, openCount, collapsed }) {
   const { canvasVisible, canvasBounds } = computePanelLayout({ width, height, openCount, collapsed });
@@ -341,7 +313,10 @@ export function createCanvasViewController({
   parentWindow,
   canvasSession,
   WebContentsViewClass,
-  ViewClass = null,
+  voiceView,
+  screen,
+  panelWidth: initialPanelWidth = DEFAULT_PANEL_WIDTH,
+  onPanelWidthChange = (_width) => {},
   preloadPath,
   ipcMain,
   loadHostAssets = loadCanvasHostAssets,
@@ -360,8 +335,8 @@ export function createCanvasViewController({
   const subframeRecoveries = new Map();
   let hostAssets = new Map();
   let containerView = null;
-  let voiceView = null;
   let view = null;
+  let panelWidth = normalizePanelWidth(initialPanelWidth);
   let collapsed = false;
   let activeId = null;
   let destroyed = false;
@@ -404,21 +379,22 @@ export function createCanvasViewController({
     return { width: contentBounds.width, height: contentBounds.height };
   }
 
-  function updateLayout() {
-    if (destroyed || !parentWindow || parentWindow.isDestroyed?.()) return;
-    const { width, height } = getContentDimensions();
-    const openCount = view ? visibleCanvases().length : 0;
-    const { canvasVisible, voiceBounds, canvasBounds } = computePanelLayout({
-      width,
-      height,
-      openCount,
-      collapsed,
-    });
-    if (voiceView) voiceView.setBounds?.(voiceBounds);
-    if (view) {
-      view.setBounds?.(canvasBounds);
-      view.setVisible?.(canvasVisible);
-    }
+  const windowLayout = createCanvasWindowLayout({
+    parentWindow,
+    screen,
+    applyLayout({ canvasVisible, voiceBounds, canvasBounds }) {
+      voiceView.setBounds(voiceBounds);
+      if (view) {
+        view.setBounds(canvasBounds);
+        view.setVisible(canvasVisible);
+      }
+    },
+  });
+
+  function updateLayout({ closing = false } = {}) {
+    if ((destroyed && !closing) || !parentWindow || parentWindow.isDestroyed?.()) return;
+    const openCount = closing ? 0 : visibleCanvases().length;
+    windowLayout.update({ openCount, collapsed, panelWidth });
     reconcileSubframeMonitor(openCount);
   }
 
@@ -508,6 +484,7 @@ export function createCanvasViewController({
         (containerView || parentWindow.contentView)?.removeChildView?.(oldView);
       }
     } catch {}
+    if (!oldView.webContents.isDestroyed?.()) oldView.webContents.close?.();
   }
 
   function mountView() {
@@ -561,6 +538,8 @@ export function createCanvasViewController({
   }
 
   const onResize = () => updateLayout();
+  const windowEvents = ['resize', 'move', 'maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen', 'restore'];
+  const displayEvents = ['display-metrics-changed', 'display-removed'];
   const handleSnapshotIpc = event => {
     if (!isTrustedCanvasIpc(event, view?.webContents)) throw new Error('Untrusted canvas frame');
     return snapshotPayload();
@@ -570,6 +549,15 @@ export function createCanvasViewController({
     if (typeof payload?.collapsed !== 'boolean') return;
     collapsed = payload.collapsed;
     publishSnapshot();
+  };
+  const handleResizeIpc = (event, payload) => {
+    if (!isTrustedCanvasIpc(event, view?.webContents) || collapsed || visibleCanvases().length === 0) return;
+    if (!Number.isFinite(payload?.width)) return;
+    const nextWidth = normalizePanelWidth(payload.width);
+    if (panelWidth === nextWidth) return;
+    panelWidth = nextWidth;
+    updateLayout();
+    onPanelWidthChange(panelWidth);
   };
   const handlePinIpc = (event, payload) => {
     if (!isTrustedCanvasIpc(event, view?.webContents)) return;
@@ -597,19 +585,14 @@ export function createCanvasViewController({
         getHostAssets: () => hostAssets,
         getCanvasHtml: id => canvases.get(id)?.html ?? null,
       }));
-      if (ViewClass && typeof parentWindow.setContentView === 'function' && parentWindow.contentView) {
-        voiceView = parentWindow.contentView;
-        containerView = new ViewClass();
-        parentWindow.setContentView(containerView);
-        containerView.addChildView?.(voiceView);
-      } else {
-        containerView = parentWindow.contentView || null;
-      }
+      containerView = parentWindow.contentView;
       ipcMain.handle('canvas:snapshot', handleSnapshotIpc);
       ipcMain.on('canvas:collapse', handleCollapseIpc);
+      ipcMain.on('canvas:resize', handleResizeIpc);
       ipcMain.on('canvas:pin', handlePinIpc);
       ipcMain.on('canvas:close', handleCloseIpc);
-      parentWindow.on('resize', onResize);
+      for (const name of windowEvents) parentWindow.on(name, onResize);
+      for (const name of displayEvents) screen.on(name, onResize);
       mountView();
     },
     applySnapshot(list) {
@@ -706,15 +689,18 @@ export function createCanvasViewController({
     destroy() {
       if (destroyed) return;
       destroyed = true;
+      updateLayout({ closing: true });
       clearTimer(recoveryTimer);
       recoveryTimer = undefined;
       stopSubframeMonitor();
       if (initialized) {
         ipcMain.removeHandler?.('canvas:snapshot');
         ipcMain.removeListener?.('canvas:collapse', handleCollapseIpc);
+        ipcMain.removeListener?.('canvas:resize', handleResizeIpc);
         ipcMain.removeListener?.('canvas:pin', handlePinIpc);
         ipcMain.removeListener?.('canvas:close', handleCloseIpc);
-        parentWindow.removeListener?.('resize', onResize);
+        for (const name of windowEvents) parentWindow.removeListener(name, onResize);
+        for (const name of displayEvents) screen.removeListener(name, onResize);
       }
       detachView();
       if (voiceView && parentWindow && !parentWindow.isDestroyed?.()) {

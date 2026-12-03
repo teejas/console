@@ -53,9 +53,12 @@ test('local signing uses per-file hardened runtime, audio/JIT entitlements and n
 
 test('main and settings windows declare all renderer isolation and content security flags', () => {
   const main = readFileSync(new URL('../src/main.mjs', import.meta.url), 'utf8');
-  const voiceBlock = main.match(/window = new BrowserWindow\(\{([\s\S]*?)^\s{4}\}\);/m)?.[1];
+  const voiceBlock = main.match(/voiceView = new WebContentsView\(\{([\s\S]*?)^\s{4}\}\);/m)?.[1];
   const voicePrefs = voiceBlock?.match(/webPreferences:\s*\{([\s\S]*?)^\s{6}\},/m)?.[1];
-  assert.ok(voicePrefs, 'Voice BrowserWindow must declare explicit webPreferences');
+  assert.ok(voicePrefs, 'Voice WebContentsView must declare explicit webPreferences');
+  assert.match(main, /window = new BaseWindow\(/, 'main window must own explicit dashboard and canvas views');
+  assert.match(main, /window\.contentView\.addChildView\(voiceView\)/);
+  assert.match(main, /if \(!voiceView\.webContents\.isDestroyed\(\)\) voiceView\.webContents\.close\(\)/, 'BaseWindow must close its owned dashboard contents');
   for (const [flag, value] of Object.entries({
     contextIsolation: true, sandbox: true, nodeIntegration: false, webSecurity: true,
     allowRunningInsecureContent: false, webviewTag: false, backgroundThrottling: false,
@@ -88,21 +91,21 @@ test('startup installs Voice guards before any page load or loading callback', (
   const startupOffset = main.indexOf('app.whenReady().then(');
   assert.ok(startupOffset >= 0, 'expected app-ready initialization');
   const startup = main.slice(startupOffset);
-  const windowOffset = startup.indexOf('new BrowserWindow(');
-  const guardsOffset = startup.indexOf('installGuards(voiceSession, window.webContents, config.allowedOrigin, requestMicrophone)');
+  const windowOffset = startup.indexOf('new WebContentsView(');
+  const guardsOffset = startup.indexOf('installGuards(voiceSession, contents(), config.allowedOrigin, requestMicrophone)');
   const firstLoadOffset = startup.indexOf('await loadDashboard()');
   assert.ok(windowOffset >= 0 && guardsOffset > windowOffset, 'install guards on the created Voice window');
   assert.ok(firstLoadOffset > guardsOffset, 'install guards before loading the dashboard');
   assert.doesNotMatch(startup.slice(0, guardsOffset), /\b(?:loadURL|loadDashboard|offline)\s*\(/,
     'no direct load, helper load or loading callback may precede guard installation');
-  assert.match(main, /async function loadDashboard\(\)[\s\S]*?await window\.loadURL\(url\)/);
+  assert.match(main, /async function loadDashboard\(\)[\s\S]*?await contents\(\)\.loadURL\(url\)/);
 });
 
 
 test('macOS window uses one full-size transparent hiddenInset surface with no binary vibrancy cutoff', () => {
   const main = readFileSync(new URL('../src/main.mjs', import.meta.url), 'utf8');
-  const options = main.match(/window = new BrowserWindow\(\{([\s\S]*?)\bwebPreferences:\s*\{/)?.[1];
-  assert.ok(options, 'expected explicit BrowserWindow options');
+  const options = main.match(/window = new BaseWindow\(\{([\s\S]*?)^\s{4}\}\);/m)?.[1];
+  assert.ok(options, 'expected explicit BaseWindow options');
   for (const option of [
     /\btransparent:\s*true\b/, /\bbackgroundColor:\s*'#00000000'/, /\btitleBarStyle:\s*'hiddenInset'/,
   ]) assert.match(options, option);

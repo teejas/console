@@ -2,6 +2,7 @@ import { chmodSync, closeSync, constants, fchmodSync, fsyncSync, lstatSync, mkdi
 import { randomBytes } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { DEFAULT_PANEL_WIDTH, MAX_PANEL_WIDTH, MIN_PANEL_WIDTH } from './canvas-layout.mjs';
 
 export const DEFAULT_SHORTCUT = 'CommandOrControl+Alt+Shift+M';
 export const DEFAULT_PTT = Object.freeze({ modifier: 'either', holdDelayMs: 180, doubleTapMs: 300, maxHoldMs: 60000 });
@@ -66,8 +67,8 @@ function validateMuteShortcut(muteShortcut) {
 
 export function parseConfig(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)
-      || Object.keys(value).some(key => !['allowedOrigin', 'muteShortcut', 'ptt', 'appearance', 'devReload'].includes(key))) {
-    throw new Error('Config must contain only allowedOrigin, muteShortcut, ptt, appearance and devReload.');
+      || Object.keys(value).some(key => !['allowedOrigin', 'muteShortcut', 'ptt', 'appearance', 'devReload', 'canvas'].includes(key))) {
+    throw new Error('Config must contain only allowedOrigin, muteShortcut, ptt, appearance, devReload and canvas.');
   }
   let url;
   try { url = new URL(value.allowedOrigin); } catch { throw new Error('allowedOrigin must be an exact HTTP(S) origin.'); }
@@ -99,7 +100,15 @@ export function parseConfig(value) {
   const devReload = value.devReload === undefined ? false : value.devReload;
   if (typeof devReload !== 'boolean') throw new Error('devReload must be a boolean.');
   const appearance = Object.freeze({ translucency: Math.round(rawTranslucency * 100) / 100 });
-  return Object.freeze({ allowedOrigin: url.origin, muteShortcut, ptt: Object.freeze(ptt), appearance, devReload });
+  const canvasInput = value.canvas === undefined ? {} : value.canvas;
+  if (!canvasInput || typeof canvasInput !== 'object' || Array.isArray(canvasInput)
+      || Object.keys(canvasInput).some(key => key !== 'panelWidth')) throw new Error('Invalid canvas settings.');
+  const panelWidth = canvasInput.panelWidth === undefined ? DEFAULT_PANEL_WIDTH : canvasInput.panelWidth;
+  if (!Number.isInteger(panelWidth) || panelWidth < MIN_PANEL_WIDTH || panelWidth > MAX_PANEL_WIDTH) {
+    throw new Error(`canvas.panelWidth must be an integer from ${MIN_PANEL_WIDTH} to ${MAX_PANEL_WIDTH}.`);
+  }
+  const canvas = Object.freeze({ panelWidth });
+  return Object.freeze({ allowedOrigin: url.origin, muteShortcut, ptt: Object.freeze(ptt), appearance, devReload, canvas });
 }
 
 export function mergeSettings(current, patch) {
@@ -130,6 +139,7 @@ export function mergeSettings(current, patch) {
     ptt: nextPtt,
     appearance: nextAppearance,
     devReload: base.devReload,
+    canvas: base.canvas,
   });
 }
 
