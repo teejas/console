@@ -54,7 +54,7 @@ def commands(config):
             'BudgetName': config['budget_name'], 'BudgetLimit': {'Amount': '50', 'Unit': 'USD'},
             'TimeUnit': 'MONTHLY', 'BudgetType': 'COST'}), '--notifications-with-subscribers', json.dumps(notifications)),
         aws(config, 'bedrock-agentcore-control', 'create-agent-runtime', '--cli-input-json', json.dumps(runtime)),
-        '# Record the returned runtime ID/ARN. Tejas polls get-agent-runtime until status READY.',
+        '# Record the returned runtime ID/ARN. The operator polls get-agent-runtime until status READY.',
         aws(config, 'bedrock-agentcore-control', 'get-agent-runtime', '--agent-runtime-id', '<runtime-id>'),
         '# Budget alerts do not stop spend. Provision IAM separately through your own reviewed IaC.',
     ]

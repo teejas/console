@@ -235,10 +235,10 @@ test('consecutive transcript deltas append verbatim into one bubble per speaker 
     onEvent(active, { type: 'session.input_transcript.delta', start_ms: 100, end_ms: 150, delta: 'Hello ' });
     onEvent(active, { type: 'session.input_transcript.delta', start_ms: 200, end_ms: 250, delta: '<there>' });
     onEvent(active, { type: 'session.output_transcript.delta', start_ms: 300, delta: 'Hi' });
-    onEvent(active, { type: 'session.output_transcript.delta', start_ms: 400, delta: ' Tejas.' });
+    onEvent(active, { type: 'session.output_transcript.delta', start_ms: 400, delta: ' Alex.' });
   `);
   assert.equal(browser.run('active.captions.input.get(100).textContent'), 'Hello <there>');
-  assert.equal(browser.run('active.captions.output.get(300).textContent'), 'Hi Tejas.');
+  assert.equal(browser.run('active.captions.output.get(300).textContent'), 'Hi Alex.');
   const rows = browser.get('conversation').children;
   assert.equal(rows.length, 2); assert.equal(rows[0].className, 'message input');
   assert.equal(rows[1].className, 'message output speaking');
