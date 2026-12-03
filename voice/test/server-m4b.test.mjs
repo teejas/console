@@ -167,7 +167,7 @@ test('internal hook rejects forwarded identities, wrong bearer, unknown routes a
   assert.equal(f.upstream.clients[0].received.length, 0);
 });
 
-test('reply deadline creates a persistent late answer, while inbox expiry rejects stale requests', async t => {
+test('reply deadline creates a persistent late answer drained through the floor-gated outbox, while inbox expiry rejects stale requests', async t => {
   let time = 1000;
   const f = await fixture(t, { now: () => time }); await f.create(); const request = await f.delegate();
   assert.equal((await f.hook({ id: 'wrong-id', message: 'Wrong.' })).status, 409);
@@ -177,14 +177,16 @@ test('reply deadline creates a persistent late answer, while inbox expiry reject
   const entry = readInbox(f.stateDir).get(request.requestId);
   assert.equal(entry.late, true); assert.equal(entry.replySpoken, false);
   assert.equal(entry.replyText, 'Late answer.\n\nTyped details.'); assert.equal(entry.spokenText, 'Late answer.');
-  assert.equal(entry.lateSurfacedAtMs, time);
+  assert.equal(entry.lateSurfacedAtMs, null);
   const client = f.upstream.clients[0];
-  await until(f.bus, () => client.received.some(event => event.type === 'session.instructions.append'));
-  const event = client.received.find(event => event.type === 'session.instructions.append');
-  assert.equal(event.delegation_id, null); assert.equal(event.content, 'Immediately tell the caller: Late answer.');
+  await until(f.bus, () => client.received.some(event => event.type === 'session.commentary.append'));
+  const event = client.received.find(event => event.type === 'session.commentary.append');
+  assert.equal(event.delegation_id, null); assert.equal(event.content, 'Late answer.');
+  assert.ok(!client.received.some(item => item.type === 'session.instructions.append'));
   assert.ok(!client.received.some(item => item.type === 'session.thinking.append'));
   client.send({ type: 'session.output_transcript.delta', event_id: 'late-out', start_ms: 122_000, end_ms: 122_500, delta: 'Late answer.' });
   await until(f.bus, () => readInbox(f.stateDir).get(request.requestId).replySpoken === true);
+  assert.equal(readInbox(f.stateDir).get(request.requestId).replyState, 'spoken');
 });
 
 test('replayed event IDs and reflected audio do not duplicate dispatch', async t => {
@@ -393,7 +395,7 @@ test('filler and a queued follow-up leave the sent request eligible for its HTTP
   assert.equal(readInbox(f.stateDir).get(first.requestId).state, 'delivered');
   const reply = await f.hook({ id: first.requestId, message: 'The brief is done and the planner is running.' });
   assert.equal(reply.status, 200); assert.equal((await reply.json()).accepted, true);
-  await until(f.bus, () => f.requests.length === 2 && client.received.some(event => event.content === 'The brief is done and the planner is running.'));
+  await until(f.bus, () => f.requests.length === 2 && client.received.some(event => event.content?.includes('The brief is done and the planner is running.')));
   assert.match(f.requests[1].text, new RegExp(`Follow-up to ${first.requestId}`));
   assert.ok(!f.requests[1].text.includes('Supersedes'));
   assert.ok(!client.received.some(event => event.content?.includes('another turn')));
@@ -473,6 +475,7 @@ test('history uses client authorization, no-store, bounds, since filtering, and 
   assert.equal(initial.length, 1); assert.equal(initial[0].replyText, 'Spoken summary.\n\nTyped details.');
   assert.equal(initial[0].spokenText, 'Spoken summary.'); assert.equal(initial[0].replySpoken, false);
   const client = f.upstream.clients[0];
+  await until(f.bus, () => client.received.some(event => event.type === 'session.commentary.append' && event.content === 'Spoken summary.'));
   client.send({ type: 'session.output_transcript.delta', event_id: 'unrelated', start_ms: 1500, end_ms: 1600, delta: 'Checking with your orchestrator.' });
   await new Promise(resolve => setTimeout(resolve, 20));
   assert.equal((await (await fetch(`${f.url}/api/history?limit=1&since=0`)).json()).entries[0].replySpoken, false);
@@ -575,7 +578,7 @@ test('a --continue session-ID change rejects the reply but audibly asks again an
   const client = f.upstream.clients[0];
   await until(f.bus, () => client.received.some(event => event.event_id === `voice_lost_${request.requestId}`));
   const notices = () => client.received.filter(event => event.event_id === `voice_lost_${request.requestId}`);
-  assert.equal(notices().length, 1); assert.equal(notices()[0].type, 'session.instructions.append');
+  assert.equal(notices().length, 1); assert.equal(notices()[0].type, 'session.commentary.append');
   assert.equal(notices()[0].delegation_id, null); assert.match(notices()[0].content, /I lost track of that, please ask again/);
   const entry = readInbox(f.stateDir).get(request.requestId);
   assert.equal(entry.state, 'withdrawn'); assert.equal(entry.reason, 'orch_session_changed');
@@ -679,8 +682,12 @@ test('Stop refuses an unsent pending ID and leaves it eligible for hook delivery
   assert.ok(existsSync(path.join(f.stateDir, 'pending.flag')));
 });
 
-test('interrupted answer retries via instructions.append and sets replySpoken only after matching output', async t => {
-  const f = await fixture(t, { sendResult: { status: 'busy' } }); await f.create();
+test('barge-in while draining re-parks reply via outbox without instructions.append and confirms on matching output', async t => {
+  const f = await fixture(t, {
+    sendResult: { status: 'busy' },
+    prepareStateDir: dir => writePrivateJson(path.join(dir, 'settings.json'), { userHoldOffMs: 300, assistantHoldOffMs: 200 }),
+  });
+  await f.create();
   const client = f.upstream.clients[0];
   const request = await f.delegate();
   await until(f.bus, () => client.received.some(event => event.content?.startsWith('Got it')));
@@ -692,16 +699,65 @@ test('interrupted answer retries via instructions.append and sets replySpoken on
   const reply = await f.hook({ id: request.requestId, sessionId: 'orch-1', terminalId: 'term-1',
     interactivePid: 42, hookEvent: 'Stop', message: 'Build finished cleanly.' });
   assert.equal(reply.status, 200);
-  await until(f.bus, () => client.received.some(event => event.type === 'session.commentary.append' && event.content === 'Build finished cleanly.'));
+  await until(f.bus, () => client.received.some(event => event.event_id === `ans_${request.requestId}`));
   assert.equal(readInbox(f.stateDir).get(request.requestId).replySpoken, false);
+  assert.equal(readInbox(f.stateDir).get(request.requestId).replyState, 'draining');
+  // User speaks before matching output -> re-parked and retried via commentary.append after hold-off, never instructions.append.
   client.send({ type: 'session.input_transcript.delta', event_id: 'interrupt-1', start_ms: 2000, end_ms: 2200, delta: 'Hey wait' });
-  await until(f.bus, () => client.received.some(event => event.type === 'session.instructions.append'));
-  const resend = client.received.find(event => event.type === 'session.instructions.append');
-  assert.equal(resend.delegation_id, null);
-  assert.equal(resend.content, 'Immediately tell the caller: Build finished cleanly.');
+  await until(f.bus, () => client.received.some(event => event.event_id === `ans_${request.requestId}_try2`));
+  assert.ok(!client.received.some(event => event.type === 'session.instructions.append'));
+  const retry = client.received.find(event => event.event_id === `ans_${request.requestId}_try2`);
+  assert.equal(retry.type, 'session.commentary.append');
+  assert.match(retry.content, /Build finished cleanly\./);
   assert.equal(readInbox(f.stateDir).get(request.requestId).replySpoken, false);
   client.send({ type: 'session.output_transcript.delta', event_id: 'spoken-1', start_ms: 2500, end_ms: 2900, delta: 'Build finished cleanly.' });
   await until(f.bus, () => readInbox(f.stateDir).get(request.requestId).replySpoken === true);
+  assert.equal(readInbox(f.stateDir).get(request.requestId).replyState, 'spoken');
+});
+
+test('same-session late answer and blocked alert wait for floor idle while updating banner immediately, and undelivered replies survive call end', async t => {
+  let state = { state: 'working' };
+  const f = await fixture(t, {
+    env: { VOICE_BLOCKED_POLL_MS: '15' },
+    readOrchestratorStatus: async () => state,
+    prepareStateDir: dir => writePrivateJson(path.join(dir, 'settings.json'), { userHoldOffMs: 300, assistantHoldOffMs: 200 }),
+  });
+  await f.create();
+  const client = f.upstream.clients[0];
+  const request = await f.delegate();
+
+  // Loud user PCM16 audio keeps floor busy while orchestrator becomes blocked.
+  const loudBuf = Buffer.alloc(480);
+  for (let i = 0; i < 240; i++) loudBuf.writeInt16LE(Math.round(Math.sin(i / 4) * 16000), i * 2);
+  const loudAudio = loudBuf.toString('base64');
+  client.send({ type: 'session.input_audio.append', audio: loudAudio });
+  state = { state: 'blocked', kind: 'permission' };
+  // Visual status banner updates immediately even while user is speaking.
+  await until(f.bus, () => f.logs.some(entry => entry.event === 'orchestrator.blocked'));
+  const statusRes = await (await fetch(`${f.url}/api/session/live_test1/status`)).json();
+  assert.deepEqual(statusRes.orchestrator, { state: 'blocked', kind: 'permission' });
+  // Sideband must NOT have spoken the blocked alert yet while user audio is within hold-off.
+  assert.equal(client.received.filter(event => event.event_id?.startsWith('orch_alert_')).length, 0);
+  // Once user hold-off passes, blocked alert drains politely via commentary.append.
+  await until(f.bus, () => client.received.some(event => event.event_id?.startsWith('orch_alert_')));
+  assert.ok(!client.received.some(event => event.type === 'session.instructions.append'));
+
+  // Now simulate call closing while a reply is still queued in the outbox.
+  client.send({ type: 'session.input_audio.append', audio: loudAudio });
+  await f.hook({ id: request.requestId, message: 'Queued answer before hangup.' });
+  const inboxBeforeClose = await (await fetch(`${f.url}/api/inbox`)).json();
+  const item = inboxBeforeClose.entries.find(e => e.id === request.requestId);
+  assert.equal(item.state, 'answered');
+  assert.equal(item.replySpoken, false);
+  assert.equal(item.replyState, 'queued');
+
+  // Start next call (closes call 1 while reply is unspoken); next session.started surfaces it silently via thinking.append!
+  state = { state: 'idle' };
+  await f.create();
+  const second = f.upstream.clients[1];
+  await until(f.bus, () => second.received.some(event => event.type === 'session.thinking.append' && event.content.includes('Queued answer before hangup.')));
+  assert.ok(!second.received.some(event => event.type === 'session.instructions.append'));
+  assert.equal(readInbox(f.stateDir).get(request.requestId).replyState, 'surfaced_silent');
 });
 
 test('late answer arriving during a different live session uses thinking.append without forcing speech', async t => {

@@ -56,8 +56,9 @@ test('inbox API returns only 24-hour public entries, all states, newest first, a
   assert.equal(response.status, 200); assert.equal(response.headers['cache-control'], 'no-store');
   assert.deepEqual(response.body.entries.map(entry => entry.state), [...states].reverse());
   for (const entry of response.body.entries) {
-    assert.deepEqual(Object.keys(entry).sort(), ['id', 'createdAtMs', 'transcript', 'state', 'replyText'].sort());
+    assert.deepEqual(Object.keys(entry).sort(), ['id', 'createdAtMs', 'transcript', 'state', 'replyText', 'replySpoken', 'replyState'].sort());
     assert.equal(entry.replyText, entry.state === 'answered' ? 'Public answer.' : null);
+    assert.equal(entry.replySpoken, entry.state === 'answered' ? false : null);
   }
   for (const hidden of [fakeToken, fakeKey, secretPath, 'private-session', 'Old private text', 'Hidden until answered']) {
     assert.ok(!response.text.includes(hidden)); assert.ok(!JSON.stringify(f.logs).includes(hidden));
@@ -241,6 +242,28 @@ test('inbox groups unanswered requests first, sorts each group newest first, and
   assert.deepEqual(order(), ['pending-new', 'acked', 'pending-old', 'answered', 'expired', 'withdrawn', 'delivered']);
   assert.equal(rows().at(-1), deliveredRow);
   assert.equal(deliveredRow.children[2].textContent, 'Done.');
+});
+
+test('inbox renders an unread pill for answered entries with replySpoken false and removes it once spoken', async () => {
+  const b = await browserFixture();
+  b.context.renderInbox([
+    { id: 'v-unread', createdAtMs: 2000, state: 'answered', transcript: 'Unread Q', replyText: 'Unread A.', replySpoken: false, replyState: 'queued' },
+    { id: 'v-spoken', createdAtMs: 1000, state: 'answered', transcript: 'Spoken Q', replyText: 'Spoken A.', replySpoken: true, replyState: 'spoken' },
+  ]);
+  const rows = () => b.get('voiceInbox').children;
+  assert.equal(rows()[0].children[0].children.length, 3);
+  assert.equal(rows()[0].children[0].children[2].className, 'state-pill state-unread');
+  assert.equal(rows()[0].children[0].children[2].textContent, 'unread');
+  assert.equal(rows()[1].children[0].children.length, 2);
+
+  // Transitioning replySpoken from false to true removes the unread badge in place.
+  const rowRef = rows()[0];
+  b.context.renderInbox([
+    { id: 'v-unread', createdAtMs: 2000, state: 'answered', transcript: 'Unread Q', replyText: 'Unread A.', replySpoken: true, replyState: 'spoken' },
+    { id: 'v-spoken', createdAtMs: 1000, state: 'answered', transcript: 'Spoken Q', replyText: 'Spoken A.', replySpoken: true, replyState: 'spoken' },
+  ]);
+  assert.equal(rows()[0], rowRef);
+  assert.equal(rows()[0].children[0].children.length, 2);
 });
 
 test('Todoit renders ten rows, priority and due/when, urgency, and highlighted decide/awaiting titles without HTML', async () => {

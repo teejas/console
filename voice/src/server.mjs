@@ -177,19 +177,14 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
   const retentionTimer = clientMode ? setInterval(() => inbox.compact(), 3_600_000) : null;
   deliveryTimer?.unref(); retentionTimer?.unref();
 
-  function surfaceLate({ allowSpoken = false } = {}) {
+  function surfacePriorSessionReplies({ includeSameSession = false } = {}) {
     if (!active?.started || active.closing || active.ended) return;
-    const entries = inbox.history({ limit: 200 }).filter(entry => entry.late && entry.lateSurfacedAtMs === null).slice(0, 5);
-    for (const entry of entries.reverse()) {
-      const speakLive = allowSpoken && entry.sessionId === active.id;
-      const event = speakLive
-        ? { type: 'session.instructions.append', delegation_id: null,
-            event_id: `late_${entry.id}`, content: `Immediately tell the caller: ${entry.spokenText}` }
-        : { type: 'session.thinking.append', delegation_id: null,
-            event_id: `late_${entry.id}`, content: `Late voice answer to ${JSON.stringify(entry.transcript)}: ${entry.spokenText}` };
+    const entries = inbox.unspokenPriorReplies(includeSameSession ? null : active.id, 5);
+    for (const entry of entries) {
+      const event = { type: 'session.thinking.append', delegation_id: null,
+        event_id: `late_${entry.id}`, content: `Late voice answer to ${JSON.stringify(entry.transcript)}: ${entry.spokenText}` };
       if (active.sideband?.send(event)) {
-        inbox.transition(entry.id, 'answered', { lateSurfacedAtMs: now() });
-        if (speakLive) active.bridge?.trackSpokenAnswer({ id: entry.id, spokenText: entry.spokenText });
+        inbox.markReplyState(entry.id, 'surfaced_silent');
       }
     }
   }
@@ -233,8 +228,9 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
 
   function openSideband(session) {
     session.sideband = attachSideband({ sessionId: session.id, apiKey, WebSocketImpl, sessionStarted: session.started,
+      onAudioActivity: sample => session.bridge?.onAudioActivity(sample),
       onEvent: event => {
-        if (event.type === 'session.started') { session.started = true; session.alerts?.start(); queueMicrotask(surfaceLate); }
+        if (event.type === 'session.started') { session.started = true; session.alerts?.start(); queueMicrotask(() => surfacePriorSessionReplies({ includeSameSession: true })); }
         if (Number.isFinite(event.usage?.seconds) && event.usage.seconds >= 0) session.usageSeconds = event.usage.seconds;
         if (event.type === 'session.delegation.created' && event.delegation?.target === 'client') {
           session.alerts?.onTurn(event.delegation.id);
@@ -306,13 +302,12 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
       retireRequest: (id, reason) => {
         if (['withdrawn', 'superseded', 'delivery_failed'].includes(reason)) inbox.withdraw(id, reason);
       },
-      answerRequest: ({ id, message, spokenText, failed }) => inbox.answer(id, {
+      answerRequest: ({ id, message, spokenText, failed, priority, queuedAtMs }) => inbox.answer(id, {
         replyText: message, spokenText, replySpoken: false, late: false, failed,
+        replyState: 'queued', replyPriority: priority ?? (failed ? 'urgent' : 'normal'),
+        replyQueuedAtMs: queuedAtMs ?? now(),
       }),
-      markAnswerSpoken: id => {
-        const entry = inbox.entries.get(id);
-        if (entry?.state === 'answered' && !entry.replySpoken) inbox.transition(id, 'answered', { replySpoken: true });
-      },
+      markReplyState: (id, replyState, fields) => inbox.markReplyState(id, replyState, fields),
       log: requestLog,
       notifyBlocked: kind => session.alerts?.observe({ state: 'blocked', kind }),
       isOrchestratorBlocked: () => session.alerts?.snapshot().state === 'blocked',
@@ -321,8 +316,13 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     session.alerts = new BlockedAlerts({ pollMs: config.blockedPollMs,
       readStatus: readOrchestratorStatus || (options => orchestrator.inspectStatus?.(options) || Promise.resolve({ state: 'unavailable' })),
       log: entry => log({ ts: new Date().toISOString(), sessionId: session.id, ...entry }),
-      speak: (message, state, delegationId) => session.sideband?.send({ type: 'session.commentary.append',
-        delegation_id: delegationId, event_id: `orch_alert_${++alertSequence}`, content: message }),
+      speak: (message, state, delegationId) => session.bridge?.enqueueNotice({
+        key: state === 'reminder' ? 'blocked_reminder' : 'blocked_status',
+        delegationId,
+        content: message,
+        priority: 'urgent',
+        eventId: `orch_alert_${++alertSequence}`,
+      }),
     });
     active = session; sessions.set(encodeURIComponent(id), session);
     session.capTimer = setTimeout(() => { void closeSession(session, 'session_limit'); }, Math.max(0, session.retryDeadlineMs - now()));
@@ -424,9 +424,13 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
             active.bridge.retire('session_changed'); active.bridge.scheduleFollowUp();
           }
           if (active?.started && !active.closing && !active.ended) {
-            active.sideband?.send({ type: 'session.instructions.append', delegation_id: null,
-              event_id: `voice_lost_${entry.id}`,
-              content: 'Immediately tell the caller: I lost track of that, please ask again. Then pause and listen.' });
+            active.bridge?.enqueueNotice({
+              key: `voice_lost_${entry.id}`,
+              delegationId: null,
+              content: 'I lost track of that, please ask again.',
+              priority: 'urgent',
+              eventId: `voice_lost_${entry.id}`,
+            });
           }
           void delivery.poll();
           json(res, 409, { accepted: false, reason: 'session_changed', error: 'Orchestrator session changed' }); return;
@@ -448,8 +452,12 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
           result = bridge.onHookReply({ id: entry.id, message: body.message, hookEvent: body.hookEvent, failed: body.failed === true });
           if (result.accepted && !result.deferred && body.failed) inbox.transition(entry.id, 'answered', { error: body.error || 'unknown' });
         } else {
+          const priority = body.failed === true ? 'urgent' : 'normal';
+          const queuedAtMs = now();
           result = inbox.answer(entry.id, { replyText: body.message, spokenText, replySpoken: false,
-            late: true, lateSurfacedAtMs: null, failed: body.failed === true, error: body.failed ? body.error || 'unknown' : null });
+            late: true, lateSurfacedAtMs: null, failed: body.failed === true,
+            error: body.failed ? body.error || 'unknown' : null,
+            replyState: 'queued', replyPriority: priority, replyQueuedAtMs: queuedAtMs });
           if (result.accepted) {
             if (bridge?.inFlight?.requestId === entry.id) bridge.endRequestSpan(bridge.inFlight, 'timed_out');
             const replyContext = { parent: entry.traceparent, attributes: requestAttributes(entry.id) };
@@ -458,7 +466,14 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
             requestLog({ event: 'hook_late_accepted', sessionId, requestId: entry.id,
               trace_id: replySpan.traceId, span_id: replySpan.spanId });
           }
-          surfaceLate({ allowSpoken: true });
+          if (active?.id === entry.sessionId && !active.closing && !active.ended && active.bridge) {
+            active.bridge.enqueueReply({
+              id: entry.id, delegationId: null, spokenText, priority, queuedAtMs, late: true,
+              traceparent: entry.traceparent,
+            });
+          } else {
+            surfacePriorSessionReplies();
+          }
         }
         void delivery.poll();
         json(res, 200, { ok: true, ...result }); return;
@@ -526,7 +541,10 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
       } else if (pathname === '/api/inbox') {
         quietStatusPoll = true;
         const entries = (inbox?.snapshot() ?? []).map(entry => ({ id: entry.id, createdAtMs: entry.createdAtMs,
-          transcript: entry.transcript, state: entry.state, replyText: entry.state === 'answered' ? entry.replyText ?? null : null }));
+          transcript: entry.transcript, state: entry.state,
+          replyText: entry.state === 'answered' ? entry.replyText ?? null : null,
+          replySpoken: entry.state === 'answered' ? Boolean(entry.replySpoken) : null,
+          replyState: entry.state === 'answered' ? entry.replyState ?? null : null }));
         json(res, 200, { entries });
       } else if (pathname === '/api/todoit') {
         quietStatusPoll = true;
@@ -539,7 +557,8 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
           throw new RequestError(400, 'Invalid history query');
         }
         const fields = ['id', 'seq', 'state', 'createdAtMs', 'deliveredAtMs', 'ackedAtMs', 'answeredAtMs',
-          'transcript', 'spokenText', 'replyText', 'replySpoken', 'late', 'lateSurfacedAtMs', 'failed', 'error', 'reason'];
+          'transcript', 'spokenText', 'replyText', 'replySpoken', 'replyState', 'replyPriority',
+          'replyQueuedAtMs', 'replySpokenAtMs', 'late', 'lateSurfacedAtMs', 'failed', 'error', 'reason'];
         const entries = (inbox?.history({ limit, since }) ?? []).map(entry =>
           Object.fromEntries(fields.filter(key => entry[key] !== undefined).map(key => [key, entry[key]])));
         json(res, 200, { entries });
