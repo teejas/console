@@ -1,12 +1,12 @@
 # otelcol-contrib 0.166.0 (otlp_http is canonical; file_storage.max_size is
 # supported in v0.166.0). Validate this and the merged tailnet overlay with the
-# real 0.166.0 binary before installation. Add otelcol-tailnet.yaml as a second
-# --config only after configuring its Tailscale bind IP and private token file.
+# real 0.166.0 image before live use. Inside the container the receiver binds
+# 0.0.0.0:4318; compose.yaml publishes it strictly to 127.0.0.1:4318 on the host.
 receivers:
   otlp:
     protocols:
       http:
-        endpoint: 127.0.0.1:4318
+        endpoint: 0.0.0.0:4318
         max_request_body_size: 1048576
 
 extensions:
@@ -124,7 +124,7 @@ processors:
 
 exporters:
   otlp_http/logs:
-    endpoint: http://127.0.0.1:5080/api/default
+    endpoint: http://openobserve:5080/api/default
     headers:
       Authorization: ${env:OPENOBSERVE_AUTHORIZATION}
       stream-name: console
@@ -141,7 +141,7 @@ exporters:
       max_interval: 30s
       max_elapsed_time: 0
   otlp_http/traces:
-    endpoint: http://127.0.0.1:5080/api/default
+    endpoint: http://openobserve:5080/api/default
     headers:
       Authorization: ${env:OPENOBSERVE_AUTHORIZATION}
       stream-name: console_traces
@@ -158,7 +158,7 @@ exporters:
       max_interval: 30s
       max_elapsed_time: 0
   otlp_http/metrics:
-    endpoint: http://127.0.0.1:5080/api/default
+    endpoint: http://openobserve:5080/api/default
     headers:
       Authorization: ${env:OPENOBSERVE_AUTHORIZATION}
     # No stream-name header: OpenObserve creates one stream per metric name.

@@ -48,9 +48,67 @@ function extractIsMatchPatterns(statement) {
 
 const base = loadYaml('otelcol.yaml');
 const tailnet = loadYaml('otelcol-tailnet.yaml');
+const compose = loadYaml('compose.yaml');
+const composeTailnet = loadYaml('compose.tailnet.yaml');
 
-test('collector pipelines, schema bounds, allowlist parity, and tailnet auth match policy', () => {
-  assert.equal(base.receivers.otlp.protocols.http.endpoint, '127.0.0.1:4318');
+test('Docker Compose stack pins official images by digest, binds 127.0.0.1 only, hardens OpenObserve, and uses named volumes', () => {
+  const { openobserve, otelcol } = compose.services;
+  assert.match(openobserve.image, /^public\.ecr\.aws\/zinclabs\/openobserve:v1\.2\.0@sha256:[0-9a-f]{64}$/);
+  assert.match(otelcol.image, /^otel\/opentelemetry-collector-contrib:0\.166\.0@sha256:[0-9a-f]{64}$/);
+
+  for (const svc of [openobserve, otelcol]) {
+    assert.equal(svc.restart, 'unless-stopped');
+    assert.equal(svc.read_only, true);
+    assert.deepEqual(svc.cap_drop, ['ALL']);
+    assert.ok(svc.security_opt.includes('no-new-privileges:true'));
+    assert.ok(svc.ports.length > 0);
+    for (const port of svc.ports) {
+      assert.ok(String(port).startsWith('127.0.0.1:'), `non-loopback port publish in compose.yaml: ${port}`);
+    }
+  }
+  assert.deepEqual(openobserve.ports, ['127.0.0.1:5080:5080']);
+  assert.deepEqual(otelcol.ports, ['127.0.0.1:4318:4318']);
+
+  assert.ok('openobserve_data' in compose.volumes);
+  assert.ok('otelcol_queue' in compose.volumes);
+  assert.ok(openobserve.volumes.includes('openobserve_data:/data'));
+  assert.ok(otelcol.volumes.includes('./otelcol.yaml:/etc/otelcol/otelcol.yaml:ro'));
+  assert.ok(otelcol.volumes.includes('otelcol_queue:/var/lib/otelcol/queue'));
+  assert.equal(otelcol.environment.CONSOLE_OBS_STATE, '/var/lib/otelcol');
+
+  for (const [key, expected] of Object.entries({
+    ZO_DATA_DIR: '/data/',
+    ZO_LOCAL_MODE: 'true',
+    ZO_LOCAL_MODE_STORAGE: 'disk',
+    ZO_HTTP_ADDR: '0.0.0.0',
+    ZO_GRPC_ADDR: '127.0.0.1',
+    ZO_COMPACT_DATA_RETENTION_DAYS: '30',
+    ZO_TELEMETRY: 'false',
+    ZO_USAGE_REPORTING_ENABLED: 'false',
+    ZO_USAGE_REPORTING_ERRORS_ENABLED: 'false',
+    ZO_SYNTHETICS_ENABLED: 'false',
+    ZO_FEATURE_PROFILING_ENABLED: 'false',
+    ZO_SELF_PROFILES_ENABLED: 'false',
+    ZO_RUM_ENABLED: 'false',
+    ZO_TRACING_ENABLED: 'false',
+    ZO_TRACING_SEARCH_ENABLED: 'false',
+    ZO_PRINT_KEY_EVENT: 'false',
+  })) {
+    assert.equal(openobserve.environment[key], expected, `openobserve.environment.${key}`);
+  }
+
+  const tailnetSvc = composeTailnet.services.otelcol;
+  assert.deepEqual(tailnetSvc.command, ['--config=/etc/otelcol/otelcol.yaml', '--config=/etc/otelcol/otelcol-tailnet.yaml']);
+  assert.equal(tailnetSvc.environment.CONSOLE_OTLP_TOKEN_FILE, '/etc/otelcol/tailnet.token');
+  assert.equal(tailnetSvc.ports.length, 1);
+  assert.match(tailnetSvc.ports[0], /^\$\{CONSOLE_OTLP_TAILNET_IP:\?[^}]+\}:4318:4319$/);
+  assert.ok(tailnetSvc.volumes.includes('./otelcol-tailnet.yaml:/etc/otelcol/otelcol-tailnet.yaml:ro'));
+  assert.ok(tailnetSvc.volumes.some(v => /^\$\{CONSOLE_OTLP_TOKEN_FILE:\?[^}]+\}:\/etc\/otelcol\/tailnet\.token:ro$/.test(v)));
+});
+
+test('collector pipelines, container endpoints, queue bounds, allowlist parity, and tailnet auth match policy', () => {
+  assert.equal(base.receivers.otlp.protocols.http.endpoint, '0.0.0.0:4318');
+  assert.equal(tailnet.receivers['otlp/tailnet'].protocols.http.endpoint, '0.0.0.0:4319');
   assert.equal(base.extensions.file_storage.max_size, 67108864);
   assert.equal(base.processors.redaction.allow_all_keys, false);
   assert.equal(base.processors.redaction.summary, 'silent');
@@ -63,7 +121,7 @@ test('collector pipelines, schema bounds, allowlist parity, and tailnet auth mat
     assert.deepEqual(tailnet.service.pipelines[signal].processors, expectedProcessors);
     assert.deepEqual(tailnet.service.pipelines[signal].receivers, ['otlp', 'otlp/tailnet']);
     const exporter = base.exporters[`otlp_http/${signal}`];
-    assert.equal(exporter.endpoint, 'http://127.0.0.1:5080/api/default');
+    assert.equal(exporter.endpoint, 'http://openobserve:5080/api/default');
     assert.equal(exporter.sending_queue.storage, 'file_storage');
     assert.equal(exporter.sending_queue.sizer, 'requests');
     assert.equal(exporter.sending_queue.queue_size, 256);

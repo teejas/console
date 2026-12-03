@@ -1,0 +1,17 @@
+# Optional Compose overlay for authenticated tailnet OTLP ingestion:
+#   CONSOLE_OTLP_TAILNET_IP=<100.64.x.y> \
+#   CONSOLE_OTLP_TOKEN_FILE="$HOME/.config/console-observability/tailnet.token" \
+#   docker compose -f compose.yaml -f compose.tailnet.yaml up -d
+# Never pass 0.0.0.0; bind only the host's Tailscale 100.64.0.0/10 IP and restrict ACLs.
+services:
+  otelcol:
+    command:
+      - --config=/etc/otelcol/otelcol.yaml
+      - --config=/etc/otelcol/otelcol-tailnet.yaml
+    environment:
+      CONSOLE_OTLP_TOKEN_FILE: /etc/otelcol/tailnet.token
+    ports:
+      - "${CONSOLE_OTLP_TAILNET_IP:?set CONSOLE_OTLP_TAILNET_IP to the host Tailscale IP}:4318:4319"
+    volumes:
+      - ./otelcol-tailnet.yaml:/etc/otelcol/otelcol-tailnet.yaml:ro
+      - ${CONSOLE_OTLP_TOKEN_FILE:?set CONSOLE_OTLP_TOKEN_FILE}:/etc/otelcol/tailnet.token:ro

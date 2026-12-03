@@ -1,17 +1,20 @@
 # Local observability (milestone 1, A–C)
 
 These are **reviewable files only** (**privacy/security hold** remains in effect
-until the real `otelcol-contrib 0.166.0` binary validates both configs and passes
-live synthetic-secret surface tests after explicit deployment approval). No
-daemon is downloaded, installed, loaded, or enabled by this change. Part D waits
-for the voice inbox merge. The design is
-[plan-observability.md](../docs/observability/plan-observability.md).
+until the pinned `otelcol-contrib 0.166.0` image validates both configs and
+passes live synthetic-secret surface tests after explicit deployment approval).
+No container runtime is installed, no image is pulled, and no service is started
+by this change. Part D waits for the voice inbox merge. The original design is
+[plan-observability.md](../docs/observability/plan-observability.md); part C was
+reworked to **Docker Compose** so the same stack runs on macOS (via **Colima**,
+never Docker Desktop) and Ubuntu Linux (via native Docker Engine).
 
 The intended path is voice / interactive agents / local executor → loopback
-OTLP/HTTP collector → local OSS OpenObserve. All agent and executor telemetry
-stays on the Mini. Cloud task JSON may carry correlation IDs; the cloud harness
-gets neither `TRACEPARENT` nor an OTel exporter. The Mini must later emit its run
-signals from collected results. No ADOT or additional cloud telemetry is enabled.
+OTLP/HTTP collector (`127.0.0.1:4318`) → local OSS OpenObserve (`127.0.0.1:5080`).
+All agent and executor telemetry stays local. Cloud task JSON may carry
+correlation IDs; the cloud harness gets neither `TRACEPARENT` nor an OTel
+exporter. The host must later emit its run signals from collected results. No
+ADOT or additional cloud telemetry is enabled.
 
 ## Review and validation
 
@@ -21,52 +24,122 @@ make validate
 make install-dryrun
 ```
 
-`validate` parses the JSON definitions and launchd templates, runs
-[validate_policy.mjs](validate_policy.mjs) (YAML parsing, allowlist parity with
-`voice/src/telemetry.mjs`, surface-sanitization rules, and RE2 fake-secret
-regression checks), and, **if already present**, runs `otelcol-contrib validate`
-on both the loopback config and merged tailnet overlay. It uses temporary
-placeholder credentials and queue directories; it never starts a collector.
-Without that binary it explicitly reports the collector check as **skipped**,
-with acquisition instructions. Override its path with
-`make validate OTELCOL=/absolute/path/to/otelcol-contrib`. Offline YAML/policy
-checks do **not** clear the privacy/security hold or substitute for real binary
-validation.
+`validate` parses the JSON definitions, runs
+[validate_policy.mjs](validate_policy.mjs) (YAML parsing of `compose.yaml`,
+`compose.tailnet.yaml`, `otelcol.yaml`, and `otelcol-tailnet.yaml`; digest
+pinning and `127.0.0.1`-only port checks; allowlist parity with
+`voice/src/telemetry.mjs`; surface-sanitization rules; and RE2 fake-secret
+regression checks), runs `docker compose config --quiet` if `docker compose` is
+present, and runs `otelcol-contrib validate` if a local binary is present. It
+never pulls images or starts containers. When `docker compose` or
+`otelcol-contrib` is absent, it explicitly reports those checks as **skipped**.
+Offline YAML/policy checks do **not** clear the privacy/security hold or
+substitute for real `otelcol-contrib 0.166.0` validation.
 
-`install-dryrun` only prints [install-steps.txt](install-steps.txt). It includes
-the pinned native ARM64 download URLs, published checksum files, independently
-pinned SHA-256 comparisons, extraction paths, credential placeholders, plist
-rendering and linting, and exact `launchctl bootstrap`, `print`, and `bootout`
-commands. Installation and loading require the coordinator's later review.
-No `make install` target exists. Versions checked on 2026-12-02:
+`install-dryrun` only prints [install-steps.txt](install-steps.txt), showing the
+one-time runtime setup, private credential setup, container-based config
+validation, `docker compose up -d`, verification, stop, and rollback commands.
+No `make install` target exists. Multi-arch (`linux/arm64` + `linux/amd64`)
+manifest list digests checked on 2026-12-03:
 
-| Component | Version | Archive SHA-256 |
+| Component | Image & Tag | Manifest List Digest |
 | --- | --- | --- |
-| otelcol-contrib | 0.166.0 | `b7d9e47c0a09572eebc314ddebcea8773608bd3910d06164c57eb46bbc09adad` |
-| OpenObserve OSS | 1.2.0 | `be508411b50430e237ade7bc7ace6628dc9b6b0f73ea03d49a5eae696a3f21d1` |
+| OpenObserve OSS | `public.ecr.aws/zinclabs/openobserve:v1.2.0` | `sha256:896361d533cac56ef346d940b1ddd6664e04d5f9606bd80b4a2e28069a33020e` |
+| otelcol-contrib | `otel/opentelemetry-collector-contrib:0.166.0` | `sha256:3e18fe04181de50bdd72e23ad4a4d6214b54351e63d496f1c58127cc4541ad7f` |
 
-OpenObserve OSS downloads are under **`releases/openobserve/`**, with a
-`.sha256sum` sidecar. Its download page defaults to Enterprise; do not substitute
-the `o2-enterprise` / `openobserve-ee` build. Only release metadata and checksum
-text were fetched while preparing these files; no archive was downloaded.
+Use the OSS `public.ecr.aws/zinclabs/openobserve` image; do not substitute
+`openobserve-enterprise`. Only registry manifest metadata was queried while
+pinning these digests; no image layers were downloaded.
 
-Runtime configuration belongs in `~/.config/console-observability/` (mode `0700`),
-with `openobserve.env`, `collector.env`, YAML and tokens at `0600`. Data and
-private daemon logs go under `~/.local/state/console-observability/`. The two
-launchd **templates** use versioned binaries under
-`~/.local/lib/console-observability/` and render into `~/Library/LaunchAgents/`.
-Shell startup files are not sourced. Keep credentials outside this repository.
+Private credentials live outside this repository in
+`~/.config/console-observability/` (mode `0700`), with `openobserve.env`,
+`collector.env`, and optional `tailnet.token` at `0600`. Persistent state lives
+in Docker named volumes (`openobserve_data` and `otelcol_queue`). Keep
+credentials outside this repository.
 
-## Collector boundary and buffering
+## Setup, start, verify, stop, and roll back
 
-- The default receiver binds **127.0.0.1:4318**, HTTP only, with a 1 MiB request
-  limit. OpenObserve HTTP and gRPC bind **127.0.0.1:5080/5081**. The exporter URLs
-  are fixed loopback addresses in the `default` organization.
-- Every logs, traces and metrics pipeline runs `transform/sanitize_surfaces`
-  (`error_mode: propagate`) before `redaction`, `batch`, and persistent storage.
-  Because `redaction` targets attribute maps (and does not scrub span/metric
-  names, span links, exemplars, or free-text fields), `transform/sanitize_surfaces`
-  enforces:
+### One-time runtime setup
+
+**macOS (Colima — never Docker Desktop):**
+
+```sh
+brew install colima docker docker-compose
+mkdir -p "$HOME/.docker/cli-plugins"
+ln -sfn "$(brew --prefix)/opt/docker-compose/bin/docker-compose" \
+  "$HOME/.docker/cli-plugins/docker-compose"
+brew services start colima
+colima status
+```
+
+**Ubuntu (native Docker Engine + Compose plugin):** follow
+[Install Docker Engine on Ubuntu](https://docs.docker.com/engine/install/ubuntu/)
+to configure Docker's official `apt` repository, then install and start:
+
+```sh
+sudo apt-get update
+sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin
+sudo systemctl enable --now docker
+```
+
+### Private credentials and pre-start validation
+
+Run from `observability/` after approval:
+
+```sh
+umask 077
+mkdir -p "$HOME/.config/console-observability"
+chmod 700 "$HOME/.config/console-observability"
+cp -n openobserve.env.example "$HOME/.config/console-observability/openobserve.env"
+cp -n collector.env.example "$HOME/.config/console-observability/collector.env"
+chmod 600 "$HOME/.config/console-observability/"*.env
+# Edit both files to set unique local credentials (keep secrets out of shell history).
+```
+
+Before starting the stack, validate the Compose files and run the pinned
+`otelcol-contrib:0.166.0` image's `validate` command against both `otelcol.yaml`
+and the merged `otelcol-tailnet.yaml` (exact commands are printed by
+`make install-dryrun`).
+
+### Start, verify, stop, and roll back
+
+```sh
+# Start detached (restart: unless-stopped)
+docker compose -f compose.yaml up -d
+
+# Verify running state and 127.0.0.1-only host bindings
+docker compose -f compose.yaml ps
+docker compose -f compose.yaml port openobserve 5080
+docker compose -f compose.yaml port otelcol 4318
+curl -fsS http://127.0.0.1:5080/healthz
+docker compose -f compose.yaml logs --tail=50
+
+# Stop (preserves openobserve_data and otelcol_queue named volumes)
+docker compose -f compose.yaml down
+
+# Roll back completely (removes containers AND local telemetry volumes)
+docker compose -f compose.yaml down -v
+```
+
+## Collector boundary, container networking, and buffering
+
+- **Host ↔ container networking:** Host-side producers (voice, Claude Code,
+  Codex, local executor) export to **`http://127.0.0.1:4318`** and users open
+  OpenObserve at **`http://127.0.0.1:5080`**. Inside the containers, the OTLP
+  receiver binds **`0.0.0.0:4318`** and OpenObserve HTTP binds
+  **`0.0.0.0:5080`** because Docker/Colima port publishing forwards from host
+  `127.0.0.1` to each container's bridge interface rather than container
+  loopback. Host exposure is locked strictly to **`127.0.0.1`** in
+  [compose.yaml](compose.yaml) (`127.0.0.1:4318:4318` and
+  `127.0.0.1:5080:5080`). OpenObserve gRPC stays container-loopback-only
+  (`ZO_GRPC_ADDR=127.0.0.1`) and is not published. The collector exports to
+  OpenObserve over the private Compose network at
+  `http://openobserve:5080/api/default`.
+- **Surface sanitization (`transform/sanitize_surfaces`):** Every logs, traces
+  and metrics pipeline runs `transform/sanitize_surfaces` (`error_mode: propagate`)
+  before `redaction`, `batch`, and persistent storage. Because `redaction`
+  targets attribute maps (and does not scrub span/metric names, span links,
+  exemplars, or free-text fields), `transform/sanitize_surfaces` enforces:
   - **All signals (scope):** drop `scope.attributes` (`set(scope.attributes, nil)`);
     normalize non-identifier or secret-shaped `scope.name` to `"redacted.scope"`
     and clear non-identifier or secret-shaped `scope.version`.
@@ -78,39 +151,100 @@ Shell startup files are not sourced. Keep credentials outside this repository.
   - **Metrics:** normalize non-identifier or secret-shaped `metric.name`
     (`"redacted.metric"`), blank `metric.description`, drop `metric.metadata`, and
     drop `datapoint.exemplars` on non-Summary metrics.
-- Traces, logs and metrics then run `redaction` with `allow_all_keys: false`. Its
-  exact key list includes resource and scope keys, and matches
-  `SAFE_ATTRIBUTE_KEYS` in `voice/src/telemetry.mjs`. `blocked_values` masks
-  Bearer, `sk-`, GitHub (`gh[pousr]_`, `github_pat_`), Slack (`xox[abpr]-`),
-  AWS access key (`AKIA...`), 40-character AWS-secret shapes, and JWT patterns,
-  and `summary: silent` avoids echoing rejected key names.
-- Exporters use `otlp_http/*` (the canonical non-deprecated exporter type in
-  `otelcol-contrib 0.166.0`, where `otlphttp` is deprecated). Each signal has one
-  persistent exporter queue bounded in two ways: `sending_queue` caps queued
-  batches at 256 requests (`sizer: requests`, `block_on_overflow: false`), and
-  `file_storage.max_size` (supported in `v0.166.0` filestorage) caps each bbolt
-  database at **64 MiB** (192 MiB total across the three exporters, excluding
-  daemon logs and backend data). Retries use `max_elapsed_time: 0` so retained
-  data can survive overnight sleep. Full disks/queues still drop data. The memory
-  limiter is a backpressure threshold, not an RSS guarantee. Both `otelcol.yaml`
-  and the merged `otelcol-tailnet.yaml` must still be validated with the real
-  `0.166.0` binary before installation.
-- `openobserve.env.example` disables telemetry, usage/error reporting, synthetics,
-  profiling, RUM and self tracing, and sets 30-day retention and local disk mode.
-  Review native daemon log growth separately when installing.
+- **Attribute redaction:** Traces, logs and metrics then run `redaction` with
+  `allow_all_keys: false`. Its exact key list includes resource and scope keys,
+  and matches `SAFE_ATTRIBUTE_KEYS` in `voice/src/telemetry.mjs`.
+  `blocked_values` masks Bearer, `sk-`, GitHub (`gh[pousr]_`, `github_pat_`),
+  Slack (`xox[abpr]-`), AWS access key (`AKIA...`), 40-character AWS-secret
+  shapes, and JWT patterns, and `summary: silent` avoids echoing rejected key
+  names.
+- **Persistent queues and container hardening:** Exporters use `otlp_http/*`
+  (the canonical non-deprecated exporter type in `otelcol-contrib 0.166.0`,
+  where `otlphttp` is deprecated). Each signal has one persistent exporter queue
+  stored in the `otelcol_queue` named volume (`/var/lib/otelcol/queue`), bounded
+  by both `sending_queue` (`sizer: requests`, `queue_size: 256`,
+  `block_on_overflow: false`) and `file_storage.max_size` (`67108864` bytes =
+  **64 MiB per bbolt database**, 192 MiB across the three exporters). Retries
+  use `max_elapsed_time: 0` so retained data can survive overnight sleep. Both
+  services use `read_only: true`, `cap_drop: [ALL]`,
+  `security_opt: [no-new-privileges:true]`, and rotating `json-file` logs
+  (`10m` × 3). Because `otel/opentelemetry-collector-contrib` is `FROM scratch`
+  (default UID `10001`), `otelcol` sets `user: "0:0"` with zero capabilities so
+  Docker's `0:0`-owned `otelcol_queue` named volume is writable without an extra
+  init image.
+- **OpenObserve hardening:** [compose.yaml](compose.yaml) sets `ZO_TELEMETRY=false`
+  and disables usage/error reporting, synthetics, profiling, RUM, and self
+  tracing, with 30-day retention and local disk mode (`openobserve_data:/data`).
+  [openobserve.env.example](openobserve.env.example) carries only the root login
+  credentials.
 
-The optional [otelcol-tailnet.yaml](otelcol-tailnet.yaml) overlay adds a **second,
-bearer-authenticated** listener. It is absent from the default launchd arguments.
-To enable it later, set `CONSOLE_OTLP_TAILNET_IP` to the Mini's actual
-`100.64.0.0/10` address and `CONSOLE_OTLP_TOKEN_FILE` to a private `0600` file,
-restrict the Tailscale ACL, and add
-`--config="$1/otelcol-tailnet.yaml"` to the collector template's exec command.
-Validate the merged configs with those real values before loading. Never bind a
-wildcard address. HTTP on this listener relies on Tailscale for encryption.
+The optional [compose.tailnet.yaml](compose.tailnet.yaml) +
+[otelcol-tailnet.yaml](otelcol-tailnet.yaml) overlay adds a **second,
+bearer-authenticated** receiver listening on container port `0.0.0.0:4319`
+(distinct from loopback `otlp`'s `4318`) and published on the host strictly as
+`${CONSOLE_OTLP_TAILNET_IP}:4318:4319`. It is not loaded by default. To enable
+it later, set `CONSOLE_OTLP_TAILNET_IP` to the host's `100.64.0.0/10` Tailscale
+IP and `CONSOLE_OTLP_TOKEN_FILE` to a private `0600` token file, restrict the
+Tailscale ACL, validate the merged configs first, and start with:
 
-A laptop collector should use the same redaction/body-blanking and bounded disk
-queue policy, exporting through that authenticated receiver. Local harnesses
-still target their **own loopback collector**, not the tailnet IP directly.
+```sh
+CONSOLE_OTLP_TAILNET_IP=<100.64.x.y> \
+CONSOLE_OTLP_TOKEN_FILE="$HOME/.config/console-observability/tailnet.token" \
+docker compose -f compose.yaml -f compose.tailnet.yaml up -d
+```
+
+Never bind a wildcard host IP. HTTP on this listener relies on Tailscale for
+encryption. A laptop collector should use the same sanitization/redaction and
+bounded disk queue policy, exporting through that authenticated receiver while
+local harnesses still target their **own loopback collector**.
+
+## Rationale and design-proposal check
+
+- **Why Docker Compose + Colima (macOS) / Docker Engine (Ubuntu):** This stack
+  needs to stay OS-agnostic so it can move from a Mac Mini to an Ubuntu EC2
+  instance without rewriting service definitions, config layouts, or upgrade
+  mechanics. Official multi-arch images (`arm64` + `amd64`) pinned by digest
+  keep macOS and Ubuntu identical:
+  - [OpenObserve self-hosted Docker docs](https://openobserve.ai/docs/getting-started/)
+    publish the OSS image at `public.ecr.aws/zinclabs/openobserve` (`ZO_DATA_DIR=/data`, port `5080`).
+  - [OpenTelemetry Collector Docker installation docs](https://opentelemetry.io/docs/collector/install/docker/)
+    show running the collector in Compose with `0.0.0.0:4318` inside the
+    container and a mounted config file.
+  - [Colima README](https://github.com/abiosoft/colima/blob/main/README.md)
+    provides an MIT-licensed Docker runtime on macOS via Lima with automatic
+    port forwarding and Homebrew installation (`brew install colima docker docker-compose`).
+  - [Docker Subscription Service Agreement](https://www.docker.com/legal/docker-subscription-service-agreement/)
+    (Section 3.2, *Specific License Limitations for Standalone use of Docker
+    Desktop*) restricts free standalone Docker Desktop use to non-commercial OSS
+    or businesses under 250 employees and $10M annual revenue; using Colima on
+    macOS and open-source Docker Engine on Ubuntu avoids Docker Desktop
+    licensing constraints altogether.
+- **Standardness:** **Standard.** Digest-pinned multi-arch images in Docker
+  Compose with `127.0.0.1`-bound ports and named volumes is the standard
+  portable single-host deployment pattern across macOS (Colima) and Linux.
+- **Credible sources against:**
+  - **macOS VM overhead:** Unlike native macOS ARM64 binaries, Colima runs a
+    Linux VM ([Colima VM sizing docs](https://github.com/abiosoft/colima/blob/main/README.md#customizing-the-vm)
+    default to 2 CPUs, 2 GiB RAM, and 100 GiB disk), adding guest-OS memory
+    overhead, a filesystem-sharing hop, and a port-forwarding hop on a 16 GB Mac
+    Mini. If the stack never leaves macOS, native binaries use less RAM.
+  - **Linux firewall caveat:** [Docker Engine Ubuntu firewall docs](https://docs.docker.com/engine/install/ubuntu/#firewall-limitations)
+    warn that Docker-published ports bypass `ufw`; any accidental removal of the
+    `127.0.0.1:` host bind prefix on Ubuntu would expose ports directly to the
+    network unless `DOCKER-USER` iptables rules also block them.
+- **Explicitly unverified (no runtime installed or images pulled here):**
+  - Live `docker compose config`, `docker compose up -d`, and containerized
+    `otelcol-contrib validate` against `0.166.0` on macOS (Colima) and Ubuntu.
+  - Actual idle RAM/CPU footprint of Colima + OpenObserve + collector on a 16 GB
+    Mac Mini.
+  - Container runtime write/read permissions under `read_only: true` +
+    `cap_drop: [ALL]` (`otelcol` `user: "0:0"` writing `otelcol_queue`,
+    OpenObserve writing `openobserve_data` + `/tmp`, and optional `0600`
+    `tailnet.token` bind-mount readability across Colima virtiofs and Ubuntu).
+  - Binding a non-loopback Tailscale IP (`compose.tailnet.yaml`) via Colima's
+    macOS port forwarder.
+  - OpenObserve UI dashboard/alert import, SQL execution, and live
+    synthetic-secret surface probes through the running collector.
 
 ## Voice emitter and executor API
 
@@ -183,7 +317,7 @@ Logs SQL mode too. No UI import or SQL execution has been live-tested here.
 Under **Alerts → Import**, load [alerts.json](definitions/alerts.json), a native
 array of four **disabled** scheduled SQL rules. Before importing, replace
 `REPLACE_WITH_LOCAL_DESTINATION` with a reviewed local destination name. External
-notification destinations would send telemetry off the Mini. Preview each query
+notification destinations would send telemetry off the host. Preview each query
 on synthetic metadata and choose thresholds before enabling:
 
 | Alert | Schedule / window | Condition |
@@ -217,11 +351,11 @@ log-record fields. `service.name` groups producers. Producer conventions:
   `cancelled`, or `outcome_unknown`; use `executor.cold_start` and
   `executor.quarantine_rejected` for the other panels.
 
-After approval and installation (before enabling live producers), run a synthetic
-probe through the real `otelcol-contrib 0.166.0` binary placing fake sensitive
-values (including `xoxb-...`, 40-char AWS-secret shapes, `sk-...`, and free text)
-on every covered surface — scope attributes/names, log body/event_name, span
-name/status/links/events, metric name/description/metadata/exemplars, and
+After approval and startup (before enabling live producers), run a synthetic
+probe through the running `otelcol-contrib 0.166.0` container placing fake
+sensitive values (including `xoxb-...`, 40-char AWS-secret shapes, `sk-...`, and
+free text) on every covered surface — scope attributes/names, log body/event_name,
+span name/status/links/events, metric name/description/metadata/exemplars, and
 allowlisted/disallowed attributes — and confirm none survive into OpenObserve.
 After live wiring, check a fake request by correlation ID in Logs, follow its
 trace in Traces, and verify that secret/content fields and nonempty log bodies
@@ -247,15 +381,20 @@ configuration. Those require their own wiring and local ingestion verification.
 
 ## Upstream references
 
-- [Collector 0.166.0 release](https://github.com/open-telemetry/opentelemetry-collector-releases/releases/tag/v0.166.0),
+- [OpenObserve self-hosted Docker docs](https://openobserve.ai/docs/getting-started/),
+  [OpenObserve OSS ECR gallery](https://gallery.ecr.aws/zinclabs/openobserve),
+  [OTLP ingestion](https://openobserve.ai/docs/ingestion/logs/otlp/),
+  [environment reference](https://openobserve.ai/docs/administration/configuration/environment-variables/).
+- [OTel Collector Docker install](https://opentelemetry.io/docs/collector/install/docker/),
+  [Collector 0.166.0 release](https://github.com/open-telemetry/opentelemetry-collector-releases/releases/tag/v0.166.0),
   [persistent exporter queues](https://github.com/open-telemetry/opentelemetry-collector/blob/v0.166.0/exporter/exporterhelper/README.md),
   [file storage limits](https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/v0.166.0/extension/storage/filestorage/README.md),
   [transform](https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/v0.166.0/processor/transformprocessor/README.md),
   [redaction](https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/v0.166.0/processor/redactionprocessor/README.md),
   [bearer auth](https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/v0.166.0/extension/bearertokenauthextension/README.md).
-- [OpenObserve downloads](https://openobserve.ai/downloads/),
-  [OTLP ingestion](https://openobserve.ai/docs/ingestion/logs/otlp/),
-  [environment reference](https://openobserve.ai/docs/administration/configuration/environment-variables/).
+- [Colima README](https://github.com/abiosoft/colima/blob/main/README.md),
+  [Docker Subscription Service Agreement](https://www.docker.com/legal/docker-subscription-service-agreement/),
+  [Docker Engine on Ubuntu](https://docs.docker.com/engine/install/ubuntu/).
 - Pinned native [dashboard import example](https://github.com/openobserve/openobserve/blob/v1.2.0/tests/test-data/dashboard1-import.json),
   [scheduled alert import example](https://github.com/openobserve/openobserve/blob/v1.2.0/tests/test-data/AlertMultiScheduled.json),
   [OTLP log field mapping](https://github.com/openobserve/openobserve/blob/v1.2.0/src/core/src/logs/otlp.rs).

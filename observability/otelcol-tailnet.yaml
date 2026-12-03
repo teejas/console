@@ -1,11 +1,13 @@
-# Optional merge overlay: --config=otelcol.yaml --config=otelcol-tailnet.yaml
-# CONSOLE_OTLP_TAILNET_IP must be the Mini's actual 100.64.0.0/10 address.
-# Never use a wildcard bind. Tailscale encrypts this hop; restrict its ACL too.
+# Optional merge overlay loaded via compose.tailnet.yaml:
+#   --config=/etc/otelcol/otelcol.yaml --config=/etc/otelcol/otelcol-tailnet.yaml
+# Binds 0.0.0.0:4319 inside the container (separate from otlp's 4318) and
+# compose.tailnet.yaml publishes it ONLY to ${CONSOLE_OTLP_TAILNET_IP}:4318.
+# Never use a wildcard host publish. Tailscale encrypts this hop; restrict ACLs.
 receivers:
   otlp/tailnet:
     protocols:
       http:
-        endpoint: ${env:CONSOLE_OTLP_TAILNET_IP}:4318
+        endpoint: 0.0.0.0:4319
         max_request_body_size: 1048576
         auth:
           authenticator: bearertokenauth/tailnet

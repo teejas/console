@@ -1,70 +1,85 @@
 # REVIEW ONLY: printed by make install-dryrun; nothing here has been executed.
 # Run from this repository's observability/ directory AFTER approval.
-# Native macOS ARM64 OSS binaries; no Docker, no Homebrew, no telemetry setup.
+# Docker Compose stack: Colima on macOS (never Docker Desktop), Docker Engine on Ubuntu.
 set -eu
 umask 077
+
+# --- 1. One-time host container runtime setup (pick your OS) ---
+# macOS (Colima, never Docker Desktop):
+#   brew install colima docker docker-compose
+#   mkdir -p "$HOME/.docker/cli-plugins"
+#   ln -sfn "$(brew --prefix)/opt/docker-compose/bin/docker-compose" \
+#     "$HOME/.docker/cli-plugins/docker-compose"
+#   brew services start colima
+#   # Wait for Colima VM to be ready: colima status
+#
+# Ubuntu (native Docker Engine + Compose plugin; see Docker Engine Ubuntu docs):
+#   sudo apt-get update && sudo apt-get install -y ca-certificates curl
+#   sudo install -m 0755 -d /etc/apt/keyrings
+#   sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+#   sudo chmod a+r /etc/apt/keyrings/docker.asc
+#   # Add /etc/apt/sources.list.d/docker.sources per https://docs.docker.com/engine/install/ubuntu/
+#   sudo apt-get update && sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin
+#   sudo systemctl enable --now docker
+
+# --- 2. Create private local credential files outside this repo ---
 obs_config="$HOME/.config/console-observability"
-obs_state="$HOME/.local/state/console-observability"
-obs_lib="$HOME/.local/lib/console-observability"
-obs_download="$(mktemp -d)"
-mkdir -p "$obs_config" "$obs_state/collector/queue" "$obs_state/openobserve" \
-  "$obs_lib/otelcol-contrib-0.166.0" "$obs_lib/openobserve-1.2.0" "$HOME/Library/LaunchAgents"
-chmod 700 "$obs_config" "$obs_state" "$obs_state/collector" "$obs_state/collector/queue" "$obs_state/openobserve"
-
-# Verify BOTH the published checksum text and the pinned digest, before extraction.
-curl --fail --location --proto '=https' --tlsv1.2 \
-  https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v0.166.0/otelcol-contrib_0.166.0_darwin_arm64.tar.gz \
-  -o "$obs_download/otelcol.tar.gz"
-curl --fail --location --proto '=https' --tlsv1.2 \
-  https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v0.166.0/otelcol-contrib_0.166.0_darwin_arm64.tar.gz.sha256 \
-  -o "$obs_download/otelcol.sha256"
-test "$(awk '{print $1; exit}' "$obs_download/otelcol.sha256")" = b7d9e47c0a09572eebc314ddebcea8773608bd3910d06164c57eb46bbc09adad
-printf '%s  %s\n' b7d9e47c0a09572eebc314ddebcea8773608bd3910d06164c57eb46bbc09adad "$obs_download/otelcol.tar.gz" | shasum -a 256 -c -
-tar -xzf "$obs_download/otelcol.tar.gz" -C "$obs_lib/otelcol-contrib-0.166.0"
-
-# /openobserve/ is OSS; do not substitute /o2-enterprise/ or an openobserve-ee archive.
-curl --fail --location --proto '=https' --tlsv1.2 \
-  https://downloads.openobserve.ai/releases/openobserve/v1.2.0/openobserve-v1.2.0-darwin-arm64.tar.gz \
-  -o "$obs_download/openobserve.tar.gz"
-curl --fail --location --proto '=https' --tlsv1.2 \
-  https://downloads.openobserve.ai/releases/openobserve/v1.2.0/openobserve-v1.2.0-darwin-arm64.tar.gz.sha256sum \
-  -o "$obs_download/openobserve.sha256"
-test "$(awk '{print $1; exit}' "$obs_download/openobserve.sha256")" = be508411b50430e237ade7bc7ace6628dc9b6b0f73ea03d49a5eae696a3f21d1
-printf '%s  %s\n' be508411b50430e237ade7bc7ace6628dc9b6b0f73ea03d49a5eae696a3f21d1 "$obs_download/openobserve.tar.gz" | shasum -a 256 -c -
-tar -xzf "$obs_download/openobserve.tar.gz" -C "$obs_lib/openobserve-1.2.0"
-
+mkdir -p "$obs_config"
+chmod 700 "$obs_config"
 cp -n openobserve.env.example "$obs_config/openobserve.env"
 cp -n collector.env.example "$obs_config/collector.env"
-cp otelcol.yaml otelcol-tailnet.yaml "$obs_config/"
-chmod 600 "$obs_config"/*.env "$obs_config"/*.yaml
-# STOP HERE: replace BOTH env files' placeholders with local credentials.
-# OPENOBSERVE_AUTHORIZATION is Basic + base64(email:password), matching openobserve.env.
-# Keep secrets out of shell history. The optional tailnet listener is NOT enabled.
+chmod 600 "$obs_config/openobserve.env" "$obs_config/collector.env"
+# STOP HERE: replace placeholders in BOTH env files with unique local credentials.
+# Password requires 8-128 chars with upper, lower, digit, and special character.
+# OPENOBSERVE_AUTHORIZATION is: Basic <base64(email:password)> matching openobserve.env.
+# Keep secrets out of shell history. The optional tailnet overlay is NOT enabled.
 
-# Validate the real config and storage path before loading either job.
-(set -a; . "$obs_config/collector.env"; set +a; \
-  "$obs_lib/otelcol-contrib-0.166.0/otelcol-contrib" validate --config="$obs_config/otelcol.yaml")
-python3 - <<'PY'
-from pathlib import Path
-import plistlib
-home = Path.home()
-for source in Path('launchd').glob('*.plist.in'):
-    # Parse first and replace in strings so special characters in HOME stay valid XML.
-    def render(value):
-        if isinstance(value, str): return value.replace('__HOME__', str(home))
-        if isinstance(value, list): return [render(item) for item in value]
-        if isinstance(value, dict): return {key: render(item) for key, item in value.items()}
-        return value
-    target = home / 'Library/LaunchAgents' / source.name.removesuffix('.in')
-    target.write_bytes(plistlib.dumps(render(plistlib.loads(source.read_bytes()))))
-    target.chmod(0o600)
-PY
-plutil -lint "$HOME/Library/LaunchAgents/local.console.openobserve.plist"
-plutil -lint "$HOME/Library/LaunchAgents/local.console.otelcol.plist"
-launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/local.console.openobserve.plist"
-launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/local.console.otelcol.plist"
-launchctl print "gui/$(id -u)/local.console.openobserve"
-launchctl print "gui/$(id -u)/local.console.otelcol"
-# Stop commands (preserve data):
-# launchctl bootout "gui/$(id -u)/local.console.otelcol"
-# launchctl bootout "gui/$(id -u)/local.console.openobserve"
+# --- 3. Validate Compose files and real otelcol-contrib 0.166.0 config before startup ---
+docker compose -f compose.yaml config --quiet
+CONSOLE_OTLP_TAILNET_IP=100.64.0.1 CONSOLE_OTLP_TOKEN_FILE=/dev/null \
+  docker compose -f compose.yaml -f compose.tailnet.yaml config --quiet
+
+validation_dir="$(mktemp -d)"
+trap 'rm -rf "$validation_dir"' EXIT
+mkdir -p "$validation_dir/queue"
+printf '%s\n' VALIDATION_PLACEHOLDER > "$validation_dir/tailnet.token"
+docker run --rm --user 0:0 \
+  -e CONSOLE_OBS_STATE=/var/lib/otelcol \
+  -e OPENOBSERVE_AUTHORIZATION='Basic VALIDATION_PLACEHOLDER' \
+  -e CONSOLE_OTLP_TOKEN_FILE=/etc/otelcol/tailnet.token \
+  -v "$PWD/otelcol.yaml:/etc/otelcol/otelcol.yaml:ro" \
+  -v "$PWD/otelcol-tailnet.yaml:/etc/otelcol/otelcol-tailnet.yaml:ro" \
+  -v "$validation_dir/queue:/var/lib/otelcol/queue" \
+  -v "$validation_dir/tailnet.token:/etc/otelcol/tailnet.token:ro" \
+  otel/opentelemetry-collector-contrib:0.166.0@sha256:3e18fe04181de50bdd72e23ad4a4d6214b54351e63d496f1c58127cc4541ad7f \
+  validate --config=/etc/otelcol/otelcol.yaml
+docker run --rm --user 0:0 \
+  -e CONSOLE_OBS_STATE=/var/lib/otelcol \
+  -e OPENOBSERVE_AUTHORIZATION='Basic VALIDATION_PLACEHOLDER' \
+  -e CONSOLE_OTLP_TOKEN_FILE=/etc/otelcol/tailnet.token \
+  -v "$PWD/otelcol.yaml:/etc/otelcol/otelcol.yaml:ro" \
+  -v "$PWD/otelcol-tailnet.yaml:/etc/otelcol/otelcol-tailnet.yaml:ro" \
+  -v "$validation_dir/queue:/var/lib/otelcol/queue" \
+  -v "$validation_dir/tailnet.token:/etc/otelcol/tailnet.token:ro" \
+  otel/opentelemetry-collector-contrib:0.166.0@sha256:3e18fe04181de50bdd72e23ad4a4d6214b54351e63d496f1c58127cc4541ad7f \
+  validate --config=/etc/otelcol/otelcol.yaml --config=/etc/otelcol/otelcol-tailnet.yaml
+
+# --- 4. Start, verify, stop, and roll back ---
+docker compose -f compose.yaml up -d
+docker compose -f compose.yaml ps
+# Verify host loopback listeners only:
+#   curl -fsS http://127.0.0.1:5080/healthz
+#   docker compose -f compose.yaml port openobserve 5080
+#   docker compose -f compose.yaml port otelcol 4318
+#   docker compose -f compose.yaml logs --tail=50
+#
+# Optional tailnet overlay (only after setting real Tailscale IP, 0600 token file, and ACL):
+#   CONSOLE_OTLP_TAILNET_IP=<100.64.x.y> \
+#   CONSOLE_OTLP_TOKEN_FILE="$obs_config/tailnet.token" \
+#   docker compose -f compose.yaml -f compose.tailnet.yaml up -d
+#
+# Stop (preserves named volumes openobserve_data and otelcol_queue):
+#   docker compose -f compose.yaml down
+#
+# Full rollback (destroys containers AND local telemetry volumes):
+#   docker compose -f compose.yaml down -v

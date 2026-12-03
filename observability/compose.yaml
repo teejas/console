@@ -1,0 +1,81 @@
+# Local observability stack (Docker Compose: Colima on macOS, Docker Engine on Linux).
+# Every published port binds 127.0.0.1 only. Private credentials live outside this repo
+# in ~/.config/console-observability/{openobserve,collector}.env (mode 0600).
+services:
+  openobserve:
+    image: public.ecr.aws/zinclabs/openobserve:v1.2.0@sha256:896361d533cac56ef346d940b1ddd6664e04d5f9606bd80b4a2e28069a33020e
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    env_file:
+      - ${HOME}/.config/console-observability/openobserve.env
+    environment:
+      ZO_DATA_DIR: /data/
+      ZO_LOCAL_MODE: "true"
+      ZO_LOCAL_MODE_STORAGE: disk
+      ZO_HTTP_ADDR: 0.0.0.0
+      ZO_HTTP_PORT: "5080"
+      ZO_GRPC_ADDR: 127.0.0.1
+      ZO_GRPC_PORT: "5081"
+      ZO_CORS_ALLOWED_ORIGINS: http://127.0.0.1:5080,http://localhost:5080
+      ZO_COMPACT_DATA_RETENTION_DAYS: "30"
+      ZO_TELEMETRY: "false"
+      ZO_KEYEVENT_TELEMETRY_URL: ""
+      ZO_USAGE_REPORTING_ENABLED: "false"
+      ZO_USAGE_REPORTING_ERRORS_ENABLED: "false"
+      ZO_SYNTHETICS_ENABLED: "false"
+      ZO_FEATURE_PROFILING_ENABLED: "false"
+      ZO_SELF_PROFILES_ENABLED: "false"
+      ZO_RUM_ENABLED: "false"
+      ZO_TRACING_ENABLED: "false"
+      ZO_TRACING_SEARCH_ENABLED: "false"
+      ZO_PRINT_KEY_EVENT: "false"
+    ports:
+      - "127.0.0.1:5080:5080"
+    volumes:
+      - openobserve_data:/data
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid,nodev
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+  otelcol:
+    image: otel/opentelemetry-collector-contrib:0.166.0@sha256:3e18fe04181de50bdd72e23ad4a4d6214b54351e63d496f1c58127cc4541ad7f
+    restart: unless-stopped
+    # Image is FROM scratch (default UID 10001); match Docker's 0:0 named-volume
+    # ownership with zero capabilities and a read-only rootfs so file_storage works
+    # without an extra init image.
+    user: "0:0"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      - openobserve
+    command:
+      - --config=/etc/otelcol/otelcol.yaml
+    env_file:
+      - ${HOME}/.config/console-observability/collector.env
+    environment:
+      CONSOLE_OBS_STATE: /var/lib/otelcol
+    ports:
+      - "127.0.0.1:4318:4318"
+    volumes:
+      - ./otelcol.yaml:/etc/otelcol/otelcol.yaml:ro
+      - otelcol_queue:/var/lib/otelcol/queue
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+volumes:
+  openobserve_data:
+  otelcol_queue:
