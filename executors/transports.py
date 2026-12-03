@@ -85,6 +85,21 @@ def detect_screen_prompt(screen: str) -> str | None:
     return None
 
 
+def terminal_turn(terminal: dict) -> int | None:
+    turn = terminal.get('turn')
+    if type(turn) is not int:
+        status = terminal.get('status')
+        turn = status.get('turn') if isinstance(status, dict) else None
+    return turn if type(turn) is int else None
+
+
+def screen_excerpt(text: str) -> str:
+    # Retain recent prompt context without persisting unrelated terminal output.
+    text = clean_report(text)
+    excerpt = '\n'.join(line[:200] for line in text.splitlines()[-5:])
+    return excerpt + ('\n' if excerpt and text.endswith(('\n', '\r')) else '')
+
+
 def first_message(task: TaskSpec, run_dir: str, orch_address: str) -> str:
     brief_path = f'{run_dir}/brief.md'
     report_path = f'{run_dir}/report.md'
@@ -348,7 +363,7 @@ class LaptopTransport(ExecutorTransport):
                                       error_code='HARNESS_NOT_FOUND', error_detail=detail, terminal=None)
                     raise ExecutorError('HARNESS_NOT_FOUND', detail)
                 raise
-            launch_turn = result.get('status', {}).get('turn') if isinstance(result.get('status'), dict) else None
+            launch_turn = terminal_turn(result)
             self.store.update(task.run_id, 'running', terminal=terminal,
                               launch_turn=launch_turn if type(launch_turn) is int else 0)
         except ExecutorError as error:
@@ -399,7 +414,7 @@ class LaptopTransport(ExecutorTransport):
             'terminal': state['terminal'],
             'name': state.get('terminal_name') or state.get('name'),
             'kind': state.get('blocked_kind'),
-            'screen': state.get('blocked_screen', ''),
+            'screen': screen_excerpt(state.get('blocked_screen') or ''),
         }
 
     def status(self, handle):
@@ -427,14 +442,14 @@ class LaptopTransport(ExecutorTransport):
                     screen = clean_report(self.hc('read', '--lines', '0', address).stdout.decode('utf-8', 'replace'))
                     kind = agent_status.get('kind') or agent_status.get('blocked_kind')
                     self.store.update(handle.run_id, 'blocked', terminal=address, terminal_name=term_name,
-                                      agent_status='blocked', blocked_kind=kind, blocked_screen=screen)
+                                      agent_status='blocked', blocked_kind=kind, blocked_screen=screen_excerpt(screen))
                     return RunState.BLOCKED
                 if status_state == 'working':
                     self.store.update(handle.run_id, 'running', terminal=address, terminal_name=term_name,
                                       agent_status='working', turn_advanced=True,
                                       blocked_kind=None, blocked_screen=None, agent_error=False)
                     return RunState.RUNNING
-                turn = agent_status.get('turn')
+                turn = terminal_turn(terminal)
                 advanced = bool(
                     status_state == 'done'
                     or state.get('turn_advanced')
@@ -456,7 +471,7 @@ class LaptopTransport(ExecutorTransport):
                     prompt_kind = detect_screen_prompt(screen)
                     if prompt_kind is not None:
                         self.store.update(handle.run_id, 'blocked', terminal=address, terminal_name=term_name,
-                                          agent_status=status_state, blocked_kind=prompt_kind, blocked_screen=screen)
+                                          agent_status=status_state, blocked_kind=prompt_kind, blocked_screen=screen_excerpt(screen))
                         return RunState.BLOCKED
                 if status_state in ('done', 'idle'):
                     if advanced and self.report_exists(state['out']):
@@ -472,7 +487,7 @@ class LaptopTransport(ExecutorTransport):
                     screen = clean_report(self.hc('read', '--lines', '0', address).stdout.decode('utf-8', 'replace'))
                     self.store.update(handle.run_id, 'running', terminal=address, terminal_name=term_name,
                                       agent_status='error', blocked_kind=None, blocked_screen=None,
-                                      agent_error=True, last_screen=screen)
+                                      agent_error=True, last_screen=screen_excerpt(screen))
                     return RunState.RUNNING
                 if state.get('reported') and self.report_exists(state['out']):
                     self.store.update(handle.run_id, 'succeeded', terminal=address, terminal_name=term_name,
@@ -542,7 +557,7 @@ class LaptopTransport(ExecutorTransport):
                         'terminal': terminal,
                         'name': stored.get('terminal_name') or stored.get('name'),
                         'kind': stored.get('blocked_kind'),
-                        'screen': stored.get('blocked_screen', ''),
+                        'screen': screen_excerpt(stored.get('blocked_screen') or ''),
                     }
                     if event != previous_blocked:
                         yield event
@@ -692,11 +707,6 @@ class LaptopTransport(ExecutorTransport):
                         )
                     raise ExecutorError('GIT_FAILED', detail)
             self.remote_git(state['repo_path'], 'branch', '-D', branch)
-        out = state.get('out')
-        if out and state.get('out_created', False):
-            parts = PurePosixPath(out).parts
-            if out.startswith('/') and '..' not in parts and parts[-5:] == ('.local', 'state', 'executors', 'runs', handle.run_id):
-                self.exec('rm', '-rf', out, check=False)
         self.store.update(handle.run_id, cleaned=True)
 
 

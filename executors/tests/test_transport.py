@@ -176,8 +176,6 @@ class TransportTests(unittest.TestCase):
         status = {'state': agent_state} if agent_state is not None else None
         if status is not None and kind is not None:
             status['kind'] = kind
-        if status is not None and turn is not None:
-            status['turn'] = turn
         row = {
             'address': 'laptop-fixture/t42',
             'name': stored.get('name', 'exec-' + spec.run_id[:8]),
@@ -185,6 +183,8 @@ class TransportTests(unittest.TestCase):
             'exit_code': exit_code,
             'status': status,
         }
+        if turn is not None:
+            row['turn'] = turn
         if labels is True:
             row['labels'] = {
                 'task': spec.run_id, 'role': 'executor', 'executor': 'laptop',
@@ -225,6 +225,12 @@ class TransportTests(unittest.TestCase):
                 command = argv[argv.index('--') + 1:]
                 self.assertEqual(command[0], '/usr/bin/env')
                 self.assertNotIn('-i', command)
+                if harness == 'codex':
+                    harness_index = command.index('codex')
+                    self.assertEqual(command[harness_index:harness_index + 8], [
+                        'codex', '--no-daemon', '-c', 'features.computer_use=false',
+                        '-c', 'features.browser_use=false', '-m', model,
+                    ])
                 forwarded = dict(part.split('=', 1) for part in command[1:command.index(harness)])
                 self.assertEqual(forwarded, {
                     'TRACEPARENT': parent,
@@ -373,6 +379,56 @@ class TransportTests(unittest.TestCase):
         self.set_terminal(spec, state='live', agent_state='working')
         self.assertEqual(self.transport.status(handle), RunState.RUNNING)
         self.assertIsNone(self.transport.blocked_prompt(handle))
+
+    def test_blocked_state_prompt_and_stream_retain_only_bounded_screen_excerpt(self):
+        # Detection uses the full visible screen, even if the prompt is outside
+        # the retained excerpt. State and blocked events retain recent lines only.
+        screen = ('Earlier output: do you want to proceed? [y/n]\n'
+                  + 'omitted context\n' * 6
+                  + '\n'.join('\x1b[33m' + str(i) * 250 + '\x1b[0m' for i in range(5)) + '\n')
+        expected = '\n'.join(str(i) * 200 for i in range(5)) + '\n'
+        for agent_state in ('blocked', None):
+            with self.subTest(agent_state=agent_state):
+                spec = task()
+                handle = self.transport.start(spec)
+                self.fake.screen = screen.encode()
+                self.set_terminal(spec, agent_state=agent_state, kind='permission')
+                self.assertEqual(self.transport.status(handle), RunState.BLOCKED)
+                stored = self.transport.store.read(spec.run_id)
+                self.assertEqual(stored['blocked_screen'], expected)
+                self.assertEqual(self.transport.blocked_prompt(handle)['screen'], expected)
+                stream = self.transport.stream(handle)
+                self.assertEqual(next(stream)['screen'], expected)
+                stream.close()
+                self.assertNotIn('Earlier output', json.dumps(stored))
+                self.assertEqual(len(expected.splitlines()), 5)
+                self.assertTrue(all(len(line) <= 200 for line in expected.splitlines()))
+
+    def test_idle_completion_uses_top_level_turn_with_nested_fallback(self):
+        for nested in (False, True):
+            with self.subTest(nested=nested):
+                spec = task()
+                # Real hc output carries turn beside status. Retain support for
+                # older nested-turn fixtures, and prefer top-level on conflict.
+                launch = {'address': 't42', 'state': 'live', 'status': {'state': 'idle'}}
+                if nested:
+                    launch['status']['turn'] = 3
+                else:
+                    launch['turn'] = 3
+                    launch['status']['turn'] = 99
+                self.fake.run_handler = lambda argv: completed(argv, stdout=json.dumps(launch).encode())
+                handle = self.transport.start(spec)
+                stored = self.transport.store.read(spec.run_id)
+                self.assertEqual(stored['launch_turn'], 3)
+                self.fake.files[stored['out'] + '/report.md'] = b'Done\n'
+                for turn, expected_state in [(3, RunState.RUNNING), (4, RunState.SUCCEEDED)]:
+                    self.set_terminal(spec, agent_state='idle', turn=turn)
+                    for row in (self.fake.rows[0], self.fake.terminal_info[handle.terminal]):
+                        if nested:
+                            row['status']['turn'] = row.pop('turn')
+                        else:
+                            row['status']['turn'] = 99 if turn == 3 else 0
+                    self.assertEqual(self.transport.status(handle), expected_state)
 
     def test_done_idle_and_report_md_detection_steering_and_child_report(self):
         spec = task()

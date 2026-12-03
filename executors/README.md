@@ -100,10 +100,13 @@ processes. `make smoke` prints a reminder; it never starts a live run.
     `null` (or non-working with no turn yet) by reading the non-scrolling visible
     screen with `hc read --lines 0`, and surfaces the prompt + Herdr terminal name
     (`exec-<short_id>`) without ever calling `hc send --force` or answering
-    prompts.
+    prompts. State and blocked events retain only the last five screen lines,
+    capped at 200 characters per line, to preserve recent prompt context without
+    retaining unrelated terminal output. Error state uses the same bound.
   - **Done detection & collection:** detects completion via child `hc send`
     report (`mark_reported()`) or `status.state` in `{"done", "idle"}` after
-    turn advancement past launch delivery with `<worktree>/.exec/report.md`
+    turn advancement past launch delivery (top-level `turn`, with nested
+    `status.turn` as a compatibility fallback) with `<worktree>/.exec/report.md`
     present (or process exit with exit code `0` and `report.md`). If the
     operator steers interactively (`working`), waiting continues. `collect()`
     fetches `<worktree>/.exec/report.md` via `hc file read`, mirrors `report.md`
