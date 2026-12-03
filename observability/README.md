@@ -473,21 +473,53 @@ never survive. Then export the configured dashboards/alerts from the UI as a
 deployment-specific backup. Imports and alerts have not been activated by this
 milestone.
 
-## Part D, held for the inbox merge
+## Part D: voice request instrumentation
 
-1. Instantiate telemetry in the voice server; start a request span in the merged
-   bridge dispatch path, persist context and stamp `trace_id`/`span_id` into JSONL.
-2. Pass `orch_session_id: input.session_id` in the Stop hook, validate it on the
-   internal hook endpoint, and stamp `orch.session_id` on the completed request
-   and associated logs. Preserve inbox correlation/supersession behavior.
-3. Add the `empty_transcript` counter at the merged bridge's empty-transcript
-   path. Cover the orchestrator session join, pending context persistence, and
-   empty counter with mocked tests.
+The voice server creates a `voice.request` span when the bridge starts sending
+an assembled request. Its request ID is the `correlation_id`. Pending-state
+callbacks and the private inbox retain `traceparent` and `correlation_id` through
+requeues, compaction and recovery. Request JSONL records include `trace_id` and
+`span_id`, even when export is disabled. No legacy `pending-request.json` file
+is created.
 
-`voice/src/bridge.mjs`, `voice/src/server.mjs` and `voice/hooks/*` are untouched.
-Do not infer that A–C enable voice telemetry or implement later executor run-span
-emission, scheduled-job producers, session heartbeat instrumentation or agent
-configuration. Those require their own wiring and local ingestion verification.
+Each request span ends once. A span ends as `delivered` only when the voice
+session closes after the request was sent and before another outcome. Otherwise,
+a sent request ends as `answered`, `timed_out`, `superseded` or `failed` in
+`event.name`. Closing before delivery ends it as `failed`. `duration_ms` measures
+the dispatch-to-outcome window. JSONL also records a `request.finished` event
+with the outcome and duration.
+
+Stop and StopFailure send `orch_session_id` from hook input. The authenticated
+reply endpoint validates its shape and checks it against the hook identity's
+`sessionId`. Invalid or mismatched values are treated as absent: the server skips
+the join, logs `hook.orch_session_id_invalid` without the value, and continues
+normal reply delivery. This telemetry field is stored separately from the inbox's
+existing session-matching identity. Older hooks may omit it. Request spans and
+associated JSONL records attach the safe `orch.session_id` from this join or an existing
+inbox acknowledgement. Use that session ID and the request's time window to
+find the orchestrator interaction; Stop's environment or payload does not supply
+a trace parent.
+
+Accepted late answers create a `voice.reply` child of the persisted request
+context, with the session join and an `answered` or `failed` outcome. The original
+request's completion remains intact. This also handles replies recovered from
+the inbox after the voice session ends. Duplicate answers create no new span.
+Every empty-transcript dispatch increments `empty_transcript`, including the
+stalled-transcript path. Only allowlisted metadata reaches OTLP; transcript and
+reply text stay in the private inbox. JSONL remains a local file; this wiring
+exports request/reply spans, the empty counter and a blank-body invalid-session
+diagnostic, without forwarding JSONL.
+
+To enable exports after deploying this code, restart the voice server with
+`OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318` in its process environment and
+a local collector listening there. Leaving the variable unset keeps exports
+disabled. No additional hook environment variable or dependency is required.
+The code and tests do not start a collector or restart the running voice server.
+
+Mock tests cover all outcomes, pending and requeued context, session validation,
+late replies, empty transcripts, privacy and disabled exports. Real collector
+and backend ingestion remain unverified. Executor run-span emission, scheduled
+job producers, session heartbeats and agent configuration remain separate work.
 
 ## Upstream references
 

@@ -13,6 +13,7 @@ import { writePrivateJson } from '../src/private-state.mjs';
 import { injectVoiceInbox } from '../hooks/inject-voice-inbox.mjs';
 import { checkInbox } from '../bin/inbox-check.mjs';
 import { readInbox, VoiceInbox } from '../src/inbox.mjs';
+import { createTelemetry, parseTraceparent, SAFE_ATTRIBUTE_KEYS } from '../src/telemetry.mjs';
 
 const apiKey = 'obviously-fake-openai-key-not-a-credential';
 const hookToken = 'obviously-fake-server-hook-token';
@@ -99,7 +100,7 @@ async function fixture(t, options = {}) {
     closeTimeoutMs: 50, WebSocketImpl: options.WebSocketImpl || RecoveringWebSocket,
     closeRetryMs: options.closeRetryMs, statusRetentionMs: options.statusRetentionMs,
     hookIdleSettleMs: options.hookIdleSettleMs, screenStabilityMs: options.screenStabilityMs,
-    readOrchestratorStatus: options.readOrchestratorStatus,
+    readOrchestratorStatus: options.readOrchestratorStatus, telemetry: options.telemetry,
     log: entry => { logs.push(entry); bus.emit('change'); },
     hcExecFileImpl: options.hcExecFileImpl,
     transport: options.hcExecFileImpl ? undefined : { send: async request => { requests.push(request); bus.emit('change'); return options.sendResult || { status: 'sent' }; },
@@ -828,3 +829,118 @@ test('a 60-second orchestrator answer stays on the spoken commentary path', asyn
   assert.equal(readInbox(f.stateDir).get(request.requestId).late, false);
   assert.ok(!f.upstream.clients[0].received.some(event => event.event_id === `late_${request.requestId}`));
 });
+
+
+async function mockTelemetry(t) {
+  const bus = new EventEmitter(), spans = [], payloads = [];
+  const server = http.createServer((req, res) => {
+    let text = '';
+    req.on('data', chunk => { text += chunk; });
+    req.on('end', () => {
+      assert.ok(['/v1/traces', '/v1/logs'].includes(req.url));
+      const payload = JSON.parse(text); payloads.push(payload);
+      if (req.url === '/v1/traces') spans.push(...payload.resourceSpans[0].scopeSpans[0].spans);
+      res.end('{}'); bus.emit('change');
+    });
+  });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  const telemetry = createTelemetry({ env: { OTEL_EXPORTER_OTLP_ENDPOINT: `http://127.0.0.1:${server.address().port}` }, maxInFlight: 8 });
+  t.after(() => { telemetry.close(); server.closeAllConnections(); server.close(); });
+  return { telemetry, spans, payloads, bus };
+}
+const spanAttributes = span => Object.fromEntries(span.attributes.map(item => [item.key, Object.values(item.value)[0]]));
+const orchIdentity = { sessionId: 'fake-orch-session', terminalId: 'fake-orch-terminal', interactivePid: 42 };
+
+test('Stop session joins the request span and JSONL context, with only allowlisted metadata on the wire', async t => {
+  const sink = await mockTelemetry(t), f = await fixture(t, { telemetry: sink.telemetry });
+  await f.create(); const request = await f.delegate();
+  const entry = readInbox(f.stateDir).get(request.requestId), context = parseTraceparent(entry.traceparent);
+  assert.ok(context); assert.equal(entry.correlation_id, request.requestId);
+  const body = { id: request.requestId, message: 'Private reply for the mock caller.', hookEvent: 'Stop',
+    ...orchIdentity, orch_session_id: orchIdentity.sessionId,
+    traceparent: `00-${'e'.repeat(32)}-${'f'.repeat(16)}-01`,
+    transcript: 'PRIVATE_TRANSCRIPT', token: 'sk-fakeSecret12345678', env: { SECRET: 'PRIVATE_ENV' },
+  };
+  const response = await f.hook(body);
+  assert.equal(response.status, 200); assert.equal((await response.json()).accepted, true);
+  await until(sink.bus, () => sink.spans.length === 1);
+  const span = sink.spans[0], attrs = spanAttributes(span);
+  assert.equal(span.name, 'voice.request'); assert.equal(span.traceId, context.traceId); assert.equal(span.spanId, context.spanId);
+  assert.equal(span.parentSpanId, undefined); // Stop's purported parent is ignored.
+  assert.equal(attrs['orch.session_id'], orchIdentity.sessionId);
+  assert.equal(attrs['event.name'], 'answered'); assert.equal(attrs.correlation_id, request.requestId);
+  assert.equal(attrs['voice.request_id'], request.requestId);
+  assert.ok(BigInt(span.endTimeUnixNano) >= BigInt(span.startTimeUnixNano));
+  assert.ok(span.attributes.every(item => SAFE_ATTRIBUTE_KEYS.includes(item.key)));
+  assert.equal(readInbox(f.stateDir).get(request.requestId).orch_session_id, orchIdentity.sessionId);
+  for (const event of ['dispatch', 'sent', 'hook_accepted', 'request.finished', 'request.completed']) {
+    const row = f.logs.find(row => row.event === event && row.requestId === request.requestId);
+    assert.ok(row, event); assert.equal(row.trace_id, context.traceId); assert.equal(row.span_id, context.spanId);
+    if (['hook_accepted', 'request.finished', 'request.completed'].includes(event)) assert.equal(row['orch.session_id'], orchIdentity.sessionId);
+  }
+  const wire = JSON.stringify(sink.payloads);
+  for (const privateText of [body.message, body.transcript, body.token, 'PRIVATE_ENV', apiKey, hookToken, request.text, 'What is next?']) {
+    assert.equal(wire.includes(privateText), false, privateText);
+  }
+  assert.equal((await (await f.hook(body)).json()).duplicate, true);
+  assert.equal(sink.spans.length, 1);
+});
+
+for (const [label, session] of Object.entries({ null: null, object: {}, array: [], empty: '',
+  mismatched: 'different-session', malformed: 'private session text', secret: 'sk-fakeSecret12345678',
+  newline: 'fake-session\n', oversized: 'a'.repeat(129),
+})) {
+  test(`${label} orch_session_id is ignored without dropping the reply or logging its value`, async t => {
+    const sink = await mockTelemetry(t), f = await fixture(t, { telemetry: sink.telemetry });
+    await f.create(); const request = await f.delegate();
+    const response = await f.hook({ id: request.requestId, message: 'Fake reply.', hookEvent: 'Stop',
+      ...orchIdentity, orch_session_id: session });
+    assert.equal(response.status, 200); assert.equal((await response.json()).accepted, true);
+    await until(f.bus, () => f.upstream.clients[0].received.some(event => event.event_id === `ans_${request.requestId}`));
+    assert.equal(f.upstream.clients[0].received.find(event => event.event_id === `ans_${request.requestId}`).content, 'Fake reply.');
+    const entry = readInbox(f.stateDir).get(request.requestId);
+    assert.equal(entry.state, 'answered'); assert.equal(entry.orch_session_id, undefined);
+    await until(sink.bus, () => sink.spans.length === 1);
+    assert.equal(spanAttributes(sink.spans[0])['orch.session_id'], undefined);
+    assert.equal(spanAttributes(sink.spans[0])['event.name'], 'answered');
+    const invalid = f.logs.filter(row => row.event === 'hook.orch_session_id_invalid');
+    assert.equal(invalid.length, 1); assert.equal(invalid[0].requestId, request.requestId);
+    assert.equal(Object.hasOwn(invalid[0], 'orch_session_id'), false);
+    assert.equal(Object.hasOwn(invalid[0], 'orch.session_id'), false);
+    if (typeof session === 'string' && session) {
+      assert.equal(JSON.stringify(f.logs).includes(JSON.stringify(session).slice(1, -1)), false);
+      assert.equal(JSON.stringify(sink.payloads).includes(JSON.stringify(session).slice(1, -1)), false);
+    }
+  });
+}
+
+for (const lateAfter of ['answer_timeout', 'session_closed']) {
+  test(`late reply after ${lateAfter} keeps request outcome and joins a reply span in the original trace`, async t => {
+    const sink = await mockTelemetry(t); let time = 10_000;
+    const f = await fixture(t, { telemetry: sink.telemetry, now: () => time });
+    await f.create(); const request = await f.delegate();
+    const context = parseTraceparent(readInbox(f.stateDir).get(request.requestId).traceparent);
+    if (lateAfter === 'session_closed') {
+      const closed = await fetch(`${f.url}/api/session/live_test1/close`, { method: 'POST', headers: { Origin: f.url } });
+      assert.equal(closed.status, 200);
+    } else time += 120_001;
+    const response = await f.hook({ id: request.requestId, message: 'Fake late reply.', hookEvent: 'Stop',
+      ...orchIdentity, orch_session_id: orchIdentity.sessionId });
+    assert.equal(response.status, 200); assert.equal((await response.json()).accepted, true);
+    await until(sink.bus, () => sink.spans.length === 2);
+    const original = sink.spans.find(span => span.name === 'voice.request');
+    const reply = sink.spans.find(span => span.name === 'voice.reply');
+    assert.equal(original.traceId, context.traceId); assert.equal(original.spanId, context.spanId);
+    assert.equal(spanAttributes(original)['event.name'], lateAfter === 'session_closed' ? 'delivered' : 'timed_out');
+    assert.equal(reply.traceId, context.traceId); assert.equal(reply.parentSpanId, context.spanId);
+    assert.equal(spanAttributes(reply)['orch.session_id'], orchIdentity.sessionId);
+    assert.equal(spanAttributes(reply)['event.name'], 'answered');
+    const entry = readInbox(f.stateDir).get(request.requestId);
+    assert.equal(entry.late, true); assert.equal(entry.state, 'answered'); assert.equal(entry.traceparent, `00-${context.traceId}-${context.spanId}-01`);
+    const row = f.logs.find(row => row.event === 'hook_late_accepted');
+    assert.equal(row.trace_id, reply.traceId); assert.equal(row.span_id, reply.spanId);
+    assert.equal(row['orch.session_id'], orchIdentity.sessionId);
+    assert.equal((await (await f.hook({ id: request.requestId, message: 'Duplicate.' })).json()).duplicate, true);
+    assert.equal(sink.spans.length, 2);
+  });
+}

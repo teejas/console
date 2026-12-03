@@ -53,6 +53,8 @@ test('Stop posts the full tagged final message and only speaks paragraph 1', asy
   const { body, init } = f.posts[0];
   assert.equal(body.id, 'v-1'); assert.equal(body.message, 'Spoken answer.\n\nTyped details.');
   assert.equal(body.spokenText, 'Spoken answer.'); assert.equal(init.headers.Authorization, `Bearer ${fakeToken}`);
+  assert.equal(body.orch_session_id, stopInput.session_id);
+  assert.equal(Object.hasOwn(body, 'traceparent'), false);
   assert.ok(init.signal instanceof AbortSignal); assert.equal(init.redirect, 'error');
   assert.equal(spokenReply('Short answer.\n---\nTyped code'), 'Short answer.');
   assert.equal(spokenReply('Short answer.\r\n\r\nTyped code'), 'Short answer.');
@@ -97,6 +99,7 @@ test('StopFailure finds the delivered request from inbox beyond the speech deadl
     input: hookInput('StopFailure', { error: fakeToken, error_details: fakeToken }) }), true);
   assert.equal(f.posts[0].body.id, 'v-1'); assert.equal(f.posts[0].body.matchedBy, 'inbox');
   assert.equal(f.posts[0].body.failed, true); assert.equal(f.posts[0].body.error, 'unknown');
+  assert.equal(f.posts[0].body.orch_session_id, identity.sessionId);
   assert.ok(!JSON.stringify(f.posts[0].body).includes(fakeToken));
   f.posts.length = 0;
   await stopVoiceReply({ ...f.options, now: () => 1_801_000, input: hookInput('StopFailure', { error: 'rate_limit' }) });
@@ -294,4 +297,15 @@ test('PostToolUse aborts when its shared deadline expires during a claim respons
   const output = await injectVoiceInbox({ ...f.options, input: toolInput('PostToolUse'), signal: controller.signal,
     fetchImpl: async () => { calls++; controller.abort(); return new Promise(() => {}); } });
   assert.equal(output, null); assert.equal(calls, 1);
+});
+
+
+test('Stop joins from hook input even with an unrelated TRACEPARENT and stale session env', async t => {
+  const f = fixture(t); f.create(); f.inbox.deliver('v-1', 'hc-send');
+  assert.equal(await stopVoiceReply({ ...f.options, input: stopInput, env: { ...f.options.env,
+    TRACEPARENT: `00-${'c'.repeat(32)}-${'d'.repeat(16)}-01`, CLAUDE_CODE_SESSION_ID: 'stale-session',
+  } }), true);
+  assert.equal(f.posts[0].body.orch_session_id, stopInput.session_id);
+  assert.equal(f.posts[0].body.sessionId, stopInput.session_id);
+  assert.equal(Object.hasOwn(f.posts[0].body, 'traceparent'), false);
 });
