@@ -73,6 +73,7 @@ export function loadConfig(env = process.env) {
     allowedTailscaleLogin,
     orchestratorTerminal: env.VOICE_ORCH_TERMINAL || 'orch', hcBin: env.VOICE_HC_BIN || 'hc',
     tailscaleHost: tailscaleHost.toLowerCase(),
+    settingsPath: env.VOICE_SETTINGS_PATH || path.join(os.homedir(), '.config/console-voice/settings.json'),
     stateDir, maxSessionMs, logPath, liveUsdPerMinute, replyTimeoutMs: voiceReplyTimeoutMs(env), blockedPollMs, transcriptFutureMarginMs,
     inboxPendingTtlMs: positiveTimer(env.VOICE_INBOX_PENDING_TTL_MS, 900_000),
     inboxDeliveredTtlMs: positiveTimer(env.VOICE_INBOX_DELIVERED_TTL_MS, 1_800_000),

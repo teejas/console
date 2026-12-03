@@ -1,0 +1,126 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, chmodSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { setTimeout as pause } from 'node:timers/promises';
+import { test } from 'node:test';
+import { DEFAULT_SETTINGS, SETTINGS_RANGES, SettingsValidationError, validateSettings } from '../src/settings-schema.mjs';
+import { VoiceSettings } from '../src/settings.mjs';
+
+function fixture(t, initial) {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'voice-settings-'));
+  const file = path.join(dir, 'settings.json'), logs = [];
+  if (initial !== undefined) writeFileSync(file, initial, { mode: 0o600 });
+  const settings = new VoiceSettings({ file, log: entry => logs.push(entry), debounceMs: 10 });
+  t.after(() => { settings.close(); rmSync(dir, { recursive: true, force: true }); });
+  return { dir, file, logs, settings };
+}
+async function until(predicate) {
+  for (let i = 0; i < 200; i++) { if (predicate()) return; await pause(10); }
+  assert.fail('Settings did not reload');
+}
+function replace(file, values) {
+  const next = `${file}.next`;
+  writeFileSync(next, JSON.stringify(values), { mode: 0o600 }); renameSync(next, file);
+}
+
+test('missing file and missing keys use the approved defaults', t => {
+  const f = fixture(t);
+  assert.deepEqual(f.settings.describe(), { values: DEFAULT_SETTINGS, defaults: DEFAULT_SETTINGS, ranges: SETTINGS_RANGES });
+  assert.deepEqual(validateSettings({}), DEFAULT_SETTINGS);
+  assert.deepEqual(DEFAULT_SETTINGS, { presendMs: 5000, sendMs: 15000, ackWaitMs: 15000,
+    settleMs: 2000, stabilityGapMs: 1000, requestTimeoutMs: 45000, pendingTtlMs: 900000,
+    transcriptWindowMs: 600000, transcriptCapChars: 4000 });
+  assert.equal(Object.isFrozen(f.settings.snapshot()), true);
+});
+
+test('every setting rejects invalid types, fractions and values outside its range', () => {
+  for (const [key, { min, max }] of Object.entries(SETTINGS_RANGES)) {
+    for (const value of [min - 1, max + 1, min + 0.5, String(min), null, true, NaN, Infinity]) {
+      assert.throws(() => validateSettings({ [key]: value }), SettingsValidationError);
+    }
+    for (const value of [min, max]) {
+      const base = { ...DEFAULT_SETTINGS, presendMs: 2000, sendMs: 5000, ackWaitMs: 5000, requestTimeoutMs: 180000 };
+      assert.equal(validateSettings({ [key]: value }, base)[key], value);
+    }
+  }
+  for (const patch of [null, [], 3, { typo: 1 }, JSON.parse('{"__proto__":1}')]) {
+    assert.throws(() => validateSettings(patch), SettingsValidationError);
+  }
+});
+
+test('sum rule rejects equality and overflow, keeping all previous values and file bytes', t => {
+  const f = fixture(t);
+  f.settings.update({ settleMs: 3000 });
+  const previous = f.settings.snapshot(), bytes = readFileSync(f.file, 'utf8');
+  for (const requestTimeoutMs of [35000, 34000]) {
+    assert.throws(() => f.settings.update({ requestTimeoutMs, settleMs: 4000 }), SettingsValidationError);
+    assert.equal(f.settings.snapshot(), previous); assert.equal(readFileSync(f.file, 'utf8'), bytes);
+  }
+  assert.ok(f.logs.some(entry => entry.event === 'settings.rejected' && entry.errors.requestTimeoutMs));
+  assert.equal(f.settings.update({ requestTimeoutMs: 35001 }).values.requestTimeoutMs, 35001);
+});
+
+test('partial updates write atomically as 0600 and log old and new values once', t => {
+  const f = fixture(t);
+  f.settings.update({ settleMs: 3000 });
+  f.settings.update({ transcriptCapChars: 5000 });
+  assert.equal(statSync(f.file).mode & 0o777, 0o600); assert.equal(statSync(f.file).uid, process.getuid());
+  assert.deepEqual(JSON.parse(readFileSync(f.file, 'utf8')), { ...DEFAULT_SETTINGS, settleMs: 3000, transcriptCapChars: 5000 });
+  assert.deepEqual(f.logs.filter(entry => entry.event === 'settings.changed').map(entry => entry.changes), [
+    { settleMs: { old: 2000, new: 3000 } }, { transcriptCapChars: { old: 4000, new: 5000 } },
+  ]);
+});
+
+test('debounced live reload survives repeated atomic saves and resets missing keys to defaults', async t => {
+  const f = fixture(t);
+  const first = f.settings.snapshot();
+  replace(f.file, { settleMs: 3000 });
+  await until(() => f.settings.snapshot().settleMs === 3000);
+  assert.equal(first.settleMs, 2000);
+  replace(f.file, { transcriptCapChars: 6000 });
+  await until(() => f.settings.snapshot().transcriptCapChars === 6000);
+  assert.equal(f.settings.snapshot().settleMs, 2000);
+  unlinkSync(f.file);
+  await until(() => f.settings.snapshot().transcriptCapChars === 4000);
+  replace(f.file, { settleMs: 4000 });
+  await until(() => f.settings.snapshot().settleMs === 4000);
+});
+
+test('bad JSON, unsafe mode, symlinks and invalid settings retain defaults or the last valid snapshot', async t => {
+  const f = fixture(t, '{bad json');
+  assert.deepEqual(f.settings.snapshot(), DEFAULT_SETTINGS);
+  replace(f.file, { settleMs: 3000 });
+  await until(() => f.settings.snapshot().settleMs === 3000);
+  const previous = f.settings.snapshot();
+  for (const content of ['{bad json', '{"settleMs":0}', '{"requestTimeoutMs":35000}']) {
+    writeFileSync(f.file, content); f.settings.reload(); assert.equal(f.settings.snapshot(), previous);
+  }
+  writeFileSync(f.file, '{"settleMs":4000}'); chmodSync(f.file, 0o644);
+  f.settings.reload(); assert.equal(f.settings.snapshot(), previous);
+  unlinkSync(f.file);
+  const target = path.join(f.dir, 'target.json'); writeFileSync(target, '{"settleMs":4000}', { mode: 0o600 });
+  symlinkSync(target, f.file); f.settings.reload(); assert.equal(f.settings.snapshot(), previous);
+  assert.ok(f.logs.some(entry => entry.reason === 'invalid_json'));
+  assert.ok(f.logs.some(entry => entry.reason === 'unsafe_or_unreadable_file'));
+  assert.ok(!JSON.stringify(f.logs).includes(f.dir));
+});
+
+test('wrong mode or owner at startup falls back safely', t => {
+  const f = fixture(t, '{"settleMs":3000}');
+  chmodSync(f.file, 0o644);
+  const unsafe = new VoiceSettings({ file: f.file }); t.after(() => unsafe.close());
+  assert.deepEqual(unsafe.snapshot(), DEFAULT_SETTINGS);
+  chmodSync(f.file, 0o600);
+  const uid = process.getuid(); t.mock.method(process, 'getuid', () => uid + 1);
+  const wrongOwner = new VoiceSettings({ file: f.file }); t.after(() => wrongOwner.close());
+  assert.deepEqual(wrongOwner.snapshot(), DEFAULT_SETTINGS);
+});
+
+test('watcher discovers a settings directory created after startup', async t => {
+  const f = fixture(t);
+  const file = path.join(f.dir, 'later', 'settings.json');
+  const settings = new VoiceSettings({ file, debounceMs: 10 }); t.after(() => settings.close());
+  mkdirSync(path.dirname(file), { mode: 0o700 }); replace(file, { settleMs: 3000 });
+  await until(() => settings.snapshot().settleMs === 3000);
+});

@@ -1,0 +1,36 @@
+export const SETTINGS_RANGES = Object.freeze(Object.fromEntries(Object.entries({
+  presendMs: [2000, 20000], sendMs: [5000, 60000], ackWaitMs: [5000, 60000],
+  settleMs: [500, 10000], stabilityGapMs: [300, 5000], requestTimeoutMs: [15000, 180000],
+  pendingTtlMs: [60000, 3600000], transcriptWindowMs: [120000, 1800000],
+  transcriptCapChars: [1000, 20000],
+}).map(([key, [min, max]]) => [key, Object.freeze({ min, max })])));
+
+export const DEFAULT_SETTINGS = Object.freeze({
+  presendMs: 5000, sendMs: 15000, ackWaitMs: 15000, settleMs: 2000, stabilityGapMs: 1000,
+  requestTimeoutMs: 45000, pendingTtlMs: 900000, transcriptWindowMs: 600000, transcriptCapChars: 4000,
+});
+
+export class SettingsValidationError extends Error {
+  constructor(errors) { super('Invalid voice settings'); this.errors = errors; }
+}
+
+// Reject the entire edit, including out-of-range values, without coercing input.
+export function validateSettings(patch, previous = DEFAULT_SETTINGS) {
+  const errors = Object.create(null);
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+    throw new SettingsValidationError({ settings: 'Expected an object of settings.' });
+  }
+  for (const [key, value] of Object.entries(patch)) {
+    if (!Object.hasOwn(SETTINGS_RANGES, key)) errors[key] = 'Unknown setting.';
+    else {
+      const { min, max } = SETTINGS_RANGES[key];
+      if (!Number.isInteger(value) || value < min || value > max) errors[key] = `Use a whole number from ${min} to ${max}.`;
+    }
+  }
+  const values = { ...previous, ...patch };
+  if (values.presendMs + values.sendMs + values.ackWaitMs >= values.requestTimeoutMs) {
+    errors.requestTimeoutMs = 'Must exceed presendMs + sendMs + ackWaitMs.';
+  }
+  if (Object.keys(errors).length) throw new SettingsValidationError(errors);
+  return Object.freeze(values);
+}
