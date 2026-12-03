@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "total": 52,
+  "total": 50,
   "diagnostics": [
     {
       "file": "desktop/scripts/helper-build.cjs",
@@ -43,18 +43,6 @@
       "rule": "TS2554",
       "message": "Expected 0 arguments, but got 1.",
       "count": 7
-    },
-    {
-      "file": "desktop/src/main.mjs",
-      "rule": "TS2322",
-      "message": "Type '{ label: string; submenu: { role: string; }[]; }' is not assignable to type 'MenuItemConstructorOptions | MenuItem'.\n  Types of property 'submenu' are incompatible.\n    Type '{ role: string; }[]' is not assignable to type 'Menu | MenuItemConstructorOptions[]'.\n      Type '{ role: string; }[]' is not assignable to type 'MenuItemConstructorOptions[]'.\n        Type '{ role: string; }' is not assignable to type 'MenuItemConstructorOptions'.\n          Types of property 'role' are incompatible.\n            Type 'string' is not assignable to type '\"close\" | \"delete\" | \"reload\" | \"quit\" | \"undo\" | \"redo\" | \"cut\" | \"copy\" | \"paste\" | \"pasteAndMatchStyle\" | \"selectAll\" | \"forceReload\" | \"toggleDevTools\" | \"resetZoom\" | \"zoomIn\" | ... 32 more ... | \"windowMenu\"'.",
-      "count": 1
-    },
-    {
-      "file": "desktop/src/main.mjs",
-      "rule": "TS2322",
-      "message": "Type '{ role: string; }[] | ({ label: string; click: () => void; } | { role: \"minimize\"; })[]' is not assignable to type 'Menu | MenuItemConstructorOptions[]'.\n  Type '{ role: string; }[]' is not assignable to type 'Menu | MenuItemConstructorOptions[]'.\n    Type '{ role: string; }[]' is not assignable to type 'MenuItemConstructorOptions[]'.\n      Type '{ role: string; }' is not assignable to type 'MenuItemConstructorOptions'.\n        Types of property 'role' are incompatible.\n          Type 'string' is not assignable to type '\"close\" | \"delete\" | \"reload\" | \"quit\" | \"undo\" | \"redo\" | \"cut\" | \"copy\" | \"paste\" | \"pasteAndMatchStyle\" | \"selectAll\" | \"forceReload\" | \"toggleDevTools\" | \"resetZoom\" | \"zoomIn\" | ... 32 more ... | \"windowMenu\"'.",
-      "count": 1
     },
     {
       "file": "desktop/src/main.mjs",

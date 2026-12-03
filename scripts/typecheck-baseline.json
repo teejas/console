@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "total": 200,
+  "total": 178,
   "diagnostics": [
     {
       "file": "executors/cloud_invoke.py",
@@ -96,12 +96,6 @@
       "file": "voice/scripts/spike-orch-roundtrip.mjs",
       "rule": "TS2339",
       "message": "Property 'transport' does not exist on type '{ stateDir?: string; port?: number; transportMode?: string; timeoutMs?: number; onListening?: () => void; }'.",
-      "count": 1
-    },
-    {
-      "file": "voice/scripts/spike-orch-roundtrip.mjs",
-      "rule": "TS2345",
-      "message": "Argument of type '{ id: string; sessionId: string; transcript: string; }' is not assignable to parameter of type '{ id: any; sessionId: any; transcript: any; supersedesId?: any; followUpTo?: any; settings: any; }'.\n  Property 'settings' is missing in type '{ id: string; sessionId: string; transcript: string; }' but required in type '{ id: any; sessionId: any; transcript: any; supersedesId?: any; followUpTo?: any; settings: any; }'.",
       "count": 1
     },
     {
@@ -257,12 +251,6 @@
     {
       "file": "voice/src/bridge.mjs",
       "rule": "TS2339",
-      "message": "Property 'now' does not exist on type 'VoiceBridge'.",
-      "count": 8
-    },
-    {
-      "file": "voice/src/bridge.mjs",
-      "rule": "TS2339",
       "message": "Property 'retireRequest' does not exist on type 'VoiceBridge'.",
       "count": 1
     },
@@ -328,12 +316,6 @@
     },
     {
       "file": "voice/src/canvas.mjs",
-      "rule": "TS2322",
-      "message": "Type 'boolean' is not assignable to type 'true'.",
-      "count": 1
-    },
-    {
-      "file": "voice/src/canvas.mjs",
       "rule": "TS2339",
       "message": "Property 'data' does not exist on type '{}'.",
       "count": 2
@@ -369,39 +351,9 @@
       "count": 1
     },
     {
-      "file": "voice/src/canvas.mjs",
-      "rule": "TS2353",
-      "message": "Object literal may only specify known properties, and 'exactMode' does not exist in type '{ label?: string; requireOwner?: boolean; validate?: () => boolean; }'.",
-      "count": 1
-    },
-    {
-      "file": "voice/src/config.mjs",
-      "rule": "TS2322",
-      "message": "Type 'boolean' is not assignable to type 'true'.",
-      "count": 2
-    },
-    {
-      "file": "voice/src/config.mjs",
-      "rule": "TS2339",
-      "message": "Property 'exactMode' does not exist on type '{ label?: string; requireOwner?: boolean; validate?: () => boolean; }'.",
-      "count": 1
-    },
-    {
-      "file": "voice/src/config.mjs",
-      "rule": "TS2353",
-      "message": "Object literal may only specify known properties, and 'exactMode' does not exist in type '{ label?: string; requireOwner?: boolean; validate?: () => boolean; }'.",
-      "count": 1
-    },
-    {
-      "file": "voice/src/config.mjs",
-      "rule": "TS2554",
-      "message": "Expected 0 arguments, but got 1.",
-      "count": 1
-    },
-    {
       "file": "voice/src/dashboard-assets.mjs",
       "rule": "TS2339",
-      "message": "Property 'file' does not exist on type '{ debounceMs?: number; heartbeatMs?: number; watchImpl?: { (filename: PathLike, options?: BufferEncoding | WatchOptionsWithStringEncoding, listener?: WatchListener<...>): FSWatcher; (filename: PathLike, options: WatchOptionsWithBufferEncoding | \"buffer\", listener: WatchListener<...>): FSWatcher; (filename: PathLike,...'.",
+      "message": "Property 'file' does not exist on type '{ debounceMs?: number; heartbeatMs?: number; watchImpl?: { (filename: PathLike, options?: BufferEncoding | WatchOptionsWithStringEncoding, listener?: WatchListener<...>): FSWatcher; (filename: PathLike, options: \"buffer\" | WatchOptionsWithBufferEncoding, listener: WatchListener<...>): FSWatcher; (filename: PathLike,...'.",
       "count": 1
     },
     {
@@ -480,12 +432,6 @@
       "file": "voice/src/inbox.mjs",
       "rule": "TS2345",
       "message": "Argument of type 'this' is not assignable to parameter of type '{ pendingTtlMs?: 900000; deliveredTtlMs?: number; }'.\n  Type 'VoiceInbox' has no properties in common with type '{ pendingTtlMs?: 900000; deliveredTtlMs?: number; }'.",
-      "count": 1
-    },
-    {
-      "file": "voice/src/inbox.mjs",
-      "rule": "TS2353",
-      "message": "Object literal may only specify known properties, and 'exactMode' does not exist in type '{ label?: string; requireOwner?: boolean; validate?: () => boolean; }'.",
       "count": 1
     },
     {
@@ -594,19 +540,13 @@
       "file": "voice/src/server.mjs",
       "rule": "TS2339",
       "message": "Property 'port' does not exist on type 'string | AddressInfo'.\n  Property 'port' does not exist on type 'string'.",
-      "count": 3
+      "count": 2
     },
     {
       "file": "voice/src/server.mjs",
       "rule": "TS2339",
       "message": "Property 'requestId' does not exist on type 'UpstreamError'.",
       "count": 1
-    },
-    {
-      "file": "voice/src/server.mjs",
-      "rule": "TS2339",
-      "message": "Property 'shutdown' does not exist on type 'Server<typeof IncomingMessage, typeof ServerResponse>'.",
-      "count": 2
     },
     {
       "file": "voice/src/server.mjs",
@@ -634,20 +574,8 @@
     },
     {
       "file": "voice/src/server.mjs",
-      "rule": "TS2345",
-      "message": "Argument of type '{ config: { host: string; port: number; mode: string; todoitBin: string; todoitTimeoutMs: number; voice: string; responsesModel: string; keyPath: string; allowTailscale: boolean; allowedTailscaleLogin: string; ... 11 more ...; inboxDeliveredTtlMs: number; }; apiKey: string; log: (entry: any) => void; }' is not assignable to parameter of type '{ config: any; apiKey: any; fetchImpl?: { (input: URL | RequestInfo, init?: RequestInit): Promise<Response>; (input: string | URL | Request, init?: RequestInit): Promise<...>; }; ... 16 more ...; log?: (entry: any) => void; }'.\n  Type '{ config: { host: string; port: number; mode: string; todoitBin: string; todoitTimeoutMs: number; voice: string; responsesModel: string; keyPath: string; allowTailscale: boolean; allowedTailscaleLogin: string; ... 11 more ...; inboxDeliveredTtlMs: number; }; apiKey: string; log: (entry: any) => void; }' is missing the following properties from type '{ config: any; apiKey: any; fetchImpl?: { (input: URL | RequestInfo, init?: RequestInit): Promise<Response>; (input: string | URL | Request, init?: RequestInit): Promise<...>; }; ... 16 more ...; log?: (entry: any) => void; }': transport, hcExecFileImpl, hookToken, canvasToken, and 5 more.",
-      "count": 1
-    },
-    {
-      "file": "voice/src/server.mjs",
       "rule": "TS2353",
-      "message": "Object literal may only specify known properties, and 'file' does not exist in type '{ debounceMs?: number; heartbeatMs?: number; watchImpl?: { (filename: PathLike, options?: BufferEncoding | WatchOptionsWithStringEncoding, listener?: WatchListener<...>): FSWatcher; (filename: PathLike, options: WatchOptionsWithBufferEncoding | \"buffer\", listener: WatchListener<...>): FSWatcher; (filename: PathLike,...'.",
-      "count": 1
-    },
-    {
-      "file": "voice/src/settings.mjs",
-      "rule": "TS2353",
-      "message": "Object literal may only specify known properties, and 'exactMode' does not exist in type '{ label?: string; requireOwner?: boolean; validate?: () => boolean; }'.",
+      "message": "Object literal may only specify known properties, and 'file' does not exist in type '{ debounceMs?: number; heartbeatMs?: number; watchImpl?: { (filename: PathLike, options?: BufferEncoding | WatchOptionsWithStringEncoding, listener?: WatchListener<...>): FSWatcher; (filename: PathLike, options: \"buffer\" | WatchOptionsWithBufferEncoding, listener: WatchListener<...>): FSWatcher; (filename: PathLike,...'.",
       "count": 1
     },
     {

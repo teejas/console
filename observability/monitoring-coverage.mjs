@@ -7,6 +7,8 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import os from 'node:os';
 import http from 'node:http';
+import https from 'node:https';
+import { initCa } from '../voice/scripts/tailnet-tls.mjs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createTelemetry } from '../voice/src/telemetry.mjs';
@@ -519,9 +521,52 @@ async function replyOutboxScenario(env, mode) {
   return () => { bridge.onSidebandEvent({ type: 'session.closed' }); telemetry.close(); };
 }
 
+/** @param {NodeJS.ProcessEnv} env @param {'denied' | 'failed' | 'expiring'} mode */
+async function tailnetScenario(env, mode) {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'voice-monitoring-tls-'));
+  let server;
+  const cleanup = async () => {
+    if (server) {
+      await server.shutdown();
+      await new Promise(resolve => { server.close(() => resolve(undefined)); server.closeAllConnections(); });
+    }
+    rmSync(dir, { recursive: true, force: true });
+  };
+  try {
+    const host = 'voice.example.test', ip = '100.64.0.1';
+    initCa({ dir, host, ip, encryptCaKey: false, leafDays: mode === 'expiring' ? 5 : 90 });
+    const config = loadConfig({ PORT: '0', VOICE_STATE_DIR: dir, VOICE_SETTINGS_PATH: path.join(dir, 'settings.json'),
+      VOICE_TAILNET_TLS: '1', VOICE_TAILNET_TLS_BIND: ip, VOICE_TAILNET_TLS_PORT: '0',
+      TAILSCALE_HOST: host, ALLOWED_TAILSCALE_LOGIN: 'user@example.com',
+      VOICE_TAILNET_TLS_KEY: path.join(dir, 'leaf.key'), VOICE_TAILNET_TLS_CERT: path.join(dir, 'leaf.pem') });
+    config.tailnetTls.bindHost = '127.0.0.1';
+    server = createAppServer({ config, apiKey: 'fake-monitoring-api-key', log: () => {},
+      telemetry: createTelemetry({ env }), allowLoopbackTlsForTest: true,
+      tailnetWhois: { lookup: async () => mode === 'denied'
+        ? { ok: false, kind: 'denied', reason: 'whois_login_mismatch' }
+        : { ok: false, kind: 'whois_failed', reason: 'whois_exec_error' }, clearCache: () => {} } });
+    server.listen(0, '127.0.0.1'); await once(server, 'listening');
+    server.tlsServer.listen(0, '127.0.0.1'); await once(server.tlsServer, 'listening');
+    const port = server.tlsServer.address().port;
+    if (mode !== 'expiring') await new Promise((resolve, reject) => {
+      const request = https.get({ hostname: '127.0.0.1', port, path: '/api/health', servername: host,
+        ca: readFileSync(path.join(dir, 'ca.pem')), rejectUnauthorized: true, agent: false,
+        headers: { Host: `${host}:${port}` } }, response => {
+        response.resume();
+        response.once('end', () => { try { assert.equal(response.statusCode, 403); resolve(undefined); } catch (error) { reject(error); } });
+      });
+      request.once('error', reject);
+    });
+    return cleanup;
+  } catch (error) { await cleanup(); throw error; }
+}
+
 // Each scenario drives real code with the given environment.
 /** @type {Record<string, (env: NodeJS.ProcessEnv) => void | (() => void | Promise<void>) | Promise<void | (() => void | Promise<void>)>>} */
 export const scenarios = {
+  'voice-tailnet-auth-denied': env => tailnetScenario(env, 'denied'),
+  'voice-tailnet-whois-failed': env => tailnetScenario(env, 'failed'),
+  'voice-tls-cert-expiring': env => tailnetScenario(env, 'expiring'),
   'telemetry-span': env => { createTelemetry({ env }).startSpan('monitoring.coverage.probe').end(); },
   'telemetry-counter': env => { createTelemetry({ env }).counter('monitoring.coverage.probe'); },
   'telemetry-log': env => { createTelemetry({ env }).log('monitoring.coverage.probe'); },

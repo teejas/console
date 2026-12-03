@@ -45,3 +45,15 @@ actionlint:
 	actionlint
 actionlint-local:
 	@if command -v actionlint >/dev/null 2>&1; then actionlint; else echo 'Warning: actionlint is unavailable; skipping local workflow lint (CI runs it).'; fi
+
+.PHONY: test-voice-tls voice-tls-init voice-tls-renew voice-tls-verify voice-tls-rogue-test
+test-voice-tls:
+	$(NODE) --test voice/test/tailnet-tls.test.mjs
+voice-tls-init:
+	$(NODE) voice/scripts/tailnet-tls.mjs init
+voice-tls-renew:
+	$(NODE) voice/scripts/tailnet-tls.mjs renew
+voice-tls-verify:
+	$(NODE) voice/scripts/tailnet-tls.mjs verify
+voice-tls-rogue-test:
+	$(NODE) voice/scripts/tailnet-tls.mjs rogue-test

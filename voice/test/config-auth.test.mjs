@@ -25,6 +25,8 @@ test('configuration defaults and explicit overrides', () => {
     host: '127.0.0.1', port: 0, mode: 'client', todoitBin: 'todoit', todoitTimeoutMs: 5000, voice: 'test-voice', responsesModel: 'test-model',
     keyPath: '/fake/key', allowTailscale: true, allowedTailscaleLogin: 'user@example.com', orchestratorTerminal: 'orch', hcBin: 'hc',
     tailscaleHost: 'voice.example.test',
+    tailnetTls: { enabled: false, bindHost: '', port: 4792, certPath: '/fake/state/tls/leaf.pem',
+      keyPath: '/fake/state/tls/leaf.key', tailscaleBin: 'tailscale', whoisTimeoutMs: 2000, whoisCacheTtlMs: 30000 },
     settingsPath: path.join(os.homedir(), '.config/console-voice/settings.json'), removedSettingsEnv: {},
     stateDir: '/fake/state', maxSessionMs: 60_000, logPath: '/fake/state/server.jsonl', liveUsdPerMinute: 0.05, blockedPollMs: 3000, inboxDeliveredTtlMs: 1_800_000, transcriptFutureMarginMs: 120000,
   });
@@ -142,4 +144,26 @@ test('private env config supports settings paths and environment overrides', t =
   assert.equal(loadConfig({ VOICE_CONFIG_FILE: file, VOICE_SETTINGS_PATH: '/fake/override.json' }).settingsPath, '/fake/override.json');
   chmodSync(file, 0o644); assert.throws(() => loadConfig({ VOICE_CONFIG_FILE: file }));
   assert.throws(() => loadConfig({ ALLOW_TAILSCALE: '1' }), /TAILSCALE_HOST and ALLOWED_TAILSCALE_LOGIN/);
+});
+
+test('tailnet TLS configuration is default-off and validates bind, identity, port and timers', () => {
+  const env = { VOICE_TAILNET_TLS: '1', VOICE_TAILNET_TLS_BIND: '100.64.0.1',
+    TAILSCALE_HOST: 'voice.example.test', ALLOWED_TAILSCALE_LOGIN: 'USER@EXAMPLE.COM' };
+  assert.equal(loadConfig({}).tailnetTls.enabled, false);
+  assert.equal(loadConfig(env).tailnetTls.enabled, true);
+  for (const bind of ['', '0.0.0.0', '::', '127.0.0.1', '192.168.1.1', '8.8.8.8', 'fd7a:115c:a1e0::1', '::ffff:100.64.0.1', 'example.ts.net']) {
+    assert.throws(() => loadConfig({ ...env, VOICE_TAILNET_TLS_BIND: bind }));
+  }
+  for (const flag of ['', 'true', '2']) assert.throws(() => loadConfig({ VOICE_TAILNET_TLS: flag }));
+  for (const key of ['TAILSCALE_HOST', 'ALLOWED_TAILSCALE_LOGIN']) assert.throws(() => loadConfig({ ...env, [key]: '' }));
+  for (const [key, values] of Object.entries({ VOICE_TAILNET_TLS_PORT: ['', '-1', '65536', '1.5', 'no'],
+    VOICE_TAILNET_WHOIS_TIMEOUT_MS: ['199', '10001'], VOICE_TAILNET_WHOIS_CACHE_TTL_MS: ['999', '60001'] })) {
+    for (const value of values) assert.throws(() => loadConfig({ ...env, [key]: value }));
+  }
+  const config = loadConfig({ ...env, VOICE_TAILNET_TLS_PORT: '0', VOICE_TAILNET_TLS_CERT: '/fake/cert',
+    VOICE_TAILNET_TLS_KEY: '/fake/key', VOICE_TAILSCALE_BIN: '/fake/tailscale',
+    VOICE_TAILNET_WHOIS_TIMEOUT_MS: '200', VOICE_TAILNET_WHOIS_CACHE_TTL_MS: '60000' });
+  assert.deepEqual(config.tailnetTls, { enabled: true, bindHost: '100.64.0.1', port: 0, certPath: '/fake/cert', keyPath: '/fake/key',
+    tailscaleBin: '/fake/tailscale', whoisTimeoutMs: 200, whoisCacheTtlMs: 60000 });
+  assert.equal(config.allowTailscale, false);
 });

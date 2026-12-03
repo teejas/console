@@ -6,6 +6,7 @@ import { randomBytes } from 'node:crypto';
 import { parseEnv } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { ensureStateDirectory, PrivateStateError, writePrivateText } from './private-state.mjs';
+import { isTailscaleIpv4 } from './tailnet-whois.mjs';
 
 export function voiceEnv(env = process.env) {
   const file = env.VOICE_CONFIG_FILE || (env === process.env ? fileURLToPath(new URL('../.env.local', import.meta.url)) : null);
@@ -37,7 +38,9 @@ export function loadConfig(env = process.env) {
   }
   const tailscaleHost = env.TAILSCALE_HOST || '';
   const allowedTailscaleLogin = (env.ALLOWED_TAILSCALE_LOGIN || '').toLowerCase();
-  if (env.ALLOW_TAILSCALE === '1' && (!tailscaleHost || !allowedTailscaleLogin)) {
+  const tlsFlag = env.VOICE_TAILNET_TLS ?? '0';
+  if (!['0', '1'].includes(tlsFlag)) throw new Error('VOICE_TAILNET_TLS must be 0 or 1');
+  if ((env.ALLOW_TAILSCALE === '1' || tlsFlag === '1') && (!tailscaleHost || !allowedTailscaleLogin)) {
     throw new Error('TAILSCALE_HOST and ALLOWED_TAILSCALE_LOGIN are required for Tailscale access');
   }
   if (tailscaleHost && !/^[a-z0-9]+(?:[.-][a-z0-9]+)*$/i.test(tailscaleHost)) {
@@ -48,6 +51,18 @@ export function loadConfig(env = process.env) {
     throw new Error('VOICE_MAX_SESSION_MS must be a positive timer duration');
   }
   const stateDir = voiceStateDir(env);
+  const tailnetTls = {
+    enabled: tlsFlag === '1', bindHost: env.VOICE_TAILNET_TLS_BIND ?? '',
+    port: boundedInteger(env.VOICE_TAILNET_TLS_PORT, 4792, 0, 65535),
+    certPath: env.VOICE_TAILNET_TLS_CERT || path.join(stateDir, 'tls/leaf.pem'),
+    keyPath: env.VOICE_TAILNET_TLS_KEY || path.join(stateDir, 'tls/leaf.key'),
+    tailscaleBin: env.VOICE_TAILSCALE_BIN || 'tailscale',
+    whoisTimeoutMs: boundedInteger(env.VOICE_TAILNET_WHOIS_TIMEOUT_MS, 2000, 200, 10000),
+    whoisCacheTtlMs: boundedInteger(env.VOICE_TAILNET_WHOIS_CACHE_TTL_MS, 30000, 1000, 60000),
+  };
+  if (tailnetTls.enabled && !isTailscaleIpv4(tailnetTls.bindHost)) {
+    throw new Error('VOICE_TAILNET_TLS_BIND must be a literal Tailscale IPv4 address');
+  }
   const logPath = path.resolve(env.VOICE_LOG_FILE || path.join(stateDir, 'server.jsonl'));
   if (path.dirname(logPath) !== path.resolve(stateDir)) throw new Error('VOICE_LOG_FILE must be in VOICE_STATE_DIR');
   const liveUsdPerMinute = Number(env.VOICE_USD_PER_MINUTE ?? 0.05);
@@ -63,7 +78,7 @@ export function loadConfig(env = process.env) {
     throw new Error('VOICE_TRANSCRIPT_FUTURE_MARGIN_MS must be a non-negative finite number');
   }
   return {
-    host: '127.0.0.1', port, mode,
+    host: '127.0.0.1', port, mode, tailnetTls,
     todoitBin: env.VOICE_TODOIT_BIN || 'todoit',
     todoitTimeoutMs: positiveTimer(env.VOICE_TODOIT_TIMEOUT_MS, 5000),
     voice: env.VOICE_NAME || 'meridian',
@@ -82,12 +97,19 @@ export function loadConfig(env = process.env) {
   };
 }
 
+function boundedInteger(value, fallback, min, max) {
+  const number = Number(value ?? fallback);
+  if (value === '' || !Number.isInteger(number) || number < min || number > max) throw new Error('Invalid tailnet TLS port or timer');
+  return number;
+}
+
 function positiveTimer(value, fallback) {
   const duration = Number(value ?? fallback);
   if (!Number.isInteger(duration) || duration < 1 || duration > 2_147_483_647) throw new Error('Invalid inbox timer');
   return duration;
 }
 
+/** @param {string} filePath @param {{ label?: string, exactMode?: number, requireOwner?: boolean, validate?: (content: string) => boolean }} [options] */
 export function loadPrivateFile(filePath, { label = 'private file', exactMode, requireOwner = false,
   validate = () => true } = {}) {
   let fd;

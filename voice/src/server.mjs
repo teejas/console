@@ -1,9 +1,12 @@
 import { unlinkSync } from 'node:fs';
 import http from 'node:http';
+import https from 'node:https';
+import { createSecureContext } from 'node:tls';
+import { X509Certificate } from 'node:crypto';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { authorizeClientRequest, authorizeInternalHook } from './auth.mjs';
-import { ensureHookToken, loadApiKey, loadConfig } from './config.mjs';
+import { authorizeClientRequest, authorizeInternalHook, authorizeTailnetRequest } from './auth.mjs';
+import { ensureHookToken, loadApiKey, loadConfig, loadPrivateFile } from './config.mjs';
 import { BlockedAlerts } from './blocked-alerts.mjs';
 import { createJsonlLogger } from './log.mjs';
 import { createTelemetry, parseTraceparent, safeAttributes } from './telemetry.mjs';
@@ -13,6 +16,7 @@ import { VoiceBridge, spokenReply } from './bridge.mjs';
 import { DashboardAssets } from './dashboard-assets.mjs';
 import { CanvasStore, createCanvasHandler, ensureCanvasToken } from './canvas.mjs';
 import { writePrivateText } from './private-state.mjs';
+import { createTailnetWhois, isTailscaleIpv4 } from './tailnet-whois.mjs';
 import { VoiceSettings } from './settings.mjs';
 import { SettingsValidationError } from './settings-schema.mjs';
 import { readTodoitQueue, TodoitError } from './todoit.mjs';
@@ -66,19 +70,45 @@ function json(res, status, body, extraHeaders = {}) {
   res.end(JSON.stringify(body));
 }
 
+/** @param {any} config @param {{ now?: () => number }} [options] */
+export function loadTailnetTlsCredentials(config, { now = Date.now } = {}) {
+  const key = loadPrivateFile(config.tailnetTls.keyPath, { exactMode: 0o600, requireOwner: true });
+  const cert = loadPrivateFile(config.tailnetTls.certPath, { exactMode: 0o600, requireOwner: true });
+  const x509 = new X509Certificate(cert);
+  const validToMs = Date.parse(x509.validTo), validFromMs = Date.parse(x509.validFrom);
+  if (!Number.isFinite(validToMs) || now() >= validToMs) throw new Error('TLS certificate is expired');
+  if (!Number.isFinite(validFromMs) || now() < validFromMs) throw new Error('TLS certificate is not yet valid');
+  const minVersion = /** @type {const} */ ('TLSv1.2');
+  createSecureContext({ key, cert, minVersion });
+  return { key, cert, minVersion, validToMs };
+}
+
 /**
  * @param {{ config: any, apiKey: string, fetchImpl?: typeof fetch, WebSocketImpl?: typeof WebSocket,
  *   transport?: any, hcExecFileImpl?: any, hookToken?: string, canvasToken?: string, canvasStore?: CanvasStore,
  *   todoitExecFileImpl?: any, dashboardAssets?: DashboardAssets, stateDir?: string, now?: () => number,
  *   closeTimeoutMs?: number, closeRetryMs?: number, statusRetentionMs?: number, hookIdleSettleMs?: any,
  *   screenStabilityMs?: any, readOrchestratorStatus?: any, log?: (entry: any) => void,
- *   telemetry?: ReturnType<typeof createTelemetry> }} options
+ *   telemetry?: ReturnType<typeof createTelemetry>, tailnetWhois?: import('./tailnet-whois.mjs').TailnetWhois,
+ *   allowLoopbackTlsForTest?: boolean }} options
  */
 export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketImpl = WebSocket,
   transport, hcExecFileImpl, hookToken, canvasToken, canvasStore, todoitExecFileImpl, dashboardAssets = new DashboardAssets({ file: indexUrl }), stateDir = config.stateDir, now = Date.now, closeTimeoutMs = 10_000,
   closeRetryMs = 10_000, statusRetentionMs = 30_000, hookIdleSettleMs, screenStabilityMs, readOrchestratorStatus,
-  log = createJsonlLogger(config), telemetry = createTelemetry() }) {
+  log = createJsonlLogger(config), telemetry = createTelemetry(), tailnetWhois, allowLoopbackTlsForTest = false }) {
   if (config.host !== '127.0.0.1') throw new Error('Server must bind to 127.0.0.1');
+  if (config.tailnetTls?.enabled && !isTailscaleIpv4(config.tailnetTls.bindHost)
+      && !(allowLoopbackTlsForTest && config.tailnetTls.bindHost === '127.0.0.1')) {
+    throw new Error('TLS listener must bind to a Tailscale IPv4 address');
+  }
+  const credentials = config.tailnetTls?.enabled ? loadTailnetTlsCredentials(config, { now }) : null;
+  const whois = credentials ? (tailnetWhois ?? createTailnetWhois({
+    tailscaleBin: config.tailnetTls.tailscaleBin, allowedLogin: config.allowedTailscaleLogin,
+    timeoutMs: config.tailnetTls.whoisTimeoutMs, positiveTtlMs: config.tailnetTls.whoisCacheTtlMs, now,
+  })) : null;
+  const requestListener = new WeakMap();
+  let expiryTimer = null;
+
   if (Object.keys(config.removedSettingsEnv ?? {}).length) {
     log({ ts: new Date().toISOString(), event: 'settings.removed_env', level: 'warn',
       message: 'Removed environment settings are ignored; use the replacement settings.json keys.',
@@ -338,6 +368,10 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
 
   async function shutdown() {
     stopping = true;
+    clearInterval(expiryTimer);
+    whois?.clearCache();
+    if (tlsServer?.listening) tlsServer.close();
+    tlsServer?.closeAllConnections();
     clearTimeout(idleSettleTimer); idleSettleTimer = null;
     syncOrchIdleFlag(false);
     dashboardAssets.close(); settings.close();
@@ -353,7 +387,22 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     return results.every(Boolean);
   }
 
-  const server = Object.assign(http.createServer(async (req, res) => {
+  function recordTailnetAuthFailure(result) {
+    if (result.kind === 'whois_failed') {
+      log({ ts: new Date().toISOString(), event: 'auth.whois_failed', sessionId: null, status: 403, ms: 0, errorClass: result.reason });
+      telemetry.log('auth.whois_failed', { error_class: result.reason, 'http.status_code': 403 });
+    } else {
+      log({ ts: new Date().toISOString(), event: 'auth.denied', sessionId: null, status: 403, ms: 0, errorClass: result.reason });
+      telemetry.log('auth.denied', { error_class: result.reason, 'http.status_code': 403 });
+    }
+  }
+  const authorizeRequest = req => requestListener.get(req) === 'tailnet'
+    ? authorizeTailnetRequest(req, { tailscaleHost: config.tailscaleHost, bindHost: config.tailnetTls.bindHost,
+        port: config.tailnetTls.port || /** @type {import('node:net').AddressInfo} */ (tlsServer.address()).port, whois })
+    : authorizeClientRequest(req, { ...config, port: config.port || server.address()?.port });
+
+  async function handleRequest(req, res, listener) {
+    requestListener.set(req, listener);
     const started = performance.now();
     let sessionId = null, requestId = null;
     let upstreamDetails = {};
@@ -367,6 +416,17 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     });
     try {
       const pathname = new URL(req.url, 'http://localhost').pathname;
+      if (listener === 'tailnet') {
+        if (/^\/internal(?:\/|$)/.test(pathname)) {
+          recordTailnetAuthFailure({ kind: 'denied', reason: 'internal_route_blocked' });
+          req.resume(); json(res, 403, { error: 'forbidden' }); return;
+        }
+        const authResult = await authorizeRequest(req);
+        if (!authResult.ok) {
+          recordTailnetAuthFailure(authResult);
+          req.resume(); json(res, 403, { error: 'forbidden' }); return;
+        }
+      }
       if (pathname.startsWith('/internal/hook/')) {
         if (!clientMode || !authorizeInternalHook(req, token).ok) {
           req.resume(); json(res, 403, { error: 'forbidden' }); return;
@@ -483,8 +543,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
         await canvasHandler.handleRequest(req, res, pathname);
         return;
       }
-      const requestConfig = { ...config, port: config.port || server.address()?.port };
-      if (!authorizeClientRequest(req, requestConfig).ok) {
+      if (listener === 'loopback' && !(await authorizeRequest(req)).ok) {
         req.resume(); json(res, 403, { error: 'forbidden' }); return;
       }
       if (pathname === '/api/settings') {
@@ -598,12 +657,31 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
           upstreamStatus: error.upstreamStatus, upstreamCode: error.upstreamCode });
       } else json(res, 500, { error: 'Internal server error' });
     }
-  }), { shutdown });
+  }
+  const server = Object.assign(http.createServer((req, res) => { void handleRequest(req, res, 'loopback'); }), { shutdown, tlsServer: null });
+  const tlsServer = credentials ? https.createServer(credentials, (req, res) => { void handleRequest(req, res, 'tailnet'); }) : null;
+  server.tlsServer = tlsServer;
+  if (tlsServer) {
+    tlsServer.requestTimeout = 30_000;
+    tlsServer.headersTimeout = 15_000;
+    const checkCertExpiry = () => {
+      const remaining = credentials.validToMs - now();
+      if (remaining < 14 * 86_400_000) {
+        const errorClass = remaining <= 0 ? 'cert_expired' : 'cert_expiring_soon';
+        log({ ts: new Date().toISOString(), event: 'tls.cert_expiring', sessionId: null, status: 200, ms: 0,
+          daysRemaining: Math.max(0, Math.ceil(remaining / 86_400_000)), errorClass });
+        telemetry.log('tls.cert_expiring', { error_class: errorClass });
+      }
+    };
+    checkCertExpiry();
+    expiryTimer = setInterval(checkCertExpiry, 86_400_000);
+    expiryTimer.unref();
+  }
   if (canvasEnabled) {
     canvasHandler = createCanvasHandler({
       store: resolvedCanvasStore,
       canvasToken: resolvedCanvasToken,
-      authorizeClient: req => authorizeClientRequest(req, { ...config, port: config.port || server.address()?.port }),
+      authorizeClient: authorizeRequest,
     });
   }
   server.requestTimeout = 30_000;
@@ -612,33 +690,44 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     try { inbox?.initialize(); resolvedCanvasStore?.initialize(); inboxReady = true; syncOrchIdleFlag(false); void delivery?.poll(); }
     catch (error) { server.close(); server.emit('error', error); }
   });
+  const fatalError = () => {
+    server.close(); server.closeAllConnections();
+    tlsServer?.close(); tlsServer?.closeAllConnections();
+    void shutdown();
+  };
+  server.on('error', fatalError); tlsServer?.on('error', fatalError);
   server.once('close', () => { void shutdown(); });
   return server;
 }
 
-export function main() {
-  const config = loadConfig();
-  const apiKey = loadApiKey(config.keyPath);
-  const log = createJsonlLogger(config);
-  const server = createAppServer({ config, apiKey, log });
+/** @param {{ config?: any, apiKey?: string, log?: (entry: any) => void, createServer?: typeof createAppServer }} [options] */
+export function main({ config = loadConfig(), apiKey = loadApiKey(config.keyPath), log = createJsonlLogger(config), createServer = createAppServer } = {}) {
+  const server = createServer({ config, apiKey, log });
   let shuttingDown = false;
   const stop = async () => {
     if (shuttingDown) return;
     shuttingDown = true;
-    server.close();
+    server.close(); server.tlsServer?.close();
     const confirmed = await server.shutdown();
-    server.closeAllConnections();
+    server.closeAllConnections(); server.tlsServer?.closeAllConnections();
     if (!confirmed) process.exitCode = 1;
   };
   process.once('SIGINT', stop); process.once('SIGTERM', stop);
   server.once('close', () => { process.removeListener('SIGINT', stop); process.removeListener('SIGTERM', stop); });
-  server.once('error', () => {
-    process.stderr.write('Voice server could not listen on loopback\n');
+  const onError = () => {
+    process.stderr.write('Voice server listener failed\n');
     process.exitCode = 1;
-  });
+    void stop();
+  };
+  server.on('error', onError); server.tlsServer?.on('error', onError);
   server.listen(config.port, config.host, () => {
+    if (shuttingDown || !server.listening) return;
     log({ ts: new Date().toISOString(), event: 'server.listening',
       sessionId: null, status: 200, ms: 0, host: config.host, port: server.address().port });
+    server.tlsServer?.listen(config.tailnetTls.port, config.tailnetTls.bindHost, () => {
+      log({ ts: new Date().toISOString(), event: 'server.tailnet_listening', sessionId: null, status: 200, ms: 0,
+        host: config.tailnetTls.bindHost, port: server.tlsServer.address().port });
+    });
   });
   return server;
 }
