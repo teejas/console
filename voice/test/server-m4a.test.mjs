@@ -17,7 +17,9 @@ const answer = 'v=0\r\ns=fake-answer\r\n';
 async function fixture(t, fetchImpl, env = {}) {
   const logs = [];
   const calls = [];
-  const config = loadConfig({ ...env, PORT: '0' });
+  const settingsDir = mkdtempSync(path.join(os.tmpdir(), 'voice-m4a-settings-'));
+  t.after(() => rmSync(settingsDir, { recursive: true, force: true }));
+  const config = loadConfig({ VOICE_SETTINGS_PATH: path.join(settingsDir, 'settings.json'), ...env, PORT: '0' });
   const server = createAppServer({ config, apiKey, log: entry => logs.push(entry),
     fetchImpl: async (...args) => {
       calls.push(args);

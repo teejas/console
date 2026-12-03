@@ -473,3 +473,24 @@ test('real Claude Code idle screen with ticking background-agent timers delivers
     assert.equal(progress.at(-1).terminalState, 'screen_draft');
   }
 });
+
+test('request snapshots control all hc phase budgets and hook stability checks', async () => {
+  const settings = Object.freeze({ presendMs: 8000, sendMs: 20000, ackWaitMs: 10000,
+    requestTimeoutMs: 60000, settleMs: 3000, stabilityGapMs: 2000 });
+  const calls = [], gaps = [], idleSettings = [];
+  const transport = new OrchestratorTransport({
+    isHookIdle: (_terminal, request) => { idleSettings.push(request.settings); return true; },
+    execFileImpl(bin, args, options, callback) {
+      calls.push({ command: args[0], budget: options.timeout });
+      const stdout = args[0] === 'get' ? JSON.stringify({ state: 'live', status: { app: 'claude-code', state: 'working' } })
+        : args[0] === 'read' ? 'stable screen' : '{"turn":1}';
+      callback(null, stdout, '');
+    },
+  });
+  transport.sleep = async ms => { gaps.push(ms); };
+  assert.equal((await transport.send({ ...request, settings })).status, 'sent');
+  assert.deepEqual(calls.map(call => call.command), ['get', 'read', 'read', 'send']);
+  assert.ok(calls.slice(0, 3).every(call => call.budget > 7000 && call.budget <= 8000));
+  assert.ok(calls[3].budget > 19000 && calls[3].budget <= 20000);
+  assert.deepEqual(gaps, [2000]); assert.ok(idleSettings.every(value => value === settings));
+});

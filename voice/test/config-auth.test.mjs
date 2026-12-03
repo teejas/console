@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync }
 import path from 'node:path';
 import os from 'node:os';
 import { test } from 'node:test';
-import { loadApiKey, loadConfig, voiceReplyTimeoutMs } from '../src/config.mjs';
+import { loadApiKey, loadConfig } from '../src/config.mjs';
 import { authorizeClientRequest, authorizeInternalHook } from '../src/auth.mjs';
 
 const fakeKey = 'obviously-fake-test-key-not-a-credential';
@@ -17,9 +17,8 @@ test('configuration defaults and explicit overrides', () => {
   assert.equal(config.responsesModel, 'gpt-6-luna');
   assert.equal(config.allowTailscale, false);
   assert.equal(config.maxSessionMs, 1_800_000);
-  assert.equal(config.replyTimeoutMs, 120_000);
-  assert.equal(loadConfig({ VOICE_REPLY_TIMEOUT_MS: '180000' }).replyTimeoutMs, 180000);
-  for (const value of ['0', '-1', 'bad', '1.5']) assert.throws(() => loadConfig({ VOICE_REPLY_TIMEOUT_MS: value }));
+  assert.equal(config.settingsPath, path.join(os.homedir(), '.config/console-voice/settings.json'));
+  assert.equal(loadConfig({ VOICE_SETTINGS_PATH: '/fake/settings.json' }).settingsPath, '/fake/settings.json');
   assert.deepEqual(loadConfig({ PORT: '0', VOICE_MODE: 'client', VOICE_NAME: 'test-voice',
     VOICE_RESPONSES_MODEL: 'test-model', OPENAI_KEY_FILE: '/fake/key', ALLOW_TAILSCALE: '1',
     ALLOWED_TAILSCALE_LOGIN: 'USER@EXAMPLE.COM', TAILSCALE_HOST: 'voice.example.test', VOICE_STATE_DIR: '/fake/state', VOICE_MAX_SESSION_MS: '60000' }), {
@@ -27,7 +26,7 @@ test('configuration defaults and explicit overrides', () => {
     keyPath: '/fake/key', allowTailscale: true, allowedTailscaleLogin: 'user@example.com', orchestratorTerminal: 'orch', hcBin: 'hc',
     tailscaleHost: 'voice.example.test',
     settingsPath: path.join(os.homedir(), '.config/console-voice/settings.json'),
-    stateDir: '/fake/state', maxSessionMs: 60_000, logPath: '/fake/state/server.jsonl', liveUsdPerMinute: 0.05, replyTimeoutMs: 120_000, blockedPollMs: 3000, inboxPendingTtlMs: 900_000, inboxDeliveredTtlMs: 1_800_000, transcriptFutureMarginMs: 120000,
+    stateDir: '/fake/state', maxSessionMs: 60_000, logPath: '/fake/state/server.jsonl', liveUsdPerMinute: 0.05, blockedPollMs: 3000, inboxDeliveredTtlMs: 1_800_000, transcriptFutureMarginMs: 120000,
   });
   assert.throws(() => loadConfig({ HOST: '0.0.0.0' }));
   for (const PORT of ['-1', '65536', 'NaN', '1.5']) assert.throws(() => loadConfig({ PORT }));
@@ -133,15 +132,14 @@ test('internal hook auth requires loopback bearer auth with no forwarded identit
   }
 });
 
-test('private env config is shared by server and hook timeout settings, with environment overrides', t => {
+test('private env config supports settings paths and environment overrides', t => {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'voice-config-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = path.join(dir, '.env.local');
-  writeFileSync(file, 'ALLOW_TAILSCALE=1\nTAILSCALE_HOST=voice.example.test\nALLOWED_TAILSCALE_LOGIN=user@example.com\nVOICE_REPLY_TIMEOUT_MS=180000\n', { mode: 0o600 });
+  writeFileSync(file, 'ALLOW_TAILSCALE=1\nTAILSCALE_HOST=voice.example.test\nALLOWED_TAILSCALE_LOGIN=user@example.com\nVOICE_SETTINGS_PATH=/fake/settings.json\n', { mode: 0o600 });
   const config = loadConfig({ VOICE_CONFIG_FILE: file });
-  assert.equal(config.tailscaleHost, 'voice.example.test'); assert.equal(config.replyTimeoutMs, 180000);
-  assert.equal(voiceReplyTimeoutMs({ VOICE_CONFIG_FILE: file }), config.replyTimeoutMs);
-  assert.equal(loadConfig({ VOICE_CONFIG_FILE: file, VOICE_REPLY_TIMEOUT_MS: '240000' }).replyTimeoutMs, 240000);
+  assert.equal(config.tailscaleHost, 'voice.example.test'); assert.equal(config.settingsPath, '/fake/settings.json');
+  assert.equal(loadConfig({ VOICE_CONFIG_FILE: file, VOICE_SETTINGS_PATH: '/fake/override.json' }).settingsPath, '/fake/override.json');
   chmodSync(file, 0o644); assert.throws(() => loadConfig({ VOICE_CONFIG_FILE: file }));
   assert.throws(() => loadConfig({ ALLOW_TAILSCALE: '1' }), /TAILSCALE_HOST and ALLOWED_TAILSCALE_LOGIN/);
 });

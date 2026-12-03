@@ -12,6 +12,8 @@ import { VoiceBridge, spokenReply } from './bridge.mjs';
 import { DashboardAssets } from './dashboard-assets.mjs';
 import { CanvasStore, createCanvasHandler, ensureCanvasToken } from './canvas.mjs';
 import { writePrivateText } from './private-state.mjs';
+import { VoiceSettings } from './settings.mjs';
+import { SettingsValidationError } from './settings-schema.mjs';
 import { readTodoitQueue, TodoitError } from './todoit.mjs';
 import { OrchestratorTransport } from './orchestrator-transport.mjs';
 import { attachSideband, buildSessionPayload, createLiveWebRTCSession, InvalidSessionInput, UpstreamError } from './openai-live.mjs';
@@ -65,7 +67,7 @@ function json(res, status, body, extraHeaders = {}) {
 
 export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketImpl = WebSocket,
   transport, hcExecFileImpl, hookToken, canvasToken, canvasStore, todoitExecFileImpl, dashboardAssets = new DashboardAssets({ file: indexUrl }), stateDir = config.stateDir, now = Date.now, closeTimeoutMs = 10_000,
-  closeRetryMs = 10_000, statusRetentionMs = 30_000, hookIdleSettleMs = 2000, screenStabilityMs = 1000, readOrchestratorStatus,
+  closeRetryMs = 10_000, statusRetentionMs = 30_000, hookIdleSettleMs, screenStabilityMs, readOrchestratorStatus,
   log = createJsonlLogger(config) }) {
   if (config.host !== '127.0.0.1') throw new Error('Server must bind to 127.0.0.1');
   const clientMode = config.mode === 'client';
@@ -73,6 +75,11 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
   const canvasEnabled = clientMode || Boolean(canvasStore);
   const resolvedCanvasToken = canvasEnabled ? (canvasToken ?? ensureCanvasToken(stateDir)) : null;
   const resolvedCanvasStore = canvasEnabled ? (canvasStore ?? new CanvasStore({ stateDir, now, initialize: false })) : null;
+  const settings = new VoiceSettings({ file: config.settingsPath,
+    log: entry => log({ ts: new Date().toISOString(), ...entry }) });
+  const getSettings = () => Object.freeze({ ...settings.snapshot(),
+    ...(hookIdleSettleMs === undefined ? {} : { settleMs: hookIdleSettleMs }),
+    ...(screenStabilityMs === undefined ? {} : { stabilityGapMs: screenStabilityMs }) });
   let canvasHandler = null;
   const orchIdleFlag = clientMode ? path.join(stateDir, 'orch-idle.flag') : null;
   let active = null, creating = null, stopping = false, inboxReady = false;
@@ -101,7 +108,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     syncOrchIdleFlag(isStop);
     clearTimeout(idleSettleTimer); idleSettleTimer = null;
     if (isStop && !stopping) {
-      const remaining = Math.max(0, hookIdleSettleMs);
+      const remaining = Math.max(0, inbox?.oldestPending()?.settings?.settleMs ?? getSettings().settleMs);
       if (remaining === 0) void delivery?.poll();
       else {
         idleSettleTimer = setTimeout(() => { idleSettleTimer = null; void delivery?.poll(); }, remaining);
@@ -114,24 +121,23 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     }
     return state;
   };
-  const isHookIdle = terminal => {
+  const isHookIdle = (terminal, request) => {
     if (orchTurnState?.state !== 'idle' || orchTurnState.idleSinceMs === null) return false;
     if (terminal?.address && orchTurnState.terminalId && terminal.address !== orchTurnState.terminalId) return false;
-    return now() - orchTurnState.idleSinceMs >= hookIdleSettleMs;
+    return now() - orchTurnState.idleSinceMs >= (request?.settings?.settleMs ?? getSettings().settleMs);
   };
   const orchestrator = clientMode ? (transport ?? new OrchestratorTransport({
     hcBin: config.hcBin, terminal: config.orchestratorTerminal,
     redactValues: [apiKey, token, resolvedCanvasToken, stateDir],
     ...(hcExecFileImpl ? { execFileImpl: hcExecFileImpl } : {}),
-    screenStabilityMs,
     isHookIdle,
   })) : null;
-  const inbox = clientMode ? new VoiceInbox({ stateDir, now, pendingTtlMs: config.inboxPendingTtlMs,
+  const inbox = clientMode ? new VoiceInbox({ stateDir, now, pendingTtlMs: getSettings().pendingTtlMs,
     deliveredTtlMs: config.inboxDeliveredTtlMs, initialize: false }) : null;
   const sessions = new Map();
   const record = (event, sessionId, status = 200) => log({ ts: new Date().toISOString(), event, sessionId, status, ms: 0 });
 
-  const delivery = clientMode ? new InboxDelivery({ inbox, transport: orchestrator, now,
+  const delivery = clientMode ? new InboxDelivery({ inbox, transport: orchestrator, now, getSettings,
     log: entry => log({ ts: new Date().toISOString(), sessionId: active?.id ?? null,
       hookState: orchTurnState?.state ?? null, ...entry }),
     onDelivered: (entry, state) => {
@@ -266,7 +272,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     const session = { id, confirmed: false, closing: false, ended: false, started: false,
       closeAttempts: 0, retryDeadlineMs: sessionStartMs + config.maxSessionMs };
     session.whenClosed = new Promise(resolve => { session.resolveClosed = resolve; });
-    session.bridge = new VoiceBridge({ sessionId: id, config: { ...config, requestTimeoutMs: config.inboxPendingTtlMs, sessionStartMs }, now,
+    session.bridge = new VoiceBridge({ sessionId: id, config: { ...config, sessionStartMs }, getSettings, now,
       sendSideband: event => { if (!session.sideband?.send(event)) throw new Error('Sideband unavailable'); },
       sendToOrchestrator: request => delivery.send(request),
       createRequest: value => inbox.create(value),
@@ -307,7 +313,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     stopping = true;
     clearTimeout(idleSettleTimer); idleSettleTimer = null;
     syncOrchIdleFlag(false);
-    dashboardAssets.close();
+    dashboardAssets.close(); settings.close();
     canvasHandler?.closeAllStreams();
     clearInterval(deliveryTimer); clearInterval(retentionTimer); delivery?.close();
     if (creating) { try { await creating; } catch {} }
@@ -396,7 +402,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
         const bridge = active?.bridge;
         let result;
         if (active?.id === entry.sessionId && !active.closing && bridge?.inFlight?.requestId === entry.id
-            && now() - (entry.deliveredAtMs ?? entry.createdAtMs) < config.replyTimeoutMs) {
+            && now() - (entry.deliveredAtMs ?? entry.createdAtMs) < bridge.inFlight.answerTimeoutMs) {
           result = bridge.onHookReply({ id: entry.id, message: body.message, hookEvent: body.hookEvent, failed: body.failed === true });
           if (result.accepted && !result.deferred && body.failed) inbox.transition(entry.id, 'answered', { error: body.error || 'unknown' });
         } else {
@@ -415,6 +421,15 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
       const requestConfig = { ...config, port: config.port || server.address()?.port };
       if (!authorizeClientRequest(req, requestConfig).ok) {
         req.resume(); json(res, 403, { error: 'forbidden' }); return;
+      }
+      if (pathname === '/api/settings') {
+        if (!['GET', 'POST'].includes(req.method)) {
+          req.resume(); json(res, 405, { error: 'Method not allowed' }, { Allow: 'GET, POST' }); return;
+        }
+        if (req.method === 'GET') { req.resume(); json(res, 200, settings.describe()); return; }
+        if (stopping) { req.resume(); json(res, 503, { error: 'Server is shutting down' }); return; }
+        const patch = await readJson(req);
+        json(res, 200, settings.update(patch)); return;
       }
       if (canvasHandler && (pathname === '/api/canvas' || pathname === '/api/canvas/events')) {
         if (pathname === '/api/canvas/events') {
@@ -501,7 +516,9 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
       }
     } catch (error) {
       if (res.destroyed || res.writableEnded) return;
-      if (error instanceof TodoitError) {
+      if (error instanceof SettingsValidationError) {
+        json(res, 400, { error: error.message, errors: error.errors });
+      } else if (error instanceof TodoitError) {
         json(res, error.status, { error: error.message });
       } else if (error instanceof RequestError || error instanceof InvalidSessionInput) {
         json(res, error.status || 400, { error: error.message });

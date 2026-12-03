@@ -1,8 +1,10 @@
+import { DEFAULT_SETTINGS } from './settings-schema.mjs';
+
 // All queue mutations run synchronously on the server's event loop. Only hc IO yields.
 export class InboxDelivery {
   constructor({ inbox, transport, now = Date.now, onDelivered = () => {}, onBlocked = () => {}, log = () => {},
-    ackTimeoutMs = 15_000, setTimer = setTimeout, clearTimer = clearTimeout }) {
-    Object.assign(this, { inbox, transport, now, onDelivered, onBlocked, log, ackTimeoutMs, setTimer, clearTimer });
+    ackTimeoutMs = DEFAULT_SETTINGS.ackWaitMs, getSettings = () => DEFAULT_SETTINGS, setTimer = setTimeout, clearTimer = clearTimeout }) {
+    Object.assign(this, { inbox, transport, now, onDelivered, onBlocked, log, ackTimeoutMs, getSettings, setTimer, clearTimer });
     this.waiters = new Map(); this.delivering = null; this.closed = false;
   }
 
@@ -40,7 +42,7 @@ export class InboxDelivery {
     return result;
   }
 
-  waitForAck(entry, signal) {
+  waitForAck(entry, signal, timeoutMs = this.ackTimeoutMs) {
     if (['acked', 'answered'].includes(this.inbox.state(entry))) return Promise.resolve(true);
     return new Promise(resolve => {
       const finish = confirmed => {
@@ -49,7 +51,7 @@ export class InboxDelivery {
         resolve(confirmed || ['acked', 'answered'].includes(this.inbox.state(entry)));
       };
       const cancel = () => finish(false);
-      const timer = this.setTimer(() => finish(false), this.ackTimeoutMs);
+      const timer = this.setTimer(() => finish(false), timeoutMs);
       this.delivering.confirm = finish;
       signal.addEventListener('abort', cancel, { once: true });
       if (signal.aborted) cancel();
@@ -81,12 +83,13 @@ export class InboxDelivery {
     const entry = this.inbox.oldestPending();
     if (!entry) return;
     const controller = new AbortController();
+    const settings = this.waiters.get(entry.id)?.request.settings ?? entry.settings ?? this.getSettings();
     this.delivering = { id: entry.id, controller };
     let lastProgress;
     try {
       const result = await this.transport.send({ requestId: entry.id,
         text: `[voice:${entry.id}]${entry.followUpTo ? ` (Follow-up to ${entry.followUpTo})` : entry.supersedesId ? ` (Supersedes ${entry.supersedesId})` : ''} ${entry.transcript}`, retry: false,
-        signal: controller.signal, preSendTimeoutMs: 5000,
+        signal: controller.signal, preSendTimeoutMs: settings.presendMs, settings,
         deadlineMs: this.waiters.get(entry.id)?.request.deadlineMs,
         onProgress: event => {
           lastProgress = event;
@@ -109,7 +112,7 @@ export class InboxDelivery {
         // reserve the queue, and accept only proof for this exact ID. Never resend.
         this.log({ event: 'inbox.unconfirmed', requestId: entry.id, reason: result.reason, hc: result.hc });
         this.waiters.get(entry.id)?.request.onProgress?.({ phase: 'unconfirmed', reason: result.reason, hc: result.hc });
-        const confirmed = await this.waitForAck(entry, controller.signal);
+        const confirmed = await this.waitForAck(entry, controller.signal, settings.ackWaitMs);
         if (this.closed) return;
         if (confirmed) this.delivered(entry, 'idle');
         else this.failed(entry, result, lastProgress);

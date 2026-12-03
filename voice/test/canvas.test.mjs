@@ -287,7 +287,7 @@ test('GET /api/canvas and SSE /api/canvas/events stream snapshot, render, set-da
 test('CLI voice/bin/canvas.mjs supports render, set-data, list and close and rejects patch or insecure token', async t => {
   const stateDir = makeTempStateDir(t);
   const { port } = await startTestCanvasServer(t, { stateDir });
-  const env = { VOICE_STATE_DIR: stateDir, PORT: String(port) };
+  const env = { VOICE_SETTINGS_PATH: path.join(stateDir, 'settings.json'), VOICE_STATE_DIR: stateDir, PORT: String(port) };
 
   const htmlFile = path.join(stateDir, 'sample.html');
   writeFileSync(htmlFile, '<html><body><span data-bind="count">0</span></body></html>', 'utf8');
@@ -339,7 +339,7 @@ test('CLI voice/bin/canvas.mjs supports render, set-data, list and close and rej
 
 test('createAppServer wires canvas routes in client mode, persists across restart, and disables them in responses mode', async t => {
   const stateDir = makeTempStateDir(t);
-  const config = loadConfig({ PORT: '0', VOICE_MODE: 'client', VOICE_STATE_DIR: stateDir });
+  const config = loadConfig({ PORT: '0', VOICE_MODE: 'client', VOICE_SETTINGS_PATH: path.join(stateDir, 'settings.json'), VOICE_STATE_DIR: stateDir });
   const server = createAppServer({ config, apiKey: 'obviously-fake-api-key', stateDir, log: () => {} });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -399,7 +399,7 @@ test('createAppServer wires canvas routes in client mode, persists across restar
   assert.equal(restored.canvases[0].pinned, true);
 
   // Responses mode rejects /internal/canvas/* (403) and returns 404 on /api/canvas
-  const respConfig = loadConfig({ PORT: '0', VOICE_MODE: 'responses', VOICE_STATE_DIR: stateDir });
+  const respConfig = loadConfig({ PORT: '0', VOICE_MODE: 'responses', VOICE_SETTINGS_PATH: path.join(stateDir, 'settings.json'), VOICE_STATE_DIR: stateDir });
   const respServer = createAppServer({ config: respConfig, apiKey: 'obviously-fake-api-key', stateDir, log: () => {} });
   respServer.listen(0, '127.0.0.1');
   await once(respServer, 'listening');

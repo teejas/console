@@ -1,3 +1,5 @@
+import { DEFAULT_SETTINGS } from './settings-schema.mjs';
+
 export const DEFAULT_FUTURE_MARGIN_MS = 120_000;
 
 function appendText(turn, segment) {
@@ -20,7 +22,7 @@ export class TranscriptBuffer {
   #latestMs = null;
   #newestUser = { startMs: null, endMs: null };
 
-  constructor({ maxWindowMs = 600_000, maxTimestampMs = 3_600_000, now = Date.now,
+  constructor({ maxWindowMs = DEFAULT_SETTINGS.transcriptWindowMs, maxTimestampMs = 3_600_000, now = Date.now,
     sessionStartMs = now(), futureMarginMs = DEFAULT_FUTURE_MARGIN_MS } = {}) {
     if (!Number.isFinite(maxWindowMs) || maxWindowMs < 0) throw new RangeError('Invalid transcript window');
     if (!Number.isFinite(maxTimestampMs) || maxTimestampMs < 0) throw new RangeError('Invalid transcript timestamp limit');
@@ -61,13 +63,14 @@ export class TranscriptBuffer {
     return { accepted: true };
   }
 
-  assembleForDelegation(offsetMs, { lookbackMs = Infinity, afterMs = -Infinity, includeUserTurns = false } = {}) {
+  assembleForDelegation(offsetMs, { lookbackMs = Infinity, afterMs = -Infinity, includeUserTurns = false, maxWindowMs = this.maxWindowMs } = {}) {
     if (!Number.isFinite(offsetMs) || (lookbackMs !== Infinity && !Number.isFinite(lookbackMs)) || lookbackMs < 0
         || (afterMs !== -Infinity && !Number.isFinite(afterMs))) {
       throw new RangeError('Invalid transcript assembly window');
     }
     const segments = this.#segments
-      .filter(segment => segment.startMs <= offsetMs + 2000)
+      .filter(segment => segment.startMs <= offsetMs + 2000
+        && segment.endMs >= (this.#latestMs ?? offsetMs) - maxWindowMs)
       .sort((a, b) => a.startMs - b.startMs || a.seq - b.seq);
     const turns = [];
     const lastByRole = new Map();

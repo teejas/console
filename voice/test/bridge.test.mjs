@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { VoiceBridge } from '../src/bridge.mjs';
+import { DEFAULT_SETTINGS, validateSettings } from '../src/settings-schema.mjs';
 
 function clock() {
   let time = 0, seq = 0;
@@ -23,10 +24,10 @@ function clock() {
   };
 }
 
-function fixture({ transport, config, writePendingRequest, markAnswerSpoken } = {}) {
+function fixture({ transport, config, getSettings, writePendingRequest, markAnswerSpoken } = {}) {
   const time = clock(), events = [], requests = [], storedRequests = [], logs = [], writes = [], spokenIds = [];
   let pending = null, clears = 0;
-  const bridge = new VoiceBridge({ sessionId: 'live_test', ...time, config,
+  const bridge = new VoiceBridge({ sessionId: 'live_test', ...time, config, getSettings,
     sendSideband: event => events.push(event),
     sendToOrchestrator: request => { requests.push(request); return transport ? transport(request) : { status: 'sent' }; },
     writePendingRequest: value => { writePendingRequest?.(value); pending = value; writes.push(value); },
@@ -62,7 +63,7 @@ test('happy path correlates the transcript, pending state and exact delegation r
   assert.match(request.requestId, /^v-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
   assert.equal(request.text, `[voice:${request.requestId}] User: What is next?`);
   assert.deepEqual(f.pending, { id: request.requestId, sentAtMs: 350 });
-  assert.equal(request.deadlineMs, 45_350);
+  assert.equal(request.deadlineMs, 900_350);
   assert.deepEqual(f.bridge.onHookReply({ id: request.requestId, message: 'Task Alpha is first.' }), { accepted: true });
   assert.deepEqual(f.events, [{ type: 'session.commentary.append', delegation_id: 'delegation-1',
     event_id: `ans_${request.requestId}`, content: 'Task Alpha is first.' }]);
@@ -596,7 +597,7 @@ test('a follow-up send gets the full deadline starting when it leaves the queue'
   const sendingAt = f.time.now();
   f.bridge.onHookReply({ id: first.requestId, message: 'First answer.' }); f.time.advance(0);
   assert.equal(f.requests.length, 2);
-  assert.equal(f.requests[1].deadlineMs, sendingAt + 45_000);
+  assert.equal(f.requests[1].deadlineMs, sendingAt + 900_000);
   assert.equal(f.pending.sentAtMs, sendingAt);
   f.time.advance(44_000);
   assert.equal(f.bridge.onHookReply({ id: f.requests[1].requestId, message: 'Follow-up answer.' }).accepted, true);
@@ -647,7 +648,7 @@ for (const phrase of ['never mind…', 'never mind -', 'never mind, never mind.'
 
 test('delivery while working speaks one receipt and waits the configured reply window from delivery', async () => {
   const completion = deferred(); let sent;
-  const f = fixture({ config: { replyTimeoutMs: 120_000 }, transport: request => {
+  const f = fixture({ config: { requestTimeoutMs: 120_000 }, transport: request => {
     sent = request; return completion.promise;
   } });
   const request = ask(f); f.time.advance(20_000);
@@ -663,8 +664,8 @@ test('delivery while working speaks one receipt and waits the configured reply w
 });
 
 test('a custom short reply timeout starts at delivery and does not extend the send deadline', () => {
-  const f = fixture({ config: { replyTimeoutMs: 2000 }, transport: () => ({ status: 'sent', terminalState: 'working' }) });
-  const request = ask(f); assert.equal(request.deadlineMs, 45_350);
+  const f = fixture({ config: { requestTimeoutMs: 2000 }, transport: () => ({ status: 'sent', terminalState: 'working' }) });
+  const request = ask(f); assert.equal(request.deadlineMs, 900_350);
   f.time.advance(1999); assert.equal(f.pending.id, request.requestId);
   f.time.advance(1); assert.equal(f.pending, null);
 });
@@ -984,4 +985,33 @@ test('assistant context cannot crowd an oversized user turn out of the prompt ca
   assert.ok(prompt.length <= 4000);
   assert.match(prompt, /^User: \(truncated\) /);
   assert.ok(prompt.endsWith(' final instruction.'));
+});
+
+test('settings reload preserves the active queue and answer timers, then applies to the next request', () => {
+  let settings = DEFAULT_SETTINGS;
+  const f = fixture({ getSettings: () => settings, transport: () => ({ status: 'busy' }) });
+  const first = ask(f); const active = f.bridge.inFlight;
+  assert.equal(first.deadlineMs, 900350); assert.equal(active.queueTimeoutMs, 900000);
+  settings = validateSettings({ requestTimeoutMs: 60000, pendingTtlMs: 120000, transcriptCapChars: 1000 });
+  f.bridge.markSent(active);
+  assert.equal(active.settings.requestTimeoutMs, 45000);
+  f.time.advance(44999); assert.equal(f.bridge.inFlight, active);
+  f.time.advance(1); assert.equal(f.bridge.inFlight, null);
+  const second = ask(f, 'Next request. ' + 'detail '.repeat(400), 'second', 50000);
+  assert.equal(second.settings.requestTimeoutMs, 60000); assert.equal(second.settings.pendingTtlMs, 120000);
+  assert.ok(second.text.length < 1100); assert.equal(f.bridge.inFlight.queueTimeoutMs, 120000);
+  f.bridge.markSent(f.bridge.inFlight);
+  f.time.advance(59999); assert.ok(f.bridge.inFlight);
+  f.time.advance(1); assert.equal(f.bridge.inFlight, null);
+});
+
+test('a new request uses the reloaded transcript window without reusing expired speech', () => {
+  let settings = DEFAULT_SETTINGS;
+  const f = fixture({ getSettings: () => settings, transport: () => ({ status: 'busy' }) });
+  ask(f, 'Old unsent context.', 'first', 1000);
+  f.time.advance(200000);
+  settings = validateSettings({ transcriptWindowMs: 120000 });
+  const next = ask(f, 'Recent question.', 'second', 200350);
+  assert.match(next.text, /Recent question/); assert.ok(!next.text.includes('Old unsent context'));
+  f.bridge.onSidebandEvent({ type: 'session.closed' });
 });

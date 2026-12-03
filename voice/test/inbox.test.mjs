@@ -9,6 +9,7 @@ import { VoiceBridge } from '../src/bridge.mjs';
 import { OrchestratorTransport } from '../src/orchestrator-transport.mjs';
 import { InboxDelivery } from '../src/inbox-delivery.mjs';
 import { checkInbox } from '../bin/inbox-check.mjs';
+import { DEFAULT_SETTINGS, validateSettings } from '../src/settings-schema.mjs';
 
 const identity = { sessionId: 'fake-orch-session', terminalId: 'fake-terminal', interactivePid: 42 };
 function fixture(t, config = {}) {
@@ -446,4 +447,35 @@ test('closing during ack confirmation cancels the wait without withdrawing or re
   assert.equal(f.timers.size, 0); assert.equal(f.sends, 1);
   assert.equal(f.inbox.entries.get('v-unconfirmed').state, 'delivered');
   assert.ok(!f.logs.some(event => event.event === 'inbox.withdrawn'));
+});
+
+test('pending TTL snapshots survive reload and inbox compaction/restart', t => {
+  const f = fixture(t);
+  const old = validateSettings({ pendingTtlMs: 60000 }), next = validateSettings({ pendingTtlMs: 120000 });
+  f.create('v-old-settings', { settings: old }); f.create('v-new-settings', { settings: next });
+  f.inbox.compact();
+  const restored = new VoiceInbox({ stateDir: f.dir, now: () => f.time, pendingTtlMs: 3600000 });
+  f.time += 60000; restored.expire();
+  assert.equal(restored.entries.get('v-old-settings').state, 'expired');
+  assert.equal(restored.entries.get('v-new-settings').state, 'pending');
+  f.time += 60000; restored.expire(); assert.equal(restored.entries.get('v-new-settings').state, 'expired');
+});
+
+test('an unconfirmed delivery uses its captured ack budget after settings change', async t => {
+  const f = fixture(t);
+  const captured = validateSettings({ ackWaitMs: 5000 });
+  let current = captured, timer;
+  f.create('v-ack-settings', { settings: captured });
+  const queue = new InboxDelivery({ inbox: f.inbox, getSettings: () => current,
+    setTimer: (fn, ms) => { timer = { fn, ms }; return 1; }, clearTimer: () => {},
+    transport: { send: async request => {
+      current = DEFAULT_SETTINGS;
+      assert.equal(request.settings.ackWaitMs, 5000);
+      request.onProgress({ phase: 'sending' });
+      return { status: 'unconfirmed', reason: 'send_timeout' };
+    } },
+  });
+  const completion = queue.poll(); await Promise.resolve();
+  assert.equal(timer.ms, 5000); timer.fn(); await completion;
+  assert.equal(f.inbox.entries.get('v-ack-settings').state, 'withdrawn'); queue.close();
 });

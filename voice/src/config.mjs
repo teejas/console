@@ -74,8 +74,7 @@ export function loadConfig(env = process.env) {
     orchestratorTerminal: env.VOICE_ORCH_TERMINAL || 'orch', hcBin: env.VOICE_HC_BIN || 'hc',
     tailscaleHost: tailscaleHost.toLowerCase(),
     settingsPath: env.VOICE_SETTINGS_PATH || path.join(os.homedir(), '.config/console-voice/settings.json'),
-    stateDir, maxSessionMs, logPath, liveUsdPerMinute, replyTimeoutMs: voiceReplyTimeoutMs(env), blockedPollMs, transcriptFutureMarginMs,
-    inboxPendingTtlMs: positiveTimer(env.VOICE_INBOX_PENDING_TTL_MS, 900_000),
+    stateDir, maxSessionMs, logPath, liveUsdPerMinute, blockedPollMs, transcriptFutureMarginMs,
     inboxDeliveredTtlMs: positiveTimer(env.VOICE_INBOX_DELIVERED_TTL_MS, 1_800_000),
   };
 }
@@ -84,15 +83,6 @@ function positiveTimer(value, fallback) {
   const duration = Number(value ?? fallback);
   if (!Number.isInteger(duration) || duration < 1 || duration > 2_147_483_647) throw new Error('Invalid inbox timer');
   return duration;
-}
-
-export function voiceReplyTimeoutMs(env = process.env) {
-  env = voiceEnv(env);
-  const timeout = Number(env.VOICE_REPLY_TIMEOUT_MS || 120_000);
-  if (!Number.isInteger(timeout) || timeout < 1 || timeout > 2_147_483_647) {
-    throw new Error('VOICE_REPLY_TIMEOUT_MS must be a positive timer duration');
-  }
-  return timeout;
 }
 
 export function loadPrivateFile(filePath, { label = 'private file', exactMode, requireOwner = false,

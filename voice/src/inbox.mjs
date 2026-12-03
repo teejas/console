@@ -2,9 +2,10 @@ import { closeSync, constants, fchmodSync, fstatSync, openSync, unlinkSync, writ
 import path from 'node:path';
 import { loadPrivateFile } from './config.mjs';
 import { ensureStateDirectory, writePrivateText } from './private-state.mjs';
+import { DEFAULT_SETTINGS } from './settings-schema.mjs';
 
 export const RETENTION_MS = 86_400_000;
-export const PENDING_TTL_MS = 900_000;
+export const PENDING_TTL_MS = DEFAULT_SETTINGS.pendingTtlMs;
 export const DELIVERED_TTL_MS = 1_800_000;
 const liveStates = new Set(['pending', 'delivered', 'acked']);
 
@@ -13,7 +14,7 @@ export function effectiveState(entry, now = Date.now(), { pendingTtlMs = PENDING
   if (!entry) return 'unknown';
   if (!liveStates.has(entry.state)) return entry.state;
   const timestamp = entry.state === 'pending' ? entry.createdAtMs : entry.deliveredAtMs ?? entry.createdAtMs;
-  const ttl = entry.state === 'pending' ? pendingTtlMs : deliveredTtlMs;
+  const ttl = entry.state === 'pending' ? entry.settings?.pendingTtlMs ?? pendingTtlMs : deliveredTtlMs;
   return !Number.isFinite(timestamp) || timestamp > now || now - timestamp >= ttl ? 'expired' : entry.state;
 }
 
@@ -95,7 +96,7 @@ export class VoiceInbox {
     }
   }
 
-  create({ id, sessionId, transcript, supersedesId = null, followUpTo = null }) {
+  create({ id, sessionId, transcript, supersedesId = null, followUpTo = null, settings }) {
     this.expire();
     if (this.entries.has(id)) throw new Error('Duplicate voice request');
     for (const entry of this.entries.values()) {
@@ -104,7 +105,7 @@ export class VoiceInbox {
       }
     }
     return this.append({ op: 'create', id, seq: ++this.sequence, sessionId, createdAtMs: this.now(),
-      state: 'pending', transcript, supersedesId, followUpTo, replyText: null, spokenText: null,
+      state: 'pending', transcript, supersedesId, followUpTo, ...(settings ? { settings } : {}), replyText: null, spokenText: null,
       replySpoken: false, late: false, lateSurfacedAtMs: null, failed: false, error: null, reason: null });
   }
 

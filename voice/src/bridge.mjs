@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { blockedNotice } from './blocked-alerts.mjs';
 import { TranscriptBuffer } from './transcript-buffer.mjs';
+import { DEFAULT_SETTINGS } from './settings-schema.mjs';
 
 const withdrawal = /^(?:(?:actually|okay|ok|oh)[,\s]+)*(?:never\s*mind(?:\s+that)?|cancel\s+that|forget\s+it|scratch\s+that)\b(.*)$/is;
 const clippedSuffix = ' Check chat for the full details.';
@@ -25,7 +26,7 @@ function replyWeight(text) {
   return weight;
 }
 
-function safeTranscript(turns, maxChars = 4000) {
+function safeTranscript(turns, maxChars = DEFAULT_SETTINGS.transcriptCapChars) {
   let prompt = '', hasUser = false;
   for (let i = turns.length - 1; i >= 0; i--) {
     const prefix = `${turns[i].role === 'user' ? 'User' : 'Assistant'}: `;
@@ -122,22 +123,28 @@ function consumeMatchedWords(text, matched) {
 export class VoiceBridge {
   constructor({ sessionId, sendSideband, sendToOrchestrator, writePendingRequest = () => {},
     clearPendingRequest = () => {}, now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout,
-    config = {}, log = () => {}, notifyBlocked, createRequest, retireRequest, answerRequest,
+    config = {}, getSettings, log = () => {}, notifyBlocked, createRequest, retireRequest, answerRequest,
     markAnswerSpoken, isOrchestratorBlocked }) {
     Object.assign(this, { sessionId, sendSideband, sendToOrchestrator, writePendingRequest,
       clearPendingRequest, now, setTimer, clearTimer, log, notifyBlocked, createRequest, retireRequest,
-      answerRequest, markAnswerSpoken, isOrchestratorBlocked });
+      answerRequest, markAnswerSpoken, isOrchestratorBlocked, getSettings });
     this.config = { transcriptGraceMs: 350, transcriptMaxGraceMs: 700, stillWorkingMs: 6000,
-      requestTimeoutMs: 45_000, replyTimeoutMs: 120_000, maxCommentaryChars: 1400, maxAnswerRetries: 2, ...config };
+      ...DEFAULT_SETTINGS, maxCommentaryChars: 1400, maxAnswerRetries: 2, ...config };
     this.config.answerRetryMs ??= this.config.transcriptGraceMs;
     this.config.answerRetryMaxMs ??= Math.max(this.config.transcriptMaxGraceMs, this.config.answerRetryMs);
     this.transcript = new TranscriptBuffer({ now, sessionStartMs: this.config.sessionStartMs ?? now(),
+      maxWindowMs: this.snapshotSettings().transcriptWindowMs,
       maxTimestampMs: 2 * (this.config.maxSessionMs ?? 1_800_000), futureMarginMs: this.config.transcriptFutureMarginMs });
     this.seenIds = new Set(); this.supersededIds = new Set(); this.deliveredIds = new Set();
     this.retiredReasons = new Map(); this.followUps = []; this.followUpTimer = null;
     this.unspokenAnswers = [];
     this.seq = 0; this.pending = null; this.inFlight = null; this.closed = false;
     this.consumedThroughMs = -Infinity; this.emptyDelegations = 0; this.transcriptRejectReasons = new Set();
+  }
+
+  snapshotSettings() {
+    const values = this.getSettings?.() ?? this.config;
+    return Object.freeze(Object.fromEntries(Object.keys(DEFAULT_SETTINGS).map(key => [key, values[key]])));
   }
 
   record(event, requestId, details = {}) {
@@ -219,14 +226,16 @@ export class VoiceBridge {
     const followUpTo = this.inFlight?.followUpTo || this.pending?.followUpTo;
     const answerContext = this.inFlight?.answerContext || this.pending?.answerContext || this.followUps[0]?.answerContext;
     if (this.pending) this.clearTimer(this.pending.timer);
-    this.pending = { delegationId: event.delegation.id, offsetMs: event.offset_ms,
+    const settings = this.snapshotSettings();
+    this.transcript.maxWindowMs = settings.transcriptWindowMs;
+    this.pending = { settings, delegationId: event.delegation.id, offsetMs: event.offset_ms,
       createdAt: this.now(), supersedesId, protectedId, followUpTo, answerContext, afterMs: this.consumedThroughMs };
     this.supersedeForSpeech(this.pending); this.debounce(this.pending);
   }
 
   speech(pending) {
     return this.transcript.assembleForDelegation(pending.offsetMs,
-      { afterMs: Math.max(pending.afterMs, this.consumedThroughMs), includeUserTurns: true });
+      { afterMs: Math.max(pending.afterMs, this.consumedThroughMs), includeUserTurns: true, maxWindowMs: pending.settings?.transcriptWindowMs });
   }
 
   withdrawalFrom(speech) {
@@ -260,7 +269,7 @@ export class VoiceBridge {
   nextId() { return `v-${randomUUID()}`; }
 
   dispatch(pending) {
-    const { delegationId, offsetMs, protectedId } = pending;
+    const { delegationId, offsetMs, protectedId, settings } = pending;
     const current = this.speech(pending);
     const active = this.inFlight;
     if (current.empty) {
@@ -287,7 +296,7 @@ export class VoiceBridge {
     const transcript = current;
     let followUpTo = this.protected(active) ? active.requestId : protectedId || pending.followUpTo;
     let supersedesId = pending.supersedesId;
-    let promptText = safeTranscript(transcript.promptTurns);
+    let promptText = safeTranscript(transcript.promptTurns, settings.transcriptCapChars);
     let answerContext = active?.answerContext || pending.answerContext;
     const withdrawn = this.withdrawalFrom(current);
     if (withdrawn) {
@@ -303,7 +312,7 @@ export class VoiceBridge {
         return;
       }
       const context = remainder === withdrawn.original ? '' : ` (full utterance: ${JSON.stringify(withdrawn.original)})`;
-      promptText = safeTranscript([{ role: 'user', text: `${remainder}${context}` }]);
+      promptText = safeTranscript([{ role: 'user', text: `${remainder}${context}` }], settings.transcriptCapChars);
       supersedesId = id; followUpTo = undefined; answerContext = undefined;
     }
     const ignorable = text => filler(text) && !(answerContext?.spoken && confirmation(text));
@@ -311,7 +320,7 @@ export class VoiceBridge {
       if (active) this.reassure(active, delegationId, true);
       this.scheduleFollowUp(); return;
     }
-    const job = { requestId: this.nextId(), delegationId, promptText, supersedesId, followUpTo, answerContext,
+    const job = { settings, requestId: this.nextId(), delegationId, promptText, supersedesId, followUpTo, answerContext,
       offsetMs, afterMs: Math.max(pending.afterMs, this.consumedThroughMs), transcriptEndMs: transcript.maxEndMs,
       transcriptTiming: { segmentCount: transcript.segmentCount, firstSegmentStartMs: transcript.firstSegmentStartMs,
         lastSegmentEndMs: transcript.lastSegmentEndMs },
@@ -359,30 +368,34 @@ export class VoiceBridge {
       this.record('timeout', active.requestId); this.retire('timeout');
       this.emit('session.commentary.append', active.delegationId, "The orchestrator is still working — I'll leave the full answer in chat.");
       this.scheduleFollowUp();
-    }, active.sent ? this.config.replyTimeoutMs : this.config.requestTimeoutMs);
+    }, active.sent ? active.answerTimeoutMs : active.queueTimeoutMs);
   }
 
   start(job) {
+    job = { ...job, settings: job.settings ?? this.snapshotSettings() };
     // A queued follow-up may have been assembled before its parent was sent.
     // Rebase it on confirmed delivery, retaining the parent text if delivery failed.
     if (!job.withdrawal && job.afterMs < this.consumedThroughMs) {
       const transcript = this.speech(job);
       if (transcript.empty) { this.scheduleFollowUp(); return; }
-      job = { ...job, afterMs: this.consumedThroughMs, promptText: safeTranscript(transcript.promptTurns),
+      job = { ...job, afterMs: this.consumedThroughMs, promptText: safeTranscript(transcript.promptTurns, job.settings.transcriptCapChars),
         transcriptEndMs: transcript.maxEndMs,
         transcriptTiming: { segmentCount: transcript.segmentCount, firstSegmentStartMs: transcript.firstSegmentStartMs,
           lastSegmentEndMs: transcript.lastSegmentEndMs } };
     }
     const startedAtMs = this.now();
     const active = { ...job, answerContext: job.answerContext || { spoken: false },
-      sessionId: this.sessionId, sentAtMs: startedAtMs, sent: false, sending: false,
+      sessionId: this.sessionId,
+      answerTimeoutMs: job.settings.requestTimeoutMs,
+      queueTimeoutMs: job.settings.pendingTtlMs,
+      sentAtMs: startedAtMs, sent: false, sending: false,
       stillWorkingSent: false, controller: new AbortController() };
     this.inFlight = active; this.record('dispatch', active.requestId,
       { ...job.transcriptTiming, ...(job.followUpTo ? { followUpTo: job.followUpTo } : {}),
         ...(job.supersedesId ? { supersedesId: job.supersedesId } : {}) });
     try {
       this.createRequest?.({ id: active.requestId, sessionId: this.sessionId, transcript: job.promptText,
-        supersedesId: job.supersedesId, followUpTo: job.followUpTo });
+        supersedesId: job.supersedesId, followUpTo: job.followUpTo, settings: active.settings });
       this.writePendingRequest({ id: active.requestId, sentAtMs: active.sentAtMs });
     }
     catch { this.deliveryFailed(active); return; }
@@ -391,7 +404,7 @@ export class VoiceBridge {
     const text = `[voice:${active.requestId}]${relation} ${job.promptText}`;
     try {
       this.observeDelivery(active, this.sendToOrchestrator({ requestId: active.requestId, text, supersedesId: job.supersedesId,
-        signal: active.controller.signal, deadlineMs: startedAtMs + this.config.requestTimeoutMs,
+        signal: active.controller.signal, deadlineMs: startedAtMs + active.queueTimeoutMs, settings: active.settings,
         onProgress: event => {
           if (this.inFlight !== active || this.closed) return;
           if (event.phase === 'sending') active.sending = true;

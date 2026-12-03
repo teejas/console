@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { summarizeOrchestratorStatus } from './blocked-alerts.mjs';
+import { DEFAULT_SETTINGS } from './settings-schema.mjs';
 
 export function sanitizeHcStderr(stderr, redactValues = [], { firstLine = false } = {}) {
   let text = typeof stderr === 'string' ? stderr : '';
@@ -66,22 +67,25 @@ export function parseScreen(stdout, tailLines = 15) {
 
 export class OrchestratorTransport {
   constructor({ hcBin = 'hc', terminal = 'orch', execFileImpl = execFile,
-    retryMs = 2000, screenStabilityMs = 1000, requestTimeoutMs = 45_000, sendTimeoutMs = 15_000,
+    retryMs = 2000, screenStabilityMs = DEFAULT_SETTINGS.stabilityGapMs,
+    requestTimeoutMs = DEFAULT_SETTINGS.requestTimeoutMs, sendTimeoutMs = DEFAULT_SETTINGS.sendMs,
     redactValues = [], isHookIdle = () => false } = {}) {
     Object.assign(this, { hcBin, terminal, execFileImpl, retryMs, screenStabilityMs, requestTimeoutMs, sendTimeoutMs, redactValues, isHookIdle });
     this.pending = new Map();
   }
 
-  async send({ requestId, text, signal, deadlineMs, preSendTimeoutMs, onProgress, retry = true }) {
+  async send({ requestId, text, signal, deadlineMs, preSendTimeoutMs, onProgress, retry = true, settings }) {
     if (typeof requestId !== 'string' || !/^[A-Za-z0-9_-]+$/.test(requestId)
         || typeof text !== 'string' || !text.trim() || Buffer.byteLength(text) > 64 * 1024) {
       return { status: 'error', reason: 'invalid_request' };
     }
     if (this.pending.has(requestId)) return { status: 'busy', completion: this.pending.get(requestId).completion };
     const controller = new AbortController();
-    const deadline = Math.min(Date.now() + this.requestTimeoutMs, deadlineMs ?? Infinity);
+    const deadline = Math.min(Date.now() + (settings?.requestTimeoutMs ?? this.requestTimeoutMs), deadlineMs ?? Infinity);
     const combined = AbortSignal.any([controller.signal, AbortSignal.timeout(Math.max(0, deadline - Date.now())), ...(signal ? [signal] : [])]);
-    const request = { requestId, text, signal: combined, deadlineMs: deadline, preSendTimeoutMs, onProgress,
+    const request = { requestId, text, signal: combined, deadlineMs: deadline, preSendTimeoutMs: preSendTimeoutMs ?? settings?.presendMs ?? DEFAULT_SETTINGS.presendMs, onProgress,
+      settings, sendTimeoutMs: settings?.sendMs ?? this.sendTimeoutMs,
+      screenStabilityMs: settings?.stabilityGapMs ?? this.screenStabilityMs,
       overallSignal: combined, overallDeadlineMs: deadline,
       redactValues: [...this.redactValues, text] };
     const result = await this.attempt(request);
@@ -181,7 +185,7 @@ export class OrchestratorTransport {
       this.progress(request, 'blocked', get.hc, 'blocked', kind);
       return { status: 'blocked', kind };
     }
-    const hookIdle = terminal.status.state === 'working' && Boolean(this.isHookIdle?.(terminal));
+    const hookIdle = terminal.status.state === 'working' && Boolean(this.isHookIdle?.(terminal, request));
     if (terminal.status.state === 'working' && !hookIdle) {
       this.progress(request, 'busy', get.hc, terminal.status.state);
       return { status: 'busy' };
@@ -197,9 +201,9 @@ export class OrchestratorTransport {
       const snap1 = parseScreen(first.stdout);
       if (snap1.dialog) { this.progress(request, 'busy', first.hc, 'screen_dialog'); return { status: 'busy' }; }
       if (snap1.draft) { this.progress(request, 'busy', first.hc, 'screen_draft'); return { status: 'busy' }; }
-      await this.sleep(this.screenStabilityMs, request);
+      await this.sleep(request.screenStabilityMs, request);
       if (signal.aborted || Date.now() >= request.deadlineMs) return this.stopped(request);
-      if (!this.isHookIdle?.(terminal)) { this.progress(request, 'busy', get.hc, 'working'); return { status: 'busy' }; }
+      if (!this.isHookIdle?.(terminal, request)) { this.progress(request, 'busy', get.hc, 'working'); return { status: 'busy' }; }
       const second = await this.runHc(['read', this.terminal], request);
       if (signal.aborted || Date.now() >= request.deadlineMs) return this.stopped(request);
       if (second.error) { this.progress(request, 'busy', second.hc, 'screen_read_failed'); return { status: 'busy' }; }
@@ -210,12 +214,12 @@ export class OrchestratorTransport {
         this.progress(request, 'busy', second.hc, 'screen_changing');
         return { status: 'busy' };
       }
-      if (!this.isHookIdle?.(terminal)) { this.progress(request, 'busy', get.hc, 'working'); return { status: 'busy' }; }
+      if (!this.isHookIdle?.(terminal, request)) { this.progress(request, 'busy', get.hc, 'working'); return { status: 'busy' }; }
     }
     const effectiveState = hookIdle ? 'done' : terminal.status.state;
     // Idle checks retain their short budget. The send gets a fresh budget,
     // bounded by the caller's overall request deadline and cancellation signal.
-    Object.assign(request, this.phaseBudget(request, this.sendTimeoutMs));
+    Object.assign(request, this.phaseBudget(request, request.sendTimeoutMs));
     this.progress(request, 'sending', { command: 'send', exitCode: null, stderr: '' }, effectiveState);
     // A failed pre-send persistence callback must prevent terminal input.
     if (request.signal.aborted) return this.stopped(request);

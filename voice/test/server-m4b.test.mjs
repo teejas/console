@@ -88,7 +88,7 @@ async function fixture(t, options = {}) {
   options.prepareStateDir?.(stateDir);
   const bus = new EventEmitter(); const upstream = await mockSideband(bus, options);
   const logs = [], requests = [], fetchCalls = [];
-  const config = { ...loadConfig({ PORT: '0', VOICE_MODE: 'client', VOICE_STATE_DIR: stateDir, ...options.env }),
+  const config = { ...loadConfig({ PORT: '0', VOICE_MODE: 'client', VOICE_SETTINGS_PATH: path.join(stateDir, 'settings.json'), VOICE_STATE_DIR: stateDir, ...options.env }),
     transcriptGraceMs: 0, transcriptMaxGraceMs: 0 };
   let failures = options.failAttachments || 0;
   class RecoveringWebSocket extends upstream.WebSocketImpl {
@@ -547,7 +547,7 @@ test('inbox expiry rejects answers after thirty minutes and server startup purge
 test('a second server cannot mutate the inbox before the loopback bind succeeds', async t => {
   const f = await fixture(t); await f.create(); await f.delegate();
   const before = readFileSync(path.join(f.stateDir, 'inbox.jsonl'), 'utf8');
-  const other = createAppServer({ config: loadConfig({ VOICE_MODE: 'client', VOICE_STATE_DIR: f.stateDir }),
+  const other = createAppServer({ config: loadConfig({ VOICE_MODE: 'client', VOICE_SETTINGS_PATH: path.join(f.stateDir, 'settings.json'), VOICE_STATE_DIR: f.stateDir }),
     apiKey, hookToken, log: () => {}, transport: { send: () => assert.fail('must not deliver') } });
   const error = once(other, 'error'); other.listen(f.server.address().port, '127.0.0.1');
   assert.equal((await error)[0].code, 'EADDRINUSE'); await other.shutdown();
@@ -793,4 +793,27 @@ test('hook idle delivery requires Stop, no newer prompt/tool, settle window, sta
   await until(f.bus, () => f.logs.some(entry => entry.event === 'orch.hook_state' && entry.hookEvent === 'hc-send'));
   assert.equal(readInbox(f.stateDir).get(firstId).state, 'delivered');
   assert.equal(existsSync(path.join(f.stateDir, 'orch-idle.flag')), false);
+});
+
+test('file reload in a live session applies to the next request and preserves the active snapshot', async t => {
+  const f = await fixture(t); await f.create(); const first = await f.delegate();
+  assert.equal(first.settings.requestTimeoutMs, 45000); assert.equal(first.settings.pendingTtlMs, 900000);
+  const changed = { presendMs: 8000, sendMs: 20000, ackWaitMs: 10000, settleMs: 3000,
+    stabilityGapMs: 2000, requestTimeoutMs: 60000, pendingTtlMs: 1200000,
+    transcriptWindowMs: 900000, transcriptCapChars: 1000 };
+  writePrivateJson(path.join(f.stateDir, 'settings.json'), changed);
+  await until(f.bus, () => f.logs.some(entry => entry.event === 'settings.changed'));
+  assert.equal(first.settings.requestTimeoutMs, 45000); assert.equal(first.settings.settleMs, 2000);
+  assert.equal(readInbox(f.stateDir).get(first.requestId).settings.transcriptCapChars, 4000);
+  assert.equal((await f.hook({ id: first.requestId, message: 'First answer.' })).status, 200);
+  const client = f.upstream.clients.at(-1);
+  client.send({ type: 'session.input_transcript.delta', event_id: 'input-settings-2', start_ms: 3000, end_ms: 3100,
+    delta: 'A second request. ' + 'long '.repeat(400) });
+  client.send({ type: 'session.delegation.created', event_id: 'delegate-settings-2', offset_ms: 3100,
+    delegation: { id: 'delegation-settings-2', target: 'client' } });
+  await until(f.bus, () => f.requests.length === 2);
+  const second = f.requests[1];
+  assert.deepEqual(second.settings, changed);
+  assert.ok(second.text.length < 1100); assert.match(second.text, /truncated/);
+  assert.deepEqual(readInbox(f.stateDir).get(second.requestId).settings, changed);
 });
