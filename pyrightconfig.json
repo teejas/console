@@ -1,0 +1,7 @@
+{
+  "include": ["executors", "cloud-worker"],
+  "exclude": ["executors/tests", "**/__pycache__"],
+  "pythonVersion": "3.12",
+  "pythonPlatform": "Linux",
+  "typeCheckingMode": "basic"
+}

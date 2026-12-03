@@ -1,0 +1,440 @@
+// Monitoring coverage: enumerate instrumentable points from source, compare them with
+// observability/instrumentation.json, and prove every `covered` entry emits through an
+// in-memory OTLP/HTTP receiver. Offline: loopback only, no collector or live service.
+import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createTelemetry } from '../voice/src/telemetry.mjs';
+
+export const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+export const manifestPath = 'observability/instrumentation.json';
+/**
+ * @typedef {{ id: string, component: string, kind: string, source: string }} Point
+ * @typedef {{ type: 'span' | 'counter' | 'log', name: string }} Signal
+ * @typedef {Point & { status: 'covered' | 'pending', scenario?: string, signal?: Signal, reason?: string, target?: Signal }} Entry
+ * @typedef {{ version: number, description?: string, allowed_downgrades?: { id: string, reason: string }[], entries: Entry[] }} Manifest
+ * @typedef {{ states: string[], phases: string[], quarantine: string[] }} ExecutorPoints
+ * @typedef {{ type: string, name: string | undefined }} Received
+ */
+
+/** @param {string} file */
+const read = file => readFileSync(path.join(repoRoot, file), 'utf8');
+
+// --- Enumeration -----------------------------------------------------------------
+
+// HTTP routes are declared by the server's method map, hook allowlist, method
+// guards and session regex. Canvas delegates have their own operation map.
+/** @param {string} src @returns {{ method: string, route: string }[]} */
+export function enumerateCanvasRoutes(src) {
+  const result = new Map();
+  const operations = /const routes = \{([\s\S]*?)\n\s*\};/.exec(src);
+  const writes = new Set([...(operations?.[1] ?? '').matchAll(/'([^']+)':/g)].map(m => m[1]));
+  if (!writes.size || !src.includes("req.method !== 'GET'") || !src.includes("req.method !== 'POST'")) {
+    throw new Error('Canvas routing declarations changed; update the monitoring enumerator');
+  }
+  for (const match of src.matchAll(/'(\/(?:internal|api)\/canvas(?:\/[a-z-]+)*)'/g)) {
+    const route = match[1];
+    const method = writes.has(route) ? 'POST' : 'GET';
+    result.set(`${method} ${route}`, { method, route });
+  }
+  return [...result.values()];
+}
+
+/** @param {string} segment @returns {string[]} */
+function guardedMethods(segment) {
+  const list = /\[([^\]]+)\]\.includes\(req\.method\)/.exec(segment);
+  if (list) return [...list[1].matchAll(/'([A-Z]+)'/g)].map(m => m[1]);
+  const single = /req\.method !== '([A-Z]+)'/.exec(segment);
+  return single ? [single[1]] : [];
+}
+
+/** @param {string} src @param {string} canvasSrc @returns {{ method: string, route: string }[]} */
+export function enumerateVoiceRoutes(src, canvasSrc) {
+  const routes = new Map();
+  const add = (method, route) => routes.set(`${method} ${route}`, { method, route });
+  for (const r of enumerateCanvasRoutes(canvasSrc)) add(r.method, r.route);
+  const mapBody = /const methods = \{([^}]*)\}/.exec(src)?.[1] ?? '';
+  for (const m of mapBody.matchAll(/'([^']+)':\s*'([A-Z]+)'/g)) add(m[2], m[1]);
+  for (const m of src.matchAll(/\[([^\]]+)\]\.includes\(pathname\)/g)) {
+    const methods = guardedMethods(src.slice(m.index + m[0].length, m.index + m[0].length + 600));
+    for (const literal of m[1].matchAll(/'(\/[^']+)'/g)) {
+      if (!methods.length) throw new Error(`No method guard for ${literal[1]}`);
+      for (const method of methods) add(method, literal[1]);
+    }
+  }
+  for (const m of src.matchAll(/pathname === '([^']+)'/g)) {
+    if ([...routes.values()].some(r => r.route === m[1])) continue;
+    const methods = guardedMethods(src.slice(m.index, m.index + 600));
+    if (!methods.length) throw new Error(`No method guard for ${m[1]}`);
+    for (const method of methods) add(method, m[1]);
+  }
+  for (const m of src.matchAll(/pathname\.match\(\/\^(.+?)\$\/\)/g)) {
+    const pattern = m[1].replace(/\\\//g, '/').replace(/\(\[\^\/\]\+\)/g, ':id');
+    const group = /\(([a-z|]+)\)/.exec(pattern);
+    const ternary = /=== '([a-z]+)' \? '([A-Z]+)' : '([A-Z]+)'/.exec(src.slice(m.index, m.index + 400));
+    if (!group || !ternary) throw new Error('Session routing declarations changed; update the monitoring enumerator');
+    for (const option of group[1].split('|')) add(option === ternary[1] ? ternary[2] : ternary[3], pattern.replace(group[0], option));
+  }
+  return [...routes.values()];
+}
+
+/** @param {string} src @returns {string[]} */
+export function enumerateInboxStates(src) {
+  const states = new Set([...src.matchAll(/state:\s*'([a-z_]+)'/g)].map(m => m[1]));
+  for (const m of src.matchAll(/\.transition\([^,]+,\s*'([a-z_]+)'/g)) states.add(m[1]);
+  return [...states].sort();
+}
+
+/** @param {string} src @returns {string[]} */
+export function enumerateCanvasEvents(src) {
+  return [...new Set([...src.matchAll(/this\.emit\('([a-z-]+)'/g)].map(m => m[1]))].sort();
+}
+
+/** @param {string} src @returns {string[]} */
+export function enumerateTransportPhases(src) {
+  return [...new Set([...src.matchAll(/this\.progress\([^,]+,\s*'([a-z_]+)'/g)].map(m => m[1]))].sort();
+}
+
+// Structured lifecycle events: every string literal in the first argument of
+// record(...)/this.record(...) plus `event: '...'` properties.
+/** @param {string} src @returns {string[]} */
+export function enumerateEvents(src) {
+  const names = new Set();
+  for (const m of src.matchAll(/(?<![\w.])(?:this\.)?record\(([^,)]+)[,)]/g)) {
+    for (const s of m[1].matchAll(/'([a-z][a-z0-9_.]*)'/g)) names.add(s[1]);
+  }
+  for (const m of src.matchAll(/event: '([a-z][a-z0-9_.]*)'/g)) names.add(m[1]);
+  return [...names].sort();
+}
+
+/** @param {string} src @returns {{ method: string, route: string }[]} */
+export function enumerateCloudWorkerRoutes(src) {
+  const routes = [];
+  let method = null;
+  for (const line of src.split('\n')) {
+    const def = /def do_([A-Z]+)\(/.exec(line);
+    if (def) method = def[1];
+    for (const m of line.matchAll(/self\.path [!=]= '([^']+)'/g)) if (method) routes.push({ method, route: m[1] });
+  }
+  return routes;
+}
+
+/** @param {string} src @returns {string[]} */
+export function enumerateExports(src) {
+  return [...src.matchAll(/^export (?:async )?function (\w+)/gm)].map(m => m[1]);
+}
+
+/** @param {NodeJS.ProcessEnv} [env] @returns {string} */
+export function resolvePython(env = process.env) {
+  const candidates = [env.PYTHON, 'python3.12'];
+  try {
+    candidates.push(execFileSync('uv', ['python', 'find', '--offline', '3.12'],
+      { encoding: 'utf8', env: { ...env, UV_NO_CACHE: '1' }, stdio: ['ignore', 'pipe', 'ignore'] }).trim());
+  } catch {}
+  candidates.push('python3');
+  for (const bin of candidates.filter(Boolean)) {
+    try {
+      execFileSync(bin, ['-c', 'import sys; assert sys.version_info >= (3, 11)'], { stdio: 'ignore' });
+      return bin;
+    } catch {}
+  }
+  throw new Error('Python 3.11+ required for executor enumeration; set PYTHON=/absolute/path/to/python');
+}
+
+// Executor phases come from the real classes, not text: run state values, the
+// abstract transport API, and the quarantine's public methods.
+/** @param {string} [python] @returns {ExecutorPoints} */
+export function enumerateExecutor(python = resolvePython()) {
+  const script = `import sys, json, inspect
+sys.path.insert(0, sys.argv[1])
+from executors.contract import RunState, ExecutorTransport
+from executors.quarantine import QuarantineApply
+print(json.dumps({'states': [s.value for s in RunState], 'phases': sorted(ExecutorTransport.__abstractmethods__),
+  'quarantine': sorted(n for n, _ in inspect.getmembers(QuarantineApply, inspect.isfunction) if not n.startswith('_'))}))`;
+  return JSON.parse(execFileSync(python, ['-I', '-c', script, repoRoot], { encoding: 'utf8', cwd: repoRoot }));
+}
+
+/** @returns {string[]} */
+export function telemetryPrimitives() {
+  return Object.keys(createTelemetry({ env: {} })).filter(name => name !== 'close').sort();
+}
+
+/**
+ * @param {{ executor?: ExecutorPoints, sources?: Record<string, string> }} [options]
+ * @returns {Point[]}
+ */
+export function enumerateAll({ executor = enumerateExecutor(), sources = {} } = {}) {
+  const src = file => sources[file] ?? read(file);
+  const points = [];
+  const add = (id, component, kind, source) => points.push({ id, component, kind, source });
+  const group = (list, label) => {
+    if (!list.length) throw new Error(`Enumerator found no ${label}; update observability/monitoring-coverage.mjs`);
+    return list;
+  };
+  for (const r of group(enumerateVoiceRoutes(src('voice/src/server.mjs'), src('voice/src/canvas.mjs')), 'voice HTTP routes')) {
+    add(`voice.http.${r.method} ${r.route}`, 'voice.http', 'route',
+      /^\/(?:api|internal)\/canvas(?:\/|$)/.test(r.route) ? 'voice/src/canvas.mjs' : 'voice/src/server.mjs');
+  }
+  for (const e of group(enumerateEvents(src('voice/src/bridge.mjs')), 'bridge delivery events')) {
+    add(`voice.delivery.${e}`, 'voice.delivery', 'delivery_transition', 'voice/src/bridge.mjs');
+  }
+  for (const e of group(enumerateEvents(src('voice/src/server.mjs')), 'server session events')) {
+    add(`voice.session.${e}`, 'voice.session', 'session_transition', 'voice/src/server.mjs');
+  }
+  for (const e of group(enumerateEvents(src('voice/src/blocked-alerts.mjs')), 'blocked-alert events')) {
+    add(`voice.alerts.${e}`, 'voice.alerts', 'alert_transition', 'voice/src/blocked-alerts.mjs');
+  }
+  for (const file of ['voice/hooks/stop-voice-reply.mjs', 'voice/hooks/inject-voice-inbox.mjs']) {
+    for (const name of group(enumerateExports(src(file)), 'hook exports')) add(`voice.hook.${name}`, 'voice.hook', 'hook', file);
+  }
+  for (const name of group(enumerateInboxStates(src('voice/src/inbox.mjs')), 'inbox states')) {
+    add(`voice.inbox.state.${name}`, 'voice.inbox.state', 'state_entered', 'voice/src/inbox.mjs');
+  }
+  for (const name of group(enumerateEvents(src('voice/src/inbox-delivery.mjs')), 'inbox delivery events')) {
+    add(`voice.inbox.delivery.${name}`, 'voice.inbox.delivery', 'delivery_transition', 'voice/src/inbox-delivery.mjs');
+  }
+  for (const name of group(enumerateCanvasEvents(src('voice/src/canvas.mjs')), 'canvas transitions')) {
+    add(`voice.canvas.${name}`, 'voice.canvas', 'canvas_transition', 'voice/src/canvas.mjs');
+  }
+  for (const name of group(enumerateTransportPhases(src('voice/src/orchestrator-transport.mjs')), 'transport phases')) {
+    add(`voice.transport.${name}`, 'voice.transport', 'delivery_phase', 'voice/src/orchestrator-transport.mjs');
+  }
+  for (const name of group(enumerateEvents(src('voice/src/settings.mjs')), 'settings events')) {
+    add(`voice.settings.${name}`, 'voice.settings', 'settings_transition', 'voice/src/settings.mjs');
+  }
+  for (const name of group(telemetryPrimitives(), 'telemetry primitives')) {
+    add(`voice.telemetry.${name}`, 'voice.telemetry', 'export_primitive', 'voice/src/telemetry.mjs');
+  }
+  for (const s of group(executor.states, 'executor run states')) {
+    add(`executor.state.${s}`, 'executor.state', 'state_entered', 'executors/contract.py');
+  }
+  for (const p of group(executor.phases, 'executor transport phases')) {
+    add(`executor.phase.${p}`, 'executor.phase', 'phase', 'executors/contract.py');
+  }
+  for (const p of group(executor.quarantine, 'quarantine phases')) {
+    add(`executor.quarantine.${p}`, 'executor.quarantine', 'phase', 'executors/quarantine.py');
+  }
+  for (const r of group(enumerateCloudWorkerRoutes(src('cloud-worker/server.py')), 'cloud-worker routes')) {
+    add(`cloud_worker.http.${r.method} ${r.route}`, 'cloud_worker.http', 'route', 'cloud-worker/server.py');
+  }
+  return points;
+}
+
+// --- Manifest checks ----------------------------------------------------------------
+
+const SIGNAL_TYPES = new Set(['span', 'counter', 'log']);
+const signalName = /^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$/;
+
+/** @param {Manifest} manifest @returns {string[]} */
+export function checkSchema(manifest) {
+  const errors = [];
+  if (manifest?.version !== 1 || !Array.isArray(manifest.entries)) return ['manifest must have version 1 and entries[]'];
+  const seen = new Set();
+  for (const e of manifest.entries) {
+    const at = `entry ${JSON.stringify(e?.id)}`;
+    if (typeof e?.id !== 'string' || !e.id) { errors.push('entry without id'); continue; }
+    if (seen.has(e.id)) errors.push(`${at}: duplicate id`);
+    seen.add(e.id);
+    for (const key of ['component', 'kind', 'source']) if (typeof e[key] !== 'string' || !e[key]) errors.push(`${at}: missing ${key}`);
+    if (e.status === 'covered') {
+      if (!SIGNAL_TYPES.has(e.signal?.type) || !signalName.test(e.signal?.name ?? '')) errors.push(`${at}: covered needs signal {type, name}`);
+      if (!Object.hasOwn(scenarios, e.scenario ?? '')) errors.push(`${at}: covered needs a known scenario`);
+    } else if (e.status === 'pending') {
+      if (typeof e.reason !== 'string' || e.reason.length < 10) errors.push(`${at}: pending needs a reason`);
+      if (e.scenario || e.signal) errors.push(`${at}: pending must not claim a scenario or signal; use target`);
+      if (e.target && (!SIGNAL_TYPES.has(e.target.type) || !signalName.test(e.target.name ?? ''))) errors.push(`${at}: invalid target`);
+    } else errors.push(`${at}: status must be covered or pending`);
+  }
+  for (const d of manifest.allowed_downgrades ?? []) {
+    if (typeof d?.id !== 'string' || typeof d?.reason !== 'string' || d.reason.length < 10) errors.push('allowed_downgrades needs {id, reason}');
+  }
+  return errors;
+}
+
+/** @param {Point[]} points @param {Manifest} manifest @returns {string[]} */
+export function checkCompleteness(points, manifest) {
+  const errors = [];
+  const byId = new Map(manifest.entries.map(e => [e.id, e]));
+  const found = new Set(points.map(p => p.id));
+  for (const p of points) {
+    const entry = byId.get(p.id);
+    if (!entry) errors.push(`missing manifest entry: ${p.id} (${p.source})`);
+    else for (const key of ['component', 'kind', 'source']) {
+      if (entry[key] !== p[key]) errors.push(`${p.id}: ${key} is ${JSON.stringify(entry[key])}, code says ${JSON.stringify(p[key])}`);
+    }
+  }
+  for (const e of manifest.entries) if (!found.has(e.id)) errors.push(`stale manifest entry (not found in code): ${e.id}`);
+  return errors;
+}
+
+// A covered entry may not become pending or disappear while its code still exists,
+// unless the change is acknowledged in allowed_downgrades with a reason.
+/** @param {Manifest | null} base @param {Manifest} current @param {Point[]} points @returns {string[]} */
+export function checkDowngrades(base, current, points) {
+  if (!base) return [];
+  const allowed = new Set((current.allowed_downgrades ?? []).map(d => d.id));
+  const now = new Map(current.entries.map(e => [e.id, e]));
+  const live = new Set(points.map(p => p.id));
+  const errors = [];
+  for (const e of base.entries ?? []) {
+    if (e.status !== 'covered' || allowed.has(e.id)) continue;
+    const after = now.get(e.id);
+    if (after?.status === 'pending') errors.push(`downgrade covered -> pending: ${e.id}`);
+    else if (!after && live.has(e.id)) errors.push(`covered entry removed while code still exists: ${e.id}`);
+  }
+  return errors;
+}
+
+/** @param {string[]} args @returns {string} */
+const runGit = args => execFileSync('git', args, { cwd: repoRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+const ZERO_REF = '0'.repeat(40);
+
+/**
+ * Baseline for the downgrade ratchet. Fails closed: an explicit MONITORING_BASE_REF
+ * must resolve to a commit, and a manifest present at the base must be valid JSON.
+ * Skips only for the exact all-zero ref (initial push), a valid base without the
+ * manifest (first addition), or an unset ref when no default base branch exists.
+ * @param {NodeJS.ProcessEnv} [env]
+ * @param {(args: string[]) => string} [git]
+ * @returns {{ ref: string | null, manifest: Manifest | null, note: string }}
+ */
+export function loadBaseManifest(env = process.env, git = runGit) {
+  const explicit = env.MONITORING_BASE_REF;
+  if (explicit === ZERO_REF) return { ref: null, manifest: null, note: 'all-zero base ref (initial push); ratchet skipped' };
+  const isCommit = (/** @type {string} */ ref) => {
+    try { git(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]); return true; } catch { return false; }
+  };
+  let ref;
+  if (explicit) {
+    if (!isCommit(explicit)) throw new Error(`MONITORING_BASE_REF ${JSON.stringify(explicit)} does not resolve to a commit`);
+    ref = explicit;
+  } else {
+    ref = ['origin/main', 'main'].find(isCommit);
+    if (!ref) return { ref: null, manifest: null, note: 'MONITORING_BASE_REF unset and no origin/main or main; ratchet skipped' };
+  }
+  try { git(['cat-file', '-e', `${ref}:${manifestPath}`]); } catch {
+    return { ref, manifest: null, note: `${ref} has no ${manifestPath} (first addition); ratchet skipped` };
+  }
+  let manifest;
+  try { manifest = JSON.parse(git(['show', `${ref}:${manifestPath}`])); } catch {
+    throw new Error(`baseline ${manifestPath} at ${ref} is not valid JSON`);
+  }
+  if (manifest?.version !== 1 || !Array.isArray(manifest.entries)) {
+    throw new Error(`baseline ${manifestPath} at ${ref} is malformed (needs version 1 and entries[])`);
+  }
+  return { ref, manifest, note: `ratchet against ${ref}` };
+}
+
+// --- In-memory OTLP/HTTP receiver and covered scenarios -------------------------------
+
+/** @param {string} signal @param {any} body @returns {[string, string | undefined][]} */
+function namesFrom(signal, body) {
+  const out = [];
+  const each = (list, fn) => { for (const item of list ?? []) fn(item); };
+  if (signal === 'traces') each(body.resourceSpans, r => each(r.scopeSpans, s => each(s.spans, x => out.push(['span', x.name]))));
+  if (signal === 'metrics') each(body.resourceMetrics, r => each(r.scopeMetrics, s => each(s.metrics, x => out.push(['counter', x.name]))));
+  if (signal === 'logs') each(body.resourceLogs, r => each(r.scopeLogs, s => each(s.logRecords, x => out.push(['log',
+    x.attributes?.find(a => a.key === 'event.name')?.value?.stringValue]))));
+  return out;
+}
+
+/** @returns {Promise<{ endpoint: string, received: Received[], close: () => Promise<void> }>} */
+export async function startReceiver() {
+  /** @type {Received[]} */
+  const received = [];
+  const server = http.createServer((req, res) => {
+    /** @type {Buffer[]} */
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      const signal = /\/v1\/(traces|metrics|logs)$/.exec(req.url)?.[1];
+      try { if (signal) for (const [type, name] of namesFrom(signal, JSON.parse(Buffer.concat(chunks).toString('utf8')))) received.push({ type, name }); } catch {}
+      res.writeHead(200, { 'content-type': 'application/json' }); res.end('{}');
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(undefined)));
+  const { port } = /** @type {import('node:net').AddressInfo} */ (server.address());
+  return { endpoint: `http://127.0.0.1:${port}`, received,
+    close: () => new Promise(resolve => { server.closeAllConnections(); server.close(() => resolve()); }) };
+}
+
+// Each scenario drives real code with the given environment.
+/** @type {Record<string, (env: NodeJS.ProcessEnv) => void | Promise<void>>} */
+export const scenarios = {
+  'telemetry-span': env => { createTelemetry({ env }).startSpan('monitoring.coverage.probe').end(); },
+  'telemetry-counter': env => { createTelemetry({ env }).counter('monitoring.coverage.probe'); },
+  'telemetry-log': env => { createTelemetry({ env }).log('monitoring.coverage.probe'); },
+};
+
+/**
+ * @param {Manifest} manifest
+ * @param {{ env: NodeJS.ProcessEnv, received: Received[], waitMs?: number }} options
+ * @returns {Promise<{ id: string, ok: boolean, error: string | null }[]>}
+ */
+export async function verifyCovered(manifest, { env, received, waitMs = 2000 }) {
+  const results = [];
+  for (const entry of manifest.entries.filter(e => e.status === 'covered')) {
+    received.length = 0;
+    let error = null;
+    try { await scenarios[entry.scenario](env); } catch (e) { error = `scenario threw: ${e.message}`; }
+    const deadline = Date.now() + waitMs;
+    const hit = () => received.some(r => r.type === entry.signal.type && r.name === entry.signal.name);
+    while (!error && !hit() && Date.now() < deadline) await new Promise(r => setTimeout(r, 10));
+    results.push({ id: entry.id, ok: !error && hit(),
+      error: error ?? (hit() ? null : `no ${entry.signal.type} "${entry.signal.name}" reached the in-memory receiver`) });
+  }
+  return results;
+}
+
+/** @param {{ env?: NodeJS.ProcessEnv }} [options] */
+export async function run({ env = process.env } = {}) {
+  const manifest = JSON.parse(read(manifestPath));
+  const errors = checkSchema(manifest);
+  const points = enumerateAll();
+  errors.push(...checkCompleteness(points, manifest));
+  /** @type {{ ref: string | null, manifest: Manifest | null, note: string }} */
+  let base;
+  try { base = loadBaseManifest(env); } catch (error) {
+    base = { ref: null, manifest: null, note: 'baseline unavailable' };
+    errors.push(`downgrade baseline: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  errors.push(...checkDowngrades(base.manifest, manifest, points));
+  const receiver = await startReceiver();
+  try {
+    const results = await verifyCovered(manifest, { env: { OTEL_EXPORTER_OTLP_ENDPOINT: receiver.endpoint }, received: receiver.received });
+    errors.push(...results.filter(r => !r.ok).map(r => `${r.id}: ${r.error}`));
+  } finally { await receiver.close(); }
+  const covered = manifest.entries.filter(e => e.status === 'covered').length;
+  return { covered, total: manifest.entries.length, enumerated: points.length, baseRef: base.ref, baseNote: base.note, errors, points, manifest };
+}
+
+/** @param {string[]} argv */
+async function main(argv) {
+  if (argv.includes('--skeleton')) {
+    const manifest = JSON.parse(read(manifestPath));
+    const known = new Set(manifest.entries.map(e => e.id));
+    const missing = enumerateAll().filter(p => !known.has(p.id))
+      .map(p => ({ ...p, status: 'pending', reason: 'TODO: describe why this point emits no signal yet' }));
+    process.stdout.write(`${JSON.stringify(missing, null, 2)}\n`);
+    return;
+  }
+  const result = await run();
+  const byComponent = new Map();
+  for (const e of result.manifest.entries) {
+    const c = byComponent.get(e.component) ?? { covered: 0, total: 0 };
+    c.total++; if (e.status === 'covered') c.covered++;
+    byComponent.set(e.component, c);
+  }
+  for (const [name, c] of [...byComponent].sort()) process.stdout.write(`${name.padEnd(22)} ${c.covered}/${c.total}\n`);
+  process.stdout.write(`downgrade baseline: ${result.baseNote}\n`);
+  const percent = result.total ? (100 * result.covered / result.total).toFixed(2) : '0.00';
+  process.stdout.write(`monitoring coverage: ${result.covered}/${result.total} covered (${percent}%)\n`);
+  for (const e of result.errors) process.stderr.write(`FAIL ${e}\n`);
+  if (result.errors.length) process.exitCode = 1;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main(process.argv.slice(2)).catch(error => { process.stderr.write(`${error.message}\n`); process.exitCode = 1; });
+}

@@ -1,0 +1,120 @@
+{
+  "version": 1,
+  "total": 52,
+  "diagnostics": [
+    {
+      "file": "desktop/scripts/helper-build.cjs",
+      "rule": "TS2345",
+      "message": "Argument of type 'string' is not assignable to parameter of type 'Platform'.",
+      "count": 1
+    },
+    {
+      "file": "desktop/src/canvas-host.js",
+      "rule": "TS2339",
+      "message": "Property 'consoleCanvasHost' does not exist on type 'Window & typeof globalThis'.",
+      "count": 1
+    },
+    {
+      "file": "desktop/src/canvas-security.mjs",
+      "rule": "TS2339",
+      "message": "Property 'hasCanvasId' does not exist on type '{}'.",
+      "count": 1
+    },
+    {
+      "file": "desktop/src/canvas-view.mjs",
+      "rule": "TS2554",
+      "message": "Expected 0 arguments, but got 1.",
+      "count": 7
+    },
+    {
+      "file": "desktop/src/canvas-view.mjs",
+      "rule": "TS2554",
+      "message": "Expected 0 arguments, but got 2.",
+      "count": 1
+    },
+    {
+      "file": "desktop/src/dev-reload.mjs",
+      "rule": "TS2339",
+      "message": "Property 'config' does not exist on type '{ argv?: undefined[]; isPackaged?: boolean; }'.",
+      "count": 1
+    },
+    {
+      "file": "desktop/src/dev-reload.mjs",
+      "rule": "TS2554",
+      "message": "Expected 0 arguments, but got 1.",
+      "count": 7
+    },
+    {
+      "file": "desktop/src/main.mjs",
+      "rule": "TS2322",
+      "message": "Type '{ label: string; submenu: { role: string; }[]; }' is not assignable to type 'MenuItemConstructorOptions | MenuItem'.\n  Types of property 'submenu' are incompatible.\n    Type '{ role: string; }[]' is not assignable to type 'Menu | MenuItemConstructorOptions[]'.\n      Type '{ role: string; }[]' is not assignable to type 'MenuItemConstructorOptions[]'.\n        Type '{ role: string; }' is not assignable to type 'MenuItemConstructorOptions'.\n          Types of property 'role' are incompatible.\n            Type 'string' is not assignable to type '\"close\" | \"delete\" | \"reload\" | \"quit\" | \"undo\" | \"redo\" | \"cut\" | \"copy\" | \"paste\" | \"pasteAndMatchStyle\" | \"selectAll\" | \"forceReload\" | \"toggleDevTools\" | \"resetZoom\" | \"zoomIn\" | ... 32 more ... | \"windowMenu\"'.",
+      "count": 1
+    },
+    {
+      "file": "desktop/src/main.mjs",
+      "rule": "TS2322",
+      "message": "Type '{ role: string; }[] | ({ label: string; click: () => void; } | { role: \"minimize\"; })[]' is not assignable to type 'Menu | MenuItemConstructorOptions[]'.\n  Type '{ role: string; }[]' is not assignable to type 'Menu | MenuItemConstructorOptions[]'.\n    Type '{ role: string; }[]' is not assignable to type 'MenuItemConstructorOptions[]'.\n      Type '{ role: string; }' is not assignable to type 'MenuItemConstructorOptions'.\n        Types of property 'role' are incompatible.\n          Type 'string' is not assignable to type '\"close\" | \"delete\" | \"reload\" | \"quit\" | \"undo\" | \"redo\" | \"cut\" | \"copy\" | \"paste\" | \"pasteAndMatchStyle\" | \"selectAll\" | \"forceReload\" | \"toggleDevTools\" | \"resetZoom\" | \"zoomIn\" | ... 32 more ... | \"windowMenu\"'.",
+      "count": 1
+    },
+    {
+      "file": "desktop/src/main.mjs",
+      "rule": "TS2322",
+      "message": "Type 'Promise<void | { appearance: { translucency: any; }; ptt: { modifier: any; holdDelayMs: any; doubleTapMs: any; maxHoldMs: any; }; muteShortcut: any; }>' is not assignable to type 'Promise<void>'.\n  Type 'void | { appearance: { translucency: any; }; ptt: { modifier: any; holdDelayMs: any; doubleTapMs: any; maxHoldMs: any; }; muteShortcut: any; }' is not assignable to type 'void'.\n    Type '{ appearance: { translucency: any; }; ptt: { modifier: any; holdDelayMs: any; doubleTapMs: any; maxHoldMs: any; }; muteShortcut: any; }' is not assignable to type 'void'.",
+      "count": 1
+    },
+    {
+      "file": "desktop/src/main.mjs",
+      "rule": "TS2353",
+      "message": "Object literal may only specify known properties, and 'config' does not exist in type '{ argv?: any[]; isPackaged?: boolean; }'.",
+      "count": 1
+    },
+    {
+      "file": "desktop/src/main.mjs",
+      "rule": "TS2367",
+      "message": "This comparison appears to be unintentional because the types '\"idle\"' and '\"connected\"' have no overlap.",
+      "count": 8
+    },
+    {
+      "file": "desktop/src/main.mjs",
+      "rule": "TS2556",
+      "message": "A spread argument must either have a tuple type or be passed to a rest parameter.",
+      "count": 1
+    },
+    {
+      "file": "desktop/src/main.mjs",
+      "rule": "TS2722",
+      "message": "Cannot invoke an object which is possibly 'undefined'.",
+      "count": 1
+    },
+    {
+      "file": "desktop/src/ptt-helper.mjs",
+      "rule": "TS2554",
+      "message": "Expected 0 arguments, but got 1.",
+      "count": 1
+    },
+    {
+      "file": "desktop/src/settings.js",
+      "rule": "TS2339",
+      "message": "Property 'consoleDesktopSettings' does not exist on type 'Window & typeof globalThis'.",
+      "count": 1
+    },
+    {
+      "file": "desktop/src/settings.js",
+      "rule": "TS2339",
+      "message": "Property 'disabled' does not exist on type 'HTMLElement'.",
+      "count": 4
+    },
+    {
+      "file": "desktop/src/settings.js",
+      "rule": "TS2339",
+      "message": "Property 'value' does not exist on type 'HTMLElement'.",
+      "count": 12
+    },
+    {
+      "file": "desktop/src/shutdown.mjs",
+      "rule": "TS2367",
+      "message": "This comparison appears to be unintentional because the types 'void' and 'boolean' have no overlap.",
+      "count": 1
+    }
+  ]
+}

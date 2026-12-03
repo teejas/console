@@ -1,0 +1,220 @@
+# CI gates
+
+Every pull request and every push to `main` runs the checks below. CI does not
+contact model providers, invoke live executors, deploy the worker, or start the
+observability stack. Mock servers bind ephemeral loopback ports.
+
+| Workflow | Checks |
+| --- | --- |
+| `tests.yml` | Voice, executor/cloud-worker, observability policy, CI fixtures, and conditional macOS desktop/canvas suites |
+| `quality.yml` | JavaScript/Python type ratchet, monitoring coverage, actionlint |
+| `coverage.yml` | Voice, Python, and conditional macOS desktop coverage with component-specific floors |
+| `security.yml` | TruffleHog over the event's commit range |
+
+Actions use full commit SHAs with release comments, `contents: read`, no persisted
+checkout credentials, and job timeouts. Range checks use full Git history and
+validate event SHAs before using them. PR scans end at the PR head, not GitHub's
+synthetic merge commit. Push scans start at `before`; an initial push scans all
+reachable history. Other suites run against the checked-out PR merge result.
+There are no path filters that could leave a required job waiting indefinitely.
+To make CI enforce merges, configure repository rules to require the job checks;
+these files do not change GitHub repository rules or prevent direct writes to main.
+
+## Local use
+
+Requirements: Node 22 (CI pins 22.22.2), Python 3.12, Ruby for the existing YAML
+policy tests, and TruffleHog 3.99.9. Local `make ci` runs actionlint when it is
+already on `PATH`; otherwise it prints one warning and skips that check. No
+local actionlint installation is needed. CI installs actionlint 1.7.11 and
+runs the strict `make actionlint` target. Install TruffleHog from its
+[official releases](https://github.com/trufflesecurity/trufflehog/releases/tag/v3.99.9).
+
+```sh
+python3.12 -m venv .venv
+make setup
+make ci
+```
+
+`make setup` runs `npm ci --ignore-scripts` and installs `requirements-ci.txt`
+with the selected Python. JavaScript tools are development dependencies in the
+root lockfile. Python tools are pinned in `requirements-ci.txt`. Coverage tooling
+pins patched glob/minimatch overrides; `npm audit` reports zero advisories for
+this lockfile. `PYTHON` defaults to `.venv/bin/python` when present, then `python3`;
+set it explicitly to use a different Python 3.12 installation.
+
+| Target | Purpose |
+| --- | --- |
+| `make test` | All existing component suites plus CI gate fixtures |
+| `make test-desktop test-desktop-canvas` | Native desktop and canvas suites, conditional on `desktop/` |
+| `make coverage-desktop` | All desktop JavaScript source/build code under coverage, conditional on `desktop/` |
+| `make typecheck` | TypeScript `allowJs`/`checkJs` and Pyright, reject new diagnostics |
+| `make coverage` | Run suites under coverage and enforce floors |
+| `make secrets` | TruffleHog with `--fail --no-verification --fail-on-scan-errors` |
+| `make monitoring-coverage` | Check manifest completeness and actual signal emission |
+| `make actionlint` | Require actionlint and validate Actions syntax, expressions, and shell snippets |
+| `make ci` | All of the above |
+
+`BASE=origin/main HEAD=HEAD` is the local security range. Override both, for
+example `make secrets BASE=main HEAD=HEAD`. Missing refs fail. CI validates the
+event's base/head commit SHAs and uses the PR base or push's `before`; an initial
+push scans full reachable history. The local wrapper requires real base/head
+commits and reports an empty range explicitly.
+
+Observability validation runs the existing policy suite and parses dashboard
+JSON. It validates Compose and collector configuration when those tools are
+installed, and reports explicit skips when they are absent. It does not start
+containers. These optional validation skips are not claims of runtime stack health.
+
+## Components and measured baselines
+
+The baseline is measured on main `f5fb338`, which includes desktop, durable
+voice inbox delivery, canvas, and live settings. Cloud-worker tests live under
+`executors/tests/` and run with the Python suite. Desktop checks run on macOS;
+the conditional skip remains available for branches without `desktop/`.
+
+Measured on 2026-12-03 with Node 22.22.2 and Python 3.12.15:
+
+| Component | Passing tests | Line coverage | Branch coverage | Enforced line / branch floors |
+| --- | ---: | ---: | ---: | ---: |
+| Voice | 429 | 97.10% | 88.03% | 97% / 88% |
+| Desktop | 74 | 56.64% | 81.54% | 56% / 81% |
+| Executors | Python suite: 84 total | 84.58% | 71.04% | 84% / 71% |
+| Cloud-worker | Included in Python suite | 52.14% | 48.21% | 52% / 48% |
+| Observability policy | 4 | Configuration assertions, no separate producer | Not applicable | Policy assertions |
+
+Voice also enforces statement coverage >=97% and function coverage >=96%
+(measured 97.10% and 96.96%). Desktop statement/function floors are 56%/76%
+(measured 56.64%/76.97%). c8 includes all voice source, hooks, spike scripts and
+`voice/bin/` CLIs, and all desktop JavaScript source/build files, including files
+not imported by tests. Python coverage includes every executor and cloud-worker
+module, excludes test code, and enables branch measurement. The untested worker
+deploy/teardown commands count toward its floor. The floors in
+`scripts/coverage-thresholds.json` are rounded down from these measurements.
+Summaries print in every coverage job; raw reports stay in ignored `coverage/`.
+New source files are included automatically. Browser-inline client code remains
+outside Node coverage; these numbers do not claim a browser walkthrough.
+
+JavaScript configs use `tsc --noEmit`, `allowJs`, and `checkJs`; Node declarations
+are a dev dependency and new instrumentation code uses JSDoc. Desktop's config
+is `scripts/desktop-jsconfig.json` so adding it never creates a false placeholder
+`desktop/` directory. `pyrightconfig.json` checks executor/worker production code
+on Python 3.12/Linux. Optional cloud SDK imports remain part of the debt.
+
+The root baseline in `scripts/typecheck-baseline.json` is **203 errors**:
+**190 voice, 13 executors, zero additional observability/worker errors**. The
+separate desktop baseline is **52 errors**: 51 in `desktop/src/` and one in
+`desktop/scripts/`. Shared imported files are counted once. The ratchet compares
+file, diagnostic code, message, and multiplicity without line numbers. New
+errors fail even if an unrelated fix keeps the total unchanged. After fixing
+debt, run `node scripts/typecheck.mjs --update-baseline` and/or
+`--update-desktop-baseline`, review the decrease, and commit it.
+
+### Baseline reset after the reviewed code landed
+
+The owner explicitly chose to land the reviewed components first and baseline
+CI on that code. Rebasing onto `f5fb338` preserves main's application code. The
+root type baseline therefore increases **119 -> 203**; desktop stays **52**.
+Voice line/statement floors deliberately decrease **98 -> 97**, and its branch
+floor decreases **89 -> 88**. Its function floor increases **94 -> 96**. All
+executor, worker, and desktop floors stay unchanged. These are disclosed resets
+to today's measured code, not extra margin below the rounded measurements.
+The earlier scratch integration failure is superseded by this approved reset.
+
+## Secret scanning
+
+TruffleHog uses its official action pinned to v3.99.9's commit and an explicit
+binary image version. It runs `git --since-commit BASE --branch HEAD --fail
+--no-verification --no-update --fail-on-scan-errors`. The local target runs the
+same binary flags. Existing fake-secret `trufflehog:ignore` comments remain.
+[Upstream documentation](https://github.com/trufflesecurity/trufflehog/tree/v3.99.9)
+describes the range options and line-level ignore tags. Detection runs without
+credential verification against external providers. Scanning is limited to the selected commit range.
+
+## Monitoring coverage: proposal and implementation
+
+**Decision:** Use an enumerated manifest plus emission assertions now. SDK
+in-memory export assertions are established practice; requiring every route and
+state transition to declare coverage is a custom repository policy, not a
+universal standard. [OpenTelemetry's trace test package](https://pkg.go.dev/go.opentelemetry.io/otel/sdk/trace/tracetest)
+provides in-memory exporters for testing instrumentation. OpenTelemetry's
+[Weaver proposal and tools](https://opentelemetry.io/blog/2025/otel-weaver/)
+validate semantic-convention registries and live telemetry, including coverage;
+[spancheck](https://github.com/jjti/go-spancheck) is a narrower established linter
+for unclosed spans and optional status/error checks. These tools do not directly
+enumerate this application's custom delivery and executor states.
+
+A credible counterargument is Alex Eagle's
+[Google Testing article on change-detector tests](https://testing.googleblog.com/2015/01/testing-on-toilet-change-detector-tests.html):
+tests that restate implementation can fail on harmless refactors without proving
+behavior. Our static enumeration has that cost. Emission assertions therefore
+check signal type/name rather than call order or every attribute. Parser tests
+and empty-component guards reduce silent gaps, but the enumerators are heuristic
+and must evolve when code adopts a different routing or event declaration style.
+This is evidence that declared instrumentation emits, not proof of useful alerts,
+correct sampling, production ingestion, or end-to-end system health. The
+[OpenTelemetry Demo's backend tests](https://opentelemetry.io/docs/demo/tests/)
+cover another layer; they require a running stack and are outside this gate.
+
+`observability/instrumentation.json` records **3/97 (3.09%) covered** and
+**94 pending**, with reasons. Enumeration includes all **22 voice method/route
+pairs**, including GET and POST `/api/settings`, four hook endpoints, and all
+six delegated canvas routes. It also includes durable inbox states and delivery
+events, canvas transitions, transport phases, settings change/rejection events,
+bridge/session/alert/hook points, executor run states/phases, and worker routes.
+The covered points remain the real span, counter and log export primitives.
+Production call sites remain pending until OTLP wiring exists; JSONL or local
+SSE alone does not count. No covered point was removed or downgraded in this reset.
+
+`make monitoring-coverage` runs tests and prints per-component coverage. Covered
+scenarios invoke real telemetry code against an in-memory OTLP/HTTP receiver on
+an ephemeral loopback port. A covered point fails if its declared signal does
+not arrive. Negative tests disable the endpoint and change the expected signal
+to prove that silence fails. Missing or stale manifest entries also fail.
+
+CI compares with `MONITORING_BASE_REF` set to the PR base or push's `before`.
+Covered-to-pending downgrades fail unless explicitly acknowledged with a reason
+in `allowed_downgrades`. Invalid refs and malformed baseline manifests fail.
+A valid base with no manifest reports a first-addition skip; the exact 40-zero
+initial-push sentinel also skips. The local default is `origin/main`, then `main`.
+When wiring a producer, add a scenario that exercises the real behavior and mark
+its point covered. `node observability/monitoring-coverage.mjs --skeleton` prints
+pending stubs for newly discovered points. The full research and enumerator
+mapping are in [monitoring-coverage-design.md](monitoring-coverage-design.md).
+
+## Conditional desktop gates
+
+Desktop jobs are wired now without adding a placeholder `desktop/` directory.
+`make setup` installs desktop packages only when that directory exists. Packages
+are installed with lifecycle scripts disabled and `ELECTRON_SKIP_BINARY_DOWNLOAD=1`;
+the package supplies Electron declarations without downloading its runtime.
+A present directory with missing dependencies fails explicitly.
+
+Native tests and coverage run on `macos-15` because `make test` compiles the Swift
+push-to-talk helper. The canvas target calls the component's `make test-canvas`
+when the sibling voice canvas suite exists. Otherwise it runs the desktop canvas
+suite and explicitly reports the absent voice suite. JS type checking runs on
+the normal quality job after dependency setup, using
+`scripts/desktop-jsconfig.json` and a separate **52-error** desktop baseline.
+This keeps the 203-error root baseline separate. Updating the desktop baseline uses
+`node scripts/typecheck.mjs --update-desktop-baseline`.
+
+The desktop source on the rebased main was measured directly in this checkout.
+All 20 desktop JavaScript source/build files count toward coverage. The untested
+main process, preloads, browser host/settings scripts, and lint script explain
+the low line coverage; native packaging and a live Electron UI are outside these
+assertions. The GitHub macOS runner itself has not been run locally.
+
+## Follow-ups
+
+Work down type debt by package, largest first: voice (190), desktop (52), then
+executors (13). Fix the cause, reduce the relevant baseline, and keep new
+occurrences blocked. Observability and cloud-worker have no additional type debt.
+
+Add tests for the unexercised desktop entry points and worker deployment code,
+then raise each component's coverage floors as the tests land. Wire pending
+instrumentation points into OTLP and promote them to covered only after their
+real-path emission scenarios pass.
+
+Investigate the observed local settings file-watcher timeout: the live-reload
+test failed once in the full suite, then passed in isolation and in the next
+full voice run without changes. No retry policy or test assertion was changed.

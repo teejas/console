@@ -1,0 +1,22 @@
+{
+  "voice": {
+    "lines": 97,
+    "statements": 97,
+    "functions": 96,
+    "branches": 88
+  },
+  "executors": {
+    "lines": 84,
+    "branches": 71
+  },
+  "cloud-worker": {
+    "lines": 52,
+    "branches": 48
+  },
+  "desktop": {
+    "lines": 56,
+    "statements": 56,
+    "functions": 76,
+    "branches": 81
+  }
+}

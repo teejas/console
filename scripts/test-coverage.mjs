@@ -1,0 +1,60 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { test } from 'node:test';
+
+const script = fileURLToPath(new URL('./check-coverage.mjs', import.meta.url));
+const thresholds = JSON.parse(readFileSync(new URL('./coverage-thresholds.json', import.meta.url), 'utf8'));
+function fixture(t) {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'console-coverage-gate-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(path.join(dir, 'coverage/voice'), { recursive: true });
+  const write = (file, value) => writeFileSync(path.join(dir, 'coverage', file), JSON.stringify(value));
+  const run = name => spawnSync(process.execPath, [script, name], { cwd: dir, encoding: 'utf8' });
+  return { write, run };
+}
+
+test('voice coverage gate accepts sufficient coverage and fails on drops or missing metrics', t => {
+  const { write, run } = fixture(t);
+  const total = Object.fromEntries(['lines', 'statements', 'branches', 'functions'].map(metric => [metric, { pct: 99 }]));
+  write('voice/coverage-summary.json', { total });
+  assert.equal(run('voice').status, 0);
+  write('voice/coverage-summary.json', { total: { ...total, lines: { pct: thresholds.voice.lines - 0.01 } } });
+  assert.equal(run('voice').status, 1);
+  write('voice/coverage-summary.json', { total: { ...total, branches: undefined } });
+  assert.equal(run('voice').status, 1);
+});
+
+test('Python component floors are independent and empty components fail closed', t => {
+  const { write, run } = fixture(t);
+  const summary = (covered_lines, covered_branches) => ({ covered_lines, num_statements: 100, covered_branches, num_branches: 100 });
+  const files = {
+    'executors/module.py': { summary: summary(85, 72) },
+    'cloud-worker/server.py': { summary: summary(53, 49) },
+  };
+  write('python.json', { files });
+  assert.equal(run('python').status, 0);
+  write('python.json', { files: { ...files, 'cloud-worker/server.py': { summary: summary(51, 49) } } });
+  assert.equal(run('python').status, 1);
+  write('python.json', { files: { 'executors/module.py': files['executors/module.py'] } });
+  assert.notEqual(run('python').status, 0);
+});
+
+test('desktop floors apply independently to statements, lines, functions and branches', t => {
+  const dirReport = path.join('desktop', 'coverage-summary.json');
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'console-desktop-coverage-gate-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(path.join(dir, 'coverage/desktop'), { recursive: true });
+  const total = Object.fromEntries(['lines', 'statements', 'functions', 'branches'].map(metric => [metric, { pct: 100 }]));
+  const check = value => {
+    writeFileSync(path.join(dir, 'coverage', dirReport), JSON.stringify({ total: value }));
+    return spawnSync(process.execPath, [script, 'desktop'], { cwd: dir, encoding: 'utf8' });
+  };
+  assert.equal(check(total).status, 0);
+  for (const metric of Object.keys(total)) {
+    assert.equal(check({ ...total, [metric]: { pct: 0 } }).status, 1);
+  }
+});

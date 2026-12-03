@@ -1,0 +1,30 @@
+name: Secrets
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  trufflehog:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+        with:
+          node-version: '22.22.2'
+      - id: range
+        run: node scripts/ci-range.mjs >> "$GITHUB_OUTPUT"
+      - uses: trufflesecurity/trufflehog@3bd2b5887eb0efb8fa18bfd1d296032924e4ffdc # v3.99.9
+        with:
+          base: ${{ steps.range.outputs.trufflehog_base }}
+          head: ${{ steps.range.outputs.head }}
+          version: '3.99.9'
+          extra_args: --no-verification --fail-on-scan-errors

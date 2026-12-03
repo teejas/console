@@ -1,5 +1,5 @@
 OTELCOL ?= otelcol-contrib
-.PHONY: validate install-dryrun
+.PHONY: validate install-dryrun monitoring-coverage
 validate:
 	@python3 -c 'import json,pathlib; [json.loads(p.read_text()) for p in pathlib.Path(".").glob("definitions/*.json")]; print("JSON definitions parse")'
 	@node --test validate_policy.mjs
@@ -33,3 +33,9 @@ validate:
 # Print only. This target does not execute the steps or contact the network.
 install-dryrun:
 	@cat install-steps.txt
+
+# Offline: enumerates instrumentation points, checks observability/instrumentation.json,
+# and proves covered entries emit through an in-memory OTLP/HTTP receiver on loopback.
+monitoring-coverage:
+	node --test monitoring-coverage.test.mjs
+	node monitoring-coverage.mjs
