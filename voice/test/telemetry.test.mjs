@@ -4,7 +4,7 @@ import http from 'node:http';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { createTelemetry, formatTraceparent, parseTraceparent } from '../src/telemetry.mjs';
+import { createTelemetry, formatTraceparent, parseTraceparent, safeAttributes } from '../src/telemetry.mjs';
 
 const parent = `00-${'a'.repeat(32)}-${'b'.repeat(16)}-01`;
 
@@ -49,6 +49,8 @@ test('mock OTLP sink receives a parented span, delta counter and blank log with 
     model: 'sk-fakeSecret12345678', error_class: 'Bearer fake-token',
     tool_name_safe: 'eyJmYWtl.eyJmYWtl.c2lnbmF0dXJl', 'service.namespace': 'ghp_FAKESECRET123456',
     'bash_command_class': 'github_pat_FAKESECRET123456', 'host.arch': 'AKIA1234567890123456',
+    'executor.harness': 'xoxb-1234567890-FAKESECRET',
+    'executor.status': 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYFAKEKEY123',
     'os.type': 'private\n', queue: { depth: 2 }, cost_usd: Infinity };
   const span = telemetry.startSpan('voice.request', { parent, attributes: attrs });
   assert.equal(span.traceId, parseTraceparent(parent).traceId);
@@ -60,7 +62,7 @@ test('mock OTLP sink receives a parented span, delta counter and blank log with 
   assert.deepEqual(received.map(x => x.url), ['/v1/traces', '/v1/metrics', '/v1/logs']);
   assert.ok(received.every(x => x.type === 'application/json'));
   const wire = JSON.stringify(received);
-  for (const forbidden of ['PRIVATE_', 'private@', 'private-org', 'sk-fake', 'Bearer', 'ghp_', 'github_pat_', 'AKIA', 'eyJm', 'private\\n']) {
+  for (const forbidden of ['PRIVATE_', 'private@', 'private-org', 'sk-fake', 'Bearer', 'ghp_', 'github_pat_', 'AKIA', 'xoxb-', 'wJalrXUtnFEMI', 'eyJm', 'private\\n']) {
     assert.equal(wire.includes(forbidden), false, forbidden);
   }
   const exported = received[0].body.resourceSpans[0];
@@ -71,6 +73,39 @@ test('mock OTLP sink receives a parented span, delta counter and blank log with 
   assert.deepEqual(output.attributes.map(x => x.key), ['orch.session_id', 'correlation_id', 'duration_ms']);
   assert.equal(received[1].body.resourceMetrics[0].scopeMetrics[0].metrics[0].sum.aggregationTemporality, 1);
   assert.equal(received[2].body.resourceLogs[0].scopeLogs[0].logRecords[0].body.stringValue, '');
+});
+
+test('fake Slack and 40-char AWS-secret shapes are rejected in attributes and signal names without blocking safe IDs', () => {
+  const secrets = [
+    'xoxa-1234567890-FAKESECRET',
+    'xoxb-1234567890-FAKESECRET',
+    'xoxp-1234567890-FAKESECRET',
+    'xoxr-1234567890-FAKESECRET',
+    'wJalrXUtnFEMI/K7MDENG/bPxRfiCYFAKEKEY123',
+    'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789+abc',
+    'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd',
+    'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789/+==',
+  ];
+  const telemetry = createTelemetry({ env: { OTEL_EXPORTER_OTLP_ENDPOINT: 'http://127.0.0.1:4318' } });
+  try {
+    for (const secret of secrets) {
+      assert.deepEqual(safeAttributes({ model: secret }), {}, secret);
+      assert.throws(() => telemetry.startSpan(secret), TypeError, secret);
+      assert.equal(telemetry.counter(secret), false, secret);
+      assert.equal(telemetry.log(secret), false, secret);
+    }
+    assert.deepEqual(safeAttributes({
+      correlation_id: 'a'.repeat(32),
+      'executor.run_id': '12345678-1234-4123-8123-123456789012',
+      model: 'claude-sonnet-4-5-20250929',
+    }), {
+      correlation_id: 'a'.repeat(32),
+      'executor.run_id': '12345678-1234-4123-8123-123456789012',
+      model: 'claude-sonnet-4-5-20250929',
+    });
+  } finally {
+    telemetry.close();
+  }
 });
 
 test('disabled, invalid, and remote endpoints are silent no-ops', () => {

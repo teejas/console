@@ -17,8 +17,10 @@ service:
   pipelines:
     logs:
       receivers: [otlp, otlp/tailnet]
-      processors: [memory_limiter, transform/blank_log_bodies, redaction, batch]
+      processors: [memory_limiter, transform/sanitize_surfaces, redaction, batch]
     traces:
       receivers: [otlp, otlp/tailnet]
+      processors: [memory_limiter, transform/sanitize_surfaces, redaction, batch]
     metrics:
       receivers: [otlp, otlp/tailnet]
+      processors: [memory_limiter, transform/sanitize_surfaces, redaction, batch]

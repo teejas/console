@@ -1,7 +1,10 @@
 # Local observability (milestone 1, A–C)
 
-These are **reviewable files only**. No daemon is downloaded, installed, loaded,
-or enabled by this change. Part D waits for the voice inbox merge. The design is
+These are **reviewable files only** (**privacy/security hold** remains in effect
+until the real `otelcol-contrib 0.166.0` binary validates both configs and passes
+live synthetic-secret surface tests after explicit deployment approval). No
+daemon is downloaded, installed, loaded, or enabled by this change. Part D waits
+for the voice inbox merge. The design is
 [plan-observability.md](../docs/observability/plan-observability.md).
 
 The intended path is voice / interactive agents / local executor → loopback
@@ -18,12 +21,17 @@ make validate
 make install-dryrun
 ```
 
-`validate` parses the JSON definitions and launchd templates and, **if already
-present**, runs `otelcol-contrib validate` on both the loopback config and merged
-tailnet overlay. It uses temporary placeholder credentials and queue directories;
-it never starts a collector. Without that binary it explicitly reports the
-collector check as **skipped**, with acquisition instructions. Override its path
-with `make validate OTELCOL=/absolute/path/to/otelcol-contrib`.
+`validate` parses the JSON definitions and launchd templates, runs
+[validate_policy.mjs](validate_policy.mjs) (YAML parsing, allowlist parity with
+`voice/src/telemetry.mjs`, surface-sanitization rules, and RE2 fake-secret
+regression checks), and, **if already present**, runs `otelcol-contrib validate`
+on both the loopback config and merged tailnet overlay. It uses temporary
+placeholder credentials and queue directories; it never starts a collector.
+Without that binary it explicitly reports the collector check as **skipped**,
+with acquisition instructions. Override its path with
+`make validate OTELCOL=/absolute/path/to/otelcol-contrib`. Offline YAML/policy
+checks do **not** clear the privacy/security hold or substitute for real binary
+validation.
 
 `install-dryrun` only prints [install-steps.txt](install-steps.txt). It includes
 the pinned native ARM64 download URLs, published checksum files, independently
@@ -54,18 +62,39 @@ Shell startup files are not sourced. Keep credentials outside this repository.
 - The default receiver binds **127.0.0.1:4318**, HTTP only, with a 1 MiB request
   limit. OpenObserve HTTP and gRPC bind **127.0.0.1:5080/5081**. The exporter URLs
   are fixed loopback addresses in the `default` organization.
-- Every logs pipeline runs `transform/blank_log_bodies` (`set(body, "")`) before
-  redaction and export. Traces, logs and metrics all run `redaction` with
-  `allow_all_keys: false`. Its exact key list includes resource and scope keys,
-  and matches `SAFE_ATTRIBUTE_KEYS` in `voice/src/telemetry.mjs`. Token-shaped
-  values are masked, and `summary: silent` avoids echoing rejected key names.
-  Redaction precedes batching and persistent storage.
-- Each signal has one persistent exporter queue, capped at 256 requests and
-  **64 MiB per database** (`file_storage.max_size`); the three queue databases
-  together are capped at 192 MiB. This excludes daemon logs and backend data.
-  Queues reject overflow and retry with `max_elapsed_time: 0`, so retained data
-  can survive overnight sleep. Full disks/queues still drop data. The memory
-  limiter is a backpressure threshold, not an RSS guarantee.
+- Every logs, traces and metrics pipeline runs `transform/sanitize_surfaces`
+  (`error_mode: propagate`) before `redaction`, `batch`, and persistent storage.
+  Because `redaction` targets attribute maps (and does not scrub span/metric
+  names, span links, exemplars, or free-text fields), `transform/sanitize_surfaces`
+  enforces:
+  - **All signals (scope):** drop `scope.attributes` (`set(scope.attributes, nil)`);
+    normalize non-identifier or secret-shaped `scope.name` to `"redacted.scope"`
+    and clear non-identifier or secret-shaped `scope.version`.
+  - **Logs:** blank `log.body` (`""`), normalize non-identifier or secret-shaped
+    `log.event_name` to `"redacted.event"`, and clear non-standard `log.severity_text`.
+  - **Traces:** drop `span.links` (including span-link attributes), clear
+    `span.status.message` and `span.trace_state`, and normalize non-identifier or
+    secret-shaped `span.name` (`"redacted.span"`) and `spanevent.name` (`"redacted.event"`).
+  - **Metrics:** normalize non-identifier or secret-shaped `metric.name`
+    (`"redacted.metric"`), blank `metric.description`, drop `metric.metadata`, and
+    drop `datapoint.exemplars` on non-Summary metrics.
+- Traces, logs and metrics then run `redaction` with `allow_all_keys: false`. Its
+  exact key list includes resource and scope keys, and matches
+  `SAFE_ATTRIBUTE_KEYS` in `voice/src/telemetry.mjs`. `blocked_values` masks
+  Bearer, `sk-`, GitHub (`gh[pousr]_`, `github_pat_`), Slack (`xox[abpr]-`),
+  AWS access key (`AKIA...`), 40-character AWS-secret shapes, and JWT patterns,
+  and `summary: silent` avoids echoing rejected key names.
+- Exporters use `otlp_http/*` (the canonical non-deprecated exporter type in
+  `otelcol-contrib 0.166.0`, where `otlphttp` is deprecated). Each signal has one
+  persistent exporter queue bounded in two ways: `sending_queue` caps queued
+  batches at 256 requests (`sizer: requests`, `block_on_overflow: false`), and
+  `file_storage.max_size` (supported in `v0.166.0` filestorage) caps each bbolt
+  database at **64 MiB** (192 MiB total across the three exporters, excluding
+  daemon logs and backend data). Retries use `max_elapsed_time: 0` so retained
+  data can survive overnight sleep. Full disks/queues still drop data. The memory
+  limiter is a backpressure threshold, not an RSS guarantee. Both `otelcol.yaml`
+  and the merged `otelcol-tailnet.yaml` must still be validated with the real
+  `0.166.0` binary before installation.
 - `openobserve.env.example` disables telemetry, usage/error reporting, synthetics,
   profiling, RUM and self tracing, and sets 30-day retention and local disk mode.
   Review native daemon log growth separately when installing.
@@ -115,11 +144,13 @@ suppress span export. The returned context remains available with export disable
 so local JSONL correlation can still work.
 
 Executor tasks accept optional `traceparent` and `correlation_id`; unknown fields
-are still rejected. The router takes a valid `TRACEPARENT` from its Bash process
-environment and derives the correlation ID from its trace ID, for either
-transport. It never reads voice pending state. Bad inherited headers are ignored.
-The runner passes only the **validated task header**, not an ambient header,
-through `env -i` on the laptop.
+are still rejected. Precedence: a valid `TRACEPARENT` in the router's Bash
+process environment **overrides both caller-supplied `traceparent` and
+`correlation_id`**, setting `correlation_id` to the environment trace ID, for
+either transport. When environment `TRACEPARENT` is absent or invalid, the router
+preserves caller-supplied values and ignores the bad header. It never reads voice
+pending state. The runner passes only the **validated task header**, not an
+ambient header, through `env -i` on the laptop.
 
 The local telemetry env allowlist is exactly the two `CLAUDE_CODE_*TELEMETRY*`
 flags in `exec_runner.py`, `OTEL_{TRACES,METRICS,LOGS}_EXPORTER` (`otlp`/`none`),
@@ -186,6 +217,12 @@ log-record fields. `service.name` groups producers. Producer conventions:
   `cancelled`, or `outcome_unknown`; use `executor.cold_start` and
   `executor.quarantine_rejected` for the other panels.
 
+After approval and installation (before enabling live producers), run a synthetic
+probe through the real `otelcol-contrib 0.166.0` binary placing fake sensitive
+values (including `xoxb-...`, 40-char AWS-secret shapes, `sk-...`, and free text)
+on every covered surface — scope attributes/names, log body/event_name, span
+name/status/links/events, metric name/description/metadata/exemplars, and
+allowlisted/disallowed attributes — and confirm none survive into OpenObserve.
 After live wiring, check a fake request by correlation ID in Logs, follow its
 trace in Traces, and verify that secret/content fields and nonempty log bodies
 never survive. Then export the configured dashboards/alerts from the UI as a
@@ -213,6 +250,7 @@ configuration. Those require their own wiring and local ingestion verification.
 - [Collector 0.166.0 release](https://github.com/open-telemetry/opentelemetry-collector-releases/releases/tag/v0.166.0),
   [persistent exporter queues](https://github.com/open-telemetry/opentelemetry-collector/blob/v0.166.0/exporter/exporterhelper/README.md),
   [file storage limits](https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/v0.166.0/extension/storage/filestorage/README.md),
+  [transform](https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/v0.166.0/processor/transformprocessor/README.md),
   [redaction](https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/v0.166.0/processor/redactionprocessor/README.md),
   [bearer auth](https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/v0.166.0/extension/bearertokenauthextension/README.md).
 - [OpenObserve downloads](https://openobserve.ai/downloads/),

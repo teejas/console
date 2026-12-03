@@ -295,6 +295,7 @@ class ExecutorRouter:
 
     def start(self, task):
         task = TaskSpec.from_dict(task.to_dict())
+        # Valid env TRACEPARENT takes precedence over caller-supplied traceparent and correlation_id.
         parent = self.environ.get('TRACEPARENT')
         if valid_traceparent(parent):
             task = dataclasses.replace(task, traceparent=parent, correlation_id=parent.split('-')[1])

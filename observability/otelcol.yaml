@@ -1,5 +1,7 @@
-# otelcol-contrib 0.166.0. Add otelcol-tailnet.yaml as a second --config only
-# after configuring its Tailscale bind address and private bearer token file.
+# otelcol-contrib 0.166.0 (otlp_http is canonical; file_storage.max_size is
+# supported in v0.166.0). Validate this and the merged tailnet overlay with the
+# real 0.166.0 binary before installation. Add otelcol-tailnet.yaml as a second
+# --config only after configuring its Tailscale bind IP and private token file.
 receivers:
   otlp:
     protocols:
@@ -12,7 +14,8 @@ extensions:
     directory: ${env:CONSOLE_OBS_STATE}/queue
     create_directory: false
     fsync: true
-    # Per exporter database; three exporters => at most 192 MiB allocated.
+    # Per exporter bbolt database in bytes (v0.166.0 filestorage); three
+    # exporters => at most 192 MiB allocated, paired with sending_queue bounds.
     max_size: 67108864
 
 processors:
@@ -20,12 +23,51 @@ processors:
     check_interval: 1s
     limit_mib: 128
     spike_limit_mib: 32
-  transform/blank_log_bodies:
+  # Covers surfaces outside redaction's attribute/value checks: log bodies,
+  # scope attributes/names/versions, span links/names/status/trace_state,
+  # span-event names, metric names/descriptions/metadata, and exemplars.
+  transform/sanitize_surfaces:
     error_mode: propagate
     log_statements:
+      - context: scope
+        statements:
+          - set(scope.attributes, nil)
+          - 'set(scope.name, "redacted.scope") where scope.name != "" and (not IsMatch(scope.name, "^[a-zA-Z0-9@_./:-]{1,128}$") or IsMatch(scope.name, "(?i:bearer\\s+|sk-[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9]{8,}|github_pat_[a-z0-9_]{8,}|xox[abpr]-[a-z0-9-]{8,})|AKIA[A-Z0-9]{16}|eyJ[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+|(?:^|[^A-Za-z0-9/+])(?:[A-Za-z0-9/+]{40}|[A-Za-z0-9/+]{39}=|[A-Za-z0-9/+]{38}==)(?:$|[^A-Za-z0-9/+=])"))'
+          - 'set(scope.version, "") where scope.version != "" and (not IsMatch(scope.version, "^[a-zA-Z0-9_.-]{1,64}$") or IsMatch(scope.version, "(?i:bearer\\s+|sk-[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9]{8,}|github_pat_[a-z0-9_]{8,}|xox[abpr]-[a-z0-9-]{8,})|AKIA[A-Z0-9]{16}|eyJ[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+|(?:^|[^A-Za-z0-9/+])(?:[A-Za-z0-9/+]{40}|[A-Za-z0-9/+]{39}=|[A-Za-z0-9/+]{38}==)(?:$|[^A-Za-z0-9/+=])"))'
       - context: log
         statements:
-          - set(body, "")
+          - set(log.body, "")
+          - 'set(log.event_name, "redacted.event") where log.event_name != "" and (not IsMatch(log.event_name, "^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$") or IsMatch(log.event_name, "(?i:bearer\\s+|sk-[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9]{8,}|github_pat_[a-z0-9_]{8,}|xox[abpr]-[a-z0-9-]{8,})|AKIA[A-Z0-9]{16}|eyJ[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+|(?:^|[^A-Za-z0-9/+])(?:[A-Za-z0-9/+]{40}|[A-Za-z0-9/+]{39}=|[A-Za-z0-9/+]{38}==)(?:$|[^A-Za-z0-9/+=])"))'
+          - 'set(log.severity_text, "") where log.severity_text != "" and not IsMatch(log.severity_text, "^(?i:TRACE|DEBUG|INFO|WARN|WARNING|ERROR|FATAL)[0-9]?$")'
+    trace_statements:
+      - context: scope
+        statements:
+          - set(scope.attributes, nil)
+          - 'set(scope.name, "redacted.scope") where scope.name != "" and (not IsMatch(scope.name, "^[a-zA-Z0-9@_./:-]{1,128}$") or IsMatch(scope.name, "(?i:bearer\\s+|sk-[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9]{8,}|github_pat_[a-z0-9_]{8,}|xox[abpr]-[a-z0-9-]{8,})|AKIA[A-Z0-9]{16}|eyJ[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+|(?:^|[^A-Za-z0-9/+])(?:[A-Za-z0-9/+]{40}|[A-Za-z0-9/+]{39}=|[A-Za-z0-9/+]{38}==)(?:$|[^A-Za-z0-9/+=])"))'
+          - 'set(scope.version, "") where scope.version != "" and (not IsMatch(scope.version, "^[a-zA-Z0-9_.-]{1,64}$") or IsMatch(scope.version, "(?i:bearer\\s+|sk-[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9]{8,}|github_pat_[a-z0-9_]{8,}|xox[abpr]-[a-z0-9-]{8,})|AKIA[A-Z0-9]{16}|eyJ[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+|(?:^|[^A-Za-z0-9/+])(?:[A-Za-z0-9/+]{40}|[A-Za-z0-9/+]{39}=|[A-Za-z0-9/+]{38}==)(?:$|[^A-Za-z0-9/+=])"))'
+      - context: span
+        statements:
+          - set(span.links, nil)
+          - set(span.status.message, "")
+          - set(span.trace_state, "")
+          - 'set(span.name, "redacted.span") where not IsMatch(span.name, "^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$") or IsMatch(span.name, "(?i:bearer\\s+|sk-[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9]{8,}|github_pat_[a-z0-9_]{8,}|xox[abpr]-[a-z0-9-]{8,})|AKIA[A-Z0-9]{16}|eyJ[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+|(?:^|[^A-Za-z0-9/+])(?:[A-Za-z0-9/+]{40}|[A-Za-z0-9/+]{39}=|[A-Za-z0-9/+]{38}==)(?:$|[^A-Za-z0-9/+=])")'
+      - context: spanevent
+        statements:
+          - 'set(spanevent.name, "redacted.event") where not IsMatch(spanevent.name, "^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$") or IsMatch(spanevent.name, "(?i:bearer\\s+|sk-[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9]{8,}|github_pat_[a-z0-9_]{8,}|xox[abpr]-[a-z0-9-]{8,})|AKIA[A-Z0-9]{16}|eyJ[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+|(?:^|[^A-Za-z0-9/+])(?:[A-Za-z0-9/+]{40}|[A-Za-z0-9/+]{39}=|[A-Za-z0-9/+]{38}==)(?:$|[^A-Za-z0-9/+=])")'
+    metric_statements:
+      - context: scope
+        statements:
+          - set(scope.attributes, nil)
+          - 'set(scope.name, "redacted.scope") where scope.name != "" and (not IsMatch(scope.name, "^[a-zA-Z0-9@_./:-]{1,128}$") or IsMatch(scope.name, "(?i:bearer\\s+|sk-[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9]{8,}|github_pat_[a-z0-9_]{8,}|xox[abpr]-[a-z0-9-]{8,})|AKIA[A-Z0-9]{16}|eyJ[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+|(?:^|[^A-Za-z0-9/+])(?:[A-Za-z0-9/+]{40}|[A-Za-z0-9/+]{39}=|[A-Za-z0-9/+]{38}==)(?:$|[^A-Za-z0-9/+=])"))'
+          - 'set(scope.version, "") where scope.version != "" and (not IsMatch(scope.version, "^[a-zA-Z0-9_.-]{1,64}$") or IsMatch(scope.version, "(?i:bearer\\s+|sk-[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9]{8,}|github_pat_[a-z0-9_]{8,}|xox[abpr]-[a-z0-9-]{8,})|AKIA[A-Z0-9]{16}|eyJ[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+|(?:^|[^A-Za-z0-9/+])(?:[A-Za-z0-9/+]{40}|[A-Za-z0-9/+]{39}=|[A-Za-z0-9/+]{38}==)(?:$|[^A-Za-z0-9/+=])"))'
+      - context: metric
+        statements:
+          - 'set(metric.name, "redacted.metric") where not IsMatch(metric.name, "^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$") or IsMatch(metric.name, "(?i:bearer\\s+|sk-[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9]{8,}|github_pat_[a-z0-9_]{8,}|xox[abpr]-[a-z0-9-]{8,})|AKIA[A-Z0-9]{16}|eyJ[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+|(?:^|[^A-Za-z0-9/+])(?:[A-Za-z0-9/+]{40}|[A-Za-z0-9/+]{39}=|[A-Za-z0-9/+]{38}==)(?:$|[^A-Za-z0-9/+=])")'
+          - set(metric.description, "")
+          - set(metric.metadata, nil)
+      - context: datapoint
+        statements:
+          - set(datapoint.exemplars, nil) where metric.type != METRIC_DATA_TYPE_SUMMARY
   redaction:
     allow_all_keys: false
     summary: silent
@@ -71,7 +113,9 @@ processors:
       - '(?i)sk-[a-z0-9_-]{8,}'
       - '(?i)gh[pousr]_[a-z0-9]{8,}'
       - '(?i)github_pat_[a-z0-9_]{8,}'
+      - '(?i)xox[abpr]-[a-z0-9-]{8,}'
       - 'AKIA[A-Z0-9]{16}'
+      - '(?:^|[^A-Za-z0-9/+])(?:[A-Za-z0-9/+]{40}|[A-Za-z0-9/+]{39}=|[A-Za-z0-9/+]{38}==)(?:$|[^A-Za-z0-9/+=])'
       - 'eyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+'
   batch:
     send_batch_size: 128
@@ -141,13 +185,13 @@ service:
   pipelines:
     logs:
       receivers: [otlp]
-      processors: [memory_limiter, transform/blank_log_bodies, redaction, batch]
+      processors: [memory_limiter, transform/sanitize_surfaces, redaction, batch]
       exporters: [otlp_http/logs]
     traces:
       receivers: [otlp]
-      processors: [memory_limiter, redaction, batch]
+      processors: [memory_limiter, transform/sanitize_surfaces, redaction, batch]
       exporters: [otlp_http/traces]
     metrics:
       receivers: [otlp]
-      processors: [memory_limiter, redaction, batch]
+      processors: [memory_limiter, transform/sanitize_surfaces, redaction, batch]
       exporters: [otlp_http/metrics]

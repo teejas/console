@@ -58,18 +58,21 @@ class FakeHC:
 class TransportTests(unittest.TestCase):
     def test_router_derives_both_ids_from_bash_parent_for_laptop_and_cloud(self):
         parent = '00-' + 'a' * 32 + '-' + 'b' * 16 + '-01'
+        caller_parent = '00-' + 'c' * 32 + '-' + 'd' * 16 + '-01'
         laptop = Mock(); cloud = Mock()
-        spec = task(correlation_id='v-stale-1')
+        spec = task(traceparent=caller_parent, correlation_id='v-stale-1')
         router = ExecutorRouter({'console': Repository(Path('/fake/console'), 'fake/console')},
                                 laptop, cloud, command=FakeGit(), settings=SETTINGS, environ={'TRACEPARENT': parent})
         router.start(spec)
         sent = laptop.start.call_args.args[0]
         self.assertEqual(sent.traceparent, parent); self.assertEqual(sent.correlation_id, 'a' * 32)
-        router.start(task(repo='foreign/fork'))
+        cloud_spec = task(repo='foreign/fork', traceparent=caller_parent, correlation_id='v-stale-2')
+        router.start(cloud_spec)
         sent = cloud.start.call_args.args[0]
         self.assertEqual(sent.traceparent, parent); self.assertEqual(sent.correlation_id, 'a' * 32)
-        for inherited in ('', 'invalid', parent + '\n', parent.replace('a' * 32, '0' * 32)):
-            router.environ = {'TRACEPARENT': inherited}; router.start(spec)
+        for env in ({}, {'TRACEPARENT': ''}, {'TRACEPARENT': 'invalid'}, {'TRACEPARENT': parent + '\n'},
+                    {'TRACEPARENT': parent.replace('a' * 32, '0' * 32)}):
+            router.environ = env; router.start(spec)
             self.assertEqual(laptop.start.call_args.args[0], spec)
 
     def setUp(self):

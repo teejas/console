@@ -2,6 +2,7 @@ OTELCOL ?= otelcol-contrib
 .PHONY: validate install-dryrun
 validate:
 	@python3 -c 'import json,pathlib,plistlib; [json.loads(p.read_text()) for p in pathlib.Path(".").glob("definitions/*.json")]; [plistlib.loads(p.read_bytes()) for p in pathlib.Path("launchd").glob("*.plist.in")]; print("JSON definitions and launchd templates parse")'
+	@node --test validate_policy.mjs
 	@if command -v "$(OTELCOL)" >/dev/null 2>&1; then \
 	  set -eu; \
 	  validation_dir=$$(mktemp -d); trap 'rm -rf "$$validation_dir"' EXIT; \

@@ -23,8 +23,10 @@ processes. The standalone runner hash test executes only `--sha256` locally. `ma
   a full Claude model ID with or without a date suffix (aliases are rejected),
   and M1 harness/credential restrictions without dependencies.
   Optional `traceparent` (W3C version 00) and `correlation_id` fields are strictly
-  validated; the router derives both from a valid Bash `TRACEPARENT` environment
-  variable. The laptop harness receives the validated task parent plus an
+  validated; a valid Bash `TRACEPARENT` environment variable takes precedence and
+  overrides both caller-supplied `traceparent` and `correlation_id` (setting
+  `correlation_id` to the environment trace ID), while absent or invalid
+  environment headers preserve caller-supplied values. The laptop harness receives the validated task parent plus an
   explicit allowlist of loopback OTLP settings through `env -i`; content flags
   and telemetry headers never pass through. Cloud tasks retain IDs in JSON only.
   See [local observability](../observability/README.md) for the env allowlist,
