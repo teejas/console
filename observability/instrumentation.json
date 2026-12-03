@@ -192,8 +192,15 @@
       "component": "voice.delivery",
       "kind": "delivery_transition",
       "source": "voice/src/bridge.mjs",
-      "status": "pending",
-      "reason": "Application lifecycle point has no OTLP span or log; producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-reply-spoken",
+      "signal": {
+        "type": "span",
+        "name": "voice.reply.delivery",
+        "attributes": {
+          "event.name": "spoken"
+        }
+      }
     },
     {
       "id": "voice.delivery.blocked",
@@ -314,32 +321,51 @@
       "component": "voice.delivery",
       "kind": "delivery_transition",
       "source": "voice/src/bridge.mjs",
-      "status": "pending",
-      "reason": "Application lifecycle point has no OTLP span or log; producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-reply-draining",
+      "signal": {
+        "type": "log",
+        "name": "reply.draining"
+      }
     },
     {
       "id": "voice.delivery.reply_dropped",
       "component": "voice.delivery",
       "kind": "delivery_transition",
       "source": "voice/src/bridge.mjs",
-      "status": "pending",
-      "reason": "Application lifecycle point has no OTLP span or log; producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-reply-dropped",
+      "signal": {
+        "type": "span",
+        "name": "voice.reply.delivery",
+        "attributes": {
+          "event.name": "withdrawn"
+        }
+      }
     },
     {
       "id": "voice.delivery.reply_queued",
       "component": "voice.delivery",
       "kind": "delivery_transition",
       "source": "voice/src/bridge.mjs",
-      "status": "pending",
-      "reason": "Application lifecycle point has no OTLP span or log; producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-reply-queued",
+      "signal": {
+        "type": "counter",
+        "name": "reply_outbox_enqueued"
+      }
     },
     {
       "id": "voice.delivery.reply_requeued",
       "component": "voice.delivery",
       "kind": "delivery_transition",
       "source": "voice/src/bridge.mjs",
-      "status": "pending",
-      "reason": "Application lifecycle point has no OTLP span or log; producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-reply-requeued",
+      "signal": {
+        "type": "counter",
+        "name": "reply_outbox_requeued"
+      }
     },
     {
       "id": "voice.delivery.request.finished",

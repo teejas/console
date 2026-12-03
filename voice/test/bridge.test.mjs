@@ -1331,14 +1331,15 @@ test('delegations capture window settings without overwriting shared retention',
 
 // A disabled real emitter supplies W3C IDs; the wrapper observes lifecycle calls.
 function telemetryProbe() {
-  const disabled = createTelemetry({ env: {} }), spans = [], counters = [];
-  return { spans, counters,
+  const disabled = createTelemetry({ env: {} }), spans = [], counters = [], logs = [];
+  return { spans, counters, logs,
     startSpan(name, options) {
       const span = disabled.startSpan(name, options);
       const record = { name, options, span, ends: [] }; spans.push(record);
       return { ...span, end: attrs => { record.ends.push(attrs); return span.end(attrs); } };
     },
     counter: (...args) => counters.push(args),
+    log: (...args) => logs.push(args),
   };
 }
 
@@ -1419,6 +1420,52 @@ test('an unset telemetry endpoint preserves dispatch, correlation and replies as
   assert.ok(parseTraceparent(f.pending.traceparent));
   assert.equal(f.pending.correlation_id, request.requestId);
   assert.equal(f.bridge.onHookReply({ id: request.requestId, message: 'Fake answer.' }).accepted, true);
+  f.time.advance(1500);
   assert.equal(f.events.at(-1).content, 'Fake answer.');
   telemetry.close();
+});
+
+test('reply outbox telemetry links voice.reply.delivery to voice.request and records queue, drain, requeue, spoken, and drop', () => {
+  const telemetry = telemetryProbe();
+  const f = fixture({ telemetry, requestAttributes: () => ({ 'orch.session_id': 'fake-orch-session' }) });
+  const req = ask(f, 'Check deploy?', 'd1', 1000);
+  const reqSpan = telemetry.spans[0];
+  f.bridge.onHookReply({ id: req.requestId, message: 'Deploy succeeded on staging.' });
+  const deliverySpan = telemetry.spans.find(s => s.name === 'voice.reply.delivery');
+  assert.ok(deliverySpan);
+  assert.equal(deliverySpan.options.parent, reqSpan.span.traceparent);
+  assert.equal(deliverySpan.options.attributes['voice.request_id'], req.requestId);
+  assert.equal(deliverySpan.options.attributes['orch.session_id'], 'fake-orch-session');
+  assert.equal(deliverySpan.options.attributes['queue.depth'], 1);
+  assert.equal(deliverySpan.ends.length, 0);
+  assert.ok(telemetry.counters.some(([name]) => name === 'reply_outbox_enqueued'));
+
+  // Drain emits allowlisted reply.draining log.
+  f.time.advance(1150);
+  assert.ok(telemetry.logs.some(([name, attrs, ctx]) => name === 'reply.draining'
+    && attrs['voice.request_id'] === req.requestId && attrs.duration_ms === 1150
+    && ctx.traceparent === deliverySpan.span.traceparent));
+
+  // Barge-in re-parks and increments reply_outbox_requeued.
+  transcript(f, 'user', 'Hold on', 3000, 3100, 'u-barge-tel');
+  assert.ok(telemetry.counters.some(([name, value, attrs]) => name === 'reply_outbox_requeued'
+    && value === 1 && attrs['failure.count'] === 1));
+
+  // Matching output confirms spoken and ends voice.reply.delivery once with event.name = spoken.
+  transcript(f, 'assistant', 'Deploy succeeded on staging.', 3500, 3900, 'out-spoken-tel');
+  assert.equal(deliverySpan.ends.length, 1);
+  assert.equal(deliverySpan.ends[0]['event.name'], 'spoken');
+  assert.equal(deliverySpan.ends[0]['orch.session_id'], 'fake-orch-session');
+  assert.ok(deliverySpan.ends[0].duration_ms >= 1150);
+
+  // Dropped reply (withdrawn) ends voice.reply.delivery with withdrawn and increments reply_outbox_dropped.
+  const req2 = ask(f, 'Second check?', 'd2', 5000);
+  f.bridge.onHookReply({ id: req2.requestId, message: 'Never speak this secret text.' });
+  const deliverySpan2 = telemetry.spans.at(-1);
+  assert.equal(deliverySpan2.name, 'voice.reply.delivery');
+  assert.equal(f.bridge.dropOutboxReplyById(req2.requestId, 'withdrawn'), req2.requestId);
+  assert.equal(deliverySpan2.ends.length, 1);
+  assert.equal(deliverySpan2.ends[0]['event.name'], 'withdrawn');
+  assert.ok(telemetry.counters.some(([name]) => name === 'reply_outbox_dropped'));
+  assert.ok(!JSON.stringify([telemetry.spans, telemetry.counters, telemetry.logs]).includes('secret text'));
 });

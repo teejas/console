@@ -890,21 +890,23 @@ test('a 60-second orchestrator answer stays on the spoken commentary path', asyn
 
 
 async function mockTelemetry(t) {
-  const bus = new EventEmitter(), spans = [], payloads = [];
+  const bus = new EventEmitter(), spans = [], metrics = [], logs = [], payloads = [];
   const server = http.createServer((req, res) => {
     let text = '';
     req.on('data', chunk => { text += chunk; });
     req.on('end', () => {
-      assert.ok(['/v1/traces', '/v1/logs'].includes(req.url));
+      assert.ok(['/v1/traces', '/v1/metrics', '/v1/logs'].includes(req.url));
       const payload = JSON.parse(text); payloads.push(payload);
       if (req.url === '/v1/traces') spans.push(...payload.resourceSpans[0].scopeSpans[0].spans);
+      if (req.url === '/v1/metrics') metrics.push(...payload.resourceMetrics[0].scopeMetrics[0].metrics);
+      if (req.url === '/v1/logs') logs.push(...payload.resourceLogs[0].scopeLogs[0].logRecords);
       res.end('{}'); bus.emit('change');
     });
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   const telemetry = createTelemetry({ env: { OTEL_EXPORTER_OTLP_ENDPOINT: `http://127.0.0.1:${server.address().port}` }, maxInFlight: 8 });
   t.after(() => { telemetry.close(); server.closeAllConnections(); server.close(); });
-  return { telemetry, spans, payloads, bus };
+  return { telemetry, spans, metrics, logs, payloads, bus };
 }
 const spanAttributes = span => Object.fromEntries(span.attributes.map(item => [item.key, Object.values(item.value)[0]]));
 const orchIdentity = { sessionId: 'fake-orch-session', terminalId: 'fake-orch-terminal', interactivePid: 42 };
@@ -1002,3 +1004,33 @@ for (const lateAfter of ['answer_timeout', 'session_closed']) {
     assert.equal(sink.spans.length, 2);
   });
 }
+
+test('voice.reply.delivery joins the voice.request trace end to end over OTLP without leaking reply text', async t => {
+  const sink = await mockTelemetry(t);
+  const f = await fixture(t, {
+    telemetry: sink.telemetry,
+    prepareStateDir: dir => writePrivateJson(path.join(dir, 'settings.json'), { userHoldOffMs: 300, assistantHoldOffMs: 200 }),
+  });
+  await f.create();
+  const client = f.upstream.clients[0];
+  const request = await f.delegate();
+  const context = parseTraceparent(readInbox(f.stateDir).get(request.requestId).traceparent);
+  const response = await f.hook({ id: request.requestId, message: 'Confidential deployment result.', hookEvent: 'Stop',
+    ...orchIdentity, orch_session_id: orchIdentity.sessionId });
+  assert.equal(response.status, 200);
+  await until(f.bus, () => client.received.some(event => event.event_id === `ans_${request.requestId}`));
+  client.send({ type: 'session.output_transcript.delta', event_id: 'out-deliv', start_ms: 2500, end_ms: 2800, delta: 'Confidential deployment result.' });
+  await until(sink.bus, () => sink.spans.some(span => span.name === 'voice.reply.delivery'));
+  const delivery = sink.spans.find(span => span.name === 'voice.reply.delivery');
+  const attrs = spanAttributes(delivery);
+  assert.equal(delivery.traceId, context.traceId);
+  assert.equal(delivery.parentSpanId, context.spanId);
+  assert.equal(attrs['voice.request_id'], request.requestId);
+  assert.equal(attrs['orch.session_id'], orchIdentity.sessionId);
+  assert.equal(attrs['event.name'], 'spoken');
+  assert.ok(attrs['queue.depth'] >= 1);
+  assert.ok(attrs.duration_ms >= 0);
+  assert.ok(sink.metrics.some(metric => metric.name === 'reply_outbox_enqueued'));
+  assert.ok(sink.logs.some(record => record.attributes?.some(a => a.key === 'event.name' && a.value?.stringValue === 'reply.draining')));
+  assert.equal(JSON.stringify(sink.payloads).includes('Confidential deployment result'), false);
+});

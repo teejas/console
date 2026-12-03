@@ -476,6 +476,49 @@ async function hookScenario(env, mode) {
   } catch (error) { await cleanup(); throw error; }
 }
 
+/** @param {NodeJS.ProcessEnv} env @param {'queued' | 'draining' | 'requeued' | 'spoken' | 'dropped'} mode */
+async function replyOutboxScenario(env, mode) {
+  const telemetry = createTelemetry({ env });
+  let now = 0, seq = 0;
+  /** @type {Map<number, { at: number, fn: () => void }>} */
+  const timers = new Map();
+  const advance = (/** @type {number} */ ms) => {
+    const target = now + ms;
+    while (true) {
+      const next = [...timers.entries()].filter(([, timer]) => timer.at <= target)
+        .sort((a, b) => a[1].at - b[1].at || a[0] - b[0])[0];
+      if (!next) break;
+      timers.delete(next[0]); now = next[1].at; next[1].fn();
+    }
+    now = target;
+  };
+  const bridge = new VoiceBridge(/** @type {any} */ ({
+    sessionId: 'fake-monitoring-session', telemetry, now: () => now,
+    setTimer: (fn, ms) => { timers.set(++seq, { at: now + ms, fn }); return seq; },
+    clearTimer: id => timers.delete(id),
+    sendSideband: () => {}, sendToOrchestrator: () => ({ status: 'sent' }),
+  }));
+  const settle = () => new Promise(resolve => setTimeout(resolve, 25));
+  bridge.onSidebandEvent({ type: 'session.input_transcript.delta', start_ms: 0, end_ms: 100, delta: 'Fake request.' });
+  bridge.start({ requestId: 'v-outbox-mon', delegationId: 'fake-delegation', promptText: 'User: fake request',
+    transcriptEndMs: 100, settings: DEFAULT_SETTINGS });
+  bridge.onHookReply({ id: 'v-outbox-mon', message: 'Staging deploy succeeded on branch alpha.' });
+  await settle();
+  if (mode === 'dropped') {
+    bridge.dropOutboxReplyById('v-outbox-mon', 'withdrawn');
+  } else if (mode !== 'queued') {
+    advance(DEFAULT_SETTINGS.userHoldOffMs);
+    await settle();
+    if (mode === 'requeued') {
+      bridge.onSidebandEvent({ type: 'session.input_transcript.delta', start_ms: 2000, end_ms: 2100, delta: 'Hold on.' });
+    } else if (mode === 'spoken') {
+      bridge.onSidebandEvent({ type: 'session.output_transcript.delta', start_ms: 2000, end_ms: 2400,
+        delta: 'Staging deploy succeeded on branch alpha.' });
+    }
+  }
+  return () => { bridge.onSidebandEvent({ type: 'session.closed' }); telemetry.close(); };
+}
+
 // Each scenario drives real code with the given environment.
 /** @type {Record<string, (env: NodeJS.ProcessEnv) => void | (() => void | Promise<void>) | Promise<void | (() => void | Promise<void>)>>} */
 export const scenarios = {
@@ -488,6 +531,11 @@ export const scenarios = {
   'voice-request-failed': env => bridgeScenario(env, 'failed'),
   'voice-request-timed-out': env => bridgeScenario(env, 'timed_out'),
   'voice-empty-transcript': env => bridgeScenario(env, 'empty'),
+  'voice-reply-queued': env => replyOutboxScenario(env, 'queued'),
+  'voice-reply-draining': env => replyOutboxScenario(env, 'draining'),
+  'voice-reply-requeued': env => replyOutboxScenario(env, 'requeued'),
+  'voice-reply-spoken': env => replyOutboxScenario(env, 'spoken'),
+  'voice-reply-dropped': env => replyOutboxScenario(env, 'dropped'),
   'voice-hook-join': env => hookScenario(env, 'join'),
   'voice-hook-invalid-session': env => hookScenario(env, 'invalid'),
   'voice-hook-late-reply': env => hookScenario(env, 'late'),

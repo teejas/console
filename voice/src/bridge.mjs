@@ -180,6 +180,7 @@ export class VoiceBridge {
     this.userTurnSeq = 0;
     this.lastDispatchedTurnSeq = 0;
     this.requestTurnSeq = new Map();
+    this.requestTraceparent = new Map();
     this.seq = 0; this.pending = null; this.inFlight = null; this.closed = false;
     this.consumedThroughMs = -Infinity; this.emptyDelegations = 0; this.transcriptRejectReasons = new Set();
   }
@@ -205,7 +206,9 @@ export class VoiceBridge {
   }
 
   record(event, requestId, details = {}) {
-    const span = this.inFlight && this.inFlight.requestId === requestId ? this.inFlight.span : null;
+    const span = this.inFlight && this.inFlight.requestId === requestId ? this.inFlight.span
+      : this.drainingReply && this.drainingReply.id === requestId ? this.drainingReply.deliverySpan
+      : this.replyOutbox.find(item => item.kind === 'reply' && item.id === requestId)?.deliverySpan ?? null;
     try { this.log({ event, sessionId: this.sessionId, requestId: requestId ?? null,
       ...(span ? { trace_id: span.traceId, span_id: span.spanId, correlation_id: requestId } : {}), ...details }); } catch {}
   }
@@ -232,6 +235,23 @@ export class VoiceBridge {
     const duration_ms = Math.max(0, this.now() - active.startedAtMs);
     active.span.end({ ...this.requestAttributes(active.requestId), 'event.name': outcome, duration_ms });
     this.record('request.finished', active.requestId, { outcome, duration_ms });
+  }
+
+  endDeliverySpan(item, outcome, { countDrop = false } = {}) {
+    if (!item || item.kind !== 'reply') return;
+    const baseAttrs = { ...this.requestAttributes(item.id), 'voice.request_id': item.id, correlation_id: item.id };
+    if (item.deliverySpan && !item.deliverySpanEnded) {
+      item.deliverySpanEnded = true;
+      const duration_ms = Math.max(0, this.now() - item.queuedAtMs);
+      item.deliverySpan.end({ ...baseAttrs, 'event.name': outcome, duration_ms });
+    }
+    if (countDrop) this.telemetry?.counter('reply_outbox_dropped', 1, baseAttrs);
+  }
+
+  deliveryTraceDetails(item) {
+    return item?.deliverySpan
+      ? { trace_id: item.deliverySpan.traceId, span_id: item.deliverySpan.spanId, correlation_id: item.id }
+      : {};
   }
 
   retire(reason = 'superseded', outcome) {
@@ -281,10 +301,14 @@ export class VoiceBridge {
         this.clearTimer(draining.confirmTimer);
         this.drainingReply = null;
         this.markReplyState?.(draining.id, 'queued');
-        this.record('reply_dropped', draining.id, { reason: 'deferred_on_close' });
+        this.endDeliverySpan(draining, 'deferred_on_close', { countDrop: true });
+        this.record('reply_dropped', draining.id, { ...this.deliveryTraceDetails(draining), reason: 'deferred_on_close' });
       }
       for (const item of this.replyOutbox) {
-        if (item.kind === 'reply') this.record('reply_dropped', item.id, { reason: 'deferred_on_close' });
+        if (item.kind === 'reply') {
+          this.endDeliverySpan(item, 'deferred_on_close', { countDrop: true });
+          this.record('reply_dropped', item.id, { ...this.deliveryTraceDetails(item), reason: 'deferred_on_close' });
+        }
       }
       this.replyOutbox = [];
       this.pending = null;
@@ -525,6 +549,10 @@ export class VoiceBridge {
       stillWorkingSent: false, controller: new AbortController() };
     this.requestTurnSeq.set(active.requestId, originTurnSeq);
     if (this.requestTurnSeq.size > 200) this.requestTurnSeq.delete(this.requestTurnSeq.keys().next().value);
+    if (span?.traceparent) {
+      this.requestTraceparent.set(active.requestId, span.traceparent);
+      if (this.requestTraceparent.size > 200) this.requestTraceparent.delete(this.requestTraceparent.keys().next().value);
+    }
     this.inFlight = active; this.record('dispatch', active.requestId,
       { ...job.transcriptTiming, ...(job.followUpTo ? { followUpTo: job.followUpTo } : {}),
         ...(job.supersedesId ? { supersedesId: job.supersedesId } : {}) });
@@ -669,6 +697,7 @@ export class VoiceBridge {
       originTurnSeq: active.originTurnSeq,
       queuedAtMs,
       late: false,
+      traceparent: active.context?.traceparent,
     });
     this.scheduleFollowUp();
     return { accepted: true };
@@ -684,7 +713,8 @@ export class VoiceBridge {
         if (index < 0) break;
         const [dropped] = this.replyOutbox.splice(index, 1);
         this.markReplyState?.(dropped.id, 'stale');
-        this.record('reply_dropped', dropped.id, { reason: 'outbox_cap' });
+        this.endDeliverySpan(dropped, 'stale', { countDrop: true });
+        this.record('reply_dropped', dropped.id, { ...this.deliveryTraceDetails(dropped), reason: 'outbox_cap' });
       }
     }
     this.replyOutbox.push(item);
@@ -693,16 +723,17 @@ export class VoiceBridge {
 
   /**
    * Enqueue a durable orchestrator reply (in-flight or same-session late) into the floor-gated outbox.
-   * @param {{ id?: string, delegationId?: string | null, spokenText?: string, priority?: 'urgent' | 'normal', originTurnSeq?: number, queuedAtMs?: number, late?: boolean }} [options]
+   * @param {{ id?: string, delegationId?: string | null, spokenText?: string, priority?: 'urgent' | 'normal', originTurnSeq?: number, queuedAtMs?: number, late?: boolean, traceparent?: string }} [options]
    */
-  enqueueReply({ id, delegationId = null, spokenText, priority = 'normal', originTurnSeq, queuedAtMs, late = false } = {}) {
+  enqueueReply({ id, delegationId = null, spokenText, priority = 'normal', originTurnSeq, queuedAtMs, late = false, traceparent } = {}) {
     if (this.closed || !id || typeof spokenText !== 'string' || !spokenText.trim()) return false;
     if (this.drainingReply?.id === id || this.replyOutbox.some(item => item.kind === 'reply' && item.id === id)) return false;
     const now = this.now();
     const queuedAt = Number.isFinite(queuedAtMs) ? queuedAtMs : now;
     const resolvedPriority = priority === 'urgent' ? 'urgent' : 'normal';
     const resolvedOrigin = originTurnSeq ?? this.requestTurnSeq.get(id) ?? 0;
-    this.insertOutboxItem({
+    const parent = traceparent ?? this.requestTraceparent.get(id);
+    const item = {
       kind: 'reply',
       id,
       delegationId,
@@ -714,9 +745,17 @@ export class VoiceBridge {
       late: Boolean(late),
       attempts: 0,
       seq: ++this.replySeq,
-    });
+      traceparent: parent,
+      deliverySpan: null,
+      deliverySpanEnded: false,
+    };
+    this.insertOutboxItem(item);
+    const queueDepth = this.replyOutbox.filter(entry => entry.kind === 'reply').length;
+    const baseAttrs = { ...this.requestAttributes(id), 'voice.request_id': id, correlation_id: id, 'queue.depth': queueDepth };
+    item.deliverySpan = this.telemetry?.startSpan('voice.reply.delivery', { parent, attributes: baseAttrs }) ?? null;
+    this.telemetry?.counter('reply_outbox_enqueued', 1, baseAttrs);
     this.record('reply_queued', id, {
-      queueDepth: this.replyOutbox.filter(entry => entry.kind === 'reply').length,
+      queueDepth,
       priority: resolvedPriority,
       late: Boolean(late),
     });
@@ -766,14 +805,16 @@ export class VoiceBridge {
       this.clearTimer(item.confirmTimer);
       this.drainingReply = null;
       this.markReplyState?.(item.id, reason);
-      this.record('reply_dropped', item.id, { reason });
+      this.endDeliverySpan(item, reason, { countDrop: true });
+      this.record('reply_dropped', item.id, { ...this.deliveryTraceDetails(item), reason });
       return item.id;
     }
     const idx = this.replyOutbox.findIndex(entry => entry.kind === 'reply' && entry.id === id);
     if (idx < 0) return null;
     const [item] = this.replyOutbox.splice(idx, 1);
     this.markReplyState?.(item.id, reason);
-    this.record('reply_dropped', item.id, { reason });
+    this.endDeliverySpan(item, reason, { countDrop: true });
+    this.record('reply_dropped', item.id, { ...this.deliveryTraceDetails(item), reason });
     return item.id;
   }
 
@@ -796,7 +837,8 @@ export class VoiceBridge {
         this.replyOutbox.splice(i, 1);
         if (item.kind === 'reply') {
           this.markReplyState?.(item.id, 'stale');
-          this.record('reply_dropped', item.id, { reason: 'stale' });
+          this.endDeliverySpan(item, 'stale', { countDrop: true });
+          this.record('reply_dropped', item.id, { ...this.deliveryTraceDetails(item), reason: 'stale' });
         }
       }
     }
@@ -838,9 +880,13 @@ export class VoiceBridge {
     item.emittedAtMs = now;
     this.drainingReply = item;
     this.markReplyState?.(item.id, 'draining');
+    const waitMs = Math.max(0, now - item.queuedAtMs);
+    this.telemetry?.log('reply.draining',
+      { ...this.requestAttributes(item.id), 'voice.request_id': item.id, correlation_id: item.id, duration_ms: waitMs },
+      { traceparent: item.deliverySpan?.traceparent ?? item.traceparent });
     this.record('reply_draining', item.id, {
       attempt: item.attempts,
-      waitMs: Math.max(0, now - item.queuedAtMs),
+      waitMs,
       anchored,
     });
     this.emit('session.commentary.append', item.delegationId ?? null, content, eventId);
@@ -855,10 +901,14 @@ export class VoiceBridge {
     if (item.attempts < this.config.maxSpeakRetries) {
       this.insertOutboxItem(item);
       this.markReplyState?.(item.id, 'queued');
+      this.telemetry?.counter('reply_outbox_requeued', 1, {
+        ...this.requestAttributes(item.id), 'voice.request_id': item.id, correlation_id: item.id, 'failure.count': item.attempts,
+      });
       this.record('reply_requeued', item.id, { reason, attempt: item.attempts });
     } else {
       this.markReplyState?.(item.id, 'speak_failed');
-      this.record('reply_dropped', item.id, { reason: 'speak_failed', attempt: item.attempts });
+      this.endDeliverySpan(item, 'speak_failed', { countDrop: true });
+      this.record('reply_dropped', item.id, { ...this.deliveryTraceDetails(item), reason: 'speak_failed', attempt: item.attempts });
     }
     this.scheduleDrain();
   }
@@ -897,7 +947,8 @@ export class VoiceBridge {
       }
       this.markReplyState?.(item.id, 'spoken');
       this.markAnswerSpoken?.(item.id);
-      this.record('answer_spoken', item.id);
+      this.endDeliverySpan(item, 'spoken');
+      this.record('answer_spoken', item.id, this.deliveryTraceDetails(item));
       this.scheduleDrain();
       return;
     }
