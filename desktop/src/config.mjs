@@ -1,0 +1,199 @@
+import { chmodSync, closeSync, constants, fchmodSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
+
+export const DEFAULT_SHORTCUT = 'CommandOrControl+Alt+Shift+M';
+export const DEFAULT_PTT = Object.freeze({ modifier: 'either', holdDelayMs: 180, doubleTapMs: 300, maxHoldMs: 60000 });
+export const DEFAULT_APPEARANCE = Object.freeze({ translucency: 0.7 });
+
+export function defaultConfigPath(env = process.env) {
+  return env.CONSOLE_DESKTOP_CONFIG || join(homedir(), '.config', 'console-desktop', 'config.json');
+}
+
+export function appearanceMetrics(translucency) {
+  const t = typeof translucency === 'number' && Number.isFinite(translucency)
+    ? Math.min(1, Math.max(0, Math.round(translucency * 100) / 100))
+    : DEFAULT_APPEARANCE.translucency;
+  const round4 = value => Math.round(value * 10000) / 10000;
+  return Object.freeze({
+    translucency: t,
+    bgAlpha: round4(Math.pow(1 - t, 1.5)),
+    panelAlpha: round4(1 - t),
+    bubbleAlpha: round4(Math.pow(1 - t, 0.85)),
+    controlAlpha: round4(Math.pow(1 - t, 0.65)),
+  });
+}
+
+const MODIFIER_GROUPS = Object.freeze({
+  CommandOrControl: 'meta', CmdOrCtrl: 'meta', Command: 'meta', Cmd: 'meta',
+  Control: 'ctrl', Ctrl: 'ctrl',
+  Alt: 'alt', Option: 'alt',
+  Shift: 'shift',
+  Super: 'super',
+});
+const SYSTEM_SHORTCUT_DENYLIST = new Set([
+  'alt+F4',
+  'meta+0', 'meta+1', 'meta+2', 'meta+3', 'meta+4', 'meta+5', 'meta+6', 'meta+7', 'meta+8', 'meta+9',
+  'meta+shift+3', 'meta+shift+4', 'meta+shift+5', 'meta+shift+6',
+  'meta+shift+N', 'meta+shift+P', 'meta+shift+Q', 'meta+shift+T', 'meta+shift+W', 'meta+shift+Z',
+  'alt+meta+H', 'alt+meta+I', 'alt+meta+J', 'alt+meta+M', 'alt+meta+Q', 'alt+meta+W',
+  'ctrl+meta+F', 'ctrl+meta+Q',
+  'ctrl+shift+C', 'ctrl+shift+Q', 'ctrl+shift+V', 'ctrl+shift+W',
+]);
+
+function validateMuteShortcut(muteShortcut) {
+  if (muteShortcut === null) return;
+  if (typeof muteShortcut !== 'string' || muteShortcut.length > 120
+      || !/^(?:(?:CommandOrControl|Command|Control|CmdOrCtrl|Cmd|Ctrl|Alt|Option|Shift|Super)\+)+(?:[A-Z0-9]|F(?:[1-9]|1[0-9]|2[0-4]))$/.test(muteShortcut)) {
+    throw new Error('muteShortcut must be a modified letter, digit, or function-key Electron accelerator.');
+  }
+  const parts = muteShortcut.split('+');
+  const key = parts.at(-1);
+  const rawModifiers = parts.slice(0, -1);
+  const modifiers = new Set(rawModifiers.map(token => MODIFIER_GROUPS[token]));
+  if (modifiers.size !== rawModifiers.length) {
+    throw new Error('muteShortcut must not repeat modifiers.');
+  }
+  if (modifiers.size < 2 && /^[A-Z]$/.test(key)) {
+    throw new Error('muteShortcut with a letter key must use at least two distinct modifiers.');
+  }
+  const canonical = `${[...modifiers].sort().join('+')}+${key}`;
+  if (SYSTEM_SHORTCUT_DENYLIST.has(canonical)) {
+    throw new Error('muteShortcut conflicts with a reserved system shortcut.');
+  }
+}
+
+export function parseConfig(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)
+      || Object.keys(value).some(key => !['allowedOrigin', 'muteShortcut', 'ptt', 'appearance', 'devReload'].includes(key))) {
+    throw new Error('Config must contain only allowedOrigin, muteShortcut, ptt, appearance and devReload.');
+  }
+  let url;
+  try { url = new URL(value.allowedOrigin); } catch { throw new Error('allowedOrigin must be an exact HTTP(S) origin.'); }
+  if (typeof value.allowedOrigin !== 'string' || value.allowedOrigin !== url.origin
+      || url.username || url.password
+      || !(url.protocol === 'https:' || (url.protocol === 'http:' && url.hostname === '127.0.0.1'))) {
+    throw new Error('allowedOrigin must be an exact HTTPS origin, or HTTP on 127.0.0.1, without a path or trailing slash.');
+  }
+  const muteShortcut = value.muteShortcut === undefined ? DEFAULT_SHORTCUT : value.muteShortcut;
+  validateMuteShortcut(muteShortcut);
+  const input = value.ptt === undefined ? {} : value.ptt;
+  if (!input || typeof input !== 'object' || Array.isArray(input)
+      || Object.keys(input).some(key => !Object.hasOwn(DEFAULT_PTT, key))) throw new Error('Invalid ptt settings.');
+  const ptt = { ...DEFAULT_PTT, ...input };
+  if (!['left', 'right', 'either'].includes(ptt.modifier)) throw new Error('ptt.modifier must be left, right or either.');
+  for (const [key, min, max] of [['holdDelayMs', 50, 1000], ['doubleTapMs', 100, 1000], ['maxHoldMs', 1000, 600000]]) {
+    if (!Number.isInteger(ptt[key]) || ptt[key] < min || ptt[key] > max) throw new Error(`ptt.${key} must be an integer from ${min} to ${max}.`);
+  }
+  if (ptt.holdDelayMs >= ptt.maxHoldMs) throw new Error('PTT activation must be shorter than maximum hold.');
+  const appearanceInput = value.appearance === undefined ? {} : value.appearance;
+  if (!appearanceInput || typeof appearanceInput !== 'object' || Array.isArray(appearanceInput)
+      || Object.keys(appearanceInput).some(key => !Object.hasOwn(DEFAULT_APPEARANCE, key))) {
+    throw new Error('Invalid appearance settings.');
+  }
+  const rawTranslucency = appearanceInput.translucency === undefined ? DEFAULT_APPEARANCE.translucency : appearanceInput.translucency;
+  if (typeof rawTranslucency !== 'number' || !Number.isFinite(rawTranslucency) || rawTranslucency < 0 || rawTranslucency > 1) {
+    throw new Error('appearance.translucency must be a number from 0 to 1.');
+  }
+  const devReload = value.devReload === undefined ? false : value.devReload;
+  if (typeof devReload !== 'boolean') throw new Error('devReload must be a boolean.');
+  const appearance = Object.freeze({ translucency: Math.round(rawTranslucency * 100) / 100 });
+  return Object.freeze({ allowedOrigin: url.origin, muteShortcut, ptt: Object.freeze(ptt), appearance, devReload });
+}
+
+export function mergeSettings(current, patch) {
+  const base = parseConfig(current);
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)
+      || Object.keys(patch).some(key => !['muteShortcut', 'ptt', 'appearance'].includes(key))) {
+    throw new Error('Settings update may change only muteShortcut, ptt and appearance.');
+  }
+  let nextPtt = base.ptt;
+  if (patch.ptt !== undefined) {
+    if (!patch.ptt || typeof patch.ptt !== 'object' || Array.isArray(patch.ptt)
+        || Object.keys(patch.ptt).some(key => !['modifier', 'holdDelayMs', 'doubleTapMs'].includes(key))) {
+      throw new Error('Invalid ptt settings update.');
+    }
+    nextPtt = { ...base.ptt, ...patch.ptt, maxHoldMs: base.ptt.maxHoldMs };
+  }
+  let nextAppearance = base.appearance;
+  if (patch.appearance !== undefined) {
+    if (!patch.appearance || typeof patch.appearance !== 'object' || Array.isArray(patch.appearance)
+        || Object.keys(patch.appearance).some(key => key !== 'translucency')) {
+      throw new Error('Invalid appearance settings update.');
+    }
+    nextAppearance = { ...base.appearance, ...patch.appearance };
+  }
+  return parseConfig({
+    allowedOrigin: base.allowedOrigin,
+    muteShortcut: patch.muteShortcut === undefined ? base.muteShortcut : patch.muteShortcut,
+    ptt: nextPtt,
+    appearance: nextAppearance,
+    devReload: base.devReload,
+  });
+}
+
+function checkParentDir(dir, uid) {
+  let stat;
+  try { stat = lstatSync(dir); } catch { throw new Error('Config directory is unavailable.'); }
+  if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error('Config directory is invalid.');
+  if (typeof uid === 'number' && stat.uid !== uid) throw new Error('Config directory owner is invalid.');
+  if ((stat.mode & 0o022) !== 0) throw new Error('Config directory must not be group- or world-writable.');
+}
+
+function checkTargetFile(filename, uid) {
+  let stat;
+  try { stat = lstatSync(filename); } catch (error) {
+    if (error?.code === 'ENOENT') return;
+    throw new Error('Config file cannot be inspected.');
+  }
+  if (stat.isSymbolicLink() || !stat.isFile()) throw new Error('Config target must be a regular file.');
+  if (typeof uid === 'number' && stat.uid !== uid) throw new Error('Config target owner is invalid.');
+}
+
+export function saveConfig(filename, value, { uid = typeof process.getuid === 'function' ? process.getuid() : undefined } = {}) {
+  const validated = parseConfig(value);
+  const dir = dirname(filename);
+  let created = false;
+  try { lstatSync(dir); } catch (error) {
+    if (error?.code !== 'ENOENT') throw new Error('Config directory is unavailable.');
+    try {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      chmodSync(dir, 0o700);
+      created = true;
+    } catch { throw new Error('Could not create config directory.'); }
+  }
+  checkParentDir(dir, uid);
+  checkTargetFile(filename, uid);
+  const tempPath = join(dir, `.config.${randomBytes(12).toString('hex')}.tmp`);
+  let fd;
+  let tempCreated = false;
+  try {
+    fd = openSync(tempPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+    tempCreated = true;
+    fchmodSync(fd, 0o600);
+    writeFileSync(fd, `${JSON.stringify(validated, null, 2)}\n`, 'utf8');
+    fsyncSync(fd);
+    closeSync(fd);
+    fd = undefined;
+    checkParentDir(dir, uid);
+    checkTargetFile(filename, uid);
+    renameSync(tempPath, filename);
+    tempCreated = false;
+    return validated;
+  } catch (error) {
+    if (fd !== undefined) { try { closeSync(fd); } catch {} }
+    if (tempCreated) { try { unlinkSync(tempPath); } catch {} }
+    if (error instanceof Error && /^Config /.test(error.message)) throw error;
+    throw new Error(created ? 'Could not save new desktop config.' : 'Could not save desktop config.');
+  }
+}
+
+export function loadConfig(filename = defaultConfigPath()) {
+  let contents;
+  try { contents = readFileSync(filename, 'utf8'); }
+  catch { throw new Error('Cannot read desktop config. Copy desktop/config.example to ~/.config/console-desktop/config.json.'); }
+  let value;
+  try { value = JSON.parse(contents); } catch { throw new Error('Desktop config must be valid JSON.'); }
+  return parseConfig(value);
+}

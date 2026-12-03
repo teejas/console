@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Console Voice · Offline</title>
+<style>
+  :root { color-scheme: dark; font: 16px/1.6 system-ui; background: rgba(13, 18, 25, .24); color: #e6edf6; min-height: 100%; }
+  body { margin: 0; min-height: 100vh; box-sizing: border-box; padding: clamp(3.5rem, 10vh, 6rem) 1rem 2rem; background: transparent; }
+  body::before { content: ''; position: fixed; top: 0; left: 0; right: 0; height: 38px; -webkit-app-region: drag; }
+  main { box-sizing: border-box; max-width: 36rem; margin: auto; padding: 2rem; background: rgba(20, 28, 39, .54); border: 1px solid rgba(230, 237, 246, .2); border-radius: 1rem; }
+  a { display: inline-block; padding: .6rem 1rem; border-radius: .5rem; background: rgba(36, 69, 111, .86); color: white; -webkit-app-region: no-drag; }
+  a:focus-visible { outline: 2px solid #b7d4ff; outline-offset: 4px; }
+</style>
+<body>
+<main>
+<h1>Dashboard unavailable</h1>
+<p>Check that the voice server and your network or SSH forward are running, then retry.</p>
+<p><a href="{{DASHBOARD_URL}}">Retry dashboard</a></p>
+<p>Reconnecting opens the dashboard. Click Connect to start a new voice session.</p>
+</main>
+</body>
+</html>

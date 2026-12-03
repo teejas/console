@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Console Desktop Settings</title>
+  <link rel="stylesheet" href="settings.css">
+  <script src="settings.js" defer></script>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>Settings</h1>
+      <p>Changes apply live and save to your local desktop config.</p>
+    </header>
+    <form id="settingsForm" novalidate>
+      <section class="card" aria-labelledby="appearanceTitle">
+        <h2 id="appearanceTitle">Appearance</h2>
+        <div class="field">
+          <div class="label-row">
+            <label for="translucency">Window translucency</label>
+            <output id="translucencyValue" for="translucency">70%</output>
+          </div>
+          <input id="translucency" name="translucency" type="range" min="0" max="1" step="0.01" value="0.7">
+          <div class="range-scale"><span>Opaque (0)</span><span>See-through (1)</span></div>
+          <p class="hint">Adjusts backdrop and panel translucency while keeping text and controls readable.</p>
+        </div>
+      </section>
+      <section class="card" aria-labelledby="pttTitle">
+        <h2 id="pttTitle">Push-to-talk</h2>
+        <div class="field">
+          <label for="modifier">Option key</label>
+          <select id="modifier" name="modifier">
+            <option value="either">Either Option</option>
+            <option value="left">Left Option</option>
+            <option value="right">Right Option</option>
+          </select>
+        </div>
+        <div class="grid">
+          <div class="field">
+            <label for="holdDelayMs">Activation delay (ms)</label>
+            <input id="holdDelayMs" name="holdDelayMs" type="number" min="50" max="1000" step="10" required>
+            <p class="hint">50 to 1000 ms (default 180).</p>
+          </div>
+          <div class="field">
+            <label for="doubleTapMs">Double-tap window (ms)</label>
+            <input id="doubleTapMs" name="doubleTapMs" type="number" min="100" max="1000" step="10" required>
+            <p class="hint">100 to 1000 ms (default 300).</p>
+          </div>
+        </div>
+        <div class="field">
+          <label for="muteShortcut">Fallback mute shortcut</label>
+          <input id="muteShortcut" name="muteShortcut" type="text" autocomplete="off" spellcheck="false" placeholder="CommandOrControl+Alt+Shift+M">
+          <p class="hint">Used only while Option monitoring is unavailable. Leave blank to disable.</p>
+        </div>
+        <p class="notice-box">
+          Hold Option past the activation delay to talk, release to mute, or double-tap to latch. Pressing another key or clicking cancels a hold.
+          <strong>Residual limitation:</strong> a letter typed after the activation delay (180 ms by default) can follow a brief live moment because a listener cannot predict a future key press.
+        </p>
+        <p class="hint">Dashboard origin and maximum hold (<span id="maxHoldMs">60000</span> ms) are preserved from local config.</p>
+      </section>
+      <div class="actions">
+        <button id="saveButton" type="submit" class="primary">Save settings</button>
+        <button id="resetButton" type="button">Reset defaults</button>
+      </div>
+      <p id="status" class="status" role="status" aria-live="polite"></p>
+    </form>
+  </main>
+</body>
+</html>

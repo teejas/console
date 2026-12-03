@@ -1,0 +1,159 @@
+import assert from 'node:assert/strict';
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { appearanceMetrics, DEFAULT_APPEARANCE, DEFAULT_PTT, DEFAULT_SHORTCUT, loadConfig, mergeSettings, parseConfig, saveConfig } from '../src/config.mjs';
+
+test('config is explicit, frozen and defaults muteShortcut, ptt, appearance and devReload', () => {
+  const config = parseConfig({ allowedOrigin: 'https://voice.example' });
+  assert.deepEqual(config, {
+    allowedOrigin: 'https://voice.example',
+    muteShortcut: DEFAULT_SHORTCUT,
+    ptt: DEFAULT_PTT,
+    appearance: DEFAULT_APPEARANCE,
+    devReload: false,
+  });
+  assert.equal(Object.isFrozen(config), true);
+  assert.equal(Object.isFrozen(config.appearance), true);
+  assert.equal(parseConfig({ allowedOrigin: 'https://voice.example', devReload: true }).devReload, true);
+  assert.throws(() => parseConfig({ allowedOrigin: 'https://voice.example', devReload: 'yes' }));
+  assert.equal(parseConfig({ allowedOrigin: 'http://127.0.0.1:4791', muteShortcut: 'Control+Alt+F12' }).muteShortcut, 'Control+Alt+F12');
+  assert.doesNotThrow(() => parseConfig(JSON.parse(readFileSync(new URL('../config.example', import.meta.url)))));
+});
+
+test('reject absent, noncanonical, insecure remote or credential-bearing origin and malformed shortcuts', () => {
+  for (const value of [undefined, null, [], {}, { allowedOrigin: 'https://voice.example', extra: true }]) assert.throws(() => parseConfig(value));
+  for (const allowedOrigin of ['http://voice.example', 'http://localhost:4791', 'file:///tmp/a', 'app://offline/',
+    'https://voice.example/', 'https://voice.example/path', 'https://voice.example?query',
+    'https://user:pass@voice.example', 'HTTPS://VOICE.EXAMPLE', 'https://voice.example:443', 'not a url']) { // trufflehog:ignore
+    assert.throws(() => parseConfig({ allowedOrigin }), allowedOrigin);
+  }
+  for (const muteShortcut of ['', 'M', 'Control+', 'Control+Return\n', 3, 'Control+M; command',
+    'Command+C', 'Command+Q', 'Command+V', 'CommandOrControl+C', 'Cmd+Q', 'Control+C', 'Shift+M', 'Alt+A',
+    'Command+Cmd+C', 'CommandOrControl+Command+M', 'Alt+Option+M',
+    'Command+Shift+3', 'Command+Shift+4', 'Command+Shift+Q', 'Command+Control+Q', 'Command+Control+F',
+    'Command+Shift+Z', 'Command+Alt+H', 'Command+0', 'Control+Shift+C', 'Alt+F4']) {
+    assert.throws(() => parseConfig({ allowedOrigin: 'https://voice.example', muteShortcut }), String(muteShortcut));
+  }
+  for (const muteShortcut of ['CommandOrControl+Alt+Shift+M', 'Control+Alt+M', 'Control+Alt+F12', 'Control+F12', 'Option+F8']) {
+    assert.equal(parseConfig({ allowedOrigin: 'https://voice.example', muteShortcut }).muteShortcut, muteShortcut);
+  }
+});
+
+test('loads local JSON and errors never echo local data', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'console-desktop-config-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'config.json');
+  assert.throws(() => loadConfig(file), /Copy desktop\/config.example/);
+  writeFileSync(file, '{fake-private-value');
+  assert.throws(() => loadConfig(file), error => error.message === 'Desktop config must be valid JSON.');
+  writeFileSync(file, JSON.stringify({ allowedOrigin: 'https://voice.example' }));
+  assert.equal(loadConfig(file).allowedOrigin, 'https://voice.example');
+});
+
+
+test('PTT defaults to either Option with bounded delays and an optional fallback shortcut', () => {
+  const config = parseConfig({ allowedOrigin: 'https://voice.example', muteShortcut: null, ptt: { modifier: 'left', holdDelayMs: 250 } });
+  assert.equal(config.muteShortcut, null); assert.equal(config.ptt.modifier, 'left');
+  assert.equal(config.ptt.holdDelayMs, 250); assert.equal(config.ptt.doubleTapMs, 300);
+  assert.equal(Object.isFrozen(config.ptt), true);
+  for (const ptt of [null, [], { modifier: 'all' }, { holdDelayMs: 0 }, { holdDelayMs: 1001 },
+    { doubleTapMs: 10 }, { doubleTapMs: 1001 }, { maxHoldMs: 999 }, { maxHoldMs: 600001 },
+    { maxHoldMs: 1000, holdDelayMs: 1000 }, { holdDelayMs: '180' }, { extra: true }]) {
+    assert.throws(() => parseConfig({ allowedOrigin: 'https://voice.example', ptt }));
+  }
+});
+
+test('appearance validates translucency 0..1 and fades every layer smoothly to 0 only at t=1', () => {
+  assert.equal(parseConfig({ allowedOrigin: 'https://voice.example', appearance: { translucency: 0 } }).appearance.translucency, 0);
+  assert.equal(parseConfig({ allowedOrigin: 'https://voice.example', appearance: { translucency: 1 } }).appearance.translucency, 1);
+  assert.equal(parseConfig({ allowedOrigin: 'https://voice.example', appearance: { translucency: 0.724 } }).appearance.translucency, 0.72);
+  for (const appearance of [null, [], { translucency: -0.01 }, { translucency: 1.01 }, { translucency: Number.NaN },
+    { translucency: '0.5' }, { translucency: 0.5, extra: true }]) {
+    assert.throws(() => parseConfig({ allowedOrigin: 'https://voice.example', appearance }));
+  }
+  const samples = [0, 0.5, 0.8, 0.9, 0.95, 0.99, 1].map(appearanceMetrics);
+  assert.deepEqual(samples[0], { translucency: 0, bgAlpha: 1, panelAlpha: 1, bubbleAlpha: 1, controlAlpha: 1 });
+  assert.deepEqual(samples.at(-1), { translucency: 1, bgAlpha: 0, panelAlpha: 0, bubbleAlpha: 0, controlAlpha: 0 });
+  for (const key of ['bgAlpha', 'panelAlpha', 'bubbleAlpha', 'controlAlpha']) {
+    for (let i = 0; i < samples.length - 1; i++) {
+      assert.ok(samples[i][key] > 0, `${key} must be nonzero at t=${samples[i].translucency}`);
+      assert.ok(samples[i][key] > samples[i + 1][key],
+        `${key} must strictly decrease from t=${samples[i].translucency} to t=${samples[i + 1].translucency}`);
+    }
+  }
+});
+
+test('mergeSettings updates editable subset while preserving origin, maxHoldMs and devReload', () => {
+  const current = parseConfig({
+    allowedOrigin: 'https://voice.example',
+    muteShortcut: 'CommandOrControl+Alt+Shift+M',
+    ptt: { modifier: 'either', holdDelayMs: 180, doubleTapMs: 300, maxHoldMs: 45000 },
+    appearance: { translucency: 0.7 },
+    devReload: true,
+  });
+  const next = mergeSettings(current, {
+    appearance: { translucency: 0.45 },
+    ptt: { modifier: 'right', holdDelayMs: 220 },
+    muteShortcut: null,
+  });
+  assert.equal(next.allowedOrigin, 'https://voice.example');
+  assert.equal(next.ptt.maxHoldMs, 45000);
+  assert.equal(next.devReload, true);
+  assert.equal(next.ptt.modifier, 'right');
+  assert.equal(next.ptt.holdDelayMs, 220);
+  assert.equal(next.ptt.doubleTapMs, 300);
+  assert.equal(next.muteShortcut, null);
+  assert.equal(next.appearance.translucency, 0.45);
+  for (const bad of [
+    null, [], { allowedOrigin: 'https://other.example' }, { ptt: { maxHoldMs: 120000 } },
+    { appearance: { translucency: 0.5, extra: 1 } }, { extra: true },
+  ]) assert.throws(() => mergeSettings(current, bad));
+});
+
+test('saveConfig writes atomically with 0600 permissions, respects 0755 parent, and rejects unsafe parents/targets', t => {
+  const root = mkdtempSync(join(tmpdir(), 'console-desktop-save-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const sample = parseConfig({ allowedOrigin: 'https://voice.example', appearance: { translucency: 0.8 } });
+
+  const newDir = join(root, 'created');
+  const createdFile = join(newDir, 'config.json');
+  saveConfig(createdFile, sample);
+  assert.equal(lstatSync(newDir).mode & 0o777, 0o700);
+  assert.equal(lstatSync(createdFile).mode & 0o777, 0o600);
+  assert.deepEqual(loadConfig(createdFile), sample);
+  assert.deepEqual(readdirSync(newDir), ['config.json']);
+
+  const existing755 = join(root, 'existing755');
+  mkdirSync(existing755, { mode: 0o755 });
+  chmodSync(existing755, 0o755);
+  const existingFile = join(existing755, 'config.json');
+  writeFileSync(existingFile, JSON.stringify({ allowedOrigin: 'https://voice.example' }), { mode: 0o644 });
+  chmodSync(existingFile, 0o644);
+  saveConfig(existingFile, sample);
+  assert.equal(lstatSync(existing755).mode & 0o777, 0o755, 'must not silently chmod owned 0755 parent');
+  assert.equal(lstatSync(existingFile).mode & 0o777, 0o600, 'existing regular 0644 file migrates to 0600');
+
+  const writableParent = join(root, 'writable');
+  mkdirSync(writableParent);
+  chmodSync(writableParent, 0o775);
+  assert.throws(() => saveConfig(join(writableParent, 'config.json'), sample), /group- or world-writable/);
+  chmodSync(writableParent, 0o777);
+  assert.throws(() => saveConfig(join(writableParent, 'config.json'), sample), /group- or world-writable/);
+
+  const symlinkParent = join(root, 'link-dir');
+  symlinkSync(existing755, symlinkParent);
+  assert.throws(() => saveConfig(join(symlinkParent, 'config.json'), sample), /Config directory is invalid/);
+
+  const symlinkTarget = join(existing755, 'link.json');
+  symlinkSync(existingFile, symlinkTarget);
+  assert.throws(() => saveConfig(symlinkTarget, sample), /regular file/);
+
+  const dirTarget = join(existing755, 'dir-as-file');
+  mkdirSync(dirTarget);
+  assert.throws(() => saveConfig(dirTarget, sample), /regular file/);
+
+  const wrongUid = (typeof process.getuid === 'function' ? process.getuid() : 1000) + 1;
+  assert.throws(() => saveConfig(existingFile, sample, { uid: wrongUid }), /owner is invalid/);
+});

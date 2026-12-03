@@ -1,0 +1,7 @@
+/node_modules/
+/out/
+/config.local.json
+/*.p12
+/*.cer
+
+/build/

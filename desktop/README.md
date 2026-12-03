@@ -1,0 +1,310 @@
+# Console Desktop · milestones 1–2
+
+A macOS Apple Silicon Electron shell for the existing Console Voice dashboard.
+Hold either Option key to talk; release to mute. Double-tap Option to latch the
+mic on, and double-tap again to latch it off. Calls start muted. The menu bar
+shows Off, Muted, Live Mic or Latched, with Show/Hide, Disconnect and Quit.
+Closing the window hides it; Quit ends the app. Click Connect in the dashboard
+so audio starts with a user gesture.
+
+## Configure and develop (laptop only)
+
+Use Node 22.13 or newer and Xcode Command Line Tools (`swiftc`). From this directory:
+
+```sh
+npm ci
+mkdir -p ~/.config/console-desktop
+cp config.example ~/.config/console-desktop/config.json
+make test
+make dev
+```
+
+Edit the local JSON before launching. `allowedOrigin` must be ONE exact origin,
+without a trailing slash, path, query, credentials or automatic fallback:
+
+- `http://127.0.0.1:4791` with an SSH forward to the voice server;
+- `https://voice.example` as a placeholder for your private HTTPS endpoint.
+
+For a forward, run this separately, substituting your own SSH host:
+
+```sh
+ssh -N -L 4791:127.0.0.1:4791 YOUR_MINI_HOST
+```
+
+The server stays bound to its loopback address. Configure server authorization
+for the chosen HTTPS origin separately if using a proxy. The app neither starts
+the server nor reads its API key. **The server must serve this version of
+`voice/public/index.html`**: deploy the dashboard bridge changes to the server
+before testing native controls. Updating only the laptop shell is insufficient.
+
+`muteShortcut` defaults to `CommandOrControl+Alt+Shift+M` as a fallback when
+Option monitoring is unavailable. It is not registered while PTT is working.
+A modified letter, digit or function key can be configured, or `null` disables
+this fallback. Restart after editing config. Registration failure appears in
+the tray and dashboard. The fallback needs no Accessibility or Input Monitoring
+permission; the tray and dashboard mute buttons also remain available.
+
+`CONSOLE_DESKTOP_CONFIG=/absolute/path/config.json make dev` selects an alternate
+config. `config.local.json`, dependencies, build output and certificate exports
+inside this directory are gitignored. Never commit private origins or keys.
+
+The macOS window uses `titleBarStyle: 'hiddenInset'` with `backgroundColor:
+'#00000000'`, dark `under-window` vibrancy kept active when unfocused
+(`nativeTheme.themeSource = 'dark'`), and full-window content so one continuous
+frosted surface runs behind the inset traffic lights and content with no clear
+title-bar seam. When running inside the desktop bridge, the dashboard adds top
+clearance and a draggable top strip while keeping phone/browser layout
+unchanged. Open **Settings…** from the tray menu or with **Cmd+,** to adjust
+window translucency (`0` opaque to `1` clear glass, default `0.7`) and
+push-to-talk options live without reconnecting an active call. Settings are
+served strictly locally from `app://settings/` in an isolated nonpersistent
+session and saved atomically (`0600`) to `~/.config/console-desktop/config.json`,
+preserving `allowedOrigin` and `ptt.maxHoldMs`. The bundled offline page uses
+the same translucent backdrop and drag strip with a readable frosted card.
+
+## Push-to-talk and Input Monitoring
+
+The `ptt` config object has these defaults (milliseconds):
+
+```json
+{ "modifier": "either", "holdDelayMs": 180, "doubleTapMs": 300, "maxHoldMs": 60000 }
+```
+
+`modifier` accepts `left`, `right` or `either`. Activation delay accepts 50–1000
+ms, the double-tap window 100–1000 ms, and maximum hold 1000–600000 ms. Activation
+must be shorter than maximum hold. A tap must finish before activation; two
+clean releases within the double-tap window toggle the latch. Activated holds
+do not count as taps. With `either`, holding both Options counts as one hold,
+ending only when both release.
+
+A detected Option+other-key chord immediately mutes, clears any latch and
+cancels that hold until Option releases. The activation delay prevents ordinary
+fast typing chords from opening the mic. **Residual limitation:** a letter typed
+more than 180 ms into a hold can follow a brief live moment (or after your
+configured delay). A listener cannot predict a future key press. Live PTT uses
+this accepted timing tradeoff rather than waiting until release to send audio.
+
+The bundled Swift helper uses a passive `CGEventTap` and needs **Input
+Monitoring**, not Accessibility. On the laptop, open System Settings → Privacy
+& Security → Input Monitoring, add/enable the signed
+`~/Applications/Console Desktop.app`, then quit and reopen it. If macOS lists a
+responsible helper/terminal for a development run, that permission belongs to
+that process; verify the final signed app at its fixed path. No automatic
+permission-dialog control or Accessibility permission is used.
+
+The helper keeps key identities inside Swift and emits only fixed
+`ready`, `down`, `up` and `cancel` JSONL messages. It checks physical state about
+every 100 ms to recover a lost release under Secure Keyboard Entry, re-enables
+disabled taps, and enforces maximum hold. Polling never invents a new press.
+The main-process state machine also enforces maximum hold with a monotonic clock.
+Release normally mutes immediately; a missed release is recovered by polling.
+Permission loss, helper output loss, a crash, navigation, disconnect or quit
+resets PTT/latch state. Reconnecting always starts muted. Permission loss or
+helper failure enables the configured fallback shortcut after muting.
+
+The helper is built by `make swift-helper` and automatically before Forge dev
+or packaging. It is copied to `Contents/Helpers/ptt-helper`, outside asar, before
+Forge signs the complete bundle with the same identity and hardened-runtime
+settings, and with no entitlements on the helper binary itself. It is launched
+by absolute path with no shell, no inherited environment, and no unrelated key
+or pointer data sent to JavaScript.
+
+## Headless checks (Mini or laptop)
+
+```sh
+make test         # compile Swift, then node --test; pure modules and mocked preload
+make lint         # Node syntax checks, including the dashboard script
+make check        # syntax, Swift compile and tests
+make swift-helper  # compile only; never starts the listener
+node --test ../voice/test/*.test.mjs
+```
+
+The voice suite uses fake providers and temporary loopback HTTP servers; it
+needs permission to bind loopback ports. No test launches Electron, runs the keyboard listener or calls a
+paid API. Electron, packaging and signing must run only on the laptop.
+
+Dependencies are pinned and the lockfile is committed. The current Forge 8.0.1
+build-tool chain pulls `node-gyp` 12.4.0 and `tar` 7.5.24, which npm audit flags
+as high severity. This dependency is not shipped in the app. A tar 8 override
+is incompatible with node-gyp's stream extraction API; update the upstream
+build tools when they support the fixed major release. Do not force an audit
+fix that breaks packaging.
+
+## Local self-signed build (documented only; run on laptop)
+
+Use one local code-signing identity across rebuilds. The following commands
+create a private personal identity in the login keychain. OpenSSL asks for an
+export password; `security import` asks for it again. macOS may ask you to
+confirm keychain/trust changes. Keep the imported private key in your keychain.
+Do not commit any certificate or private-key files.
+
+```sh
+umask 077
+cert_dir="$(mktemp -d)"
+cat > "$cert_dir/signing.cnf" <<'CERT'
+[req]
+prompt = no
+distinguished_name = name
+x509_extensions = signing
+[name]
+CN = Console Desktop Local Signing
+[signing]
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature
+extendedKeyUsage = critical,codeSigning
+CERT
+openssl req -new -newkey rsa:3072 -nodes -x509 -days 3650 \
+  -config "$cert_dir/signing.cnf" \
+  -keyout "$cert_dir/signing.key" -out "$cert_dir/signing.pem"
+openssl pkcs12 -export -name 'Console Desktop Local Signing' \
+  -inkey "$cert_dir/signing.key" -in "$cert_dir/signing.pem" \
+  -out "$cert_dir/signing.p12"
+security import "$cert_dir/signing.p12" \
+  -k "$HOME/Library/Keychains/login.keychain-db" -T /usr/bin/codesign
+security add-trusted-cert -r trustRoot -p codeSign \
+  -k "$HOME/Library/Keychains/login.keychain-db" "$cert_dir/signing.pem"
+security find-identity -v -p codesigning
+```
+
+After verifying the identity was imported, remove the temporary private-key
+exports:
+
+```sh
+rm "$cert_dir/signing.key" "$cert_dir/signing.p12"
+```
+
+Build/sign with Forge, then install at the same path every time. Quit the old
+app before replacing it:
+
+```sh
+CONSOLE_DESKTOP_SIGN_IDENTITY='Console Desktop Local Signing' make build
+mkdir -p "$HOME/Applications"
+ditto 'out/Console Desktop-darwin-arm64/Console Desktop.app' \
+  "$HOME/Applications/Console Desktop.app"
+codesign --verify --deep --strict --verbose=2 "$HOME/Applications/Console Desktop.app"
+codesign -d --entitlements :- "$HOME/Applications/Console Desktop.app"
+codesign -dvv "$HOME/Applications/Console Desktop.app/Contents/Helpers/ptt-helper"
+open "$HOME/Applications/Console Desktop.app"
+```
+
+Without the identity variable, Forge produces an unsigned development artifact.
+Use the signed app at this fixed installation path for microphone/TCC checks;
+`make dev` can attribute permission to the parent terminal. Reusing the identity
+and path is intended to preserve TCC grants; verify that on the laptop. This
+local build has no Apple notarization or auto-start installer.
+
+Forge enables asar, the seven security fuses, hardened runtime and the supplied
+`entitlements.plist` (audio input, JIT and unsigned executable memory). Local
+signing disables Apple timestamping. Read installed fuse values without
+launching the app:
+
+```sh
+npx --no-install @electron/fuses read --app "$HOME/Applications/Console Desktop.app"
+```
+
+## Laptop manual checklist
+
+- [ ] Launch the signed app from `~/Applications/Console Desktop.app`. Missing
+  or malformed config shows a clear startup error. The configured dashboard
+  loads, and a second launch focuses the existing app.
+- [ ] With DevTools closed, verify the single continuous translucent surface
+  from behind the inset traffic lights through the content over light and dark
+  desktop backgrounds, both focused and unfocused. Check dragging via the top
+  strip, clickable header buttons, traffic-light controls, resizing and
+  Show/Hide. Stop the server and check that the offline page matches the same
+  surface and keeps its text and Retry dashboard link readable. Electron
+  documents transparency limitations while DevTools is open; validate the actual
+  appearance on the laptop with DevTools closed.
+- [ ] Click Connect. The macOS microphone prompt identifies the app and its
+  usage description. Audio works after approval. Denial remains denied until
+  changed in System Settings. A video or combined audio/video capture request
+  is denied, along with subframes and unrelated permissions.
+- [ ] Enable Input Monitoring for the signed app and reopen it. With another
+  app focused, hold either Option longer than 180 ms: the track unmutes and
+  `session.input_audio.unmute` is sent. Release: both the track and provider
+  mute, with no release tail. Repeat with the window hidden and each Option key.
+- [ ] Two quick clean taps latch on; another double-tap latches off. The tray
+  must show Latched while the mic is latched, and Muted after unlatching.
+  Long/activated holds must never accidentally latch. Change the modifier side
+  and timing settings in local config, restart and verify each choice.
+- [ ] Type Option+letter, Option+other-modifier, and Option+click/drag chords:
+  pending PTT cancels, no latch is created, and no keys, text, or pointer
+  coordinates appear in helper output. Also test the documented late-letter case
+  after activation: it must immediately mute/cancel.
+- [ ] Test with Caps Lock on (keycode 57 may read as held in physical key state
+  and cancel every Option hold; verify whether Caps Lock blocks PTT on the laptop).
+- [ ] Hold through Secure Keyboard Entry and release: polling must remute within
+  about 100 ms. Also test a chord cancel inside a Secure Input field. Hold past
+  `maxHoldMs`: automatic release must stay muted until the physical key releases
+  and a new clean hold starts. Repeat after sleep.
+- [ ] Revoke Input Monitoring or terminate the helper while held/latched: the
+  mic must mute and a warning appear. The fallback Cmd+Alt+Shift+M then toggles
+  mute globally. Reserve that combo in another app to verify its warning.
+  Re-enable Input Monitoring and reopen: the fallback is unregistered and
+  Option PTT returns. Muting does not end session usage.
+- [ ] Check the four tray icons/labels: Off, Live Mic, Muted and Latched. Window close
+  hides the page without ending the call; tray Show restores it. Disconnect
+  ends the call; the dashboard can then start a new one.
+- [ ] Open Settings via tray **Settings…** and via **Cmd+,**. Drag the
+  translucency slider across `0..1` and confirm both endpoints stay readable,
+  native vibrancy turns off at `0`, and changes apply live to the dashboard
+  without dropping an active voice call. Change Option key side, activation
+  delay, double-tap window and fallback shortcut, save, and verify they apply
+  live, persist to `~/.config/console-desktop/config.json` with mode `0600`,
+  and preserve `allowedOrigin` and `ptt.maxHoldMs`.
+- [ ] In a laptop development session, use DevTools (View → Toggle Developer Tools) to try an off-origin link, redirect, frame navigation and popup,
+  including a different port or scheme. They must be blocked; no external
+  browser opens. Verify `window.require` is absent and the frozen
+  `window.consoleVoiceDesktop` has only `onCommand`, `reportState`,
+  `getCapabilities`, `getAppearance` and `onAppearance`. Verify remote, foreign,
+  and offline frames cannot open or write Settings. A same-origin non-dashboard
+  navigation resets the tray; Open dashboard restores the dashboard.
+- [ ] Quit mid-call via the tray and via Cmd+Q. The renderer sends
+  `session.close` and confirms `session.closed` before exit. Also quit while
+  connecting and while a disconnect is already pending. On provider/network
+  failure, exit is bounded to 25 seconds and closure is logged as unconfirmed.
+- [ ] Start with the server/forward unavailable: the bundled offline page
+  appears. Restore the server, click Retry dashboard, then Connect. During an
+  existing call, stop the server long enough for two failed health checks
+  (5-second interval, 3-second check timeout). The app attempts graceful close
+  before showing offline, with at most another 25 seconds of waiting. Restart
+  the server and retry; no call starts automatically and no origin changes.
+- [ ] Rebuild with the same identity and replace at the fixed path. Verify
+  microphone permission remains usable and the installed entitlements/fuses
+  have the expected values.
+
+## Security and API details
+
+The Voice session is dedicated to the dashboard. All three renderer navigation
+hooks allow only its exact origin; popups, webviews, downloads and screen capture
+are denied. The offline protocol serves exactly `app://offline/` and has no
+permission or IPC privileges. The local Settings window runs in a separate
+nonpersistent session serving only `app://settings/` with a strict CSP (no
+inline scripts or styles), denies all permissions/popups/downloads, and requires
+exact Settings webContents, main frame, `app://settings` origin and exact URL
+for its IPC channels. The renderer is sandboxed with Node integration disabled,
+context isolation enabled, and an enforced CSP.
+
+Both media permission handlers validate the main frame, the Voice webContents
+identity and the exact configured origin. Electron's check callback uses
+`details.mediaType === 'audio'`; its request callback uses exactly
+`details.mediaTypes === ['audio']`. The OS prompt runs only after that guard.
+Every incoming IPC message also validates sender identity, main-frame identity
+and effective origin. The preload discards IPC event objects and exposes no
+raw IPC or filesystem API.
+
+The renderer remains the source of mic state. Quit commands receive a private
+internal acknowledgement through the same three-method bridge; they only claim
+closure when the existing disconnect path confirms it. The shell does not
+implement auto-updates or login items.
+
+Primary API references: [Electron security](https://www.electronjs.org/docs/latest/tutorial/security),
+[permissions](https://www.electronjs.org/docs/latest/api/session),
+[navigation](https://www.electronjs.org/docs/latest/api/web-contents),
+[Forge fuses](https://www.electronforge.io/config/plugins/fuses),
+[signing options](https://github.com/electron/osx-sign/blob/v2.2.0/src/types.ts),
+[tar 8 migration](https://github.com/isaacs/node-tar/blob/main/CHANGELOG.md),
+[Electron 45 window options](https://github.com/electron/electron/blob/v45.6.0/docs/api/structures/base-window-options.md),
+[macOS transparent window controls](https://github.com/electron/electron/blob/v45.6.0/shell/browser/native_window_mac.mm#L226-L252),
+[transparency limitations](https://www.electronjs.org/docs/latest/tutorial/custom-window-styles#limitations),
+[Apple Input Monitoring](https://developer.apple.com/videos/play/wwdc2019/701/).

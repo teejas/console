@@ -1,0 +1,13 @@
+{
+  "allowedOrigin": "http://127.0.0.1:4791",
+  "muteShortcut": "CommandOrControl+Alt+Shift+M",
+  "ptt": {
+    "modifier": "either",
+    "holdDelayMs": 180,
+    "doubleTapMs": 300,
+    "maxHoldMs": 60000
+  },
+  "appearance": {
+    "translucency": 0.7
+  }
+}
