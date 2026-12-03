@@ -100,7 +100,7 @@ export class VoiceInbox {
     }
   }
 
-  create({ id, sessionId, transcript, supersedesId = null, followUpTo = null, settings = undefined, traceparent = undefined, correlation_id = undefined }) {
+  create({ id, sessionId, transcript, supersedesId = null, followUpTo = null, settings = undefined, traceparent = undefined, correlation_id = undefined, targetName = undefined }) {
     this.expire();
     if (this.entries.has(id)) throw new Error('Duplicate voice request');
     for (const entry of this.entries.values()) {
@@ -109,7 +109,7 @@ export class VoiceInbox {
       }
     }
     return this.append({ op: 'create', id, seq: ++this.sequence, sessionId, createdAtMs: this.now(),
-      state: 'pending', transcript, supersedesId, followUpTo, ...(settings ? { settings } : {}),
+      state: 'pending', targetName, updates: [], transcript, supersedesId, followUpTo, ...(settings ? { settings } : {}),
       ...(traceparent ? { traceparent, correlation_id } : {}), replyText: null, spokenText: null,
       replySpoken: false, replyState: null, replyPriority: null, replyQueuedAtMs: null, replySpokenAtMs: null,
       late: false, lateSurfacedAtMs: null, failed: false, error: null, reason: null });
@@ -131,8 +131,8 @@ export class VoiceInbox {
 
   requeue(id) {
     const entry = this.entries.get(id);
-    if (entry?.state === 'delivered' && entry.deliveryMethod === 'hc-send') {
-      return this.transition(id, 'pending', { deliveredAtMs: null, deliveryMethod: null });
+    if (entry?.state === 'delivered' && ['hc-send', 'session-socket'].includes(entry.deliveryMethod)) {
+      return this.transition(id, 'pending', { deliveredAtMs: null, deliveryMethod: null, orchSessionId: null, terminalId: null, interactivePid: null });
     }
     return null;
   }
@@ -142,16 +142,42 @@ export class VoiceInbox {
     const entry = this.entries.get(id), previousState = this.state(entry);
     if (!identity?.sessionId) return { valid: false, state: previousState };
     if (previousState === 'acked') return { valid: sameSession(entry, identity), state: previousState, entry };
-    if (previousState !== 'delivered') return { valid: false, state: previousState };
+    if (previousState !== 'delivered') return { valid: false, state: previousState, reason: entry?.reason };
     if (entry.orchSessionId && !sameSession(entry, identity)) return { valid: false, state: previousState };
     this.transition(id, 'acked', { deliveredAtMs: entry.deliveredAtMs ?? this.now(), ackedAtMs: this.now(),
       orchSessionId: identity.sessionId, terminalId: identity.terminalId, interactivePid: identity.interactivePid });
     return { valid: true, state: previousState, entry };
   }
 
+  reviveUnacked(id, identity, windowMs = 60_000) {
+    const entry = this.entries.get(id);
+    if (entry?.state !== 'withdrawn' || entry.reason !== 'socket_unacked' || !Number.isFinite(entry.withdrawnAtMs)
+        || this.now() - entry.withdrawnAtMs > windowMs || this.now() < entry.withdrawnAtMs
+        || !identity?.sessionId || entry.terminalId !== identity.terminalId) return false;
+    this.transition(id, 'acked', { ackedAtMs: this.now(), reason: null,
+      orchSessionId: identity.sessionId, interactivePid: identity.interactivePid });
+    return true;
+  }
+
+  recordUpdate(id, update) {
+    const entry = this.entries.get(id);
+    if (entry?.state !== 'answered' || !Number.isFinite(entry.answeredAtMs) || this.now() - entry.answeredAtMs >= this.deliveredTtlMs
+        || this.now() < entry.answeredAtMs || (entry.updates?.length ?? 0) >= 3) return null;
+    this.transition(id, 'answered', { updates: [...(entry.updates ?? []), { ...update, replyState: 'queued', replySpoken: false }] });
+    return entry.updates.at(-1);
+  }
+
+  markUpdateState(id, updateId, replyState) {
+    const entry = this.entries.get(id);
+    if (!entry?.updates?.some(update => update.updateId === updateId)) return null;
+    if (!['spoken', 'surfaced_silent'].includes(replyState)) replyState = 'queued';
+    return this.transition(id, entry.state, { updates: entry.updates.map(update => update.updateId === updateId
+      ? { ...update, replyState, replySpoken: replyState === 'spoken' } : update) });
+  }
+
   withdraw(id, reason = 'withdrawn') {
     const entry = this.entries.get(id);
-    if (liveStates.has(this.state(entry))) this.transition(id, 'withdrawn', { reason });
+    if (liveStates.has(this.state(entry))) this.transition(id, 'withdrawn', { reason, withdrawnAtMs: this.now() });
   }
 
   answer(id, fields = {}) {
@@ -192,6 +218,7 @@ export class VoiceInbox {
 
   unspokenPriorReplies(sessionId, limit = 5) {
     return this.history({ limit: 200 })
+      .flatMap(entry => [entry, ...(entry.updates ?? []).map(update => ({ ...entry, ...update, id: update.updateId, originalId: entry.id, lateSurfacedAtMs: null }))])
       .filter(entry => entry.state === 'answered'
         && entry.replySpoken !== true
         && entry.lateSurfacedAtMs == null

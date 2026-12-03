@@ -199,6 +199,7 @@ function startAssetUpdates() {
 startAssetUpdates();
 
 const settingLabels = {
+  orchTransport: 'Request transport',
   presendMs: 'Pre-send checks', sendMs: 'Send timeout', ackWaitMs: 'Hook acknowledgement',
   settleMs: 'Stop settle time', stabilityGapMs: 'Screen read gap', requestTimeoutMs: 'Request transport timeout', answerTimeoutMs: 'Answer timeout',
   pendingTtlMs: 'Queued request lifetime', transcriptWindowMs: 'Transcript window', transcriptCapChars: 'Prompt character cap',
@@ -221,6 +222,7 @@ function validSettingNumber(value, isFloat) {
 }
 function renderSettings(schema) {
   for (const key of Object.keys(settingLabels)) {
+    if (key === 'orchTransport') { if (!['hc', 'auto', 'socket'].includes(schema?.values?.[key])) throw new Error('Invalid settings'); continue; }
     const range = schema?.ranges?.[key], isFloat = isFloatRange(range);
     if (!validSettingNumber(schema?.values?.[key], isFloat) || !validSettingNumber(schema?.defaults?.[key], isFloat)
         || !validSettingNumber(range?.min, isFloat) || !validSettingNumber(range?.max, isFloat)) throw new Error('Invalid settings');
@@ -231,7 +233,10 @@ function renderSettings(schema) {
     if (!control) {
       const field = document.createElement('div'); field.className = 'setting-field';
       const label = document.createElement('label'); label.htmlFor = `setting-${key}`; label.textContent = labelText;
-      const input = document.createElement('input'); input.id = label.htmlFor; input.type = 'number'; input.step = '1'; input.required = true;
+      const input = document.createElement(key === 'orchTransport' ? 'select' : 'input'); input.id = label.htmlFor;
+      if (key === 'orchTransport') {
+        for (const value of ['hc', 'auto', 'socket']) { const option = document.createElement('option'); option.value = value; option.textContent = value; input.append(option); }
+      } else { input.type = 'number'; input.step = '1'; input.required = true; }
       const hint = document.createElement('span'); hint.id = `${input.id}-hint`; hint.className = 'setting-hint';
       const error = document.createElement('span'); error.id = `${input.id}-error`; error.className = 'setting-error';
       input.setAttribute('aria-describedby', `${hint.id} ${error.id}`);
@@ -242,6 +247,7 @@ function renderSettings(schema) {
       field.append(label, input, hint, error); $('settingsFields').append(field);
       control = { input, hint, error }; settingsControls.set(key, control);
     }
+    if (key === 'orchTransport') { control.input.value = schema.values[key]; control.hint.textContent = 'hc: terminal · auto: socket with fallback · socket: strict'; continue; }
     const range = schema.ranges[key], { min, max } = range, isFloat = isFloatRange(range);
     const fmt = v => isFloat ? String(v) : v.toLocaleString();
     const unit = key === 'transcriptCapChars' ? 'characters' : isFloat ? 'RMS' : 'ms';
@@ -270,6 +276,7 @@ async function saveSettings(event) {
   if (!settingsSchema || settingsSaving) return;
   const values = {}, errors = {};
   for (const [key, { input }] of settingsControls) {
+    if (key === 'orchTransport') { values[key] = input.value; if (!['hc', 'auto', 'socket'].includes(input.value)) errors[key] = 'Invalid transport.'; continue; }
     const value = input.value.trim() === '' ? NaN : Number(input.value);
     const range = settingsSchema.ranges[key], { min, max } = range, isFloat = isFloatRange(range);
     const valid = isFloat ? Number.isFinite(value) && value >= min && value <= max : Number.isInteger(value) && value >= min && value <= max;
@@ -369,7 +376,7 @@ function renderInbox(entries) {
     if (rec.time.dateTime !== iso) rec.time.dateTime = iso;
     setText(rec.time, date.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }));
     setClass(rec.state, `state-pill state-${entry.state}`); setText(rec.state, entry.state);
-    if (entry.state === 'answered' && entry.replySpoken === false) {
+    if (entry.state === 'answered' && (entry.replySpoken === false || entry.updates?.some(update => update.replyState === 'queued'))) {
       if (!rec.unread) {
         rec.unread = document.createElement('span'); rec.unread.className = 'state-pill state-unread';
         rec.unread.textContent = 'unread';
@@ -381,7 +388,8 @@ function renderInbox(entries) {
     setText(rec.transcript, preview(entry.transcript));
     if (rec.transcript.title !== entry.transcript) rec.transcript.title = entry.transcript;
     if (entry.state === 'answered') {
-      const replyText = typeof entry.replyText === 'string' && entry.replyText ? entry.replyText : 'No reply text recorded.';
+      const replyText = [typeof entry.replyText === 'string' && entry.replyText ? entry.replyText : 'No reply text recorded.',
+        ...(entry.updates ?? []).map(update => update.replyText)].join('\n\n');
       if (!rec.reply) {
         rec.reply = document.createElement('p'); rec.reply.className = 'inbox-reply';
         rec.row.append(rec.reply);

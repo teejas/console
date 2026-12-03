@@ -1,3 +1,6 @@
+import { z } from 'zod';
+
+export const ORCH_TRANSPORTS = ['hc', 'auto', 'socket'];
 export const SETTINGS_RANGES = Object.freeze(Object.fromEntries(Object.entries({
   presendMs: [2000, 20000], sendMs: [5000, 60000], ackWaitMs: [5000, 60000],
   settleMs: [500, 10000], stabilityGapMs: [300, 5000], requestTimeoutMs: [15000, 180000],
@@ -8,7 +11,7 @@ export const SETTINGS_RANGES = Object.freeze(Object.fromEntries(Object.entries({
 }).map(([key, [min, max, step]]) => [key, Object.freeze(step === undefined ? { min, max } : { min, max, step })])));
 
 export const DEFAULT_SETTINGS = Object.freeze({
-  presendMs: 5000, sendMs: 15000, ackWaitMs: 15000, settleMs: 2000, stabilityGapMs: 1000,
+  orchTransport: 'hc', presendMs: 5000, sendMs: 15000, ackWaitMs: 15000, settleMs: 2000, stabilityGapMs: 1000,
   requestTimeoutMs: 45000, answerTimeoutMs: 120000, pendingTtlMs: 900000, transcriptWindowMs: 600000, transcriptCapChars: 4000,
   userHoldOffMs: 1500, pttUserHoldOffMs: 500, assistantHoldOffMs: 800,
   userRmsThreshold: 0.015, assistantRmsThreshold: 0.008,
@@ -25,13 +28,14 @@ export function validateSettings(patch, previous = DEFAULT_SETTINGS) {
     throw new SettingsValidationError({ settings: 'Expected an object of settings.' });
   }
   for (const [key, value] of Object.entries(patch)) {
-    if (!Object.hasOwn(SETTINGS_RANGES, key)) errors[key] = 'Unknown setting.';
+    if (key === 'orchTransport') {
+      if (!z.enum(['hc', 'auto', 'socket']).safeParse(value).success) errors[key] = 'Use hc, auto, or socket.';
+    } else if (!Object.hasOwn(SETTINGS_RANGES, key)) errors[key] = 'Unknown setting.';
     else {
       const range = SETTINGS_RANGES[key];
       const isFloat = range.step !== undefined && !Number.isInteger(range.step);
-      const valid = isFloat
-        ? typeof value === 'number' && Number.isFinite(value) && value >= range.min && value <= range.max
-        : Number.isInteger(value) && value >= range.min && value <= range.max;
+      const schema = z.number().min(range.min).max(range.max);
+      const valid = (isFloat ? schema : schema.int()).safeParse(value).success;
       if (!valid) {
         errors[key] = isFloat
           ? `Use a number from ${range.min} to ${range.max}.`

@@ -6,36 +6,36 @@ import { DEFAULT_SETTINGS, SETTINGS_RANGES, SettingsValidationError, validateSet
 
 // One-shot readers use defaults on missing/invalid files. A running store can
 // retain its last good snapshot and report why a reload was rejected.
-export function readSettingsFile(file, { previous = DEFAULT_SETTINGS, onRejected = () => {} } = {}) {
+export function readSettingsFile(file, { previous = DEFAULT_SETTINGS, defaults = DEFAULT_SETTINGS, onRejected = () => {} } = {}) {
   try {
     try { lstatSync(file); }
     catch (error) {
       if (error.code !== 'ENOENT') throw error;
-      return DEFAULT_SETTINGS;
+      return defaults;
     }
     ensureStateDirectory(path.dirname(file), { create: false });
     const content = loadPrivateFile(file, { label: 'voice settings', exactMode: 0o600, requireOwner: true });
-    return validateSettings(JSON.parse(content));
+    return validateSettings(JSON.parse(content), defaults);
   } catch (error) { onRejected(error); return previous; }
 }
 
 export class VoiceSettings {
-  constructor({ file, log = () => {}, debounceMs = 150 }) {
+  constructor({ file, log = () => {}, debounceMs = 150, defaults = DEFAULT_SETTINGS }) {
     this.file = path.resolve(file); this.log = log; this.debounceMs = debounceMs;
-    this.values = DEFAULT_SETTINGS; this.closed = false; this.listeners = new Set();
+    this.defaults = defaults; this.values = defaults; this.closed = false; this.listeners = new Set();
     this.reload(); this.startWatching();
   }
 
   snapshot() { return this.values; }
   subscribe(listener) { this.listeners.add(listener); return () => this.listeners.delete(listener); }
-  describe() { return { values: this.values, defaults: DEFAULT_SETTINGS, ranges: SETTINGS_RANGES }; }
+  describe() { return { values: this.values, defaults: this.defaults, ranges: SETTINGS_RANGES }; }
 
   reportRejected(source, error) {
     // Fixed reasons and schema keys only: never log file contents or paths.
     this.log({ event: 'settings.rejected', source,
       reason: error instanceof SettingsValidationError ? 'validation' : error instanceof SyntaxError ? 'invalid_json' : 'unsafe_or_unreadable_file',
       ...(error instanceof SettingsValidationError ? { errors: Object.fromEntries(
-        Object.entries(error.errors).filter(([key]) => Object.hasOwn(SETTINGS_RANGES, key) || key === 'settings')) } : {}) });
+        Object.entries(error.errors).filter(([key]) => Object.hasOwn(SETTINGS_RANGES, key) || key === 'orchTransport' || key === 'settings')) } : {}) });
   }
 
   swap(values, source) {
@@ -48,7 +48,7 @@ export class VoiceSettings {
   }
 
   reload() {
-    this.swap(readSettingsFile(this.file, { previous: this.values,
+    this.swap(readSettingsFile(this.file, { previous: this.values, defaults: this.defaults,
       onRejected: error => this.reportRejected('file', error) }), 'file');
   }
 

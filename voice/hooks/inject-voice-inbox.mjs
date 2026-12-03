@@ -13,17 +13,20 @@ export async function injectVoiceInbox({ input, env = process.env, identityImpl 
     if (hookEvent === 'UserPromptSubmit') {
       const match = typeof input.prompt === 'string' && input.prompt.match(/^\[voice:([A-Za-z0-9_-]+)\](?:\s|$)/);
       if (!match) {
-        await hookPost('state', { ...identity, hookEvent }, { env, ...options, signal });
+        await hookPost('state', { ...identity, hookEvent, ...(env.CLAUDE_CODE_MESSAGING_SOCKET ? { socketPath: env.CLAUDE_CODE_MESSAGING_SOCKET } : {}) }, { env, ...options, signal });
         return null;
       }
       const result = await hookPost('ack', { ...identity, hookEvent, id: match[1] }, { env, ...options, signal });
+      if (!result.valid && result.state === 'withdrawn' && result.reason === 'socket_unacked') {
+        return { decision: 'block', reason: 'Voice request was already withdrawn; do not execute it.' };
+      }
       return result.ok && result.valid ? reminder(result.entry, hookEvent) : null;
     }
     if ((hookEvent === 'Stop' && input.stop_hook_active) || !pendingFlag(env)) {
-      await hookPost('state', { ...identity, hookEvent }, { env, ...options, signal });
+      await hookPost('state', { ...identity, hookEvent, ...(env.CLAUDE_CODE_MESSAGING_SOCKET ? { socketPath: env.CLAUDE_CODE_MESSAGING_SOCKET } : {}) }, { env, ...options, signal });
       return null;
     }
-    const result = await hookPost('claim', { ...identity, hookEvent }, { env, ...options, signal });
+    const result = await hookPost('claim', { ...identity, hookEvent, ...(env.CLAUDE_CODE_MESSAGING_SOCKET ? { socketPath: env.CLAUDE_CODE_MESSAGING_SOCKET } : {}) }, { env, ...options, signal });
     return result.ok ? reminder(result.entry, hookEvent) : null;
   } catch { return null; }
 }

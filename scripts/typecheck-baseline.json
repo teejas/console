@@ -1,11 +1,11 @@
 {
   "version": 1,
-  "total": 110,
+  "total": 84,
   "diagnostics": [
     {
       "file": "executors/cloud_invoke.py",
       "rule": "reportArgumentType",
-      "message": "Argument of type \"int\" cannot be assigned to parameter \"value\" of type \"str\" in function \"__setitem__\"\n  \"int\" is not assignable to \"str\"",
+      "message": "Argument of type \"int\" cannot be assigned to parameter \"value\" of type \"str\" in function \"__setitem__\"\n\u00a0\u00a0\"int\" is not assignable to \"str\"",
       "count": 1
     },
     {
@@ -23,7 +23,7 @@
     {
       "file": "executors/exec_runner.py",
       "rule": "reportArgumentType",
-      "message": "Argument of type \"Unknown | None\" cannot be assigned to parameter \"x\" of type \"_SupportsFloatOrIndex\" in function \"isfinite\"\n  Type \"Unknown | None\" is not assignable to type \"_SupportsFloatOrIndex\"\n    Type \"None\" is not assignable to type \"_SupportsFloatOrIndex\"\n      \"None\" is incompatible with protocol \"SupportsFloat\"\n        \"__float__\" is not present\n      \"None\" is incompatible with protocol \"SupportsIndex\"\n        \"__index__\" is not present",
+      "message": "Argument of type \"Unknown | None\" cannot be assigned to parameter \"x\" of type \"_SupportsFloatOrIndex\" in function \"isfinite\"\n\u00a0\u00a0Type \"Unknown | None\" is not assignable to type \"_SupportsFloatOrIndex\"\n\u00a0\u00a0\u00a0\u00a0Type \"None\" is not assignable to type \"_SupportsFloatOrIndex\"\n\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\"None\" is incompatible with protocol \"SupportsFloat\"\n\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\"__float__\" is not present\n\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\"None\" is incompatible with protocol \"SupportsIndex\"\n\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\"__index__\" is not present",
       "count": 1
     },
     {
@@ -198,66 +198,6 @@
       "file": "voice/src/canvas.mjs",
       "rule": "TS2339",
       "message": "Property 'title' does not exist on type '{}'.",
-      "count": 1
-    },
-    {
-      "file": "voice/src/inbox-delivery.mjs",
-      "rule": "TS18048",
-      "message": "'lastProgress' is possibly 'undefined'.",
-      "count": 2
-    },
-    {
-      "file": "voice/src/inbox-delivery.mjs",
-      "rule": "TS2339",
-      "message": "Property 'ackTimeoutMs' does not exist on type 'InboxDelivery'.",
-      "count": 1
-    },
-    {
-      "file": "voice/src/inbox-delivery.mjs",
-      "rule": "TS2339",
-      "message": "Property 'clearTimer' does not exist on type 'InboxDelivery'.",
-      "count": 1
-    },
-    {
-      "file": "voice/src/inbox-delivery.mjs",
-      "rule": "TS2339",
-      "message": "Property 'getSettings' does not exist on type 'InboxDelivery'.",
-      "count": 1
-    },
-    {
-      "file": "voice/src/inbox-delivery.mjs",
-      "rule": "TS2339",
-      "message": "Property 'inbox' does not exist on type 'InboxDelivery'.",
-      "count": 14
-    },
-    {
-      "file": "voice/src/inbox-delivery.mjs",
-      "rule": "TS2339",
-      "message": "Property 'log' does not exist on type 'InboxDelivery'.",
-      "count": 3
-    },
-    {
-      "file": "voice/src/inbox-delivery.mjs",
-      "rule": "TS2339",
-      "message": "Property 'onBlocked' does not exist on type 'InboxDelivery'.",
-      "count": 1
-    },
-    {
-      "file": "voice/src/inbox-delivery.mjs",
-      "rule": "TS2339",
-      "message": "Property 'setTimer' does not exist on type 'InboxDelivery'.",
-      "count": 1
-    },
-    {
-      "file": "voice/src/inbox-delivery.mjs",
-      "rule": "TS2339",
-      "message": "Property 'transport' does not exist on type 'InboxDelivery'.",
-      "count": 1
-    },
-    {
-      "file": "voice/src/inbox-delivery.mjs",
-      "rule": "TS2551",
-      "message": "Property 'onDelivered' does not exist on type 'InboxDelivery'. Did you mean 'delivered'?",
       "count": 1
     },
     {

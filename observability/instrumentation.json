@@ -1035,6 +1035,177 @@
       "source": "voice/src/server.mjs",
       "status": "pending",
       "reason": "Startup lifecycle log for tailnet HTTPS bind; mirrors server.listening without an OTLP signal."
+    },
+    {
+      "id": "voice.http.POST /internal/hook/register",
+      "component": "voice.http",
+      "kind": "route",
+      "source": "voice/src/server.mjs",
+      "status": "covered",
+      "scenario": "voice-socket-delivered",
+      "signal": {
+        "type": "span",
+        "name": "voice.request",
+        "attributes": {
+          "executor.transport": "session-socket"
+        }
+      }
+    },
+    {
+      "id": "voice.session.front.socket_registered",
+      "component": "voice.session",
+      "kind": "session_transition",
+      "source": "voice/src/server.mjs",
+      "status": "covered",
+      "scenario": "voice-socket-delivered",
+      "signal": {
+        "type": "span",
+        "name": "voice.request",
+        "attributes": {
+          "executor.transport": "session-socket"
+        }
+      }
+    },
+    {
+      "id": "voice.session.front.socket_version_changed",
+      "component": "voice.session",
+      "kind": "session_transition",
+      "source": "voice/src/server.mjs",
+      "status": "covered",
+      "scenario": "voice-socket-version",
+      "signal": {
+        "type": "log",
+        "name": "front.socket_version_changed"
+      }
+    },
+    {
+      "id": "voice.hook.registerFrontSocket",
+      "component": "voice.hook",
+      "kind": "hook",
+      "source": "voice/hooks/register-front-socket.mjs",
+      "status": "covered",
+      "scenario": "voice-socket-delivered",
+      "signal": {
+        "type": "span",
+        "name": "voice.request",
+        "attributes": {
+          "executor.transport": "session-socket"
+        }
+      }
+    },
+    {
+      "id": "voice.hook.gateFrontSendMessage",
+      "component": "voice.hook",
+      "kind": "hook",
+      "source": "voice/hooks/gate-front-send-message.mjs",
+      "status": "covered",
+      "scenario": "front-message-policy",
+      "signal": {
+        "type": "log",
+        "name": "front.message_policy"
+      }
+    },
+    {
+      "id": "voice.session.front.socket_register_skipped",
+      "component": "voice.session",
+      "kind": "session_transition",
+      "source": "voice/hooks/register-front-socket.mjs",
+      "status": "covered",
+      "scenario": "front-register-skipped",
+      "signal": {
+        "type": "log",
+        "name": "front.socket_register_skipped"
+      }
+    },
+    {
+      "id": "voice.inbox.delivery.inbox.socket_circuit_closed",
+      "component": "voice.inbox.delivery",
+      "kind": "delivery_transition",
+      "source": "voice/src/inbox-delivery.mjs",
+      "status": "covered",
+      "scenario": "voice-socket-recovery",
+      "signal": {
+        "type": "log",
+        "name": "inbox.socket_circuit_closed"
+      }
+    },
+    {
+      "id": "voice.inbox.delivery.inbox.socket_circuit_open",
+      "component": "voice.inbox.delivery",
+      "kind": "delivery_transition",
+      "source": "voice/src/inbox-delivery.mjs",
+      "status": "covered",
+      "scenario": "voice-socket-unacked",
+      "signal": {
+        "type": "counter",
+        "name": "voice_socket_circuit_open"
+      }
+    },
+    {
+      "id": "voice.inbox.delivery.inbox.socket_fallback",
+      "component": "voice.inbox.delivery",
+      "kind": "delivery_transition",
+      "source": "voice/src/inbox-delivery.mjs",
+      "status": "covered",
+      "scenario": "voice-socket-fallback",
+      "signal": {
+        "type": "counter",
+        "name": "voice_socket_fallback",
+        "attributes": {
+          "error_class": "unregistered"
+        }
+      }
+    },
+    {
+      "id": "voice.inbox.delivery.inbox.socket_revived",
+      "component": "voice.inbox.delivery",
+      "kind": "delivery_transition",
+      "source": "voice/src/inbox-delivery.mjs",
+      "status": "covered",
+      "scenario": "voice-socket-recovery",
+      "signal": {
+        "type": "log",
+        "name": "inbox.socket_revived"
+      }
+    },
+    {
+      "id": "voice.inbox.delivery.inbox.socket_unacked",
+      "component": "voice.inbox.delivery",
+      "kind": "delivery_transition",
+      "source": "voice/src/inbox-delivery.mjs",
+      "status": "covered",
+      "scenario": "voice-socket-unacked",
+      "signal": {
+        "type": "counter",
+        "name": "voice_socket_unacked"
+      }
+    },
+    {
+      "id": "voice.inbox.delivery.inbox.socket_wait_capped",
+      "component": "voice.inbox.delivery",
+      "kind": "delivery_transition",
+      "source": "voice/src/inbox-delivery.mjs",
+      "status": "covered",
+      "scenario": "voice-socket-recovery",
+      "signal": {
+        "type": "log",
+        "name": "inbox.socket_wait_capped"
+      }
+    },
+    {
+      "id": "voice.reply.update",
+      "component": "voice.reply",
+      "kind": "span",
+      "source": "voice/src/server.mjs",
+      "status": "covered",
+      "scenario": "voice-escalation-update",
+      "signal": {
+        "type": "span",
+        "name": "voice.reply.update",
+        "attributes": {
+          "event.name": "deferred_on_close"
+        }
+      }
     }
   ]
 }

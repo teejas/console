@@ -1,3 +1,4 @@
+import net from 'node:net';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -100,6 +101,7 @@ async function fixture(t, options = {}) {
     closeTimeoutMs: 50, WebSocketImpl: options.WebSocketImpl || RecoveringWebSocket,
     closeRetryMs: options.closeRetryMs, statusRetentionMs: options.statusRetentionMs,
     hookIdleSettleMs: options.hookIdleSettleMs, screenStabilityMs: options.screenStabilityMs,
+    readTargetImpl: options.readTargetImpl ?? (async () => ({ state: 'live', address: 'fake-orch', status: { app: 'claude-code', state: 'idle' } })),
     readOrchestratorStatus: options.readOrchestratorStatus, telemetry: options.telemetry,
     log: entry => { logs.push(entry); bus.emit('change'); },
     hcExecFileImpl: options.hcExecFileImpl,
@@ -119,7 +121,7 @@ async function fixture(t, options = {}) {
   const url = `http://127.0.0.1:${server.address().port}`;
   const create = () => fetch(`${url}/api/session`, { method: 'POST', headers: { Origin: url, 'Content-Type': 'application/json' }, body: JSON.stringify({ sdp: offer }) });
   const hook = (body, headers = {}) => fetch(`${url}/internal/hook/stop`, { method: 'POST',
-    headers: { Authorization: `Bearer ${hookToken}`, 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body) });
+    headers: { Authorization: `Bearer ${hookToken}`, 'Content-Type': 'application/json', ...headers }, body: JSON.stringify({ sessionId: 'fake-orch-session', terminalId: 'fake-orch', interactivePid: 42, ...body }) });
   const delegate = async () => {
     const client = upstream.clients.at(-1);
     client.send({ type: 'session.input_transcript.delta', event_id: 'input-1', start_ms: 1000, end_ms: 1100, delta: 'What is next?' });
@@ -592,7 +594,7 @@ test('HTTP ack cannot consume a queued pending ID even with valid orch identity 
   const before = readFileSync(path.join(f.stateDir, 'inbox.jsonl'), 'utf8');
   const response = await fetch(`${f.url}/internal/hook/ack`, { method: 'POST',
     headers: { Authorization: `Bearer ${hookToken}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ id: request.requestId, sessionId: 'fake-orch', terminalId: 'fake-terminal', interactivePid: 42, hookEvent: 'UserPromptSubmit' }) });
+    body: JSON.stringify({ id: request.requestId, sessionId: 'fake-orch', terminalId: 'fake-orch', interactivePid: 42, hookEvent: 'UserPromptSubmit' }) });
   assert.equal(response.status, 409); assert.equal((await response.json()).state, 'pending');
   assert.equal(readFileSync(path.join(f.stateDir, 'inbox.jsonl'), 'utf8'), before);
   assert.equal(readInbox(f.stateDir).get(request.requestId).state, 'pending');
@@ -693,10 +695,10 @@ test('barge-in while draining re-parks reply via outbox without instructions.app
   await until(f.bus, () => client.received.some(event => event.content?.startsWith('Got it')));
   const claim = await fetch(`${f.url}/internal/hook/claim`, { method: 'POST',
     headers: { Authorization: `Bearer ${hookToken}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ sessionId: 'orch-1', terminalId: 'term-1', interactivePid: 42, hookEvent: 'Stop' }) });
+    body: JSON.stringify({ sessionId: 'orch-1', terminalId: 'fake-orch', interactivePid: 42, hookEvent: 'Stop' }) });
   assert.equal(claim.status, 200);
   assert.equal((await claim.json()).entry.id, request.requestId);
-  const reply = await f.hook({ id: request.requestId, sessionId: 'orch-1', terminalId: 'term-1',
+  const reply = await f.hook({ id: request.requestId, sessionId: 'orch-1', terminalId: 'fake-orch',
     interactivePid: 42, hookEvent: 'Stop', message: 'Build finished cleanly.' });
   assert.equal(reply.status, 200);
   await until(f.bus, () => client.received.some(event => event.event_id === `ans_${request.requestId}`));
@@ -855,7 +857,7 @@ test('hook idle delivery requires Stop, no newer prompt/tool, settle window, sta
 test('file reload in a live session applies to the next request and preserves the active snapshot', async t => {
   const f = await fixture(t); await f.create(); const first = await f.delegate();
   assert.equal(first.settings.requestTimeoutMs, 45000); assert.equal(first.settings.pendingTtlMs, 900000);
-  const changed = { presendMs: 8000, sendMs: 20000, ackWaitMs: 10000, settleMs: 3000,
+  const changed = { orchTransport: 'hc', presendMs: 8000, sendMs: 20000, ackWaitMs: 10000, settleMs: 3000,
     stabilityGapMs: 2000, requestTimeoutMs: 60000, answerTimeoutMs: 180000, pendingTtlMs: 1200000,
     transcriptWindowMs: 900000, transcriptCapChars: 1000,
     userHoldOffMs: 1200, pttUserHoldOffMs: 400, assistantHoldOffMs: 600,
@@ -920,7 +922,7 @@ async function mockTelemetry(t) {
   return { telemetry, spans, metrics, logs, payloads, bus, flush: () => telemetry.flush() };
 }
 const spanAttributes = span => Object.fromEntries(span.attributes.map(item => [item.key, Object.values(item.value)[0]]));
-const orchIdentity = { sessionId: 'fake-orch-session', terminalId: 'fake-orch-terminal', interactivePid: 42 };
+const orchIdentity = { sessionId: 'fake-orch-session', terminalId: 'fake-orch', interactivePid: 42 };
 
 test('Stop session joins the request span and JSONL context, with only allowlisted metadata on the wire', async t => {
   const sink = await mockTelemetry(t), f = await fixture(t, { telemetry: sink.telemetry });
@@ -1138,4 +1140,80 @@ test('SIGTERM exits within ~2.5 s when the OTLP sink hangs', async t => {
   assert.equal(code, 0);
   assert.equal(signal, null);
   assert.ok(elapsed >= 1800 && elapsed < 3500, `expected bounded ~2 s SIGTERM exit on hung sink, got ${Math.round(elapsed)} ms`);
+});
+
+
+test('phase2 terminal authority ignores foreign hooks and re-resolves a restarted front', async t => {
+  let address = 'term-front';
+  const f = await fixture(t, { env: { VOICE_ORCH_TERMINAL: 'front' }, sendResult: { status: 'busy' },
+    readTargetImpl: async () => ({ state: 'live', address, status: { app: 'claude-code', state: 'idle' } }) });
+  await f.create(); const request = await f.delegate();
+  const post = (route, body) => fetch(`${f.url}/internal/hook/${route}`, { method: 'POST',
+    headers: { Authorization: `Bearer ${hookToken}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const identity = { sessionId: 'front-1', terminalId: 'term-orch', interactivePid: 42 };
+  for (const route of ['state', 'claim']) {
+    const result = await post(route, { ...identity, hookEvent: 'PostToolUse' }); assert.equal((await result.json()).ignored, true);
+  }
+  for (const route of ['ack', 'stop', 'register']) assert.equal((await post(route, { ...identity, id: request.requestId, message: 'forged' })).status, 409);
+  assert.equal(readInbox(f.stateDir).get(request.requestId).state, 'pending');
+  address = 'term-front-2';
+  const good = { ...identity, terminalId: address, hookEvent: 'PostToolUse' };
+  const claimed = await (await post('claim', good)).json(); assert.equal(claimed.entry.id, request.requestId);
+  const status = await (await fetch(`${f.url}/api/session/live_test1/status`)).json(); assert.equal(status.target.terminal, 'front');
+});
+
+test('phase2 registration, real socket delivery and restart/post-call updates preserve floor-gated replies', async t => {
+  let address = 'front-terminal';
+  const f = await fixture(t, { env: { VOICE_ORCH_TERMINAL: 'front', VOICE_ORCH_TRANSPORT: 'auto' },
+    readTargetImpl: async () => ({ state: 'live', address, status: { app: 'claude-code', state: 'idle' } }) });
+  const sock = path.join(f.stateDir, 'front.sock'), frames = [];
+  const uds = net.createServer(socket => { let text = ''; socket.on('data', data => text += data); socket.on('end', () => { frames.push(JSON.parse(text)); f.bus.emit('change'); }); });
+  uds.listen(sock); await once(uds, 'listening'); chmodSync(sock, 0o600);
+  t.after(() => new Promise(resolve => uds.close(resolve)));
+  const post = (route, body, extra = {}) => fetch(`${f.url}/internal/hook/${route}`, { method: 'POST',
+    headers: { Authorization: `Bearer ${hookToken}`, 'Content-Type': 'application/json', ...extra }, body: JSON.stringify(body) });
+  let identity = { sessionId: 'front-session', terminalId: address, interactivePid: process.pid };
+  const registration = { ...identity, socketPath: sock, claudeVersion: '2.1.336' };
+  assert.equal((await post('register', registration, { Authorization: 'Bearer wrong' })).status, 403);
+  assert.equal((await post('register', registration, { 'X-Forwarded-For': '192.0.2.1' })).status, 403);
+  assert.equal((await post('register', { ...registration, socketPath: 'relative' })).status, 400);
+  assert.equal((await post('register', registration)).status, 200);
+  assert.equal(statSync(path.join(f.stateDir, 'front-socket.json')).mode & 0o777, 0o600);
+  await f.create();
+  const client = f.upstream.clients[0];
+  client.send({ type: 'session.input_transcript.delta', start_ms: 1000, end_ms: 1100, delta: 'A socket request.' });
+  client.send({ type: 'session.delegation.created', offset_ms: 1100, delegation: { id: 'socket-delegation', target: 'client' } });
+  await until(f.bus, () => frames.length === 1);
+  const entry = [...readInbox(f.stateDir).values()][0];
+  assert.equal((await post('ack', { ...identity, id: entry.id, hookEvent: 'UserPromptSubmit' })).status, 200);
+  assert.equal((await post('stop', { ...identity, id: entry.id, message: 'Sent to the orchestrator.', hookEvent: 'Stop' })).status, 200);
+  await until(f.bus, () => client.received.some(event => event.event_id === `ans_${entry.id}`));
+  assert.equal(f.requests.length, 0);
+  client.send({ type: 'session.input_transcript.delta', start_ms: 1400, end_ms: 1500, delta: 'Still speaking.' });
+  address = 'front-restarted'; identity = { ...identity, terminalId: address, sessionId: 'front-session-2' };
+  assert.equal((await post('register', { ...identity, socketPath: sock, claudeVersion: '99.0.0' })).status, 200);
+  assert.ok(f.logs.some(row => row.event === 'front.socket_version_changed'));
+  assert.equal((await post('stop', { ...identity, id: entry.id, message: 'Work completed.', update: true })).status, 200);
+  assert.equal(readInbox(f.stateDir).get(entry.id).updates[0].replyState, 'queued');
+  const close = await fetch(`${f.url}/api/session/live_test1/close`, { method: 'POST', headers: { Origin: f.url } }); assert.equal(close.status, 200);
+  assert.equal((await post('stop', { ...identity, id: entry.id, message: 'A post-call update.', update: true })).status, 200);
+  assert.equal((await post('stop', { ...identity, id: entry.id, message: 'Last update.', update: true })).status, 200);
+  assert.equal((await post('stop', { ...identity, id: entry.id, message: 'Too many.', update: true })).status, 409);
+  const dashboard = await (await fetch(`${f.url}/api/inbox`)).json(); assert.equal(dashboard.entries[0].updates.length, 3);
+  await f.create();
+  await until(f.bus, () => f.upstream.clients[1].received.some(event => event.type === 'session.thinking.append'));
+  assert.ok(readInbox(f.stateDir).get(entry.id).updates.some(update => update.replyState === 'surfaced_silent'));
+  const change = await fetch(`${f.url}/api/settings`, { method: 'POST', headers: { Origin: f.url, 'Content-Type': 'application/json' }, body: JSON.stringify({ orchTransport: 'hc' }) });
+  assert.equal(change.status, 200); assert.equal((await change.json()).values.orchTransport, 'hc');
+});
+
+test('phase2 state lazily registers a socket after startup classification races', async t => {
+  const f = await fixture(t, { env: { VOICE_ORCH_TERMINAL: 'front' } });
+  const sock = path.join(f.stateDir, 'lazy.sock');
+  const uds = net.createServer(socket => socket.end()); uds.listen(sock); await once(uds, 'listening'); chmodSync(sock, 0o600);
+  t.after(() => new Promise(resolve => uds.close(resolve)));
+  const response = await fetch(`${f.url}/internal/hook/state`, { method: 'POST',
+    headers: { Authorization: `Bearer ${hookToken}`, 'Content-Type': 'application/json' }, body: JSON.stringify({
+      sessionId: 'lazy-session', terminalId: 'fake-orch', interactivePid: process.pid, hookEvent: 'PostToolUse', socketPath: sock }) });
+  assert.equal(response.status, 200); assert.equal(JSON.parse(readFileSync(path.join(f.stateDir, 'front-socket.json'), 'utf8')).sessionId, 'lazy-session');
 });

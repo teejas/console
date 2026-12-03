@@ -17,7 +17,7 @@ export async function stopVoiceReply({ input, env = process.env, fetchImpl = fet
     const identity = await withinDeadline(() => identityImpl({ input, env, ...options, signal }), signal);
     if (!identity) return false;
     const failed = hookEvent === 'StopFailure';
-    let id, message, answered = false;
+    let id, message, update = false, answered = false;
     if (failed) {
       const entries = readInbox(voiceStateDir(env));
       const entry = [...entries.values()].find(entry => ['delivered', 'acked'].includes(effectiveState(entry, now(), {
@@ -25,12 +25,12 @@ export async function stopVoiceReply({ input, env = process.env, fetchImpl = fet
       })) && (!entry.orchSessionId || sameSession(entry, identity)));
       if (entry) { id = entry.id; message = 'The orchestrator turn failed. Check chat for details.'; }
     } else if (typeof input.last_assistant_message === 'string') {
-      const match = input.last_assistant_message.match(/^\[voice-reply:([A-Za-z0-9_-]+)\][ \t]*([\s\S]*)$/);
-      if (match) [, id, message] = match;
+      const match = input.last_assistant_message.match(/^\[voice-(reply|update):([A-Za-z0-9_-]+)\][ \t]*([\s\S]*)$/);
+      if (match) { [, , id, message] = match; update = match[1] === 'update'; }
     }
     if (id) {
       const result = await hookPost('stop', { id, message, spokenText: spokenReply(message), hookEvent,
-        matchedBy: failed ? 'inbox' : 'tag', failed, ...identity, orch_session_id: input.session_id,
+        matchedBy: failed ? 'inbox' : 'tag', failed, ...(update ? { update: true } : {}), ...identity, orch_session_id: input.session_id,
         error: failed ? (failureTypes.has(input.error) ? input.error : 'unknown') : null }, { env, fetchImpl, signal });
       answered = result.ok;
     }

@@ -1,10 +1,43 @@
 import { DEFAULT_SETTINGS } from './settings-schema.mjs';
 
+export class SocketCircuitBreaker {
+  /** @param {any} options */
+  constructor({ now = Date.now, resetMs = 600_000, onChange = () => {} } = {}) {
+    this.now = now; this.resetMs = resetMs; this.onChange = onChange;
+    this.state = 'CLOSED'; this.consecutiveUnacked = 0; this.openedAtMs = 0;
+  }
+  available() {
+    if (this.state === 'OPEN' && this.now() - this.openedAtMs >= this.resetMs) this.state = 'HALF_OPEN';
+    return this.state !== 'OPEN';
+  }
+  reset() {
+    const changed = this.state !== 'CLOSED';
+    this.state = 'CLOSED'; this.consecutiveUnacked = 0;
+    if (changed) this.onChange('closed');
+  }
+  recordUnacked() {
+    if (++this.consecutiveUnacked >= 2 || this.state === 'HALF_OPEN') {
+      this.state = 'OPEN'; this.openedAtMs = this.now(); this.onChange('open');
+    }
+  }
+}
+
 // All queue mutations run synchronously on the server's event loop. Only hc IO yields.
 export class InboxDelivery {
+  /** @param {any} options */
   constructor({ inbox, transport, now = Date.now, onDelivered = () => {}, onBlocked = () => {}, log = () => {},
+    socketTransport, readTarget, telemetry, queueWhenTargetDown = false, onNotice = (_kind, _entry) => {},
     ackTimeoutMs = DEFAULT_SETTINGS.ackWaitMs, getSettings = () => DEFAULT_SETTINGS, setTimer = setTimeout, clearTimer = clearTimeout }) {
-    Object.assign(this, { inbox, transport, now, onDelivered, onBlocked, log, ackTimeoutMs, getSettings, setTimer, clearTimer });
+    this.inbox = inbox; this.transport = transport; this.now = now; this.onDelivered = onDelivered;
+    this.onBlocked = onBlocked; this.log = log; this.ackTimeoutMs = ackTimeoutMs; this.getSettings = getSettings;
+    this.setTimer = setTimer; this.clearTimer = clearTimer;
+    this.queueWhenTargetDown = queueWhenTargetDown; this.socketTransport = socketTransport; this.readTarget = readTarget; this.telemetry = telemetry; this.onNotice = onNotice;
+    this.breaker = new SocketCircuitBreaker({ now, onChange: state => {
+      if (state === 'open') this.socketLog({ event: 'inbox.socket_circuit_open' });
+      else this.socketLog({ event: 'inbox.socket_circuit_closed' });
+      if (state === 'open') this.telemetry?.counter('voice_socket_circuit_open', 1, { 'executor.transport': 'session-socket' });
+    } });
+    this.mode = getSettings().orchTransport; this.registration = null;
     this.waiters = new Map(); this.delivering = null; this.closed = false;
   }
 
@@ -36,7 +69,12 @@ export class InboxDelivery {
   }
 
   ack(id, identity) {
-    const result = this.inbox.ack(id, identity);
+    let result = this.inbox.ack(id, identity);
+    if (!result.valid && this.inbox.reviveUnacked(id, identity)) {
+      result = { valid: true, state: 'delivered', entry: this.inbox.entries.get(id) };
+      this.socketLog({ event: 'inbox.socket_revived', requestId: id });
+    }
+    if (result.valid && result.entry?.deliveryMethod === 'session-socket') this.breaker.reset();
     // An hc ack means orch is working on this request, not on unrelated work.
     if (result.valid && result.state === 'delivered') this.delivered(result.entry, 'idle');
     return result;
@@ -47,15 +85,98 @@ export class InboxDelivery {
     return new Promise(resolve => {
       const finish = confirmed => {
         this.clearTimer(timer); signal.removeEventListener('abort', cancel);
-        delete this.delivering.confirm;
+        if (this.delivering?.id === entry.id) delete this.delivering.confirm;
+        this.clearTimer(this.delivering?.stopTimer);
         resolve(confirmed || ['acked', 'answered'].includes(this.inbox.state(entry)));
       };
       const cancel = () => finish(false);
       const timer = this.setTimer(() => finish(false), timeoutMs);
       this.delivering.confirm = finish;
+      this.delivering.waiting = true;
+      if (this.delivering.stopAtMs != null) this.armStopSettle();
       signal.addEventListener('abort', cancel, { once: true });
       if (signal.aborted) cancel();
     });
+  }
+
+  onSettingsReload(values) {
+    if (this.mode === 'hc' && values.orchTransport === 'auto') this.breaker.reset();
+    this.mode = values.orchTransport;
+  }
+
+  onSocketRegistered(reg) {
+    if (!this.registration || this.registration.sessionId !== reg.sessionId || this.registration.socketPath !== reg.socketPath) this.breaker.reset();
+    this.registration = reg;
+    void this.poll();
+  }
+
+  onTargetStop(terminalId, ts = this.now()) {
+    const attempt = this.delivering;
+    if (attempt?.socket && attempt.terminalId === terminalId && ts > attempt.writtenAtMs) {
+      attempt.stopAtMs = ts;
+      if (attempt.waiting) this.armStopSettle();
+    }
+  }
+
+  armStopSettle() {
+    const attempt = this.delivering;
+    if (attempt.stopTimer) return;
+    attempt.stopTimer = this.setTimer(() => attempt.confirm?.(false), Math.max(0, attempt.stopAtMs + 5000 - this.now()));
+  }
+
+  socketLog(event) {
+    this.log(event);
+    const entry = this.inbox.entries.get(event.requestId);
+    this.telemetry?.log?.(event.event, { 'voice.request_id': event.requestId, 'executor.transport': entry?.deliveryMethod },
+      { traceparent: entry?.traceparent });
+  }
+
+  fallback(entry, reason) {
+    this.inbox.requeue(entry.id);
+    this.socketLog({ event: 'inbox.socket_fallback', requestId: entry.id, reason });
+    this.telemetry?.counter('voice_socket_fallback', 1, { 'executor.transport': 'hc-send', 'error_class': reason });
+  }
+
+  async sendSocket(entry, request, settings) {
+    const mode = this.getSettings().orchTransport;
+    if (mode === 'hc' || !this.socketTransport) return null;
+    const target = await this.readTarget({ signal: request.signal });
+    if (target?.state !== 'live' || target.status?.app !== 'claude-code') return { status: 'target_down' };
+    if (target.status.state === 'blocked') return { status: 'blocked', kind: target.status.kind };
+    if (mode === 'auto' && !this.breaker.available()) { this.fallback(entry, 'circuit_open'); return null; }
+    let result;
+    try { result = await this.socketTransport.send({ ...request, onWriting: (reg, terminalState) => {
+      this.inbox.deliver(entry.id, 'session-socket', reg);
+      Object.assign(this.delivering, { socket: true, terminalId: reg.terminalId, writtenAtMs: this.now() });
+
+    } }); } catch { result = { status: this.delivering.socket ? 'post_write' : 'pre_write', reason: 'connect_failed' }; }
+    if (result.status === 'pre_write') {
+      if (!['pending', 'delivered'].includes(this.inbox.state(entry))) return { status: 'error', reason: 'request_retired' };
+      this.inbox.requeue(entry.id);
+      if (mode === 'auto') { this.fallback(entry, result.reason); return null; }
+      return { status: 'error', reason: result.reason };
+    }
+    if (result.status === 'written') {
+      if (result.terminalState === 'working') this.onNotice('working', entry);
+      const waitMs = result.terminalState === 'working'
+        ? Math.max(0, settings.requestTimeoutMs - (this.now() - this.delivering.writtenAtMs)) : settings.ackWaitMs;
+      const confirmed = await this.waitForAck(entry, request.signal, waitMs);
+      if (confirmed) return { status: 'socket_acked', terminalState: result.terminalState };
+      if (result.terminalState === 'working' && this.now() - this.delivering.writtenAtMs >= settings.requestTimeoutMs) {
+        this.socketLog({ event: 'inbox.socket_wait_capped', requestId: entry.id });
+      }
+    }
+    if (['written', 'post_write'].includes(result.status)) {
+      // Even a post-connect write error may have raced a valid hook ack.
+      if (['acked', 'answered'].includes(this.inbox.state(entry))) return { status: 'socket_acked', terminalState: result.terminalState };
+      if (this.closed) return { status: 'error', reason: 'closed' };
+      this.socketLog({ event: 'inbox.socket_unacked', requestId: entry.id });
+      this.telemetry?.counter('voice_socket_unacked', 1, { 'executor.transport': 'session-socket', 'error_class': 'socket_unacked' });
+      this.breaker.recordUnacked();
+      this.onNotice('unacked', entry);
+      return { status: 'error', reason: 'socket_unacked' };
+    }
+    return result;
   }
 
   failed(entry, result, lastProgress) {
@@ -85,9 +206,10 @@ export class InboxDelivery {
     const controller = new AbortController();
     const settings = this.waiters.get(entry.id)?.request.settings ?? entry.settings ?? this.getSettings();
     this.delivering = { id: entry.id, controller };
+    /** @type {any} */
     let lastProgress;
     try {
-      const result = await this.transport.send({ requestId: entry.id,
+      const request = { requestId: entry.id,
         text: `[voice:${entry.id}]${entry.followUpTo ? ` (Follow-up to ${entry.followUpTo})` : entry.supersedesId ? ` (Supersedes ${entry.supersedesId})` : ''} ${entry.transcript}`, retry: false,
         signal: controller.signal, preSendTimeoutMs: settings.presendMs, settings,
         deadlineMs: this.waiters.get(entry.id)?.request.deadlineMs,
@@ -101,9 +223,21 @@ export class InboxDelivery {
           }
           this.waiters.get(entry.id)?.request.onProgress?.(event);
           if (event.phase === 'blocked') this.onBlocked(event.kind);
-        } });
+        } };
+      let targetDown = false;
+      if (this.queueWhenTargetDown && this.getSettings().orchTransport === 'hc') {
+        const target = await this.readTarget({ signal: controller.signal });
+        targetDown = target?.state !== 'live' || target.status?.app !== 'claude-code';
+      }
+      const result = targetDown ? { status: 'target_down' } : this.getSettings().orchTransport === 'hc' || !this.socketTransport
+        ? await this.transport.send(request) : await this.sendSocket(entry, request, settings) ?? await this.transport.send(request);
       if (this.closed) return;
-      if (result.status === 'sent' || ['acked', 'answered'].includes(this.inbox.state(entry))) {
+      if (result.status === 'socket_acked') this.delivered(entry, result.terminalState);
+      else if (result.status === 'target_down' || (this.queueWhenTargetDown && result.reason === 'orchestrator_unavailable')) {
+        this.onNotice('offline', entry);
+        this.waiters.get(entry.id)?.queued({ status: 'busy', terminalState: 'unavailable', reason: 'target_down' });
+      }
+      else if (result.status === 'sent' || ['acked', 'answered'].includes(this.inbox.state(entry))) {
         this.inbox.deliver(entry.id, 'hc-send');
         this.delivered(this.inbox.entries.get(entry.id), 'idle');
       }
@@ -135,7 +269,7 @@ export class InboxDelivery {
       if (!this.closed) {
         this.failed(entry, { status: 'error', reason: 'delivery_failed' }, lastProgress);
       }
-    } finally { controller.abort(); this.delivering = null; }
+    } finally { controller.abort(); this.clearTimer(this.delivering?.stopTimer); this.delivering = null; }
   }
 
   close() {

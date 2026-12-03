@@ -1,3 +1,4 @@
+import { z } from 'zod';
 import { constants, closeSync, fstatSync, lstatSync, openSync, readFileSync } from 'node:fs';
 import os from 'node:os';
 import { DEFAULT_FUTURE_MARGIN_MS } from './transcript-buffer.mjs';
@@ -86,6 +87,8 @@ export function loadConfig(env = process.env) {
     keyPath: env.OPENAI_KEY_FILE || path.join(os.homedir(), '.config/console-voice/openai-key'),
     allowTailscale: env.ALLOW_TAILSCALE === '1',
     allowedTailscaleLogin,
+    orchTransport: z.enum(['hc', 'auto', 'socket']).parse(env.VOICE_ORCH_TRANSPORT || 'hc'),
+    socketTimeoutMs: positiveTimer(env.VOICE_SOCKET_TIMEOUT_MS, 5000),
     orchestratorTerminal: env.VOICE_ORCH_TERMINAL || 'orch', hcBin: env.VOICE_HC_BIN || 'hc',
     tailscaleHost: tailscaleHost.toLowerCase(),
     settingsPath: voiceSettingsPath(env),

@@ -666,7 +666,7 @@ export class VoiceBridge {
           content: "Got it, I'll answer when I finish what I'm doing.",
           priority: 'normal',
         });
-      } else if (result.terminalState !== 'working') {
+      } else if (result.terminalState !== 'working' && result.reason !== 'target_down') {
         this.reassure(active, active.delegationId, false, active.followUpTo || active.sent || active.waitingOnOwnRequest ? 'own_request' : 'delivery_retry');
       }
       if (result.completion) this.observeDelivery(active, result.completion);
@@ -683,7 +683,8 @@ export class VoiceBridge {
         key: 'status_notice',
         delegationId: active.delegationId,
         content: active.blockedKind ? blockedNotice(active.blockedKind)
-          : reason === 'send_timeout' ? "I couldn't confirm it reached your orchestrator. Check the terminal."
+          : reason === 'socket_unacked' ? "I couldn't confirm that reached voice front — check the terminal."
+            : reason === 'send_timeout' ? "I couldn't confirm it reached your orchestrator. Check the terminal."
             : "I couldn't reach your orchestrator right now. Check the terminal.",
         priority: 'urgent',
       });

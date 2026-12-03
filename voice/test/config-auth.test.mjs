@@ -23,7 +23,7 @@ test('configuration defaults and explicit overrides', () => {
     VOICE_RESPONSES_MODEL: 'test-model', OPENAI_KEY_FILE: '/fake/key', ALLOW_TAILSCALE: '1',
     ALLOWED_TAILSCALE_LOGIN: 'USER@EXAMPLE.COM', TAILSCALE_HOST: 'voice.example.test', VOICE_STATE_DIR: '/fake/state', VOICE_MAX_SESSION_MS: '60000' }), {
     host: '127.0.0.1', port: 0, mode: 'client', todoitBin: 'todoit', todoitTimeoutMs: 5000, voice: 'test-voice', responsesModel: 'test-model',
-    keyPath: '/fake/key', allowTailscale: true, allowedTailscaleLogin: 'user@example.com', orchestratorTerminal: 'orch', hcBin: 'hc',
+    keyPath: '/fake/key', allowTailscale: true, allowedTailscaleLogin: 'user@example.com', orchTransport: 'hc', socketTimeoutMs: 5000, orchestratorTerminal: 'orch', hcBin: 'hc',
     tailscaleHost: 'voice.example.test',
     tailnetTls: { enabled: false, bindHost: '', port: 4792, certPath: '/fake/state/tls/leaf.pem',
       keyPath: '/fake/state/tls/leaf.key', tailscaleBin: 'tailscale', whoisTimeoutMs: 2000, whoisCacheTtlMs: 30000 },

@@ -54,7 +54,7 @@ test('missing file and missing keys use the approved defaults', t => {
   const f = fixture(t);
   assert.deepEqual(f.settings.describe(), { values: DEFAULT_SETTINGS, defaults: DEFAULT_SETTINGS, ranges: SETTINGS_RANGES });
   assert.deepEqual(validateSettings({}), DEFAULT_SETTINGS);
-  assert.deepEqual(DEFAULT_SETTINGS, { presendMs: 5000, sendMs: 15000, ackWaitMs: 15000,
+  assert.deepEqual(DEFAULT_SETTINGS, { orchTransport: 'hc', presendMs: 5000, sendMs: 15000, ackWaitMs: 15000,
     settleMs: 2000, stabilityGapMs: 1000, requestTimeoutMs: 45000, answerTimeoutMs: 120000, pendingTtlMs: 900000,
     transcriptWindowMs: 600000, transcriptCapChars: 4000,
     userHoldOffMs: 1500, pttUserHoldOffMs: 500, assistantHoldOffMs: 800,

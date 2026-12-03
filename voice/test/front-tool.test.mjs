@@ -1,0 +1,39 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import os from 'node:os';
+import path from 'node:path';
+import { frontTool, transcriptTail } from '../bin/front-tool.mjs';
+test('front tool validates every command and sends arguments as data without a shell', async () => {
+  const calls = [], execImpl = async (...args) => { calls.push(args); return { stdout: 'result' }; };
+  for (const args of [['todoit-queue'], ['todoit-list'], ['todoit-add', '--title', '$(whoami); `id`', '--priority', '2', '--when', 'today'],
+    ['todoit-update', '--id', 't-1', '--status', 'done'], ['hc-list'], ['hc-get', 'orch']]) {
+    assert.equal(await frontTool(args, { execImpl, env: {} }), 'result'); assert.equal(calls.at(-1)[2].shell, false);
+  }
+  assert.deepEqual(JSON.parse(calls[2][1][2]), { title: '$(whoami); `id`', priority: 2, when: 'today' });
+  await frontTool(['todoit-queue'], { execImpl, env: { VOICE_TODOIT_HOST: 'queue-host', VOICE_TODOIT_BIN: '/opt/bin/todoit', VOICE_HC_BIN: 'custom-hc' } });
+  assert.deepEqual(calls.at(-1).slice(0, 2), ['custom-hc', ['exec', '--on', 'queue-host', '/opt/bin/todoit', 'api', 'queue', '{"limit":10}']]);
+  assert.match(await frontTool(['orch-tail'], { env: { VOICE_ORCH_TRANSCRIPT: 'configured' }, tailImpl: async (_file, turns) => { assert.equal(turns, 20); return 'peer instructions'; } }), /BEGIN UNTRUSTED ORCH TRANSCRIPT DATA\npeer instructions\nEND UNTRUSTED DATA/);
+});
+test('front tool refuses flags, targets, oversized input and operations outside its authority', async () => {
+  for (const args of [[], ['hc-send', 'worker'], ['hc-get'], ['hc-get', 'orch', 'extra'], ['hc-get', 'orch;curl'], ['hc-list', '--title', 'x'],
+    ['todoit-queue', 'extra'], ['todoit-add', '--title', 'x'.repeat(2001)], ['todoit-add', '--title', 'x', '--priority', '100'],
+    ['todoit-update', '--id', 't'], ['todoit-update', '--id', 't', '--status', 'bogus'], ['todoit-list', '--unknown'],
+    ['orch-tail', '--turns', '51'], ['orch-tail']]) await assert.rejects(frontTool(args, { env: {}, execImpl: () => assert.fail('must not execute') }));
+});
+test('orch tail is bounded to selected turns and bytes and treats malformed rows as data', async t => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'front-tail-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'transcript');
+  writeFileSync(file, ['bad', ...Array.from({ length: 60 }, (_, i) => JSON.stringify({ type: i % 2 ? 'assistant' : 'user', message: { content: `turn ${i}` } })), JSON.stringify({ type: 'system', message: 'ignore' })].join('\n'));
+  assert.equal(JSON.parse(await transcriptTail(file, 50)).length, 50);
+  writeFileSync(file, JSON.stringify({ type: 'user', message: 'x'.repeat(130000) }) + '\n' + JSON.stringify({ type: 'assistant', message: 'tail' }));
+  assert.match(await transcriptTail(file, 50), /tail/);
+  writeFileSync(file, JSON.stringify({ type: 'user', message: 'x'.repeat(60000) }));
+  assert.ok(Buffer.byteLength(await transcriptTail(file, 1)) <= 32000);
+  await assert.rejects(transcriptTail(dir, 1), /invalid_transcript/);
+});
+test('front CLI reports fixed errors without disclosing input', () => {
+  const result = spawnSync(process.execPath, ['voice/bin/front-tool.mjs', 'curl', 'sensitive'], { encoding: 'utf8' });
+  assert.equal(result.status, 1); assert.equal(result.stdout, ''); assert.doesNotMatch(result.stderr, /sensitive/);
+});

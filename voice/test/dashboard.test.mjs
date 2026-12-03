@@ -603,6 +603,7 @@ test('Settings renders all fifteen effective values, ranges and defaults in a co
   assert.equal(b.get('saveSettings').disabled, true);
   for (const [key, value] of Object.entries(DEFAULT_SETTINGS)) {
     const control = setting(b, key);
+    if (key === 'orchTransport') { assert.equal(control.input.value, value); continue; }
     assert.equal(control.input.value, String(value)); assert.equal(control.input.min, String(SETTINGS_RANGES[key].min));
     assert.equal(control.input.max, String(SETTINGS_RANGES[key].max));
     assert.equal(control.input.step, String(SETTINGS_RANGES[key].step ?? 1));
