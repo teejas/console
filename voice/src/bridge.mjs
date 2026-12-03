@@ -124,7 +124,7 @@ export class VoiceBridge {
   constructor({ sessionId, sendSideband, sendToOrchestrator, writePendingRequest = () => {},
     clearPendingRequest = () => {}, now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout,
     config = {}, getSettings, log = () => {}, notifyBlocked, createRequest, retireRequest, answerRequest,
-    markAnswerSpoken, markReplyState, loadQueuedReplies, isOrchestratorBlocked, telemetry, requestAttributes = (_id) => ({}) }) {
+    markAnswerSpoken, markReplyState, isOrchestratorBlocked, telemetry, requestAttributes = (_id) => ({}) }) {
     this.sessionId = sessionId;
     this.sendSideband = sendSideband;
     this.sendToOrchestrator = sendToOrchestrator;
@@ -182,27 +182,6 @@ export class VoiceBridge {
     this.requestTurnSeq = new Map();
     this.seq = 0; this.pending = null; this.inFlight = null; this.closed = false;
     this.consumedThroughMs = -Infinity; this.emptyDelegations = 0; this.transcriptRejectReasons = new Set();
-
-    const restored = loadQueuedReplies?.();
-    if (Array.isArray(restored) && restored.length) {
-      for (const entry of restored) {
-        if (!entry?.id || typeof entry.spokenText !== 'string' || !entry.spokenText.trim()) continue;
-        this.insertOutboxItem({
-          kind: 'reply',
-          id: entry.id,
-          delegationId: null,
-          spokenText: entry.spokenText,
-          priority: entry.replyPriority === 'urgent' ? 'urgent' : 'normal',
-          originTurnSeq: 0,
-          queuedAtMs: Number.isFinite(entry.replyQueuedAtMs) ? entry.replyQueuedAtMs : this.now(),
-          staleAtMs: (Number.isFinite(entry.replyQueuedAtMs) ? entry.replyQueuedAtMs : this.now()) + this.config.replyStaleMs,
-          late: Boolean(entry.late),
-          attempts: 0,
-          seq: ++this.replySeq,
-        });
-      }
-      if (this.replyOutbox.length) this.scheduleDrain({ deferImmediate: true });
-    }
   }
 
   onSettingsReload(settings) {
@@ -823,14 +802,14 @@ export class VoiceBridge {
     }
   }
 
-  scheduleDrain({ deferImmediate = false } = {}) {
+  scheduleDrain() {
     this.clearTimer(this.drainTimer); this.drainTimer = null;
     if (this.closed || this.drainingReply || !this.replyOutbox.length) return;
     const now = this.now();
     this.pruneStaleOutbox(now);
     if (!this.replyOutbox.length) return;
     const waitMs = this.floor.msUntilIdle(now);
-    if (waitMs === 0 && !deferImmediate) {
+    if (waitMs === 0) {
       this.drainNext(now);
       return;
     }
@@ -890,21 +869,37 @@ export class VoiceBridge {
   }
 
   observeOutputTranscript(event) {
-    const item = this.drainingReply;
-    if (this.closed || !item) return;
-    const sameStart = item.lastStartMs === event.start_ms;
-    if (!sameStart && item.output && event.delta && !/\s$/.test(item.output) && !/^\s/.test(event.delta)) {
-      item.output += ' ';
+    if (this.closed) return;
+    // Match against both the active draining reply and any previously emitted
+    // reply that was re-parked (e.g. after barge-in or echo) so late try1 speech
+    // confirms it instead of triggering a duplicate try2.
+    const candidates = [
+      ...(this.drainingReply ? [this.drainingReply] : []),
+      ...this.replyOutbox.filter(entry => entry.kind === 'reply' && entry.attempts > 0),
+    ];
+    if (!candidates.length) return;
+    for (const item of candidates) {
+      const sameStart = item.lastStartMs === event.start_ms;
+      if (!sameStart && item.output && event.delta && !/\s$/.test(item.output) && !/^\s/.test(event.delta)) {
+        item.output += ' ';
+      }
+      item.output = (item.output + event.delta).slice(-4000);
+      item.lastStartMs = event.start_ms;
     }
-    item.output = (item.output + event.delta).slice(-4000);
-    item.lastStartMs = event.start_ms;
-    const matched = matchSpokenAnswer(item.spokenText, item.output);
-    if (!matched) return;
-    this.clearTimer(item.confirmTimer); item.confirmTimer = null;
-    this.drainingReply = null;
-    this.markReplyState?.(item.id, 'spoken');
-    this.markAnswerSpoken?.(item.id);
-    this.record('answer_spoken', item.id);
-    this.scheduleDrain();
+    for (const item of candidates) {
+      if (!matchSpokenAnswer(item.spokenText, item.output)) continue;
+      if (item === this.drainingReply) {
+        this.clearTimer(item.confirmTimer); item.confirmTimer = null;
+        this.drainingReply = null;
+      } else {
+        const idx = this.replyOutbox.indexOf(item);
+        if (idx >= 0) this.replyOutbox.splice(idx, 1);
+      }
+      this.markReplyState?.(item.id, 'spoken');
+      this.markAnswerSpoken?.(item.id);
+      this.record('answer_spoken', item.id);
+      this.scheduleDrain();
+      return;
+    }
   }
 }

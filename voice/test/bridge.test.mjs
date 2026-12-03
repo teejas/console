@@ -25,7 +25,7 @@ function clock() {
   };
 }
 
-function fixture({ transport, config, getSettings, writePendingRequest, markAnswerSpoken, markReplyState, loadQueuedReplies, telemetry, requestAttributes } = {}) {
+function fixture({ transport, config, getSettings, writePendingRequest, markAnswerSpoken, markReplyState, telemetry, requestAttributes } = {}) {
   const time = clock(), events = [], requests = [], storedRequests = [], logs = [], writes = [], spokenIds = [], replyStates = [];
   let pending = null, clears = 0;
   const bridge = new VoiceBridge({ sessionId: 'live_test', ...time, config, getSettings, telemetry, requestAttributes,
@@ -36,7 +36,6 @@ function fixture({ transport, config, getSettings, writePendingRequest, markAnsw
     clearPendingRequest: () => { pending = null; clears++; }, log: event => logs.push(event),
     markAnswerSpoken: id => { spokenIds.push(id); markAnswerSpoken?.(id); },
     markReplyState: (id, state, fields) => { replyStates.push({ id, state, fields }); markReplyState?.(id, state, fields); },
-    loadQueuedReplies,
   });
   return { bridge, time, events, requests, storedRequests, logs, writes, spokenIds, replyStates, get pending() { return pending; }, get clears() { return clears; } };
 }
@@ -996,24 +995,48 @@ test('muted PTT uses shorter 500 ms hold-off and ignores pre-mute user audio; st
   assert.equal(f.events[0].content, 'Build green.');
 });
 
-test('bridge rehydrates persisted queued replies on restart and respects topic-anchor weight cap', () => {
-  const f = fixture({
-    loadQueuedReplies: () => [
-      { id: 'r-normal', spokenText: 'Normal persisted.', replyPriority: 'normal', replyQueuedAtMs: 0 },
-      { id: 'r-urgent', spokenText: 'Urgent persisted.', replyPriority: 'urgent', replyQueuedAtMs: 0 },
-    ],
-  });
-  assert.equal(f.bridge.replyOutbox.length, 2);
-  assert.equal(f.events.length, 0);
-  f.time.advance(0);
+test('try1 speech arriving after barge-in or echo re-park confirms spoken once and suppresses try2', () => {
+  // Case 1: full try1 output arrives after user barge-in re-park.
+  const f = fixture();
+  const req = ask(f, 'Check deploy status?', 'd1', 1000);
+  f.time.advance(2000);
+  f.bridge.onHookReply({ id: req.requestId, message: 'Staging deploy succeeded on branch alpha.' });
   assert.equal(f.events.length, 1);
-  assert.equal(f.events[0].event_id, 'ans_r-urgent');
-  transcript(f, 'assistant', 'Urgent persisted.', 100, 200, 'out-u');
-  f.time.advance(800);
-  assert.equal(f.events.length, 2);
-  assert.equal(f.events[1].event_id, 'ans_r-normal');
+  assert.equal(f.events[0].event_id, `ans_${req.requestId}`);
+  // User speaks before any output matches -> reply is re-parked.
+  transcript(f, 'user', 'One second', 3000, 3200, 'u-barge');
+  assert.equal(f.bridge.drainingReply, null);
+  assert.equal(f.bridge.replyOutbox.length, 1);
+  // GPT-Live still holds try1 and speaks it after the user pauses.
+  f.time.advance(500);
+  transcript(f, 'assistant', 'Staging deploy succeeded on branch alpha.', 3700, 4100, 'out-try1-late');
+  assert.deepEqual(f.spokenIds, [req.requestId]);
+  assert.equal(f.bridge.replyOutbox.length, 0);
+  assert.equal(f.replyStates.filter(item => item.state === 'spoken').length, 1);
+  // Advance past both user and assistant hold-offs: no try2 is ever sent!
+  f.time.advance(5000);
+  assert.equal(f.events.length, 1);
+  assert.equal(f.events.filter(event => event.event_id?.includes('_try2')).length, 0);
+  assert.equal(f.spokenIds.length, 1);
 
-  // Long topic-anchored reply stays within 480-weight cap and maxCommentaryChars.
+  // Case 2: partial try1 output arrives, echo re-parks mid-sentence, remaining words finish try1.
+  const g = fixture();
+  const req2 = ask(g, 'Check prod status?', 'd2', 1000);
+  g.time.advance(2000);
+  g.bridge.onHookReply({ id: req2.requestId, message: 'Production cluster healthy across three regions.' });
+  assert.equal(g.events.length, 1);
+  transcript(g, 'assistant', 'Production cluster ', 3000, 3100, 'out-part1');
+  g.bridge.onAudioActivity({ role: 'user', rms: 0.08 }); // Echo above userRmsThreshold re-parks.
+  assert.equal(g.bridge.drainingReply, null);
+  assert.equal(g.bridge.replyOutbox.length, 1);
+  transcript(g, 'assistant', 'healthy across three regions.', 3200, 3500, 'out-part2');
+  assert.deepEqual(g.spokenIds, [req2.requestId]);
+  assert.equal(g.bridge.replyOutbox.length, 0);
+  g.time.advance(5000);
+  assert.equal(g.events.length, 1);
+});
+
+test('topic-anchored reply respects 480-weight cap and outbox rejects duplicates or invalid inputs', () => {
   const g = fixture({ config: { maxCommentaryChars: 80 } });
   const req = ask(g, 'First question?', 'd1', 1000);
   g.time.advance(2000);
