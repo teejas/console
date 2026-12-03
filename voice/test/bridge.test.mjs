@@ -25,8 +25,8 @@ function clock() {
   };
 }
 
-function fixture({ transport, config, getSettings, writePendingRequest, markAnswerSpoken, telemetry, requestAttributes } = {}) {
-  const time = clock(), events = [], requests = [], storedRequests = [], logs = [], writes = [], spokenIds = [];
+function fixture({ transport, config, getSettings, writePendingRequest, markAnswerSpoken, markReplyState, loadQueuedReplies, telemetry, requestAttributes } = {}) {
+  const time = clock(), events = [], requests = [], storedRequests = [], logs = [], writes = [], spokenIds = [], replyStates = [];
   let pending = null, clears = 0;
   const bridge = new VoiceBridge({ sessionId: 'live_test', ...time, config, getSettings, telemetry, requestAttributes,
     sendSideband: event => events.push(event),
@@ -35,8 +35,10 @@ function fixture({ transport, config, getSettings, writePendingRequest, markAnsw
     createRequest: request => storedRequests.push(request),
     clearPendingRequest: () => { pending = null; clears++; }, log: event => logs.push(event),
     markAnswerSpoken: id => { spokenIds.push(id); markAnswerSpoken?.(id); },
+    markReplyState: (id, state, fields) => { replyStates.push({ id, state, fields }); markReplyState?.(id, state, fields); },
+    loadQueuedReplies,
   });
-  return { bridge, time, events, requests, storedRequests, logs, writes, spokenIds, get pending() { return pending; }, get clears() { return clears; } };
+  return { bridge, time, events, requests, storedRequests, logs, writes, spokenIds, replyStates, get pending() { return pending; }, get clears() { return clears; } };
 }
 
 function transcript(f, role, text, startMs, endMs = startMs, eventId) {
@@ -66,8 +68,12 @@ test('happy path correlates the transcript, pending state and exact delegation r
   assert.deepEqual(f.pending, { id: request.requestId, sentAtMs: 350 });
   assert.equal(request.deadlineMs, 900_350);
   assert.deepEqual(f.bridge.onHookReply({ id: request.requestId, message: 'Task Alpha is first.' }), { accepted: true });
+  assert.equal(f.events.length, 0);
+  f.time.advance(1150);
   assert.deepEqual(f.events, [{ type: 'session.commentary.append', delegation_id: 'delegation-1',
     event_id: `ans_${request.requestId}`, content: 'Task Alpha is first.' }]);
+  transcript(f, 'assistant', 'Task Alpha is first.', 2000, 2300, 'out-happy');
+  assert.deepEqual(f.spokenIds, [request.requestId]);
   assert.equal(f.pending, null); assert.equal(f.time.timers.size, 0); assert.equal(request.signal.aborted, true);
 });
 
@@ -99,6 +105,7 @@ test('correction supersedes immediately, drops stale replies during grace and us
   assert.match(second.text, new RegExp(`\\(Supersedes ${first.requestId}\\)`));
   assert.match(second.text, /Actually, just tell me the codeword\./);
   assert.deepEqual(f.bridge.onHookReply({ id: second.requestId, message: 'The codeword is blue.' }), { accepted: true });
+  f.time.advance(1500);
   assert.equal(f.events[0].delegation_id, 'delegation-2'); assert.equal(f.events[0].content, 'The codeword is blue.');
   assert.equal(f.logs.find(event => event.event === 'hook_rejected').reason, 'superseded');
 });
@@ -140,6 +147,7 @@ test('leading withdrawal drops the sent reply and dispatches its remainder with 
   assert.equal(f.requests[1].text, `[voice:${f.requests[1].requestId}] (Supersedes ${first.requestId}) User: just tell me the codeword. (full utterance: "Actually never mind that, just tell me the codeword.")`);
   assert.equal(f.bridge.onHookReply({ id: first.requestId, message: 'Withdrawn answer.' }).accepted, false);
   assert.equal(f.bridge.onHookReply({ id: f.requests[1].requestId, message: 'Blue.' }).accepted, true);
+  f.time.advance(1500);
   assert.ok(!f.events.some(event => event.content === 'Withdrawn answer.'));
   assert.equal(f.events.at(-1).content, 'Blue.');
 });
@@ -158,11 +166,14 @@ test('duplicate hook replies append commentary only once', () => {
   const f = fixture(); const request = ask(f);
   assert.equal(f.bridge.onHookReply({ id: request.requestId, message: 'Answer.' }).accepted, true);
   assert.equal(f.bridge.onHookReply({ id: request.requestId, message: 'Duplicate.' }).accepted, false);
-  assert.equal(f.events.length, 1); assert.equal(f.logs.at(-1).event, 'hook_rejected'); assert.equal(f.logs.at(-1).reason, 'duplicate');
+  f.time.advance(1500);
+  assert.equal(f.events.length, 1); assert.equal(f.logs.at(-1).event, 'reply_draining');
+  assert.ok(f.logs.some(event => event.event === 'hook_rejected' && event.reason === 'duplicate'));
 });
 
 test('busy transport gives one immediate notice and suppresses the six-second repeat', () => {
   const f = fixture({ transport: () => ({ status: 'busy' }) }); ask(f);
+  f.time.advance(1150);
   assert.match(f.events[0].content, /Sending your request/);
   f.time.advance(6000); assert.equal(f.events.length, 1);
 });
@@ -213,7 +224,7 @@ test('120-second reply timeout clears pending state and rejects a later reply', 
 test('long and Unicode replies stay under the requested weighted estimate and character cap', () => {
   for (const message of ['A lengthy lookup result. '.repeat(1000), '🔵'.repeat(1000)]) {
     const f = fixture(); const request = ask(f);
-    f.bridge.onHookReply({ id: request.requestId, message });
+    f.bridge.onHookReply({ id: request.requestId, message }); f.time.advance(1500);
     const content = f.events[0].content;
     const ascii = [...content].filter(char => char.codePointAt(0) <= 0x7f).join('');
     const nonAscii = [...content].filter(char => char.codePointAt(0) > 0x7f).join('');
@@ -222,13 +233,14 @@ test('long and Unicode replies stay under the requested weighted estimate and ch
     assert.ok(content.isWellFormed());
   }
   const f = fixture({ config: { maxCommentaryChars: 80 } }); const request = ask(f);
-  f.bridge.onHookReply({ id: request.requestId, message: 'A long reply. '.repeat(100) });
+  f.bridge.onHookReply({ id: request.requestId, message: 'A long reply. '.repeat(100) }); f.time.advance(1500);
   assert.ok(f.events[0].content.length <= 80);
 });
 
 test('reply sanitation strips markdown and normalizes whitespace without changing task identifiers', () => {
   const f = fixture(); const request = ask(f);
   f.bridge.onHookReply({ id: request.requestId, message: '**Result:**\n- [Task_alpha](https://example.test) is `ready`.  ' });
+  f.time.advance(1500);
   assert.equal(f.events[0].content, 'Result: Task_alpha is ready.');
 });
 
@@ -236,6 +248,7 @@ test('StopFailure speaks a fixed notice and never forwards raw failure details',
   const f = fixture(); const request = ask(f);
   assert.equal(f.bridge.onHookReply({ id: request.requestId, hookEvent: 'StopFailure',
     message: 'do-not-forward', error: 'do-not-forward' }).accepted, true);
+  f.time.advance(1500);
   assert.match(f.events[0].content, /hit an error handling that request/);
   assert.ok(!JSON.stringify(f.events).includes('do-not-forward'));
 });
@@ -277,6 +290,7 @@ test('only client delegations dispatch, and a newer pending delegation replaces 
   delegate(f, 'old', 1000); f.time.advance(100); delegate(f, 'new', 1000); f.time.advance(350);
   assert.equal(f.requests.length, 1);
   f.bridge.onHookReply({ id: f.requests[0].requestId, message: 'Hi.' });
+  f.time.advance(1500);
   assert.equal(f.events[0].delegation_id, 'new');
 });
 
@@ -285,7 +299,9 @@ test('transport errors and pending-write failures clear state and send a safe re
     { transport: () => { throw new Error('do-not-forward'); } },
     { writePendingRequest: () => { throw new Error('do-not-forward'); } }]) {
     const f = fixture(options); ask(f);
-    assert.equal(f.pending, null); assert.equal(f.time.timers.size, 0);
+    assert.equal(f.pending, null);
+    f.time.advance(1500);
+    assert.equal(f.time.timers.size, 0);
     assert.match(f.events[0].content, /couldn't reach your orchestrator/);
     assert.ok(!JSON.stringify(f.events).includes('do-not-forward'));
   }
@@ -307,6 +323,7 @@ test('async busy completion failures are handled once and a delayed busy result 
   delivery.resolve({ status: 'busy', completion: completion.promise }); await flush();
   assert.equal(f.events.length, 1);
   completion.reject(new Error('do-not-forward')); await flush();
+  f.time.advance(800);
   assert.equal(f.events.length, 2); assert.match(f.events[1].content, /couldn't reach/);
   assert.equal(f.pending, null); assert.equal(f.time.timers.size, 0);
 });
@@ -324,7 +341,7 @@ for (const original of ['What is next?', 'What is next']) {
 test('a normal 150-word ASCII reply is retained instead of being cut to about 83 words', () => {
   const f = fixture(); const request = ask(f);
   const message = Array(150).fill('alpha').join(' ');
-  f.bridge.onHookReply({ id: request.requestId, message });
+  f.bridge.onHookReply({ id: request.requestId, message }); f.time.advance(1500);
   assert.equal(f.events[0].content, message); assert.equal(f.events[0].content.split(' ').length, 150);
 });
 
@@ -334,27 +351,33 @@ test('an empty noise delegation preserves the active request, its pending state 
   assert.equal(f.requests.length, 1); assert.equal(request.signal.aborted, false);
   assert.equal(f.pending.id, request.requestId);
   assert.equal(f.bridge.onHookReply({ id: request.requestId, message: 'The original answer.' }).accepted, true);
+  f.time.advance(1500);
   assert.equal(f.events.at(-1).content, 'The original answer.');
   assert.equal(f.events.at(-1).delegation_id, 'delegation-1');
+  transcript(f, 'assistant', 'The original answer.', 7000, 7200, 'out-noise');
   assert.equal(f.time.timers.size, 0);
 });
 
 test('a sent reply during noise grace is accepted immediately and delivered once', () => {
   const f = fixture(); const request = ask(f); delegate(f, 'noise', 6000);
   assert.deepEqual(f.bridge.onHookReply({ id: request.requestId, message: 'The original answer.' }), { accepted: true });
-  assert.equal(f.events.length, 1);
   assert.equal(f.bridge.onHookReply({ id: request.requestId, message: 'Duplicate.' }).accepted, false);
-  f.time.advance(350); assert.equal(f.events.length, 1);
+  f.time.advance(1500); assert.equal(f.events.length, 1);
+  transcript(f, 'assistant', 'The original answer.', 7000, 7200, 'out-noise-grace');
   assert.equal(f.pending, null); assert.equal(f.time.timers.size, 0);
 });
 
 test('a sent reply arriving during grace is spoken before the later follow-up dispatch', () => {
   const f = fixture(); const first = ask(f); delegate(f, 'delegation-2', 6000);
   assert.equal(f.bridge.onHookReply({ id: first.requestId, message: 'Original answer.' }).accepted, true);
-  assert.equal(f.events[0].content, 'Original answer.');
+  assert.equal(f.events.length, 0); // Waits while pending delegation / user speech is active.
   f.time.advance(200); transcript(f, 'user', 'The corrected request.', 6000); f.time.advance(350);
   assert.equal(f.requests.length, 2); assert.match(f.requests[1].text, /Follow-up to/);
+  f.time.advance(1500);
+  assert.match(f.events[0].content, /Original answer\./);
+  transcript(f, 'assistant', 'Original answer.', 7000, 7200, 'out-orig');
   f.bridge.onHookReply({ id: f.requests[1].requestId, message: 'The corrected answer.' });
+  f.time.advance(800);
   assert.equal(f.events.at(-1).content, 'The corrected answer.');
 });
 
@@ -370,6 +393,7 @@ test('speech tails included by dispatch are not redispatched by a later noise de
   assert.equal(f.requests.length, 1); assert.equal(request.signal.aborted, false);
   assert.equal(f.pending.id, request.requestId);
   assert.equal(f.bridge.onHookReply({ id: request.requestId, message: 'The original answer.' }).accepted, true);
+  f.time.advance(1500);
   assert.equal(f.events.at(-1).content, 'The original answer.');
 });
 
@@ -386,7 +410,8 @@ test('assistant receipt end times cannot hide a barge-in correction', () => {
   f.bridge.onHookReply({ id: parentId, message: 'Original answer.' }); f.time.advance(0);
   assert.equal(f.requests.length, 2); assert.match(f.requests[1].text, new RegExp(`Follow-up to ${first.requestId}`));
   assert.match(f.requests[1].text, /actually the second task/);
-  assert.ok(f.events.some(event => event.content === 'Original answer.'));
+  f.time.advance(1500);
+  assert.ok(f.events.some(event => event.content.includes('Original answer.')));
 });
 
 test('a tail arriving after dispatch may harmlessly supersede with the complete question', () => {
@@ -472,8 +497,10 @@ for (const text of ['hello', 'go ahead', 'okay', 'you there?', 'Go ahead… Hell
     ask(f, text, 'filler', 6000);
     assert.equal(f.requests.length, 1); assert.equal(f.pending.id, request.requestId);
     assert.equal(request.signal.aborted, false); assert.equal(f.bridge.followUps.length, 0);
+    f.time.advance(1500);
     assert.equal(f.events.at(-1).content, 'Still working on your last request.');
     assert.equal(f.bridge.onHookReply({ id: request.requestId, message: 'The real answer.' }).accepted, true);
+    f.time.advance(800);
     assert.equal(f.events.at(-1).content, 'The real answer.');
   });
 }
@@ -488,7 +515,7 @@ test('live -7/-8/-9 sequence preserves the original 44-second answer and queues 
   assert.equal(f.requests.length, 1); assert.equal(f.bridge.followUps.length, 1);
   f.time.advance(3475); // 44,525 ms: original request is still inside its reply deadline.
   assert.deepEqual(f.bridge.onHookReply({ id: original.requestId, message: 'The brief is written and the planner is running.' }), { accepted: true });
-  assert.equal(f.events.at(-1).content, 'The brief is written and the planner is running.');
+  assert.equal(f.events.at(-1).content, 'Regarding your earlier request: The brief is written and the planner is running.');
   assert.equal(f.requests.length, 1); f.time.advance(0);
   assert.equal(f.requests.length, 2); assert.match(f.requests[1].text, new RegExp(`Follow-up to ${original.requestId}`));
   assert.ok(!f.requests[1].text.includes('Supersedes'));
@@ -500,9 +527,11 @@ test('a new question during sent work is queued and only dispatched after the fi
   ask(f, 'What about tomorrow?', 'd2', 6000);
   assert.equal(f.requests.length, 1); assert.equal(f.pending.id, first.requestId);
   f.bridge.onHookReply({ id: first.requestId, message: 'First answer.' });
-  assert.equal(f.requests.length, 1); assert.equal(f.events.at(-1).content, 'First answer.');
+  assert.equal(f.requests.length, 1);
   f.time.advance(0); assert.equal(f.requests.length, 2);
   assert.match(f.requests[1].text, new RegExp(`Follow-up to ${first.requestId}`));
+  f.time.advance(1500);
+  assert.match(f.events.at(-1).content, /First answer\./);
 });
 
 test('a correction during initial grace replaces unsent work', () => {
@@ -510,6 +539,7 @@ test('a correction during initial grace replaces unsent work', () => {
   f.time.advance(100); transcript(f, 'user', 'Actually, the second task.', 1200, 1300); delegate(f, 'd2', 1300);
   f.time.advance(350); assert.equal(f.requests.length, 1);
   f.bridge.onHookReply({ id: f.requests[0].requestId, message: 'Second task answer.' });
+  f.time.advance(1500);
   assert.equal(f.events.at(-1).delegation_id, 'd2');
 });
 
@@ -675,7 +705,8 @@ test('a custom short reply timeout starts at delivery and does not extend the se
 test('blocked delivery gets a prompt notice instead of generic busy feedback and remains retryable', async () => {
   const completion = deferred();
   const f = fixture({ transport: () => ({ status: 'blocked', kind: 'question', completion: completion.promise }) });
-  const request = ask(f); assert.equal(f.events.length, 1); assert.match(f.events[0].content, /a question in its terminal/);
+  const request = ask(f); f.time.advance(1500);
+  assert.equal(f.events.length, 1); assert.match(f.events[0].content, /a question in its terminal/);
   f.time.advance(6000); assert.equal(f.events.length, 1);
   completion.resolve({ status: 'sent' }); await flush();
   assert.equal(f.bridge.onHookReply({ id: request.requestId, message: 'The answer after clearing the dialog.' }).accepted, true);
@@ -685,7 +716,7 @@ test('blocked delivery gets a prompt notice instead of generic busy feedback and
 
 test('three empty delegations log diagnostics and replace the third clarification with one reconnect hint', () => {
   const f = fixture();
-  for (let i = 1; i <= 4; i++) { delegate(f, 'empty-' + i, 1000 + i); f.time.advance(350); }
+  for (let i = 1; i <= 4; i++) { delegate(f, 'empty-' + i, 1000 + i); f.time.advance(1200); }
   assert.equal(f.requests.length, 0); assert.equal(f.events.length, 3);
   assert.match(f.events[0].content, /didn't catch/); assert.match(f.events[1].content, /didn't catch/);
   assert.match(f.events[2].content, /transcript isn't reaching the bridge.*reconnect/);
@@ -696,7 +727,10 @@ test('three empty delegations log diagnostics and replace the third clarificatio
   assert.equal(f.logs.filter(event => event.event === 'transcript_stalled').length, 1);
   const request = ask(f, 'New speech arrived.', 'recovered', 5000);
   f.bridge.onHookReply({ id: request.requestId, message: 'Recovered.' });
-  delegate(f, 'empty-again', 6000); f.time.advance(350);
+  f.time.advance(1500);
+  transcript(f, 'assistant', 'Recovered.', 7000, 7200, 'out-recovered');
+  f.time.advance(800);
+  delegate(f, 'empty-again', 8000); f.time.advance(350);
   assert.match(f.events.at(-1).content, /didn't catch/);
 });
 
@@ -730,75 +764,264 @@ test('idle claim gets the normal six-second still-working receipt instead of the
   assert.equal(f.events[0].content, 'Still working on your last request.');
 });
 
-test('answer interrupted by user speech is resent via instructions.append and confirmed only by matching output', () => {
+test('reply arriving mid-utterance waits until continuous 1500 ms floor hold-off with zero interruptions', () => {
+  const f = fixture();
+  const q1 = ask(f, 'Check deploy status?', 'd1', 1000);
+  f.time.advance(2000); // Floor is now idle; Q1 still in flight.
+
+  // User starts speaking Q2 across continuous deltas and audio energy over 2 seconds.
+  transcript(f, 'user', 'And also ', 3000, 3400, 'u-q2-1');
+  f.bridge.onAudioActivity({ role: 'user', rms: 0.08 });
+  f.time.advance(500);
+  transcript(f, 'user', 'check the staging ', 3500, 3900, 'u-q2-2');
+  // Q1 Stop hook arrives right in the middle of Q2!
+  assert.deepEqual(f.bridge.onHookReply({ id: q1.requestId, message: 'Prod deploy succeeded on branch alpha.' }), { accepted: true });
+  assert.equal(f.events.length, 0);
+
+  // User continues speaking for another 1.5 seconds.
+  for (let i = 0; i < 3; i++) {
+    f.time.advance(500);
+    f.bridge.onAudioActivity({ role: 'user', rms: 0.06 });
+    transcript(f, 'user', `part ${i} `, 4000 + i * 500, 4400 + i * 500, `u-q2-more-${i}`);
+    assert.equal(f.events.length, 0);
+  }
+  assert.equal(f.events.filter(event => event.type === 'session.instructions.append').length, 0);
+
+  // User finishes speaking: 1499 ms later still zero emissions; at 1500 ms Q1 drains once with topic anchor!
+  f.time.advance(1499);
+  assert.equal(f.events.length, 0);
+  f.time.advance(1);
+  assert.equal(f.events.length, 1);
+  assert.equal(f.events[0].type, 'session.commentary.append');
+  assert.equal(f.events[0].delegation_id, 'd1');
+  assert.equal(f.events[0].event_id, `ans_${q1.requestId}`);
+  assert.equal(f.events[0].content, 'Regarding your earlier request: Prod deploy succeeded on branch alpha.');
+  assert.equal(f.events.filter(event => event.type === 'session.instructions.append').length, 0);
+  assert.ok(!JSON.stringify(f.logs).includes('Prod deploy'));
+});
+
+test('barge-in while draining re-parks reply in outbox without instructions.append and confirms on matching output', () => {
   const f = fixture();
   const request = ask(f, 'Check deploy status?', 'd1', 1000);
+  f.time.advance(2000);
   f.bridge.onHookReply({ id: request.requestId, message: 'Staging deploy succeeded on branch alpha.' });
+  assert.equal(f.events.length, 1);
   assert.equal(f.spokenIds.length, 0);
+
   // Unrelated output receipt does not confirm the answer.
-  transcript(f, 'assistant', 'Checking with your orchestrator.', 2000, 2200, 'out-receipt');
+  transcript(f, 'assistant', 'Checking with your orchestrator.', 2500, 2700, 'out-receipt');
   assert.equal(f.spokenIds.length, 0);
-  // User speaks before GPT-Live speaks the answer; multiple deltas debounce into one retry.
-  transcript(f, 'user', 'Wait ', 2500, 2600, 'u1');
-  f.time.advance(200);
-  transcript(f, 'user', 'did it finish?', 2700, 2900, 'u2');
+
+  // User speaks before GPT-Live speaks the answer -> re-parks without instructions.append!
+  transcript(f, 'user', 'Wait hold on', 3000, 3200, 'u1');
+  assert.equal(f.bridge.drainingReply, null);
+  assert.equal(f.bridge.replyOutbox.length, 1);
+  assert.ok(f.logs.some(event => event.event === 'reply_requeued' && event.reason === 'user_speech'));
   assert.equal(f.events.filter(event => event.type === 'session.instructions.append').length, 0);
-  f.time.advance(350);
-  const retries = f.events.filter(event => event.type === 'session.instructions.append');
-  assert.equal(retries.length, 1);
-  assert.equal(retries[0].delegation_id, null);
-  assert.equal(retries[0].content, 'Immediately tell the caller: Staging deploy succeeded on branch alpha.');
-  assert.equal(f.spokenIds.length, 0);
+
+  // Waits full 1500 ms user hold-off, then retries cleanly via commentary.append with fresh event_id.
+  f.time.advance(1499);
+  assert.equal(f.events.length, 1);
+  f.time.advance(1);
+  assert.equal(f.events.length, 2);
+  assert.equal(f.events[1].type, 'session.commentary.append');
+  assert.equal(f.events[1].event_id, `ans_${request.requestId}_try2`);
+  assert.equal(f.events.filter(event => event.type === 'session.instructions.append').length, 0);
+
   // Streaming matching output fragments confirm the answer and stop further retries.
-  transcript(f, 'assistant', 'Staging deploy ', 3500, 3600, 'out-1');
+  transcript(f, 'assistant', 'Staging deploy ', 5000, 5100, 'out-1');
   assert.equal(f.spokenIds.length, 0);
-  transcript(f, 'assistant', 'succeeded on branch alpha.', 3600, 3900, 'out-2');
+  transcript(f, 'assistant', 'succeeded on branch alpha.', 5100, 5400, 'out-2');
   assert.deepEqual(f.spokenIds, [request.requestId]);
-  // Subsequent user speech does not resend an already-spoken answer.
-  transcript(f, 'user', 'Thanks!', 4200, 4400, 'u3');
-  f.time.advance(1000);
-  assert.equal(f.events.filter(event => event.type === 'session.instructions.append').length, 1);
-  assert.ok(!JSON.stringify(f.logs).includes('Staging deploy'));
-});
+  assert.equal(f.replyStates.at(-1).state, 'spoken');
 
-test('matching output cancels a pending retry timer and one short phrase cannot confirm two answers', () => {
-  const f = fixture();
-  const first = ask(f, 'First check?', 'd1', 1000);
-  f.bridge.onHookReply({ id: first.requestId, message: 'Done.' });
-  transcript(f, 'user', 'Still there?', 2000, 2100, 'u1');
-  // Matching output arrives before the retry timer fires.
-  f.time.advance(100);
-  transcript(f, 'assistant', 'Done.', 2200, 2300, 'out-1');
-  f.time.advance(500);
+  // Subsequent user speech does not re-park an already-spoken answer.
+  transcript(f, 'user', 'Thanks!', 6000, 6200, 'u3');
+  f.time.advance(2000);
+  assert.equal(f.events.length, 2);
   assert.equal(f.events.filter(event => event.type === 'session.instructions.append').length, 0);
-  assert.deepEqual(f.spokenIds, [first.requestId]);
-  assert.equal(f.time.timers.size, 0);
-  // Two identical short answers require two spoken utterances.
-  const a = ask(f, 'Second?', 'd2', 4000);
-  f.bridge.onHookReply({ id: a.requestId, message: 'Blue.' });
-  const b = ask(f, 'Third?', 'd3', 5000);
-  f.bridge.onHookReply({ id: b.requestId, message: 'Blue.' });
-  transcript(f, 'assistant', 'Blue.', 6000, 6100, 'out-blue-1');
-  assert.deepEqual(f.spokenIds, [first.requestId, a.requestId]);
-  transcript(f, 'assistant', 'Blue.', 6500, 6600, 'out-blue-2');
-  assert.deepEqual(f.spokenIds, [first.requestId, a.requestId, b.requestId]);
 });
 
-test('interrupted answer retries are bounded and cleared on session close', () => {
-  const f = fixture({ config: { maxAnswerRetries: 2 } });
-  const request = ask(f, 'Check?', 'd1', 1000);
-  f.bridge.onHookReply({ id: request.requestId, message: 'Alpha complete.' });
-  for (let i = 1; i <= 4; i++) {
-    transcript(f, 'user', `interrupt ${i}`, 2000 + i * 1000, 2100 + i * 1000, `u-${i}`);
-    f.time.advance(500);
-  }
-  assert.equal(f.events.filter(event => event.type === 'session.instructions.append').length, 2);
+test('multiple queued replies drain one at a time in FIFO order with 800 ms assistant hold-off', () => {
+  const f = fixture();
+  transcript(f, 'user', 'Speaking now', 1000, 1200, 'u1');
+  f.bridge.enqueueReply({ id: 'r1', spokenText: 'Blue.', originTurnSeq: 1 });
+  f.bridge.enqueueReply({ id: 'r2', spokenText: 'Blue.', originTurnSeq: 1 });
+  assert.equal(f.events.length, 0);
+
+  // After user hold-off, only the first reply drains.
+  f.time.advance(1500);
+  assert.equal(f.events.length, 1);
+  assert.equal(f.events[0].event_id, 'ans_r1');
+
+  // One assistant utterance confirms only r1; r2 waits 800 ms assistant hold-off.
+  transcript(f, 'assistant', 'Blue.', 3000, 3200, 'out-blue-1');
+  assert.deepEqual(f.spokenIds, ['r1']);
+  f.time.advance(799);
+  assert.equal(f.events.length, 1);
+  f.time.advance(1);
+  assert.equal(f.events.length, 2);
+  assert.equal(f.events[1].event_id, 'ans_r2');
+
+  transcript(f, 'assistant', 'Blue.', 4500, 4700, 'out-blue-2');
+  assert.deepEqual(f.spokenIds, ['r1', 'r2']);
+  assert.equal(f.time.timers.size, 0);
+});
+
+test('urgent replies and blocked notices jump ahead of normal replies without interrupting speech', () => {
+  const f = fixture();
+  transcript(f, 'user', 'Hold on talking', 1000, 1200, 'u1');
+  f.bridge.enqueueReply({ id: 'normal-1', spokenText: 'Normal answer.', priority: 'normal', originTurnSeq: 1 });
+  f.bridge.enqueueReply({ id: 'urgent-1', spokenText: 'Urgent failure notice.', priority: 'urgent', originTurnSeq: 1 });
+  f.bridge.enqueueNotice({ key: 'blocked_status', content: 'Orchestrator blocked.', priority: 'urgent', eventId: 'orch_alert_1' });
+  assert.equal(f.events.length, 0);
+
+  // At idle, urgent reply (enqueued before blocked notice) drains first.
+  f.time.advance(1500);
+  assert.equal(f.events.length, 1);
+  assert.equal(f.events[0].event_id, 'ans_urgent-1');
+  transcript(f, 'assistant', 'Urgent failure notice.', 3000, 3200, 'out-u1');
+
+  // After 800 ms assistant hold-off, urgent blocked notice drains before normal reply.
+  f.time.advance(800);
+  assert.equal(f.events.length, 2);
+  assert.equal(f.events[1].event_id, 'orch_alert_1');
+
+  // After another 800 ms assistant hold-off, normal reply drains last.
+  f.time.advance(800);
+  assert.equal(f.events.length, 3);
+  assert.equal(f.events[2].event_id, 'ans_normal-1');
+});
+
+test('withdrawal drops queued and draining replies and marks them withdrawn', () => {
+  const f = fixture();
+  const req = ask(f, 'First question?', 'd1', 1000);
+  // Reply arrives right after user speech -> parked in outbox during hold-off.
+  f.bridge.onHookReply({ id: req.requestId, message: 'Must not be spoken.' });
+  assert.equal(f.events.length, 0);
+  assert.equal(f.bridge.replyOutbox.length, 1);
+
+  // User says never mind before hold-off expires.
+  ask(f, 'never mind', 'withdraw-1', 2000);
+  assert.equal(f.bridge.replyOutbox.length, 0);
+  assert.ok(f.replyStates.some(item => item.id === req.requestId && item.state === 'withdrawn'));
+  assert.ok(f.logs.some(event => event.event === 'reply_dropped' && event.reason === 'withdrawn'));
+  f.time.advance(5000);
+  assert.ok(!f.events.some(event => event.content === 'Must not be spoken.'));
+
+  // Withdrawal also cancels a currently draining reply.
   const g = fixture();
-  const req = ask(g, 'Check?', 'd1', 1000);
-  g.bridge.onHookReply({ id: req.requestId, message: 'Beta complete.' });
-  transcript(g, 'user', 'interrupt', 2000, 2100, 'u-close');
+  const req2 = ask(g, 'Second question?', 'd2', 1000);
+  g.time.advance(2000);
+  g.bridge.onHookReply({ id: req2.requestId, message: 'Draining reply.' });
+  assert.equal(g.bridge.drainingReply?.id, req2.requestId);
+  ask(g, 'cancel that', 'withdraw-2', 4000);
+  assert.equal(g.bridge.drainingReply, null);
+  assert.equal(g.bridge.replyOutbox.length, 0);
+  assert.ok(g.replyStates.some(item => item.id === req2.requestId && item.state === 'withdrawn'));
+});
+
+test('stale TTL, outbox cap, silence-stall retry limit, and session close deferral', () => {
+  // Stale TTL drops a reply that waited too long while user kept talking.
+  const f = fixture({ config: { replyStaleMs: 3000 } });
+  transcript(f, 'user', 'Talking', 1000, 1100, 'u-start');
+  f.bridge.enqueueReply({ id: 'stale-1', spokenText: 'Too old.', originTurnSeq: 1 });
+  for (let i = 1; i <= 4; i++) {
+    f.time.advance(1000);
+    f.bridge.onAudioActivity({ role: 'user', rms: 0.08 });
+  }
+  f.time.advance(1500);
+  assert.equal(f.events.length, 0);
+  assert.ok(f.replyStates.some(item => item.id === 'stale-1' && item.state === 'stale'));
+  assert.ok(f.logs.some(event => event.event === 'reply_dropped' && event.reason === 'stale'));
+
+  // Outbox cap (5) demotes the oldest normal reply while keeping urgent replies.
+  const c = fixture({ config: { outboxCap: 2 } });
+  transcript(c, 'user', 'Busy', 1000, 1100, 'u-cap');
+  c.bridge.enqueueReply({ id: 'cap-u', spokenText: 'Urgent.', priority: 'urgent', originTurnSeq: 1 });
+  c.bridge.enqueueReply({ id: 'cap-n1', spokenText: 'Normal 1.', priority: 'normal', originTurnSeq: 1 });
+  c.bridge.enqueueReply({ id: 'cap-n2', spokenText: 'Normal 2.', priority: 'normal', originTurnSeq: 1 });
+  assert.deepEqual(c.bridge.replyOutbox.map(item => item.id), ['cap-u', 'cap-n2']);
+  assert.ok(c.replyStates.some(item => item.id === 'cap-n1' && item.state === 'stale'));
+
+  // Silence-stall timeout (5000 ms) retries once at IDLE then marks speak_failed.
+  const s = fixture({ config: { speakConfirmTimeoutMs: 5000, maxSpeakRetries: 2 } });
+  s.bridge.enqueueReply({ id: 'stall-1', spokenText: 'Unspoken by model.', originTurnSeq: 0 });
+  assert.equal(s.events.length, 1);
+  assert.equal(s.events[0].event_id, 'ans_stall-1');
+  s.time.advance(5000);
+  assert.equal(s.events.length, 2);
+  assert.equal(s.events[1].event_id, 'ans_stall-1_try2');
+  assert.ok(s.logs.some(event => event.event === 'reply_requeued' && event.reason === 'speak_timeout'));
+  s.time.advance(5000);
+  assert.equal(s.events.length, 2);
+  assert.equal(s.bridge.drainingReply, null);
+  assert.ok(s.replyStates.some(item => item.id === 'stall-1' && item.state === 'speak_failed'));
+  assert.equal(s.time.timers.size, 0);
+
+  // Session close clears timers and reverts draining reply back to queued.
+  const g = fixture();
+  g.bridge.enqueueReply({ id: 'close-1', spokenText: 'In progress.', originTurnSeq: 0 });
+  g.bridge.enqueueReply({ id: 'close-2', spokenText: 'Still queued.', originTurnSeq: 0 });
   g.bridge.onSidebandEvent({ type: 'session.closed' });
   assert.equal(g.time.timers.size, 0);
+  assert.equal(g.bridge.drainingReply, null);
+  assert.equal(g.bridge.replyOutbox.length, 0);
+  assert.equal(g.replyStates.at(-1).id, 'close-1');
+  assert.equal(g.replyStates.at(-1).state, 'queued');
+});
+
+test('muted PTT uses shorter 500 ms hold-off and ignores pre-mute user audio; stillWorkingMs is floor-gated', () => {
+  const f = fixture();
+  const req = ask(f, 'Check build?', 'd1', 1000);
+  f.time.advance(5500);
+  // User starts talking just before stillWorkingMs (6000 ms) fires.
+  f.bridge.onAudioActivity({ role: 'user', rms: 0.08 });
+  f.time.advance(500); // t = 6350: stillWorkingMs fires while user is active!
+  assert.equal(f.events.length, 0); // Must NOT interrupt user!
+
+  // Real answer arrives while user is still actively speaking -> drops stale still-working notice.
+  f.bridge.onAudioActivity({ role: 'user', rms: 0.08 });
+  f.bridge.onHookReply({ id: req.requestId, message: 'Build green.' });
+  assert.equal(f.events.length, 0);
+
+  // User releases PTT (muted); pre-mute reflected loud audio is ignored; drains after 500 ms!
+  f.bridge.onSidebandEvent({ type: 'session.input_audio.muted', event_id: 'mute-1' });
+  f.time.advance(100);
+  f.bridge.onAudioActivity({ role: 'user', rms: 0.5 }); // pre-mute reflection, ignored
+  f.time.advance(399);
+  assert.equal(f.events.length, 0);
+  f.time.advance(1);
+  assert.equal(f.events.length, 1);
+  assert.equal(f.events[0].content, 'Build green.');
+});
+
+test('bridge rehydrates persisted queued replies on restart and respects topic-anchor weight cap', () => {
+  const f = fixture({
+    loadQueuedReplies: () => [
+      { id: 'r-normal', spokenText: 'Normal persisted.', replyPriority: 'normal', replyQueuedAtMs: 0 },
+      { id: 'r-urgent', spokenText: 'Urgent persisted.', replyPriority: 'urgent', replyQueuedAtMs: 0 },
+    ],
+  });
+  assert.equal(f.bridge.replyOutbox.length, 2);
+  assert.equal(f.events.length, 0);
+  f.time.advance(0);
+  assert.equal(f.events.length, 1);
+  assert.equal(f.events[0].event_id, 'ans_r-urgent');
+  transcript(f, 'assistant', 'Urgent persisted.', 100, 200, 'out-u');
+  f.time.advance(800);
+  assert.equal(f.events.length, 2);
+  assert.equal(f.events[1].event_id, 'ans_r-normal');
+
+  // Long topic-anchored reply stays within 480-weight cap and maxCommentaryChars.
+  const g = fixture({ config: { maxCommentaryChars: 80 } });
+  const req = ask(g, 'First question?', 'd1', 1000);
+  g.time.advance(2000);
+  transcript(g, 'user', 'Second topic', 3500, 3600, 'u-topic');
+  g.bridge.onHookReply({ id: req.requestId, message: 'Long answer word '.repeat(20) });
+  g.time.advance(1500);
+  assert.ok(g.events[0].content.startsWith('Regarding your earlier request: '));
+  assert.ok(g.events[0].content.length <= 80);
 });
 
 test('a first delegation stores all 60 seconds of an utterance, starting at its first word', () => {
