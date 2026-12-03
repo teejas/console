@@ -1,0 +1,57 @@
+name: Detect changes
+on:
+  workflow_call:
+    outputs:
+      voice:
+        description: Whether voice work is needed
+        value: ${{ jobs.changes.outputs.voice }}
+      desktop:
+        description: Whether desktop work is needed
+        value: ${{ jobs.changes.outputs.desktop }}
+      desktop_canvas:
+        description: Whether desktop_canvas work is needed
+        value: ${{ jobs.changes.outputs.desktop_canvas }}
+      python:
+        description: Whether python work is needed
+        value: ${{ jobs.changes.outputs.python }}
+      observability:
+        description: Whether observability work is needed
+        value: ${{ jobs.changes.outputs.observability }}
+      ci:
+        description: Whether ci work is needed
+        value: ${{ jobs.changes.outputs.ci }}
+      typecheck:
+        description: Whether typecheck work is needed
+        value: ${{ jobs.changes.outputs.typecheck }}
+      monitoring:
+        description: Whether monitoring work is needed
+        value: ${{ jobs.changes.outputs.monitoring }}
+      actionlint:
+        description: Whether actionlint work is needed
+        value: ${{ jobs.changes.outputs.actionlint }}
+permissions:
+  contents: read
+jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    outputs:
+      voice: ${{ steps.detect.outputs.voice }}
+      desktop: ${{ steps.detect.outputs.desktop }}
+      desktop_canvas: ${{ steps.detect.outputs.desktop_canvas }}
+      python: ${{ steps.detect.outputs.python }}
+      observability: ${{ steps.detect.outputs.observability }}
+      ci: ${{ steps.detect.outputs.ci }}
+      typecheck: ${{ steps.detect.outputs.typecheck }}
+      monitoring: ${{ steps.detect.outputs.monitoring }}
+      actionlint: ${{ steps.detect.outputs.actionlint }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+        with:
+          node-version: '22.22.2'
+      - id: detect
+        run: node scripts/ci-changes.mjs >> "$GITHUB_OUTPUT"
