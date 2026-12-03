@@ -302,5 +302,3 @@ real-path emission scenarios pass.
 The settings live-reload test polls observed state until a monotonic deadline
 instead of counting fixed sleeps. File mutations run once; tests are not retried.
 This handles delayed filesystem notifications under parallel test load.
-
-<!-- Temporary docs-only CI runner probe; reverted after timing verification. -->
