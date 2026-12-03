@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "total": 178,
+  "total": 110,
   "diagnostics": [
     {
       "file": "executors/cloud_invoke.py",
@@ -154,156 +154,6 @@
     },
     {
       "file": "voice/src/bridge.mjs",
-      "rule": "TS2339",
-      "message": "Property 'answerRequest' does not exist on type 'VoiceBridge'.",
-      "count": 1
-    },
-    {
-      "file": "voice/src/bridge.mjs",
-      "rule": "TS2339",
-      "message": "Property 'answerRetryMaxMs' does not exist on type '{ maxCommentaryChars: number; maxAnswerRetries: number; presendMs: 5000; sendMs: 15000; ackWaitMs: 15000; settleMs: 2000; stabilityGapMs: 1000; requestTimeoutMs: 45000; answerTimeoutMs: 120000; ... 5 more ...; stillWorkingMs: number; }'.",
-      "count": 2
-    },
-    {
-      "file": "voice/src/bridge.mjs",
-      "rule": "TS2339",
-      "message": "Property 'answerRetryMs' does not exist on type '{ maxCommentaryChars: number; maxAnswerRetries: number; presendMs: 5000; sendMs: 15000; ackWaitMs: 15000; settleMs: 2000; stabilityGapMs: 1000; requestTimeoutMs: 45000; answerTimeoutMs: 120000; ... 5 more ...; stillWorkingMs: number; }'.",
-      "count": 3
-    },
-    {
-      "file": "voice/src/bridge.mjs",
-      "rule": "TS2339",
-      "message": "Property 'clearPendingRequest' does not exist on type 'VoiceBridge'.",
-      "count": 1
-    },
-    {
-      "file": "voice/src/bridge.mjs",
-      "rule": "TS2339",
-      "message": "Property 'clearTimer' does not exist on type 'VoiceBridge'.",
-      "count": 17
-    },
-    {
-      "file": "voice/src/bridge.mjs",
-      "rule": "TS2339",
-      "message": "Property 'createRequest' does not exist on type 'VoiceBridge'.",
-      "count": 1
-    },
-    {
-      "file": "voice/src/bridge.mjs",
-      "rule": "TS2339",
-      "message": "Property 'failed' does not exist on type '{}'.",
-      "count": 1
-    },
-    {
-      "file": "voice/src/bridge.mjs",
-      "rule": "TS2339",
-      "message": "Property 'getSettings' does not exist on type 'VoiceBridge'.",
-      "count": 1
-    },
-    {
-      "file": "voice/src/bridge.mjs",
-      "rule": "TS2339",
-      "message": "Property 'hookEvent' does not exist on type '{}'.",
-      "count": 1
-    },
-    {
-      "file": "voice/src/bridge.mjs",
-      "rule": "TS2339",
-      "message": "Property 'id' does not exist on type '{}'.",
-      "count": 2
-    },
-    {
-      "file": "voice/src/bridge.mjs",
-      "rule": "TS2339",
-      "message": "Property 'isOrchestratorBlocked' does not exist on type 'VoiceBridge'.",
-      "count": 1
-    },
-    {
-      "file": "voice/src/bridge.mjs",
-      "rule": "TS2339",
-      "message": "Property 'log' does not exist on type 'VoiceBridge'.",
-      "count": 1
-    },
-    {
-      "file": "voice/src/bridge.mjs",
-      "rule": "TS2339",
-      "message": "Property 'markAnswerSpoken' does not exist on type 'VoiceBridge'.",
-      "count": 1
-    },
-    {
-      "file": "voice/src/bridge.mjs",
-      "rule": "TS2339",
-      "message": "Property 'maxSessionMs' does not exist on type '{ maxCommentaryChars: number; maxAnswerRetries: number; presendMs: 5000; sendMs: 15000; ackWaitMs: 15000; settleMs: 2000; stabilityGapMs: 1000; requestTimeoutMs: 45000; answerTimeoutMs: 120000; ... 5 more ...; stillWorkingMs: number; }'.",
-      "count": 1
-    },
-    {
-      "file": "voice/src/bridge.mjs",
-      "rule": "TS2339",
-      "message": "Property 'message' does not exist on type '{}'.",
-      "count": 1
-    },
-    {
-      "file": "voice/src/bridge.mjs",
-      "rule": "TS2339",
-      "message": "Property 'notifyBlocked' does not exist on type 'VoiceBridge'.",
-      "count": 4
-    },
-    {
-      "file": "voice/src/bridge.mjs",
-      "rule": "TS2339",
-      "message": "Property 'retireRequest' does not exist on type 'VoiceBridge'.",
-      "count": 1
-    },
-    {
-      "file": "voice/src/bridge.mjs",
-      "rule": "TS2339",
-      "message": "Property 'sendSideband' does not exist on type 'VoiceBridge'.",
-      "count": 1
-    },
-    {
-      "file": "voice/src/bridge.mjs",
-      "rule": "TS2339",
-      "message": "Property 'sendToOrchestrator' does not exist on type 'VoiceBridge'.",
-      "count": 1
-    },
-    {
-      "file": "voice/src/bridge.mjs",
-      "rule": "TS2339",
-      "message": "Property 'sessionId' does not exist on type 'VoiceBridge'.",
-      "count": 3
-    },
-    {
-      "file": "voice/src/bridge.mjs",
-      "rule": "TS2339",
-      "message": "Property 'sessionStartMs' does not exist on type '{ maxCommentaryChars: number; maxAnswerRetries: number; presendMs: 5000; sendMs: 15000; ackWaitMs: 15000; settleMs: 2000; stabilityGapMs: 1000; requestTimeoutMs: 45000; answerTimeoutMs: 120000; ... 5 more ...; stillWorkingMs: number; }'.",
-      "count": 1
-    },
-    {
-      "file": "voice/src/bridge.mjs",
-      "rule": "TS2339",
-      "message": "Property 'setTimer' does not exist on type 'VoiceBridge'.",
-      "count": 5
-    },
-    {
-      "file": "voice/src/bridge.mjs",
-      "rule": "TS2339",
-      "message": "Property 'spokenText' does not exist on type '{}'.",
-      "count": 1
-    },
-    {
-      "file": "voice/src/bridge.mjs",
-      "rule": "TS2339",
-      "message": "Property 'transcriptFutureMarginMs' does not exist on type '{ maxCommentaryChars: number; maxAnswerRetries: number; presendMs: 5000; sendMs: 15000; ackWaitMs: 15000; settleMs: 2000; stabilityGapMs: 1000; requestTimeoutMs: 45000; answerTimeoutMs: 120000; ... 5 more ...; stillWorkingMs: number; }'.",
-      "count": 1
-    },
-    {
-      "file": "voice/src/bridge.mjs",
-      "rule": "TS2339",
-      "message": "Property 'writePendingRequest' does not exist on type 'VoiceBridge'.",
-      "count": 2
-    },
-    {
-      "file": "voice/src/bridge.mjs",
       "rule": "TS2345",
       "message": "Argument of type 'boolean' is not assignable to parameter of type 'string'.",
       "count": 1
@@ -348,12 +198,6 @@
       "file": "voice/src/canvas.mjs",
       "rule": "TS2339",
       "message": "Property 'title' does not exist on type '{}'.",
-      "count": 1
-    },
-    {
-      "file": "voice/src/dashboard-assets.mjs",
-      "rule": "TS2339",
-      "message": "Property 'file' does not exist on type '{ debounceMs?: number; heartbeatMs?: number; watchImpl?: { (filename: PathLike, options?: BufferEncoding | WatchOptionsWithStringEncoding, listener?: WatchListener<...>): FSWatcher; (filename: PathLike, options: \"buffer\" | WatchOptionsWithBufferEncoding, listener: WatchListener<...>): FSWatcher; (filename: PathLike,...'.",
       "count": 1
     },
     {
@@ -414,24 +258,6 @@
       "file": "voice/src/inbox-delivery.mjs",
       "rule": "TS2551",
       "message": "Property 'onDelivered' does not exist on type 'InboxDelivery'. Did you mean 'delivered'?",
-      "count": 1
-    },
-    {
-      "file": "voice/src/inbox.mjs",
-      "rule": "TS2339",
-      "message": "Property 'now' does not exist on type 'VoiceInbox'.",
-      "count": 9
-    },
-    {
-      "file": "voice/src/inbox.mjs",
-      "rule": "TS2339",
-      "message": "Property 'stateDir' does not exist on type 'VoiceInbox'.",
-      "count": 1
-    },
-    {
-      "file": "voice/src/inbox.mjs",
-      "rule": "TS2345",
-      "message": "Argument of type 'this' is not assignable to parameter of type '{ pendingTtlMs?: 900000; deliveredTtlMs?: number; }'.\n  Type 'VoiceInbox' has no properties in common with type '{ pendingTtlMs?: 900000; deliveredTtlMs?: number; }'.",
       "count": 1
     },
     {
@@ -571,12 +397,6 @@
       "rule": "TS2339",
       "message": "Property 'upstreamStatus' does not exist on type 'UpstreamError'.",
       "count": 2
-    },
-    {
-      "file": "voice/src/server.mjs",
-      "rule": "TS2353",
-      "message": "Object literal may only specify known properties, and 'file' does not exist in type '{ debounceMs?: number; heartbeatMs?: number; watchImpl?: { (filename: PathLike, options?: BufferEncoding | WatchOptionsWithStringEncoding, listener?: WatchListener<...>): FSWatcher; (filename: PathLike, options: \"buffer\" | WatchOptionsWithBufferEncoding, listener: WatchListener<...>): FSWatcher; (filename: PathLike,...'.",
-      "count": 1
     },
     {
       "file": "voice/src/settings.mjs",

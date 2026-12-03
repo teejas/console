@@ -359,9 +359,11 @@ test('credential loading rejects expired/future, insecure, symlinked and mismatc
 });
 
 test('expiry warning runs at startup and daily, including expired certificates while running', async t => {
-  const now = Date.now(); let clock = now;
+  let clock;
   t.mock.timers.enable({ apis: ['setInterval'] });
-  const f = await fixture(t, { leafDays: 5, options: { now: () => clock } });
+  // Freeze after certificate generation so the fixture cannot precede notBefore.
+  const f = await fixture(t, { leafDays: 5, options: { now: () => clock ?? Date.now() } });
+  clock = Date.now();
   assert.deepEqual(f.events[0], ['tls.cert_expiring', { error_class: 'cert_expiring_soon' }]);
   assert.ok(f.logs.some(row => row.daysRemaining <= 5));
   clock += 6 * 86400000; t.mock.timers.tick(86400000);

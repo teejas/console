@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 
 // The dashboard's CSS and JS are inline: index.html is the only served asset.
 export class DashboardAssets {
+  /** @param {{ file?: string | URL, debounceMs?: number, heartbeatMs?: number, watchImpl?: typeof watch }} [options] */
   constructor({ file, debounceMs = 150, heartbeatMs = 15_000, watchImpl = watch } = {}) {
     this.file = file instanceof URL ? fileURLToPath(file) : file;
     this.debounceMs = debounceMs; this.heartbeatMs = heartbeatMs; this.watchImpl = watchImpl;
