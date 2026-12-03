@@ -6,6 +6,9 @@ umask 077
 
 # --- 1. One-time host container runtime setup (pick your OS) ---
 # macOS (Colima, never Docker Desktop):
+#   Homebrew is optional: install pinned Colima/Lima/Docker CLI/Compose release
+#   binaries verified against their published SHA-256; see README.md for sources
+#   and installation locations. Or use the optional Homebrew commands below.
 #   brew install colima docker docker-compose
 #   mkdir -p "$HOME/.docker/cli-plugins"
 #   ln -sfn "$(brew --prefix)/opt/docker-compose/bin/docker-compose" \
@@ -14,10 +17,13 @@ umask 077
 #   obs_colima_home="${COLIMA_HOME:-$HOME/.colima}"
 #   mkdir -p "$obs_colima_home/_lima/_config"
 #   # If override.yaml exists, prepend the portForwards rule to it (see README).
-#   cp -n lima-override.yaml "$obs_colima_home/_lima/_config/override.yaml"
+#   [ -e "$obs_colima_home/_lima/_config/override.yaml" ] || \
+#     cp lima-override.yaml "$obs_colima_home/_lima/_config/override.yaml"
 #   colima start --runtime docker --port-forwarder ssh \
 #     --network-address=false --network-host-addresses=false
 #   # Wait for Colima VM to be ready: colima status
+#   # No Mac boot autostart (LaunchAgents declined); run the colima start command
+#   # above and docker compose -f compose.yaml up -d manually after boot.
 #
 # Ubuntu (native Docker Engine + Compose plugin; see Docker Engine Ubuntu docs):
 #   sudo apt-get update && sudo apt-get install -y ca-certificates curl
@@ -32,8 +38,8 @@ umask 077
 obs_config="$HOME/.config/console-observability"
 mkdir -p "$obs_config"
 chmod 700 "$obs_config"
-cp -n openobserve.env.example "$obs_config/openobserve.env"
-cp -n collector.env.example "$obs_config/collector.env"
+[ -e "$obs_config/openobserve.env" ] || cp openobserve.env.example "$obs_config/openobserve.env"
+[ -e "$obs_config/collector.env" ] || cp collector.env.example "$obs_config/collector.env"
 chmod 600 "$obs_config/openobserve.env" "$obs_config/collector.env"
 # STOP HERE: replace placeholders in BOTH env files with unique local credentials.
 # Password requires 8-128 chars with upper, lower, digit, and special character.
@@ -80,6 +86,7 @@ docker compose -f compose.yaml ps
 #   docker compose -f compose.yaml logs --tail=50
 #
 # Optional tailnet overlay (only after setting real Tailscale IP, 0600 token file, and ACL):
+# Tailnet binding under Colima on macOS is unverified; see README.md.
 #   CONSOLE_OTLP_TAILNET_IP=<100.64.x.y> \
 #   CONSOLE_OTLP_TOKEN_FILE="$obs_config/tailnet.token" \
 #   docker compose -f compose.yaml -f compose.tailnet.yaml up -d

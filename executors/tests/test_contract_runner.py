@@ -196,6 +196,7 @@ class RunnerTests(unittest.TestCase):
         argv, kwargs = self.calls[0]; self.assertTrue(kwargs['start_new_session']); self.assertNotIn('GH_TOKEN', kwargs['env'])
         self.assertTrue(any('format-patch' in argv and '--binary' in argv for argv, _ in self.git.calls))
         self.assertTrue(any('commit' in argv and '--no-verify' in argv for argv, _ in self.git.calls))
+        self.assertTrue(all('core.hooksPath=/dev/null' in argv for argv, _ in self.git.calls))
 
     def test_runner_passes_task_trace_context_through_env_i_to_child(self):
         self.env['TRACEPARENT'] = TRACEPARENT.replace('a', 'c')

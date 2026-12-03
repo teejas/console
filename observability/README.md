@@ -4,9 +4,8 @@ These are **reviewable files only** (**privacy/security hold** remains in effect
 until the pinned `otelcol-contrib 0.166.0` image validates both configs and
 passes live synthetic-secret surface tests after explicit deployment approval).
 No container runtime is installed, no image is pulled, and no service is started
-by this change. Part D waits for the voice inbox merge. The original design is
-[plan-observability.md](../docs/observability/plan-observability.md); part C was
-reworked to **Docker Compose** so the same stack runs on macOS (via **Colima**,
+by this change. Part D waits for the voice inbox merge. Part C uses
+**Docker Compose** so the same stack runs on macOS (via **Colima**,
 never Docker Desktop) and Ubuntu Linux (via native Docker Engine).
 
 The intended path is voice / interactive agents / local executor → loopback
@@ -63,16 +62,36 @@ credentials outside this repository.
 
 **macOS (Colima — never Docker Desktop):**
 
+Homebrew is optional. Colima, Lima, the Docker CLI, and Docker Compose can be
+installed as pinned release binaries: choose explicit versions and the matching
+Mac architecture, download from the upstream release pages, and check each
+archive or binary against its published SHA-256 before installing. Follow the
+[Colima binary installation instructions](https://github.com/abiosoft/colima/blob/main/docs/INSTALL.md#binary),
+[Lima archive installation instructions](https://lima-vm.io/docs/installation/),
+[Docker CLI binary instructions](https://docs.docker.com/engine/install/binaries/#install-client-binaries-on-macos),
+and [Compose releases](https://github.com/docker/compose/releases). Put `colima`,
+`limactl`, and `docker` on `PATH`, install Lima's matching support files, and
+install the executable Compose binary at
+`$HOME/.docker/cli-plugins/docker-compose`. Avoid `latest` download URLs when
+pinning versions.
+
+Alternatively, install with Homebrew:
+
 ```sh
 brew install colima docker docker-compose
 mkdir -p "$HOME/.docker/cli-plugins"
 ln -sfn "$(brew --prefix)/opt/docker-compose/bin/docker-compose" \
   "$HOME/.docker/cli-plugins/docker-compose"
+```
 
+After either installation method:
+
+```sh
 # Run from observability/ BEFORE the first Colima start.
 obs_colima_home="${COLIMA_HOME:-$HOME/.colima}"
 mkdir -p "$obs_colima_home/_lima/_config"
-cp -n lima-override.yaml "$obs_colima_home/_lima/_config/override.yaml"
+[ -e "$obs_colima_home/_lima/_config/override.yaml" ] || \
+  cp lima-override.yaml "$obs_colima_home/_lima/_config/override.yaml"
 colima start --runtime docker --port-forwarder ssh \
   --network-address=false --network-host-addresses=false
 colima status
@@ -82,9 +101,13 @@ Install [lima-override.yaml](lima-override.yaml) before starting Colima so guest
 DNS port 53 is never published on the Mac; Compose publishes the stack's HTTP
 ports on `127.0.0.1` only. If `override.yaml` already exists, **prepend** this
 file's `portForwards` entry to its existing list instead of replacing the file
-or adding a duplicate top-level key. `cp -n` leaves existing files unchanged;
-verify the rule is present before starting. This override applies to **all
+or adding a duplicate top-level key. The existence check leaves existing files
+unchanged; verify the rule is present before starting. This override applies to **all
 Colima profiles** under the selected `COLIMA_HOME`.
+
+The stack does not autostart at Mac boot; LaunchAgents were declined. Start it
+manually with `colima start --runtime docker --port-forwarder ssh --network-address=false --network-host-addresses=false`,
+then run `docker compose -f compose.yaml up -d` from `observability/`.
 
 **Ubuntu (native Docker Engine + Compose plugin):** follow
 [Install Docker Engine on Ubuntu](https://docs.docker.com/engine/install/ubuntu/)
@@ -105,7 +128,8 @@ stack while Colima restarts. They have **not** been run for this change. From
 ```sh
 obs_colima_home="${COLIMA_HOME:-$HOME/.colima}"
 mkdir -p "$obs_colima_home/_lima/_config"
-cp -n lima-override.yaml "$obs_colima_home/_lima/_config/override.yaml"
+[ -e "$obs_colima_home/_lima/_config/override.yaml" ] || \
+  cp lima-override.yaml "$obs_colima_home/_lima/_config/override.yaml"
 colima stop
 colima start --port-forwarder ssh \
   --network-address=false --network-host-addresses=false
@@ -152,8 +176,10 @@ Run from `observability/` after approval:
 umask 077
 mkdir -p "$HOME/.config/console-observability"
 chmod 700 "$HOME/.config/console-observability"
-cp -n openobserve.env.example "$HOME/.config/console-observability/openobserve.env"
-cp -n collector.env.example "$HOME/.config/console-observability/collector.env"
+[ -e "$HOME/.config/console-observability/openobserve.env" ] || \
+  cp openobserve.env.example "$HOME/.config/console-observability/openobserve.env"
+[ -e "$HOME/.config/console-observability/collector.env" ] || \
+  cp collector.env.example "$HOME/.config/console-observability/collector.env"
 chmod 600 "$HOME/.config/console-observability/"*.env
 # Edit both files to set unique local credentials (keep secrets out of shell history).
 ```
@@ -260,7 +286,9 @@ The optional [compose.tailnet.yaml](compose.tailnet.yaml) +
 [otelcol-tailnet.yaml](otelcol-tailnet.yaml) overlay adds a **second,
 bearer-authenticated** receiver listening on container port `0.0.0.0:4319`
 (distinct from loopback `otlp`'s `4318`) and published on the host strictly as
-`${CONSOLE_OTLP_TAILNET_IP}:4318:4319`. It is not loaded by default. To enable
+`${CONSOLE_OTLP_TAILNET_IP}:4318:4319`. It is not loaded by default. **The
+tailnet bind is unverified under Colima on macOS**; Compose validation does not
+confirm that the VM can publish on the Mac's Tailscale interface. To enable
 it later, set `CONSOLE_OTLP_TAILNET_IP` to the host's `100.64.0.0/10` Tailscale
 IP and `CONSOLE_OTLP_TOKEN_FILE` to a private `0600` token file, restrict the
 Tailscale ACL, validate the merged configs first, and start with:

@@ -5,13 +5,14 @@ validate:
 	@node --test validate_policy.mjs
 	@if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then \
 	  set -eu; \
+	  docker_config="$${DOCKER_CONFIG:-$$HOME/.docker}"; \
 	  validation_dir=$$(mktemp -d); trap 'rm -rf "$$validation_dir"' EXIT; \
 	  mkdir -p "$$validation_dir/.config/console-observability"; \
 	  cp openobserve.env.example "$$validation_dir/.config/console-observability/openobserve.env"; \
 	  cp collector.env.example "$$validation_dir/.config/console-observability/collector.env"; \
-	  HOME="$$validation_dir" docker compose -f compose.yaml config --quiet; \
+	  HOME="$$validation_dir" docker --config "$$docker_config" compose -f compose.yaml config --quiet; \
 	  HOME="$$validation_dir" CONSOLE_OTLP_TAILNET_IP=100.64.0.1 CONSOLE_OTLP_TOKEN_FILE=/dev/null \
-	    docker compose -f compose.yaml -f compose.tailnet.yaml config --quiet; \
+	    docker --config "$$docker_config" compose -f compose.yaml -f compose.tailnet.yaml config --quiet; \
 	  echo "Docker Compose configs valid"; \
 	else \
 	  echo 'Docker Compose CLI check SKIPPED: docker compose is absent.'; \
