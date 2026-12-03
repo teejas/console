@@ -11,7 +11,15 @@ from executors.exec_runner import RunResult, TaskSpec, iso_now
 BASE = 'a' * 40
 HEAD = 'b' * 40
 
-SETTINGS = {'trusted_repositories': {'console': 'example/console'}, 'git_hosts': ['github.com'], 'laptop_machine': 'laptop-fixture', 'git_author_name': 'Fixture', 'git_author_email': 'fixture@example.invalid'}
+SETTINGS = {
+    'trusted_repositories': {'console': 'example/console'},
+    'git_hosts': ['github.com'],
+    'laptop_machine': 'laptop-fixture',
+    'mini_machine': 'mini-fixture',
+    'orch_terminal': 'orch',
+    'git_author_name': 'Fixture',
+    'git_author_email': 'fixture@example.invalid',
+}
 
 
 def task(**overrides):

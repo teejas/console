@@ -34,7 +34,10 @@
       ]
     },
     "exit_code": {
-      "type": "integer"
+      "type": [
+        "integer",
+        "null"
+      ]
     },
     "base_sha": {
       "type": "string",
@@ -45,11 +48,17 @@
       "pattern": "^[0-9a-f]{40}$"
     },
     "patch_sha256": {
-      "type": "string",
+      "type": [
+        "string",
+        "null"
+      ],
       "pattern": "^[0-9a-f]{64}$"
     },
     "patch_bytes": {
-      "type": "integer",
+      "type": [
+        "integer",
+        "null"
+      ],
       "minimum": 0,
       "maximum": 5242880
     },
@@ -57,35 +66,45 @@
       "const": "report.md"
     },
     "patch_path": {
-      "const": "changes.patch"
+      "enum": [
+        "changes.patch",
+        null
+      ]
     },
     "usage": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "input_tokens",
-        "output_tokens",
-        "cache_read_tokens",
-        "cost_usd"
-      ],
-      "properties": {
-        "input_tokens": {
-          "type": "integer",
-          "minimum": 0
+      "oneOf": [
+        {
+          "type": "null"
         },
-        "output_tokens": {
-          "type": "integer",
-          "minimum": 0
-        },
-        "cache_read_tokens": {
-          "type": "integer",
-          "minimum": 0
-        },
-        "cost_usd": {
-          "type": "number",
-          "minimum": 0
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "input_tokens",
+            "output_tokens",
+            "cache_read_tokens",
+            "cost_usd"
+          ],
+          "properties": {
+            "input_tokens": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "output_tokens": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "cache_read_tokens": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "cost_usd": {
+              "type": "number",
+              "minimum": 0
+            }
+          }
         }
-      }
+      ]
     },
     "error_code": {
       "type": [
@@ -107,6 +126,12 @@
     "finished_at": {
       "type": "string",
       "format": "date-time"
+    },
+    "diff_stat": {
+      "type": [
+        "string",
+        "null"
+      ]
     }
   }
 }

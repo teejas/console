@@ -12,9 +12,9 @@ from unittest.mock import Mock, patch
 import sys
 import time
 
-from executors.contract import CloudTransport, RunHandle, StateStore
+from executors.contract import CloudTransport, RunHandle, RunState, StateStore
 from executors.exec_runner import (ExecutorError, Git, MAX_BRIEF, MAX_EVENTS, MAX_PATCH, MAX_REPORT,
-                                  Runner, TaskSpec, clean_report, harness_argv, scrub_environment, verify_trust)
+                                  RunResult, Runner, TaskSpec, clean_report, harness_argv, iso_now, scrub_environment, verify_trust)
 from helpers import BASE, HEAD, FakeGit, FakeProcess, SETTINGS, task
 
 TRACEPARENT = '00-' + 'a' * 32 + '-' + 'b' * 16 + '-01'
@@ -92,7 +92,7 @@ class ContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ExecutorError, 'Unknown task'):
             TaskSpec.from_dict({**data, 'trust': 'trusted'})
         for override in [{'base_sha': 'refs/pull/9/head'}, {'creds': ['GH_TOKEN']},
-                         {'harness': 'codex'}, {'harness': 'opencode'}, {'brief': 'x' * (MAX_BRIEF + 1)}]:
+                         {'harness': 'opencode'}, {'brief': 'x' * (MAX_BRIEF + 1)}]:
             with self.subTest(override=list(override)), self.assertRaises(ExecutorError):
                 TaskSpec.from_dict({**data, **override})
         with self.assertRaises(ExecutorError):
@@ -100,32 +100,53 @@ class ContractTests(unittest.TestCase):
 
     def test_full_model_ids_with_or_without_date_suffix_are_accepted(self):
         schema = json.loads(Path(__file__).parents[1].joinpath('task.schema.json').read_text())
-        for model in ('claude-opus-5-5', 'claude-sonnet-5-5', 'claude-sonnet-4-5-20250929'):
-            with self.subTest(model=model):
-                self.assertEqual(task(model=model).model, model)
+        for harness, model in [('claude', 'claude-opus-5-5'), ('claude', 'claude-sonnet-5-5'),
+                               ('claude', 'claude-sonnet-4-5-20250929'), ('codex', 'gpt-5.4'),
+                               ('codex', 'gpt-5.3-codex'), ('codex', 'gpt-5.1-codex-mini'),
+                               ('codex', 'o3-2025-04-16')]:
+            with self.subTest(harness=harness, model=model):
+                self.assertEqual(task(harness=harness, model=model).model, model)
                 self.assertIsNotNone(re.fullmatch(schema['properties']['model']['pattern'], model))
 
     def test_model_aliases_and_incomplete_ids_are_rejected(self):
         schema = json.loads(Path(__file__).parents[1].joinpath('task.schema.json').read_text())
         for model in ('opusplan', 'best', 'opus', 'sonnet', 'haiku', 'default', 'auto', 'fable',
-                      'claude-opus', 'claude-sonnet-latest', 'pinned-test-model'):
+                      'claude-opus', 'claude-sonnet-latest', 'pinned-test-model', 'codex', 'gpt-5-latest', 'o3'):
             with self.subTest(model=model):
-                with self.assertRaisesRegex(ExecutorError, 'INVALID_MODEL'):
-                    task(model=model)
+                for harness in ('claude', 'codex'):
+                    with self.assertRaisesRegex(ExecutorError, 'INVALID_MODEL'):
+                        task(harness=harness, model=model)
                 self.assertIsNone(re.fullmatch(schema['properties']['model']['pattern'], model))
+        with self.assertRaisesRegex(ExecutorError, 'INVALID_MODEL'):
+            task(harness='codex', model='claude-sonnet-4-5-20250929')
+        with self.assertRaisesRegex(ExecutorError, 'INVALID_MODEL'):
+            task(harness='claude', model='gpt-5.3-codex')
 
-    def test_starting_unknown_reconcile_running_terminal_is_final_and_start_is_cas(self):
+    def test_interactive_run_result_allows_null_patch_usage_and_exit_code(self):
+        spec = task()
+        interactive = RunResult(spec.run_id, 'succeeded', None, BASE, HEAD,
+                                patch_sha256=None, patch_bytes=None, patch_path=None, usage=None,
+                                started_at=iso_now(), finished_at=iso_now(), diff_stat=' 1 file changed')
+        self.assertEqual(RunResult.from_dict(interactive.to_dict()), interactive)
+        with self.assertRaisesRegex(ExecutorError, 'INVALID_RESULT'):
+            RunResult(spec.run_id, 'succeeded', 0, BASE, HEAD,
+                      patch_sha256='0' * 64, patch_bytes=None, patch_path=None, usage=None,
+                      started_at=iso_now(), finished_at=iso_now())
+
+    def test_starting_unknown_reconcile_running_blocked_terminal_is_final_and_start_is_cas(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = StateStore(Path(tmp)); spec = task(); store.create(spec)
             store.update(spec.run_id, 'starting', expected='queued')
             with self.assertRaises(ExecutorError):
                 store.update(spec.run_id, 'starting', expected='queued')
-            store.update(spec.run_id, 'outcome_unknown'); store.update(spec.run_id, 'running')
-            store.update(spec.run_id, 'succeeded')
+            store.update(spec.run_id, 'outcome_unknown'); store.update(spec.run_id, 'blocked')
+            store.update(spec.run_id, 'running'); store.update(spec.run_id, 'blocked')
+            store.update(spec.run_id, 'running'); store.update(spec.run_id, 'succeeded')
             with self.assertRaises(ExecutorError):
                 store.update(spec.run_id, 'running')
             self.assertEqual(store.read(spec.run_id)['state'], 'succeeded')
             self.assertEqual(store.create(spec)['state'], 'succeeded')
+            self.assertEqual(RunState.BLOCKED, 'blocked')
 
     def test_unconfigured_cloud_rejects_every_contract_method(self):
         cloud = CloudTransport()
@@ -165,6 +186,8 @@ class TrustAndEnvironmentTests(unittest.TestCase):
         for flag in ('--restricted', '--strict-mcp-config', 'Read,Edit,Write,Glob,Grep', '--no-session-persistence'):
             self.assertIn(flag, argv)
         self.assertNotIn('Bash', argv); self.assertNotIn('--bare', argv)
+        with self.assertRaisesRegex(ExecutorError, 'CLOUD_RUNNER_ONLY'):
+            harness_argv(task(), env, cloud=False)
 
 
 class RunnerTests(unittest.TestCase):
@@ -174,7 +197,11 @@ class RunnerTests(unittest.TestCase):
         self.gitdir = self.root / 'main.git' / 'worktrees' / 'exec'; self.gitdir.mkdir(parents=True)
         (self.cwd / '.git').write_text(f'gitdir: {self.gitdir}\n')
         self.out = self.root / 'out'; self.git = FakeGit(); self.calls = []
-        self.env = {'HOME': '/Users/mock', 'USER': 'mock', 'LOGNAME': 'mock', 'GH_TOKEN': 'obviously-fake'}
+        self.env = {'HOME': '/Users/mock', 'USER': 'mock', 'LOGNAME': 'mock',
+                    'AWS_REGION': 'us-east-1', 'GH_TOKEN': 'obviously-fake'}
+
+    def cloud_spec(self, **overrides):
+        return task(**{'model': 'claude-sonnet-5-5', 'timeout_s': 3300, **overrides})
 
     def runner(self, process, **options):
         changed = options.pop('changed', False)
@@ -184,10 +211,14 @@ class RunnerTests(unittest.TestCase):
         return Runner(self.cwd, self.out, command=self.git, popen=popen, environ=self.env,
                       stdout=io.StringIO(), settings=SETTINGS, **options)
 
+    def test_non_cloud_runner_is_rejected(self):
+        with self.assertRaisesRegex(ExecutorError, 'CLOUD_RUNNER_ONLY'):
+            Runner(self.cwd, self.out, cloud=False)
+
     def test_success_usage_private_artifacts_and_binary_patch(self):
         process = FakeProcess([{'type': 'result', 'result': 'Report\x1b[31m clean',
                                 'usage': {'input_tokens': 5, 'output_tokens': 8, 'cache_read_input_tokens': 3}, 'total_cost_usd': .01}])
-        result = self.runner(process, changed=True).run(task())
+        result = self.runner(process, changed=True).run(self.cloud_spec())
         self.assertEqual(result.status, 'succeeded'); self.assertEqual(result.usage['cache_read_tokens'], 3)
         self.assertEqual(result.head_sha, HEAD); self.assertEqual((self.out / 'changes.patch').read_bytes(), self.git.patch)
         self.assertEqual(json.loads((self.out / 'result.json').read_text())['status'], 'succeeded')
@@ -198,32 +229,33 @@ class RunnerTests(unittest.TestCase):
         self.assertTrue(any('commit' in argv and '--no-verify' in argv for argv, _ in self.git.calls))
         self.assertTrue(all('core.hooksPath=/dev/null' in argv for argv, _ in self.git.calls))
 
-    def test_runner_passes_task_trace_context_through_env_i_to_child(self):
+    def test_cloud_runner_does_not_forward_task_trace_context_to_child(self):
         self.env['TRACEPARENT'] = TRACEPARENT.replace('a', 'c')
-        result = self.runner(FakeProcess()).run(task(traceparent=TRACEPARENT))
+        result = self.runner(FakeProcess()).run(self.cloud_spec(traceparent=TRACEPARENT))
         self.assertEqual(result.status, 'succeeded')
         argv, options = self.calls[0]
-        self.assertEqual(options['env']['TRACEPARENT'], TRACEPARENT)
-        self.assertIn('TRACEPARENT=' + TRACEPARENT, argv)
+        self.assertNotIn('TRACEPARENT', options['env'])
+        self.assertFalse(any(part.startswith('TRACEPARENT=') for part in argv))
         self.assertTrue(all('core.hooksPath=/dev/null' in argv for argv, _ in self.git.calls))
 
-    def test_wrapper_rechecks_trust_head_and_dirty_before_harness(self):
-        for scenario in ('pr', 'foreign', 'dirty', 'head'):
+    def test_wrapper_rechecks_cloud_policy_head_and_dirty_before_harness(self):
+        for scenario in ('dirty', 'head', 'model', 'timeout'):
             with self.subTest(scenario=scenario):
                 self.out = self.root / ('out-' + scenario); self.git = FakeGit()
-                if scenario == 'pr': self.git.ancestor = False
-                if scenario == 'foreign': self.git.origin = b'git@github.com:fork/foreign.git'
+                spec = self.cloud_spec()
                 if scenario == 'dirty': self.git.dirty = True
                 if scenario == 'head': self.git.committed = True
+                if scenario == 'model': spec = self.cloud_spec(model='claude-opus-5-5')
+                if scenario == 'timeout': spec = self.cloud_spec(timeout_s=3301)
                 before = len(self.calls)
-                result = self.runner(FakeProcess()).run(task())
+                result = self.runner(FakeProcess()).run(spec)
                 self.assertEqual(result.status, 'failed'); self.assertEqual(len(self.calls), before)
                 self.assertTrue((self.out / 'result.json').is_file())
 
     def test_rate_limit_and_malformed_usage_handled(self):
         process = FakeProcess([{'type': 'system', 'subtype': 'api_retry', 'error': 'rate_limit', 'retry_after_s': 12},
                                {'type': 'result', 'is_error': True, 'result': 'Rate limited', 'usage': []}], exit_code=1)
-        result = self.runner(process).run(task())
+        result = self.runner(process).run(self.cloud_spec())
         self.assertEqual(result.status, 'rate_limited'); self.assertEqual(result.retry_after_s, 12)
 
     def test_timeout_and_cancel_kill_the_harness_process_group(self):
@@ -236,7 +268,7 @@ class RunnerTests(unittest.TestCase):
                 # Simulate the HUP/TERM handler after Popen, before the loop.
                 def popen(argv, **kwargs): runner.process = process; runner.cancel(); return process
                 runner.popen = popen
-            result = runner.run(dataclasses.replace(task(), timeout_s=1))
+            result = runner.run(dataclasses.replace(self.cloud_spec(), timeout_s=1))
             self.assertEqual(result.status, 'cancelled' if cancelled else 'timed_out')
             self.assertEqual(kills[0], (process.pid, signal.SIGTERM))
 
@@ -248,12 +280,12 @@ class RunnerTests(unittest.TestCase):
 
     def test_patch_and_report_limits(self):
         self.git.patch = b'x' * (MAX_PATCH + 1)
-        result = self.runner(FakeProcess([{'type': 'result', 'result': 'x' * MAX_REPORT}]), changed=True).run(task())
+        result = self.runner(FakeProcess([{'type': 'result', 'result': 'x' * MAX_REPORT}]), changed=True).run(self.cloud_spec())
         self.assertEqual(result.error_code, 'PATCH_TOO_LARGE'); self.assertEqual(result.patch_bytes, 0)
         self.assertLessEqual((self.out / 'report.md').stat().st_size, MAX_REPORT)
 
     def test_no_reexecution_of_finished_result_and_output_must_be_outside_worktree(self):
-        spec = task(); self.runner(FakeProcess()).run(spec)
+        spec = self.cloud_spec(); self.runner(FakeProcess()).run(spec)
         with self.assertRaises(ExecutorError): self.runner(FakeProcess()).run(spec)
         with self.assertRaises(ExecutorError):
             Runner(self.cwd, self.cwd / 'output', command=self.git).run(spec)
@@ -274,7 +306,7 @@ class RunnerTests(unittest.TestCase):
                     else: dotgit.mkdir()
                     return FakeProcess()
                 runner.popen = mutate
-                value = runner.run(task())
+                value = runner.run(self.cloud_spec())
                 self.assertEqual(value.error_code, 'GIT_FILE_CHANGED')
                 self.assertFalse(any('add' in argv or 'format-patch' in argv for argv, _ in self.git.calls))
 
@@ -287,7 +319,7 @@ class RunnerTests(unittest.TestCase):
                 return completed(argv, stdout=b'filter.test.clean\nfilter.test.process\nfilter.test.required\n')
             return original(argv, **kwargs)
         runner = self.runner(FakeProcess(), changed=True); runner.git.command = config
-        self.assertEqual(runner.run(task()).status, 'succeeded')
+        self.assertEqual(runner.run(self.cloud_spec()).status, 'succeeded')
         for argv, kwargs in self.git.calls:
             self.assertIn('--git-dir=' + str(self.gitdir.resolve()), argv)
             self.assertIn('--work-tree=' + str(self.cwd.resolve()), argv)
@@ -303,14 +335,14 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(clean_report('x\x1b]0;title\x07\x1b[31my'), 'xy')
 
     def test_report_truncation_is_utf8_safe_and_event_log_is_tail_bounded(self):
-        value = self.runner(FakeProcess([{'type': 'result', 'result': 'é' * MAX_REPORT}])).run(task())
+        value = self.runner(FakeProcess([{'type': 'result', 'result': 'é' * MAX_REPORT}])).run(self.cloud_spec())
         self.assertEqual(value.status, 'succeeded')
         self.assertLessEqual((self.out / 'report.md').stat().st_size, MAX_REPORT)
         (self.out / 'report.md').read_text('utf-8')
         self.out = self.root / 'rotated'; self.git = FakeGit()
         events = [{'type': 'assistant', 'message': 'progress' * 3}] * 10 + [{'type': 'result', 'result': 'done'}]
         with patch('executors.exec_runner.MAX_EVENTS', 128):
-            self.assertEqual(self.runner(FakeProcess(events)).run(task()).status, 'succeeded')
+            self.assertEqual(self.runner(FakeProcess(events)).run(self.cloud_spec()).status, 'succeeded')
         self.assertLessEqual((self.out / 'events.jsonl').stat().st_size, 128)
         self.assertIn('done', (self.out / 'events.jsonl').read_text())
 
@@ -324,10 +356,16 @@ class RunnerTests(unittest.TestCase):
 
     def test_crashed_harness_report_preserves_bounded_stderr_tail(self):
         process = FakeProcess(exit_code=2); process.stdout = io.BytesIO(b'fake harness crashed\n')
-        value = self.runner(process).run(task())
+        value = self.runner(process).run(self.cloud_spec())
         self.assertEqual(value.status, 'failed'); self.assertEqual(value.exit_code, 2)
         self.assertEqual(value.error_code, 'HARNESS_FAILED')
         self.assertIn('fake harness crashed', (self.out / 'report.md').read_text())
+
+    def test_headless_runner_rejects_codex_harness(self):
+        value = self.runner(FakeProcess()).run(task(harness='codex', model='gpt-5.3-codex', timeout_s=3300))
+        self.assertEqual(value.status, 'failed')
+        self.assertEqual(value.error_code, 'HARNESS_NOT_SUPPORTED')
+        self.assertEqual(self.calls, [])
 
 
 class RealGitRunnerTests(unittest.TestCase):
@@ -341,7 +379,7 @@ class RealGitRunnerTests(unittest.TestCase):
                     '-c', 'commit.gpgsign=false', 'commit', '-m', 'base')
             base = git.run('rev-parse', 'HEAD').stdout.decode().strip()
             git.run('update-ref', 'refs/remotes/origin/main', base)
-            spec = task(base_sha=base); worktree = root / 'worktree'
+            spec = task(base_sha=base, model='claude-sonnet-5-5', timeout_s=3300); worktree = root / 'worktree'
             git.run('worktree', 'add', '-b', spec.branch, str(worktree), base)
             marker = root / 'filter-executed'
             def popen(argv, **kwargs):
@@ -352,7 +390,8 @@ class RealGitRunnerTests(unittest.TestCase):
                 git.run('config', 'diff.external', f'/usr/bin/touch {marker}')
                 git.run('config', 'diff.fixture.textconv', f'/usr/bin/touch {marker}')
                 return FakeProcess([{'type': 'result', 'result': 'done'}])
-            value = Runner(worktree, root / 'out', popen=popen, environ={'HOME': str(root), 'USER': 'fixture'},
+            value = Runner(worktree, root / 'out', popen=popen,
+                           environ={'HOME': str(root), 'USER': 'fixture', 'AWS_REGION': 'us-east-1'},
                            stdout=io.StringIO(), settings=SETTINGS).run(spec)
             self.assertEqual(value.status, 'succeeded', value.error_code)
             self.assertFalse(marker.exists())

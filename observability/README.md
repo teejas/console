@@ -389,8 +389,11 @@ process environment **overrides both caller-supplied `traceparent` and
 `correlation_id`**, setting `correlation_id` to the environment trace ID, for
 either transport. When environment `TRACEPARENT` is absent or invalid, the router
 preserves caller-supplied values and ignores the bad header. It never reads voice
-pending state. The runner passes only the **validated task header**, not an
-ambient header, through `env -i` on the laptop.
+pending state. The interactive laptop transport passes only the **validated
+task header**, not an ambient control-plane header, through `/usr/bin/env`
+without clearing the laptop environment or changing its configured permissions.
+The headless cloud runner keeps trace IDs in task JSON and excludes them from
+the harness environment.
 
 The local telemetry env allowlist is exactly the two `CLAUDE_CODE_*TELEMETRY*`
 flags in `exec_runner.py`, `OTEL_{TRACES,METRICS,LOGS}_EXPORTER` (`otlp`/`none`),
@@ -398,7 +401,8 @@ the generic and per-signal OTLP endpoint variables, and their protocol variables
 (`http/protobuf`/`http/json`). A valid loopback base endpoint with explicit port
 is required. Any invalid allowlisted setting disables the whole telemetry env
 group. No `OTEL_LOG_*` flag, headers, arbitrary resource attributes, proxies or
-other `OTEL_*` variables pass through. Remote endpoints are rejected.
+other `OTEL_*` variables are forwarded from the control plane. Remote endpoints
+are rejected. Interactive sessions retain the laptop's own environment settings.
 
 ## View the dashboards and alerts after installation
 

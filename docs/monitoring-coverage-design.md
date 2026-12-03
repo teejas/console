@@ -91,7 +91,7 @@ parser broken by a refactor cannot silently report 100%.
 
 ## Current state
 
-**3/97 covered (3.09%); 94 pending.** Only the three `voice.telemetry` export primitives
+**3/98 covered (3.06%); 95 pending.** Only the three `voice.telemetry` export primitives
 (`startSpan`, `counter`, `log`) are proven to emit. Nothing calls them yet:
 
 - The voice server never instantiates `createTelemetry`. Request, delivery,

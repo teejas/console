@@ -18,6 +18,7 @@ class RunState(StrEnum):
     QUEUED = 'queued'
     STARTING = 'starting'
     RUNNING = 'running'
+    BLOCKED = 'blocked'
     OUTCOME_UNKNOWN = 'outcome_unknown'
     SUCCEEDED = 'succeeded'
     FAILED = 'failed'
@@ -28,9 +29,10 @@ class RunState(StrEnum):
 
 TRANSITIONS = {
     'queued': {'starting', 'cancelled'},
-    'starting': {'running', 'outcome_unknown', *TERMINAL},
-    'running': {'outcome_unknown', *TERMINAL},
-    'outcome_unknown': {'running', *TERMINAL},
+    'starting': {'running', 'blocked', 'outcome_unknown', *TERMINAL},
+    'running': {'blocked', 'outcome_unknown', *TERMINAL},
+    'blocked': {'running', 'outcome_unknown', *TERMINAL},
+    'outcome_unknown': {'running', 'blocked', *TERMINAL},
 }
 
 

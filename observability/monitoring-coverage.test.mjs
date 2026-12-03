@@ -63,7 +63,7 @@ test('cloud worker routes are enumerated per handler method', () => {
 });
 
 test('executor states and phases come from the real Python classes', () => {
-  assert.deepEqual(executor.states, ['queued', 'starting', 'running', 'outcome_unknown', 'succeeded', 'failed',
+  assert.deepEqual(executor.states, ['queued', 'starting', 'running', 'blocked', 'outcome_unknown', 'succeeded', 'failed',
     'timed_out', 'rate_limited', 'cancelled']);
   assert.deepEqual(executor.phases, ['cancel', 'cleanup', 'collect', 'start', 'status', 'stream']);
 });

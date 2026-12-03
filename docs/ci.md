@@ -172,8 +172,8 @@ correct sampling, production ingestion, or end-to-end system health. The
 [OpenTelemetry Demo's backend tests](https://opentelemetry.io/docs/demo/tests/)
 cover another layer; they require a running stack and are outside this gate.
 
-`observability/instrumentation.json` records **3/97 (3.09%) covered** and
-**94 pending**, with reasons. Enumeration includes all **22 voice method/route
+`observability/instrumentation.json` records **3/98 (3.06%) covered** and
+**95 pending**, with reasons. Enumeration includes all **22 voice method/route
 pairs**, including GET and POST `/api/settings`, four hook endpoints, and all
 six delegated canvas routes. It also includes durable inbox states and delivery
 events, canvas transitions, transport phases, settings change/rejection events,
