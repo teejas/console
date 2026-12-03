@@ -1,59 +1,55 @@
-import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { loadHookToken, loadPrivateFile, voiceEnv, voiceReplyTimeoutMs, voiceStateDir } from '../src/config.mjs';
+import { voiceEnv, voiceStateDir } from '../src/config.mjs';
+import { effectiveState, readInbox, sameSession } from '../src/inbox.mjs';
+import { spokenReply } from '../src/bridge.mjs';
+import { hookIdentity, hookPost, pendingFlag, readHookInput, reminder, hookSignal, withinDeadline, isTopLevelHook } from './hook-client.mjs';
 
 const failureTypes = new Set(['rate_limit', 'authentication_failed', 'oauth_org_not_allowed',
   'account_on_hold', 'billing_error', 'invalid_request', 'model_not_found', 'server_error',
   'max_output_tokens', 'cloud_credential_error', 'unknown']);
 
-export async function stopVoiceReply({ input, env = process.env, fetchImpl = fetch, now = Date.now }) {
+export async function stopVoiceReply({ input, env = process.env, fetchImpl = fetch, now = Date.now,
+  identityImpl = hookIdentity, signal = hookSignal(), ...options }) {
   try {
     env = voiceEnv(env);
     const hookEvent = input?.hook_event_name;
-    let id, message, matchedBy;
+    if (!isTopLevelHook(input) || !['Stop', 'StopFailure'].includes(hookEvent)) return false;
+    const identity = await withinDeadline(() => identityImpl({ input, env, ...options, signal }), signal);
+    if (!identity) return false;
     const failed = hookEvent === 'StopFailure';
-    const stateDir = voiceStateDir(env);
-    if (hookEvent === 'Stop') {
-      if (typeof input.last_assistant_message !== 'string') return false;
-      const match = input.last_assistant_message.match(/^\[voice-reply:([A-Za-z0-9_-]+)\]\s*([\s\S]*)$/);
-      if (!match) return false;
-      [, id, message] = match;
-      matchedBy = 'tag';
-    } else if (failed) {
-      const pending = JSON.parse(loadPrivateFile(path.join(stateDir, 'pending-request.json'), {
-        exactMode: 0o600, requireOwner: true,
-      }));
-      const age = now() - pending.sentAtMs;
-      if (typeof pending.id !== 'string' || !/^[A-Za-z0-9_-]+$/.test(pending.id)
-          || !Number.isFinite(pending.sentAtMs) || age < 0 || age >= voiceReplyTimeoutMs(env)) return false;
-      id = pending.id;
-      message = 'The orchestrator turn failed. Check chat for details.';
-      matchedBy = 'pending';
-    } else return false;
-    const port = Number(env.PORT || 4791);
-    if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
-    const token = loadHookToken(path.join(stateDir, 'hook-token'));
-    const response = await fetchImpl(`http://127.0.0.1:${port}/internal/hook/stop`, {
-      method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id, message, hookEvent, matchedBy, failed,
-        error: failed ? (failureTypes.has(input.error) ? input.error : 'unknown') : null }),
-      signal: AbortSignal.timeout(5000), redirect: 'error',
-    });
-    await response.body?.cancel();
-    return response.ok;
+    let id, message, answered = false;
+    if (failed) {
+      const entries = readInbox(voiceStateDir(env));
+      const entry = [...entries.values()].find(entry => ['delivered', 'acked'].includes(effectiveState(entry, now(), {
+        deliveredTtlMs: Number(env.VOICE_INBOX_DELIVERED_TTL_MS || 1_800_000),
+      })) && (!entry.orchSessionId || sameSession(entry, identity)));
+      if (entry) { id = entry.id; message = 'The orchestrator turn failed. Check chat for details.'; }
+    } else if (typeof input.last_assistant_message === 'string') {
+      const match = input.last_assistant_message.match(/^\[voice-reply:([A-Za-z0-9_-]+)\][ \t]*([\s\S]*)$/);
+      if (match) [, id, message] = match;
+    }
+    if (id) {
+      const result = await hookPost('stop', { id, message, spokenText: spokenReply(message), hookEvent,
+        matchedBy: failed ? 'inbox' : 'tag', failed, ...identity,
+        error: failed ? (failureTypes.has(input.error) ? input.error : 'unknown') : null }, { env, fetchImpl, signal });
+      answered = result.ok;
+    }
+    if (!failed && !input.stop_hook_active && pendingFlag(env)) {
+      const result = await hookPost('claim', { ...identity, hookEvent: 'Stop' }, { env, fetchImpl, signal });
+      if (result.ok && result.entry) return reminder(result.entry, 'Stop');
+      // A successful claim with no entry already recorded Stop idle state on the server.
+      if (result.ok) return answered;
+    }
+    try { await hookPost('state', { ...identity, hookEvent }, { env, fetchImpl, signal }); } catch {}
+    return answered;
   } catch { return false; }
 }
 
-async function main() {
-  let stdin = '';
-  for await (const chunk of process.stdin) {
-    stdin += chunk;
-    if (Buffer.byteLength(stdin) > 1024 * 1024) return;
-  }
-  await stopVoiceReply({ input: JSON.parse(stdin) });
-}
-
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  try { await main(); } catch {}
+  try {
+    const signal = hookSignal();
+    const output = await stopVoiceReply({ input: await readHookInput({ signal }), signal });
+    if (output && typeof output === 'object') process.stdout.write(`${JSON.stringify(output)}\n`);
+  } catch {}
   process.exitCode = 0;
 }

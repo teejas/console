@@ -1,0 +1,38 @@
+import { voiceEnv } from '../src/config.mjs';
+import { pathToFileURL } from 'node:url';
+import { hookIdentity, hookPost, pendingFlag, readHookInput, reminder, hookSignal, withinDeadline, isTopLevelHook } from './hook-client.mjs';
+
+export async function injectVoiceInbox({ input, env = process.env, identityImpl = hookIdentity, signal = hookSignal(), ...options }) {
+  try {
+    env = voiceEnv(env);
+    if (!isTopLevelHook(input)) return null;
+    const hookEvent = input.hook_event_name;
+    if (!['UserPromptSubmit', 'PostToolUse', 'PostToolUseFailure', 'Stop'].includes(hookEvent)) return null;
+    const identity = await withinDeadline(() => identityImpl({ input, env, ...options, signal }), signal);
+    if (!identity) return null;
+    if (hookEvent === 'UserPromptSubmit') {
+      const match = typeof input.prompt === 'string' && input.prompt.match(/^\[voice:([A-Za-z0-9_-]+)\](?:\s|$)/);
+      if (!match) {
+        await hookPost('state', { ...identity, hookEvent }, { env, ...options, signal });
+        return null;
+      }
+      const result = await hookPost('ack', { ...identity, hookEvent, id: match[1] }, { env, ...options, signal });
+      return result.ok && result.valid ? reminder(result.entry, hookEvent) : null;
+    }
+    if ((hookEvent === 'Stop' && input.stop_hook_active) || !pendingFlag(env)) {
+      await hookPost('state', { ...identity, hookEvent }, { env, ...options, signal });
+      return null;
+    }
+    const result = await hookPost('claim', { ...identity, hookEvent }, { env, ...options, signal });
+    return result.ok ? reminder(result.entry, hookEvent) : null;
+  } catch { return null; }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  try {
+    const signal = hookSignal();
+    const output = await injectVoiceInbox({ input: await readHookInput({ signal }), signal });
+    if (output) process.stdout.write(`${JSON.stringify(output)}\n`);
+  } catch {}
+  process.exitCode = 0;
+}

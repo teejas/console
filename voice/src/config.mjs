@@ -55,8 +55,7 @@ export function loadConfig(env = process.env) {
     throw new Error('VOICE_USD_PER_MINUTE must be a non-negative finite number');
   }
   const blockedPollMs = Number(env.VOICE_BLOCKED_POLL_MS || 3000);
-  const blockedRepeatMs = Number(env.VOICE_BLOCKED_REPEAT_MS || 30_000);
-  for (const value of [blockedPollMs, blockedRepeatMs]) {
+  for (const value of [blockedPollMs]) {
     if (!Number.isInteger(value) || value < 1 || value > 2_147_483_647) throw new Error('Invalid blocked-alert timer');
   }
   const transcriptFutureMarginMs = Number(env.VOICE_TRANSCRIPT_FUTURE_MARGIN_MS ?? DEFAULT_FUTURE_MARGIN_MS);
@@ -72,8 +71,16 @@ export function loadConfig(env = process.env) {
     allowedTailscaleLogin,
     orchestratorTerminal: env.VOICE_ORCH_TERMINAL || 'orch', hcBin: env.VOICE_HC_BIN || 'hc',
     tailscaleHost: tailscaleHost.toLowerCase(),
-    stateDir, maxSessionMs, logPath, liveUsdPerMinute, replyTimeoutMs: voiceReplyTimeoutMs(env), blockedPollMs, blockedRepeatMs, transcriptFutureMarginMs,
+    stateDir, maxSessionMs, logPath, liveUsdPerMinute, replyTimeoutMs: voiceReplyTimeoutMs(env), blockedPollMs, transcriptFutureMarginMs,
+    inboxPendingTtlMs: positiveTimer(env.VOICE_INBOX_PENDING_TTL_MS, 900_000),
+    inboxDeliveredTtlMs: positiveTimer(env.VOICE_INBOX_DELIVERED_TTL_MS, 1_800_000),
   };
+}
+
+function positiveTimer(value, fallback) {
+  const duration = Number(value ?? fallback);
+  if (!Number.isInteger(duration) || duration < 1 || duration > 2_147_483_647) throw new Error('Invalid inbox timer');
+  return duration;
 }
 
 export function voiceReplyTimeoutMs(env = process.env) {

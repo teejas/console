@@ -18,6 +18,7 @@ test('concatenates deltas verbatim, preserving spaces, punctuation and newlines'
   for (const text of ['  Hello', ' there,\n', 'world! ']) push(buffer, delta('user', text, 100));
   assert.deepEqual(buffer.assembleForDelegation(100), {
     empty: false, latestUserText: '  Hello there,\nworld! ', promptText: 'User:   Hello there,\nworld! ', maxEndMs: 100,
+    segmentCount: 3, firstSegmentStartMs: 100, lastSegmentEndMs: 100,
   });
 });
 
@@ -30,6 +31,7 @@ test('assembles chronological dialogue context and extracts the latest user requ
     empty: false, latestUserText: 'Put Beta first.',
     promptText: 'User: Which tasks?\nAssistant: Alpha and Beta.\nUser: Put Beta first.',
     maxEndMs: 300,
+    segmentCount: 3, firstSegmentStartMs: 100, lastSegmentEndMs: 300,
   });
 });
 
@@ -66,6 +68,7 @@ test('overlapping input/output deltas stay in separate dialogue lines', () => {
   push(buffer, delta('assistant', '.', 150, 450));
   assert.deepEqual(buffer.assembleForDelegation(400), {
     empty: false, latestUserText: 'Tell me more.', promptText: 'User: Tell me more.\nAssistant: Sure.', maxEndMs: 400,
+    segmentCount: 4, firstSegmentStartMs: 100, lastSegmentEndMs: 450,
   });
 });
 
@@ -78,16 +81,16 @@ test('late, out-of-order trailing deltas are included when assembly is retried a
   assert.equal(buffer.assembleForDelegation(200).latestUserText, 'What is the next task?');
 });
 
-test('default lookback and trailing allowance include their boundaries and exclude outside segments', () => {
+test('the first request uses the whole buffer up to the inclusive trailing allowance', () => {
   const buffer = bufferAtSessionTime();
-  push(buffer, delta('user', 'too old', 69_999));
+  push(buffer, delta('user', 'Old context.', 1000));
   push(buffer, delta('user', 'Earlier question.', 70_000));
   push(buffer, delta('assistant', 'Earlier answer.', 70_001));
   push(buffer, delta('user', 'Current request.', 100_000));
   push(buffer, delta('assistant', 'Current acknowledgement.', 102_000));
   push(buffer, delta('user', 'too far ahead', 102_001));
   const result = buffer.assembleForDelegation(100_000);
-  assert.equal(result.promptText, 'User: Earlier question.\nAssistant: Earlier answer.\nUser: Current request.\nAssistant: Current acknowledgement.');
+  assert.equal(result.promptText, 'User: Old context.\nUser: Earlier question.\nAssistant: Earlier answer.\nUser: Current request.\nAssistant: Current acknowledgement.');
   assert.equal(result.latestUserText, 'Current request.');
   assert.equal(buffer.assembleForDelegation(100_000, { lookbackMs: 500 }).promptText,
     'User: Current request.\nAssistant: Current acknowledgement.');
@@ -95,7 +98,8 @@ test('default lookback and trailing allowance include their boundaries and exclu
 
 test('empty, assistant-only and whitespace-only latest user speech report empty', () => {
   const buffer = bufferAtSessionTime();
-  assert.deepEqual(buffer.assembleForDelegation(0), { empty: true, latestUserText: '', promptText: '', maxEndMs: null });
+  assert.deepEqual(buffer.assembleForDelegation(0), { empty: true, latestUserText: '', promptText: '', maxEndMs: null,
+    segmentCount: 0, firstSegmentStartMs: null, lastSegmentEndMs: null });
   push(buffer, delta('assistant', 'Hello.', 100));
   assert.equal(buffer.assembleForDelegation(100).empty, true);
   push(buffer, delta('user', 'Earlier request.', 200));
@@ -105,15 +109,16 @@ test('empty, assistant-only and whitespace-only latest user speech report empty'
   assert.equal(result.empty, true); assert.equal(result.latestUserText, ' \n\t');
 });
 
-test('prunes beyond the default 120-second horizon without letting late arrivals rewind it', () => {
-  const buffer = bufferAtSessionTime();
+test('prunes beyond the default 600-second horizon without letting late arrivals rewind it', () => {
+  const buffer = bufferAtSessionTime({ now: () => 700_000 });
   push(buffer, delta('user', 'expired', 0, 1));
-  push(buffer, delta('assistant', 'Recent context.', 119_999, 120_000));
-  push(buffer, delta('user', 'Current request.', 120_001, 120_002));
+  push(buffer, delta('user', 'Boundary question.', 2, 2));
+  push(buffer, delta('assistant', 'Recent context.', 599_999, 600_000));
+  push(buffer, delta('user', 'Current request.', 600_001, 600_002));
   assert.equal(push(buffer, delta('user', 'late expired replay', 0, 1)), false);
-  push(buffer, delta('assistant', 'Late context.', 119_998, 120_000));
-  assert.equal(buffer.assembleForDelegation(120_002, { lookbackMs: 200_000 }).promptText,
-    'Assistant: Late context.\nAssistant: Recent context.\nUser: Current request.');
+  push(buffer, delta('assistant', 'Late context.', 599_998, 600_000));
+  assert.equal(buffer.assembleForDelegation(600_002).promptText,
+    'User: Boundary question.\nAssistant: Late context.\nAssistant: Recent context.\nUser: Current request.');
 });
 
 test('separate user questions without assistant speech remain separate turns', () => {
@@ -124,6 +129,7 @@ test('separate user questions without assistant speech remain separate turns', (
     empty: false, latestUserText: 'And what is blocked?',
     promptText: 'User: What is on my queue?\nUser: And what is blocked?',
     maxEndMs: 2100,
+    segmentCount: 2, firstSegmentStartMs: 1000, lastSegmentEndMs: 2100,
   });
   push(buffer, delta('user', 'An unfinished old clause', 3000));
   push(buffer, delta('user', 'A new request', 6000));
@@ -139,6 +145,7 @@ test('per-delta starts and an assistant backchannel preserve the complete unfini
     empty: false, latestUserText: 'Move task alpha to rank one.',
     promptText: 'User: Move task alpha to rank one.\nAssistant: mm-hmm',
     maxEndMs: 2200,
+    segmentCount: 3, firstSegmentStartMs: 1000, lastSegmentEndMs: 2200,
   });
 });
 
@@ -174,7 +181,9 @@ test('custom retention windows prune expired segments but keep the boundary', ()
   push(buffer, delta('user', 'expired', 0, 0));
   push(buffer, delta('assistant', 'boundary', 1, 1));
   push(buffer, delta('user', 'latest', 101, 101));
-  assert.equal(buffer.assembleForDelegation(101).promptText, 'Assistant: boundary\nUser: latest');
+  assert.equal(buffer.assembleForDelegation(101).promptText, 'User: latest');
+  assert.equal(push(buffer, delta('user', 'at the boundary', 1, 1)), true);
+  assert.equal(push(buffer, delta('user', 'expired replay', 0, 0)), false);
 });
 
 test('deduplication retains the last 2000 IDs and evicts older IDs', () => {
@@ -193,23 +202,24 @@ test('unrelated or malformed events are ignored and do not consume transcript ev
     delta('user', 'bad', NaN), delta('user', 'bad', 2, 1), delta('user', 'bad', 0, Infinity)]) {
     assert.equal(push(buffer, event), false);
   }
-  assert.deepEqual(buffer.assembleForDelegation(0), { empty: true, latestUserText: '', promptText: '', maxEndMs: null });
+  assert.deepEqual(buffer.assembleForDelegation(0), { empty: true, latestUserText: '', promptText: '', maxEndMs: null,
+    segmentCount: 0, firstSegmentStartMs: null, lastSegmentEndMs: null });
   assert.equal(push(buffer, { ...delta('user', 'bad', 0, 0, 'valid-later'), delta: null }), false);
   assert.equal(push(buffer, delta('user', 'Valid.', 0, 0, 'valid-later')), true);
   assert.equal(buffer.assembleForDelegation(0).latestUserText, 'Valid.');
 });
 
-test('speech after a long pause advances retention and later speech remains usable', () => {
+test('speech after a long pause stays available within the retention window', () => {
   const buffer = bufferAtSessionTime();
   assert.equal(push(buffer, delta('user', 'Before the pause.', 0, 1000)), true);
   assert.equal(push(buffer, delta('user', 'After a long pause.', 151_000, 151_000)), true);
   assert.equal(push(buffer, delta('user', 'Still working.', 160_000, 160_000)), true);
   const result = buffer.assembleForDelegation(160_000);
   assert.equal(result.latestUserText, 'Still working.');
-  assert.ok(!result.promptText.includes('Before the pause.'));
+  assert.ok(result.promptText.includes('Before the pause.'));
 });
 
-test('a two-minute pause is allowed independently of the 120-second retention window', () => {
+test('a two-minute pause is allowed within the ten-minute retention window', () => {
   const buffer = bufferAtSessionTime();
   push(buffer, delta('user', 'First question.', 0, 1000));
   assert.equal(push(buffer, delta('user', 'Second question.', 121_000, 122_000)), true);
@@ -262,7 +272,7 @@ test('post-dispatch speech is retained even when it looks like a continuation', 
   push(buffer, delta('user', 'What is the top item', 1000, 1700));
   push(buffer, delta('user', ' in my queue?', 1850, 2300));
   assert.equal(buffer.assembleForDelegation(9000, { afterMs: 1700 }).empty, false);
-  assert.equal(buffer.assembleForDelegation(9000, { afterMs: 1700 }).latestUserText, ' in my queue?');
+  assert.equal(buffer.assembleForDelegation(9000, { afterMs: 1700 }).latestUserText, 'What is the top item in my queue?');
   push(buffer, delta('user', 'actually the second task', 3000, 4200));
   assert.equal(buffer.assembleForDelegation(4300, { afterMs: 1700 }).latestUserText, 'actually the second task');
 });
@@ -287,4 +297,61 @@ test('push distinguishes malformed, duplicate and expired events and exposes new
   assert.equal(buffer.push(delta('user', 'Latest.', 200, 220)).accepted, true);
   assert.equal(buffer.push(delta('user', 'Too old.', 0, 0)).reason, 'expired');
   assert.deepEqual(buffer.newestUserTiming(), { startMs: 200, endMs: 220 });
+});
+
+test('a finite consumed boundary replaces lookback and includes a complete 60-second turn', () => {
+  const buffer = bufferAtSessionTime();
+  push(buffer, delta('user', 'Delivered request.', 1000, 1500));
+  push(buffer, delta('assistant', 'Old answer.', 2000, 3000));
+  const words = Array.from({ length: 60 }, (_, i) => i === 0 ? 'Beginning' : `word${i}`);
+  for (const [i, word] of words.entries()) push(buffer, delta('user', word, 10_000 + i * 1000, 11_000 + i * 1000));
+  push(buffer, delta('assistant', 'New acknowledgement.', 70_001, 70_100));
+  push(buffer, delta('user', 'Outside the trailing allowance.', 72_001));
+  const result = buffer.assembleForDelegation(70_000, { afterMs: 1500, lookbackMs: 0 });
+  assert.equal(result.promptText, `User: ${words.join(' ')}\nAssistant: New acknowledgement.`);
+  assert.equal(result.segmentCount, 61);
+  assert.equal(result.firstSegmentStartMs, 10_000);
+  assert.equal(result.lastSegmentEndMs, 70_100);
+  assert.equal(result.maxEndMs, 70_000);
+});
+
+test('a consumed cutoff inside a user turn rewinds to its beginning, including across a backchannel', () => {
+  const buffer = bufferAtSessionTime();
+  push(buffer, delta('user', 'Earlier delivered question.', 100));
+  push(buffer, delta('assistant', 'Old answer.', 200));
+  push(buffer, delta('user', 'Move task alpha', 5000, 5400));
+  push(buffer, delta('assistant', 'mm-hmm', 5500, 5700));
+  push(buffer, delta('user', 'to rank one.', 5800, 6200));
+  const result = buffer.assembleForDelegation(6200, { afterMs: 5400, includeUserTurns: true });
+  assert.equal(result.promptText, 'User: Move task alpha to rank one.\nAssistant: mm-hmm');
+  assert.deepEqual(result.userTexts, ['Move task alpha to rank one.']);
+  assert.deepEqual(result.newUserTexts, ['to rank one.']);
+  assert.equal(result.firstSegmentStartMs, 5000);
+  assert.equal(result.segmentCount, 3);
+  assert.equal(buffer.assembleForDelegation(6200, { afterMs: result.maxEndMs }).empty, true);
+});
+
+test('leading assistant segments are dropped without losing later deltas from that assistant turn', () => {
+  const buffer = bufferAtSessionTime();
+  push(buffer, delta('assistant', 'Old acknowledgement', 1000, 1200));
+  push(buffer, delta('user', 'New question?', 1300, 1500));
+  push(buffer, delta('assistant', 'New acknowledgement.', 1600, 1800));
+  assert.equal(buffer.assembleForDelegation(1800, { afterMs: 900 }).promptText,
+    'User: New question?\nAssistant: New acknowledgement.');
+});
+
+test('an explicit lookback cutoff also preserves whole user turns', () => {
+  const buffer = bufferAtSessionTime();
+  push(buffer, delta('user', 'Beginning', 1000, 1900));
+  push(buffer, delta('user', 'and end.', 2000, 2900));
+  assert.equal(buffer.assembleForDelegation(2900, { lookbackMs: 1000 }).promptText, 'User: Beginning and end.');
+});
+
+test('timing bounds include overlapping segments whose end times are out of start order', () => {
+  const buffer = bufferAtSessionTime();
+  push(buffer, delta('user', 'Question?', 1000, 5000));
+  push(buffer, delta('assistant', 'Acknowledgement.', 2000, 3000));
+  const result = buffer.assembleForDelegation(3000);
+  assert.equal(result.firstSegmentStartMs, 1000);
+  assert.equal(result.lastSegmentEndMs, 5000);
 });

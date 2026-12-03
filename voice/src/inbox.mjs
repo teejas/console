@@ -1,0 +1,176 @@
+import { closeSync, constants, fchmodSync, fstatSync, openSync, unlinkSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import { loadPrivateFile } from './config.mjs';
+import { ensureStateDirectory, writePrivateText } from './private-state.mjs';
+
+export const RETENTION_MS = 86_400_000;
+export const PENDING_TTL_MS = 900_000;
+export const DELIVERED_TTL_MS = 1_800_000;
+const liveStates = new Set(['pending', 'delivered', 'acked']);
+
+export function effectiveState(entry, now = Date.now(), { pendingTtlMs = PENDING_TTL_MS,
+  deliveredTtlMs = DELIVERED_TTL_MS } = {}) {
+  if (!entry) return 'unknown';
+  if (!liveStates.has(entry.state)) return entry.state;
+  const timestamp = entry.state === 'pending' ? entry.createdAtMs : entry.deliveredAtMs ?? entry.createdAtMs;
+  const ttl = entry.state === 'pending' ? pendingTtlMs : deliveredTtlMs;
+  return !Number.isFinite(timestamp) || timestamp > now || now - timestamp >= ttl ? 'expired' : entry.state;
+}
+
+export function readInbox(stateDir) {
+  ensureStateDirectory(stateDir, { create: false });
+  const file = path.join(stateDir, 'inbox.jsonl');
+  const content = loadPrivateFile(file, { exactMode: 0o600, requireOwner: true });
+  const entries = new Map();
+  const lines = content.split('\n');
+  // Appends always end in a newline. An interrupted last write is discarded.
+  lines.pop();
+  for (const line of lines) {
+    if (!line) continue;
+    const event = JSON.parse(line);
+    if (event.op === 'create') entries.set(event.id, { ...event });
+    else if (event.op === 'transition' && entries.has(event.id)) Object.assign(entries.get(event.id), event);
+    else throw new Error('Invalid inbox event');
+  }
+  return entries;
+}
+
+export function sameSession(entry, identity) {
+  return Boolean(identity?.sessionId && entry.orchSessionId === identity.sessionId
+    && entry.terminalId === identity.terminalId);
+}
+
+export class VoiceInbox {
+  constructor({ stateDir, now = Date.now, pendingTtlMs = PENDING_TTL_MS, deliveredTtlMs = DELIVERED_TTL_MS, initialize = true }) {
+    Object.assign(this, { stateDir, now, pendingTtlMs, deliveredTtlMs });
+    ensureStateDirectory(stateDir);
+    this.file = path.join(stateDir, 'inbox.jsonl');
+    this.flag = path.join(stateDir, 'pending.flag');
+    this.entries = new Map(); this.sequence = 0;
+    if (initialize) this.initialize();
+  }
+
+  initialize() {
+    const { stateDir } = this;
+    try { this.entries = readInbox(stateDir); }
+    catch (error) {
+      // Only a genuinely absent file starts an empty inbox; unsafe files fail closed.
+      try { const fd = openSync(this.file, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600); closeSync(fd); }
+      catch { throw error; }
+      this.entries = new Map();
+    }
+    this.sequence = Math.max(0, ...[...this.entries.values()].map(entry => entry.seq));
+    this.compact(); // Also repairs a torn trailing append before any new writes.
+  }
+
+  append(event) {
+    const fd = openSync(this.file, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT
+      | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
+    try {
+      const stat = fstatSync(fd);
+      if (!stat.isFile() || stat.uid !== process.getuid()) throw new Error('Invalid inbox file');
+      fchmodSync(fd, 0o600);
+      writeFileSync(fd, `${JSON.stringify(event)}\n`);
+    } finally { closeSync(fd); }
+    if (event.op === 'create') this.entries.set(event.id, { ...event });
+    else Object.assign(this.entries.get(event.id), event);
+    this.syncFlag();
+    return this.entries.get(event.id);
+  }
+
+  transition(id, state, fields = {}) {
+    return this.append({ op: 'transition', id, ts: this.now(), ...fields, state });
+  }
+
+  syncFlag() {
+    if ([...this.entries.values()].some(entry => this.state(entry) === 'pending')) writePrivateText(this.flag, '');
+    else { try { unlinkSync(this.flag); } catch (error) { if (error.code !== 'ENOENT') throw error; } }
+  }
+
+  state(entry) { return effectiveState(entry, this.now(), this); }
+
+  expire() {
+    for (const entry of this.entries.values()) {
+      if (liveStates.has(entry.state) && this.state(entry) === 'expired') this.transition(entry.id, 'expired');
+    }
+  }
+
+  create({ id, sessionId, transcript, supersedesId = null, followUpTo = null }) {
+    this.expire();
+    if (this.entries.has(id)) throw new Error('Duplicate voice request');
+    for (const entry of this.entries.values()) {
+      if (entry.state === 'pending' && (entry.id === supersedesId || (followUpTo && entry.followUpTo === followUpTo))) {
+        this.withdraw(entry.id, 'superseded');
+      }
+    }
+    return this.append({ op: 'create', id, seq: ++this.sequence, sessionId, createdAtMs: this.now(),
+      state: 'pending', transcript, supersedesId, followUpTo, replyText: null, spokenText: null,
+      replySpoken: false, late: false, lateSurfacedAtMs: null, failed: false, error: null, reason: null });
+  }
+
+  oldestPending() {
+    this.expire();
+    if ([...this.entries.values()].some(entry => ['delivered', 'acked'].includes(entry.state))) return null;
+    return [...this.entries.values()].filter(entry => entry.state === 'pending').sort((a, b) => a.seq - b.seq)[0];
+  }
+
+  deliver(id, method, identity = {}) {
+    const entry = this.entries.get(id);
+    if (this.state(entry) !== 'pending') return null;
+    return this.transition(id, 'delivered', { deliveredAtMs: this.now(), deliveryMethod: method,
+      ...(identity.sessionId ? { orchSessionId: identity.sessionId, terminalId: identity.terminalId,
+        interactivePid: identity.interactivePid } : {}) });
+  }
+
+  requeue(id) {
+    const entry = this.entries.get(id);
+    if (entry?.state === 'delivered' && entry.deliveryMethod === 'hc-send') {
+      return this.transition(id, 'pending', { deliveredAtMs: null, deliveryMethod: null });
+    }
+    return null;
+  }
+
+  ack(id, identity) {
+    this.expire();
+    const entry = this.entries.get(id), previousState = this.state(entry);
+    if (!identity?.sessionId) return { valid: false, state: previousState };
+    if (previousState === 'acked') return { valid: sameSession(entry, identity), state: previousState, entry };
+    if (previousState !== 'delivered') return { valid: false, state: previousState };
+    if (entry.orchSessionId && !sameSession(entry, identity)) return { valid: false, state: previousState };
+    this.transition(id, 'acked', { deliveredAtMs: entry.deliveredAtMs ?? this.now(), ackedAtMs: this.now(),
+      orchSessionId: identity.sessionId, terminalId: identity.terminalId, interactivePid: identity.interactivePid });
+    return { valid: true, state: previousState, entry };
+  }
+
+  withdraw(id, reason = 'withdrawn') {
+    const entry = this.entries.get(id);
+    if (liveStates.has(this.state(entry))) this.transition(id, 'withdrawn', { reason });
+  }
+
+  answer(id, fields) {
+    this.expire();
+    const entry = this.entries.get(id);
+    if (entry?.state === 'answered') return { accepted: false, duplicate: true };
+    if (!['delivered', 'acked'].includes(this.state(entry))) return { accepted: false };
+    this.transition(id, 'answered', { answeredAtMs: this.now(), ...fields });
+    return { accepted: true };
+  }
+
+  history({ limit = 50, since = 0 } = {}) {
+    this.expire();
+    return this.snapshot({ limit, since });
+  }
+
+  snapshot({ limit = Infinity, since = 0 } = {}) {
+    return [...this.entries.values()].filter(entry => entry.createdAtMs > this.now() - RETENTION_MS
+      && entry.createdAtMs >= since).sort((a, b) => b.seq - a.seq).slice(0, limit)
+      .map(entry => ({ ...entry, state: this.state(entry) }));
+  }
+
+  compact() {
+    this.entries = new Map([...this.entries].filter(([, entry]) => entry.createdAtMs > this.now() - RETENTION_MS));
+    const events = [...this.entries.values()].map(entry => ({ ...entry, op: 'create' }));
+    writePrivateText(this.file, events.map(event => `${JSON.stringify(event)}\n`).join(''));
+    this.expire(); this.syncFlag();
+  }
+}

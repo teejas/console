@@ -6,9 +6,8 @@ function fixture(initial = { state: 'blocked', kind: 'permission' }) {
   let time = 0, seq = 0, state = initial;
   const timers = new Map(), spoken = [], logs = [], reads = [];
   const alerts = new BlockedAlerts({ readStatus: async options => { reads.push(options); return state; },
-    speak: (text, kind) => { spoken.push({ text, kind }); return true; }, log: entry => logs.push(entry),
-    now: () => time, setTimer: (fn, ms) => { timers.set(++seq, { fn, at: time + ms }); return seq; },
-    clearTimer: id => timers.delete(id),
+    speak: (text, kind, delegationId) => { spoken.push({ text, kind, delegationId }); return true; }, log: entry => logs.push(entry),
+    setTimer: (fn, ms) => { timers.set(++seq, { fn, at: time + ms }); return seq; }, clearTimer: id => timers.delete(id),
   });
   const advance = ms => {
     const target = time + ms;
@@ -23,29 +22,39 @@ function fixture(initial = { state: 'blocked', kind: 'permission' }) {
 }
 async function flush() { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); }
 
-test('blocked is announced immediately, repeated every 30 seconds, and cleared once', async () => {
+test('blocked announces once, never repeats on a timer, and clears once', async () => {
   const f = fixture(); f.alerts.start(); await flush();
   assert.equal(f.spoken.length, 1); assert.match(f.spoken[0].text, /a permission prompt/);
-  f.advance(29999); await flush(); assert.equal(f.spoken.length, 1);
-  f.advance(1); await flush(); assert.equal(f.spoken.length, 2);
-  f.alerts.observe({ state: 'idle' }); f.alerts.observe({ state: 'done' });
-  assert.equal(f.spoken.at(-1).text, "Thanks, it's clear now");
-  assert.equal(f.logs.filter(event => event.event === 'orchestrator.blocked').length, 1);
-  assert.equal(f.logs.filter(event => event.event === 'orchestrator.unblocked').length, 1);
-  f.alerts.stop(); const count = f.spoken.length; f.advance(90000); await flush();
-  assert.equal(f.spoken.length, count); assert.equal(f.timers.size, 0);
-  assert.ok(f.reads[0].signal.aborted);
+  for (let i = 0; i < 10; i++) { f.advance(30000); await flush(); }
+  assert.equal(f.spoken.length, 1); assert.equal(f.timers.size, 1); // status poll only.
+  assert.equal(f.logs.filter(entry => entry.event === 'orchestrator.blocked_repeat').length, 0);
+  f.setState({ state: 'idle' }); f.alerts.observe({ state: 'idle' }); f.alerts.observe({ state: 'done' });
+  assert.equal(f.spoken.at(-1).text, "It's clear now.");
+  assert.equal(f.logs.filter(entry => entry.event === 'orchestrator.unblocked').length, 1);
+  f.alerts.stop(); f.advance(90000); await flush();
+  assert.equal(f.spoken.length, 2); assert.equal(f.timers.size, 0); assert.ok(f.reads[0].signal.aborted);
 });
 
-test('question notices and snapshots never include dialog contents, and duplicate observations do not speak twice', async () => {
+test('each new conversational delegation gets one reminder while blocked, with replay deduplication', async () => {
+  const f = fixture(); f.alerts.start(); await flush();
+  f.alerts.onTurn('d1'); f.alerts.onTurn('d1'); f.alerts.onTurn('d2'); f.alerts.onTurn('d1');
+  assert.equal(f.spoken.length, 3);
+  assert.equal(f.spoken[1].text, 'Your orchestrator is still waiting on a prompt in its terminal');
+  assert.deepEqual(f.spoken.slice(1).map(entry => entry.delegationId), ['d1', 'd2']);
+  f.alerts.observe({ state: 'working' }); const count = f.spoken.length;
+  f.alerts.onTurn('d3'); assert.equal(f.spoken.length, count);
+  f.alerts.stop(); f.alerts.onTurn('d4'); assert.equal(f.spoken.length, count);
+});
+
+test('duplicate and kind-changing observations never repeat or expose dialog contents', async () => {
   const secret = 'never read this dialog body aloud';
   const f = fixture({ state: 'blocked', kind: 'question', message: secret }); f.alerts.start(); await flush();
-  f.alerts.observe({ state: 'blocked', kind: 'question', contents: secret }, { notify: true });
+  f.alerts.observe({ state: 'blocked', kind: 'question', contents: secret });
+  f.alerts.observe({ state: 'blocked', kind: 'permission', contents: secret });
   assert.equal(f.spoken.length, 1); assert.match(f.spoken[0].text, /a question/);
-  assert.deepEqual(f.alerts.snapshot(), { state: 'blocked', kind: 'question' });
+  assert.deepEqual(f.alerts.snapshot(), { state: 'blocked', kind: 'permission' });
   assert.ok(!JSON.stringify([f.spoken, f.logs, f.alerts.snapshot()]).includes(secret));
-  f.alerts.observe({ state: 'unavailable' }); assert.equal(f.spoken.length, 1);
-  f.alerts.stop();
+  f.alerts.observe({ state: 'unavailable' }); assert.equal(f.spoken.length, 1); f.alerts.stop();
 });
 
 test('status projection accepts only Claude Code states and permission/question enums', () => {

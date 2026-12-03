@@ -1,5 +1,18 @@
 export const DEFAULT_FUTURE_MARGIN_MS = 120_000;
 
+function appendText(turn, segment) {
+  if (turn.lastStartMs !== segment.startMs && turn.text && segment.text
+      && !/\s$/.test(turn.text) && !/^\s/.test(segment.text)) turn.text += ' ';
+  turn.text += segment.text;
+  turn.lastStartMs = segment.startMs;
+}
+
+function segmentText(segments) {
+  const turn = { text: '', lastStartMs: null };
+  for (const segment of segments) appendText(turn, segment);
+  return turn.text;
+}
+
 export class TranscriptBuffer {
   #segments = [];
   #seenIds = new Set();
@@ -7,7 +20,7 @@ export class TranscriptBuffer {
   #latestMs = null;
   #newestUser = { startMs: null, endMs: null };
 
-  constructor({ maxWindowMs = 120_000, maxTimestampMs = 3_600_000, now = Date.now,
+  constructor({ maxWindowMs = 600_000, maxTimestampMs = 3_600_000, now = Date.now,
     sessionStartMs = now(), futureMarginMs = DEFAULT_FUTURE_MARGIN_MS } = {}) {
     if (!Number.isFinite(maxWindowMs) || maxWindowMs < 0) throw new RangeError('Invalid transcript window');
     if (!Number.isFinite(maxTimestampMs) || maxTimestampMs < 0) throw new RangeError('Invalid transcript timestamp limit');
@@ -48,13 +61,13 @@ export class TranscriptBuffer {
     return { accepted: true };
   }
 
-  assembleForDelegation(offsetMs, { lookbackMs = 30_000, afterMs = -Infinity, includeUserTurns = false } = {}) {
-    if (!Number.isFinite(offsetMs) || !Number.isFinite(lookbackMs) || lookbackMs < 0
+  assembleForDelegation(offsetMs, { lookbackMs = Infinity, afterMs = -Infinity, includeUserTurns = false } = {}) {
+    if (!Number.isFinite(offsetMs) || (lookbackMs !== Infinity && !Number.isFinite(lookbackMs)) || lookbackMs < 0
         || (afterMs !== -Infinity && !Number.isFinite(afterMs))) {
       throw new RangeError('Invalid transcript assembly window');
     }
     const segments = this.#segments
-      .filter(segment => segment.startMs > afterMs && segment.startMs >= offsetMs - lookbackMs && segment.startMs <= offsetMs + 2000)
+      .filter(segment => segment.startMs <= offsetMs + 2000)
       .sort((a, b) => a.startMs - b.startMs || a.seq - b.seq);
     const turns = [];
     const lastByRole = new Map();
@@ -68,26 +81,42 @@ export class TranscriptBuffer {
       const sameStart = previous === turns.at(-1) && sameTimestamp;
       if (previous && segment.startMs - previous.endMs <= 1500
           && (sameStart || !/[.!?]\s*$/.test(previous.text))) {
-        if (!sameTimestamp && previous.text && segment.text
-            && !/\s$/.test(previous.text) && !/^\s/.test(segment.text)) previous.text += ' ';
-        previous.text += segment.text; previous.endMs = Math.max(previous.endMs, segment.endMs);
-        previous.lastStartMs = segment.startMs;
+        appendText(previous, segment); previous.endMs = Math.max(previous.endMs, segment.endMs);
+        previous.segments.push(segment);
       } else {
-        const turn = { ...segment, lastStartMs: segment.startMs };
+        const turn = { ...segment, lastStartMs: segment.startMs, segments: [segment] };
         turns.push(turn); lastByRole.set(segment.role, turn);
       }
     }
-    // Keep all speech after the consumed boundary, even if it could be a late
-    // tail. Re-answering a complete question is safer than dropping a new one.
-    const dialogue = turns;
-    const userTurns = dialogue.filter(turn => turn.role === 'user');
+    // Find turns before applying the consumed boundary, so a late tail brings
+    // its complete user turn with it. A delivered boundary replaces look-back;
+    // the first request defaults to the whole retained buffer.
+    const isNew = segment => segment.startMs > afterMs
+      && (Number.isFinite(afterMs) || segment.startMs >= offsetMs - lookbackMs);
+    const userTurns = turns.filter(turn => turn.role === 'user' && turn.segments.some(isNew));
+    const firstUser = userTurns[0];
+    const selectedUserTurns = new Set(userTurns);
+    const dialogue = !firstUser ? [] : turns.flatMap(turn => {
+      if (turn.role === 'user') return selectedUserTurns.has(turn) ? [turn] : [];
+      const selected = turn.segments.filter(segment => isNew(segment)
+        && (segment.startMs > firstUser.startMs || (segment.startMs === firstUser.startMs && segment.seq > firstUser.seq)));
+      return selected.length ? [{ ...turn, ...selected[0], text: segmentText(selected), segments: selected }] : [];
+    }).sort((a, b) => a.startMs - b.startMs || a.seq - b.seq);
+    const selected = dialogue.flatMap(turn => turn.segments).sort((a, b) => a.endMs - b.endMs);
+    const promptTurns = dialogue.map(turn => ({ role: turn.role, text: turn.text }));
+    // Classification uses only new speech; rewound context must not conceal a
+    // withdrawal or turn filler into a repeated request.
+    const newUserTexts = userTurns.map(turn => segmentText(turn.segments.filter(isNew)));
     const latestUserText = userTurns.at(-1)?.text ?? '';
     return {
-      empty: !latestUserText.trim(),
+      empty: !newUserTexts.at(-1)?.trim(),
       latestUserText,
       promptText: dialogue.map(turn => `${turn.role === 'user' ? 'User' : 'Assistant'}: ${turn.text}`).join('\n'),
       maxEndMs: userTurns.length ? userTurns.reduce((max, turn) => Math.max(max, turn.endMs), 0) : null,
-      ...(includeUserTurns ? { userTexts: userTurns.map(turn => turn.text) } : {}),
+      segmentCount: selected.length,
+      firstSegmentStartMs: dialogue[0]?.startMs ?? null,
+      lastSegmentEndMs: selected.at(-1)?.endMs ?? null,
+      ...(includeUserTurns ? { userTexts: userTurns.map(turn => turn.text), newUserTexts, promptTurns } : {}),
     };
   }
 }

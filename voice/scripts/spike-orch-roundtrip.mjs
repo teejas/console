@@ -1,10 +1,9 @@
 import { timingSafeEqual } from 'node:crypto';
-import { unlinkSync } from 'node:fs';
 import http from 'node:http';
-import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { ensureHookToken, loadPrivateFile, voiceStateDir } from '../src/config.mjs';
-import { PrivateStateError, writePrivateJson } from '../src/private-state.mjs';
+import { ensureHookToken, voiceStateDir } from '../src/config.mjs';
+import { PrivateStateError } from '../src/private-state.mjs';
+import { VoiceInbox } from '../src/inbox.mjs';
 import { OrchestratorTransport, sanitizeHcStderr } from '../src/orchestrator-transport.mjs';
 
 export class SpikeError extends Error {
@@ -13,7 +12,7 @@ export class SpikeError extends Error {
 
 const transportFailures = new Map([
   'invalid_request', 'orchestrator_unavailable', 'orchestrator_not_deliverable',
-  'hc_delivery_unconfirmed', 'cancelled_or_timed_out', 'busy_timeout', 'send_timeout',
+  'hc_delivery_unconfirmed', 'cancelled_or_timed_out', 'busy_timeout', 'presend_timeout', 'send_timeout',
 ].map(reason => [reason, `transport_${reason}`]));
 
 export function formatSpikeFailure(error) {
@@ -54,14 +53,13 @@ export async function runSpike({ stateDir = voiceStateDir(), port = Number(proce
   const token = ensureHookToken(stateDir);
   const selected = transport || new OrchestratorTransport({ requestTimeoutMs: timeoutMs, redactValues: [token, stateDir] });
   const controller = new AbortController();
-  const pendingPath = path.join(stateDir, 'pending-request.json');
   const pending = { id: 'spike-1', sentAtMs: Date.now() };
-  let ownPending = false, timer, matched;
+  let inbox, timer, matched;
   const hook = new Promise(resolve => { matched = resolve; });
   const server = http.createServer(async (req, res) => {
     const reply = (status, body) => { res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(body)); };
     if (!authorized(req, token)) { req.resume(); reply(403, { error: 'forbidden' }); return; }
-    if (req.url !== '/internal/hook/stop') { req.resume(); reply(404, { error: 'not found' }); return; }
+    if (!['/internal/hook/stop', '/internal/hook/ack', '/internal/hook/claim'].includes(req.url)) { req.resume(); reply(404, { error: 'not found' }); return; }
     if (req.method !== 'POST') { req.resume(); res.setHeader('Allow', 'POST'); reply(405, { error: 'method not allowed' }); return; }
     try {
       let body = '', bytes = 0;
@@ -71,11 +69,20 @@ export async function runSpike({ stateDir = voiceStateDir(), port = Number(proce
         body += chunk;
       }
       const value = JSON.parse(body);
+      if (Object.hasOwn(value, 'agent_id')) { reply(403, { error: 'top-level hook required' }); return; }
+      if (req.url === '/internal/hook/claim') { reply(200, { entry: null }); return; }
+      if (req.url === '/internal/hook/ack') {
+        if (value.hookEvent !== 'UserPromptSubmit') { reply(400, { error: 'invalid hook event' }); return; }
+        const result = inbox.ack(value.id, value);
+        reply(result.valid ? 200 : 409, result); return;
+      }
       if (value?.id !== pending.id || value?.message !== 'pong' || value.hookEvent !== 'Stop' || value.failed === true) {
         reply(200, { ok: true, accepted: false }); return;
       }
       // Only the exact successful spike reply is printed; discard extra fields.
       const payload = { id: value.id, message: value.message, hookEvent: 'Stop', matchedBy: 'tag', failed: false, error: null };
+      const result = inbox.answer(pending.id, { replyText: value.message, spokenText: value.message, replySpoken: false });
+      if (!result.accepted) { reply(409, result); return; }
       reply(200, { ok: true, accepted: true }); matched(payload);
     } catch { if (!res.writableEnded && !res.destroyed) reply(400, { error: 'invalid body' }); }
   });
@@ -87,11 +94,13 @@ export async function runSpike({ stateDir = voiceStateDir(), port = Number(proce
       server.listen(port, '127.0.0.1', resolve);
     });
     onListening(server.address());
-    try { writePrivateJson(pendingPath, pending, { exclusive: true }); ownPending = true; }
-    catch (error) {
-      if (error instanceof PrivateStateError) throw error;
-      throw new SpikeError(error.code === 'EEXIST' ? 'pending_request_exists' : 'pending_request_write_failed');
+    inbox = new VoiceInbox({ stateDir });
+    if ([...inbox.entries.values()].some(entry => ['pending', 'delivered', 'acked'].includes(inbox.state(entry)))) {
+      throw new SpikeError('pending_request_exists');
     }
+    if (inbox.entries.has(pending.id)) pending.id = `spike-${Date.now()}`;
+    const instruction = `Reply with exactly "[voice-reply:${pending.id}] pong" and nothing else.`;
+    inbox.create({ id: pending.id, sessionId: 'diagnostic', transcript: instruction });
     const started = performance.now();
     const deadlineMs = Date.now() + timeoutMs;
     let delivered = false, progress = { phase: 'checking' };
@@ -103,11 +112,14 @@ export async function runSpike({ stateDir = voiceStateDir(), port = Number(proce
     });
     const delivery = (async () => {
       let result = await selected.send({ requestId: pending.id, signal: controller.signal, deadlineMs,
-        onProgress: event => { progress = event; },
-        text: '[voice:spike-1] Reply with exactly "[voice-reply:spike-1] pong" and nothing else.' });
+        onProgress: event => {
+          if (event.phase === 'sending') inbox.deliver(pending.id, 'hc-send');
+          progress = event;
+        },
+        text: `[voice:${pending.id}] ${instruction}` });
       if (result.status === 'busy') result = await result.completion;
       if (result?.status !== 'sent') throw new SpikeError(transportFailures.get(result?.reason) || 'transport_failed', result?.hc, result?.terminalState);
-      delivered = true;
+      delivered = true; inbox.deliver(pending.id, 'hc-send');
       return result;
     })();
     const [result, payload] = await Promise.race([Promise.all([delivery, hook]), timeout]);
@@ -115,12 +127,7 @@ export async function runSpike({ stateDir = voiceStateDir(), port = Number(proce
   } finally {
     clearTimeout(timer); controller.abort(); selected.close?.();
     await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
-    if (ownPending) {
-      try {
-        const current = JSON.parse(loadPrivateFile(pendingPath, { exactMode: 0o600, requireOwner: true }));
-        if (current.id === pending.id && current.sentAtMs === pending.sentAtMs) unlinkSync(pendingPath);
-      } catch {}
-    }
+    inbox?.withdraw(pending.id, 'diagnostic_finished');
   }
 }
 

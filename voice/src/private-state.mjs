@@ -7,11 +7,11 @@ export class PrivateStateError extends Error {
   constructor(code) { super(code); this.code = code; }
 }
 
-export function ensureStateDirectory(dir) {
+export function ensureStateDirectory(dir, { create = true } = {}) {
   let stat;
   try {
     // mkdir does not change the permissions of an existing directory.
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (create) mkdirSync(dir, { recursive: true, mode: 0o700 });
     stat = lstatSync(dir);
   } catch (error) {
     throw new PrivateStateError(['EEXIST', 'ENOTDIR'].includes(error.code)

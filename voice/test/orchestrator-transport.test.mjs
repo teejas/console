@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { OrchestratorTransport, sanitizeHcStderr } from '../src/orchestrator-transport.mjs';
+import { OrchestratorTransport, parseScreen, sanitizeHcStderr } from '../src/orchestrator-transport.mjs';
 
 const fakeToken = 'obviously-fake-hc-token-not-a-credential';
 const request = { requestId: 'test-1', text: '[voice:test-1] hello\n$(must-not-run); "quoted"' };
@@ -180,6 +180,41 @@ test('each hc subprocess timeout uses the remaining shared request budget', asyn
   assert.ok(timeouts[1] < timeouts[0]);
 });
 
+test('pre-send checks keep their short deadline and never become an unconfirmed send', async () => {
+  const calls = [];
+  const transport = new OrchestratorTransport({ execFileImpl(file, args, options, callback) {
+    calls.push(args[0]);
+    assert.ok(options.timeout > 0 && options.timeout <= 15);
+    setTimeout(() => callback(Object.assign(new Error('fake check timeout'), { killed: true }), '', 'get timed out'), 20);
+  } });
+  const result = await transport.send({ ...request, preSendTimeoutMs: 15, retry: false });
+  assert.equal(result.status, 'error'); assert.equal(result.reason, 'presend_timeout');
+  assert.deepEqual(calls, ['get']); assert.equal(result.hc.command, 'get');
+  assert.ok(result.hc.elapsedMs >= 15); assert.equal(result.hc.stderrFirstLine, 'get timed out');
+});
+
+test('expiry of the send phase is unconfirmed and is never retried', async () => {
+  let sends = 0;
+  const transport = new OrchestratorTransport({ sendTimeoutMs: 15,
+    execFileImpl(file, args, options, callback) {
+      if (args[0] === 'get') callback(null, JSON.stringify({ state: 'live', status: { app: 'claude-code', state: 'idle' } }), '');
+      else {
+        sends++;
+        assert.ok(options.timeout > 0 && options.timeout <= 15);
+        const timer = setTimeout(() => assert.fail('send deadline must abort the subprocess'), 1000);
+        options.signal.addEventListener('abort', () => {
+          clearTimeout(timer);
+          callback(Object.assign(new Error('fake aborted send'), { code: 'ABORT_ERR' }), '', 'send deadline elapsed\nmore detail');
+        }, { once: true });
+      }
+    } });
+  const result = await transport.send(request);
+  assert.equal(result.status, 'unconfirmed'); assert.equal(result.reason, 'send_timeout');
+  assert.equal(result.hc.command, 'send'); assert.equal(result.hc.exitCode, null);
+  assert.ok(result.hc.elapsedMs >= 10); assert.equal(result.hc.stderrFirstLine, 'send deadline elapsed');
+  assert.equal(result.completion, undefined); assert.equal(sends, 1); assert.equal(transport.pending.size, 0);
+});
+
 test('superseding a request aborts an in-flight hc subprocess before any send', async () => {
   const controller = new AbortController(); const calls = [];
   const transport = new OrchestratorTransport({ terminal: 'mock-only-target',
@@ -221,4 +256,220 @@ test('a blocked request reports its kind and retries only after the dialog clear
   assert.equal((await result.completion).status, 'sent');
   assert.equal(hc.calls.filter(call => call.args[0] === 'send').length, 1);
   assert.ok(hc.calls.every(call => !call.args.includes('--force')));
+});
+
+test('hook-confirmed idle requires a stable screen and guards send with --if working, failing closed on change, read error, mismatch, or blocked', async () => {
+  const stableScreen = Array.from({ length: 20 }, (_, i) => `line ${i}`).join('\n');
+  // Stable screen across two snapshots -> sends with --if working.
+  const hcStableCalls = [];
+  const hcStable = {
+    execFileImpl: (_file, args, _options, callback) => {
+      hcStableCalls.push(args);
+      if (args[0] === 'get') callback(null, JSON.stringify({ address: 't1k', state: 'live', status: { app: 'claude-code', state: 'working' } }), '');
+      else if (args[0] === 'read') callback(null, stableScreen, '');
+      else callback(null, JSON.stringify({ turn: 7, started: true }), '');
+    },
+  };
+  const transport = new OrchestratorTransport({ ...hcStable, screenStabilityMs: 10, isHookIdle: terminal => terminal.address === 't1k' });
+  assert.deepEqual(await transport.send(request), { status: 'sent', transport: 'hc-send' });
+  assert.deepEqual(hcStableCalls, [
+    ['get', 'orch', '--json'], ['read', 'orch'], ['read', 'orch'], ['send', 'orch', '--if', 'working', '--json', request.text],
+  ]);
+  assert.ok(hcStableCalls.every(args => !args.includes('--force')));
+
+  // Changing screen (spinner/timer advancing) blocks delivery and never sends.
+  let reads = 0;
+  const hcChangingCalls = [];
+  const changingTransport = new OrchestratorTransport({
+    screenStabilityMs: 10, isHookIdle: () => true,
+    execFileImpl: (_file, args, _options, callback) => {
+      hcChangingCalls.push(args);
+      if (args[0] === 'get') callback(null, JSON.stringify({ address: 't1k', state: 'live', status: { app: 'claude-code', state: 'working' } }), '');
+      else if (args[0] === 'read') callback(null, `prompt\nspinner ${++reads}s`, '');
+      else assert.fail('must not send when screen is changing');
+    },
+  });
+  assert.deepEqual(await changingTransport.send({ ...request, retry: false }), { status: 'busy' });
+  assert.equal(hcChangingCalls.filter(args => args[0] === 'send').length, 0);
+
+  // hc read error fails closed (returns busy, never sends).
+  const hcReadErrCalls = [];
+  const errTransport = new OrchestratorTransport({
+    screenStabilityMs: 10, isHookIdle: () => true,
+    execFileImpl: (_file, args, _options, callback) => {
+      hcReadErrCalls.push(args);
+      if (args[0] === 'get') callback(null, JSON.stringify({ address: 't1k', state: 'live', status: { app: 'claude-code', state: 'working' } }), '');
+      else if (args[0] === 'read') callback(Object.assign(new Error('hc read failed'), { code: 1 }), '', 'read error');
+      else assert.fail('must not send when hc read fails');
+    },
+  });
+  assert.deepEqual(await errTransport.send({ ...request, retry: false }), { status: 'busy' });
+  assert.equal(hcReadErrCalls.filter(args => args[0] === 'send').length, 0);
+
+  // If a dialog opens between hc get and hc send, --if working returns status_mismatch and maps to busy.
+  const hcMismatchCalls = [];
+  const mismatchTransport = new OrchestratorTransport({
+    screenStabilityMs: 10, isHookIdle: () => true,
+    execFileImpl: (_file, args, _options, callback) => {
+      hcMismatchCalls.push(args);
+      if (args[0] === 'get') callback(null, JSON.stringify({ address: 't1k', state: 'live', status: { app: 'claude-code', state: 'working' } }), '');
+      else if (args[0] === 'read') callback(null, stableScreen, '');
+      else callback(Object.assign(new Error('mismatch'), { code: 10 }), '', JSON.stringify({ error: { kind: 'status_mismatch' } }));
+    },
+  });
+  assert.deepEqual(await mismatchTransport.send({ ...request, retry: false }), { status: 'busy' });
+  assert.deepEqual(hcMismatchCalls.at(-1), ['send', 'orch', '--if', 'working', '--json', request.text]);
+
+  // Blocked target still refuses immediately without reading or sending.
+  const hcBlocked = hcStub(() => ({ address: 't1k', state: 'live', status: { app: 'claude-code', state: 'blocked', kind: 'permission' } }));
+  const blockedTransport = new OrchestratorTransport({ ...hcBlocked, screenStabilityMs: 10, isHookIdle: () => true });
+  const res = await blockedTransport.send({ ...request, retry: false });
+  assert.equal(res.status, 'blocked'); assert.equal(res.kind, 'permission');
+  assert.equal(hcBlocked.calls.length, 1);
+});
+
+test('real Claude Code idle screen with ticking background-agent timers delivers, while active spinner or visible dialog refuses', async () => {
+  const rule = '─'.repeat(120);
+  const idleWithBgAgent = (secs, tokens) => [
+    '✻ Waiting for 1 background agent to finish',
+    '',
+    '⏺ Agent "Review changes" finished · 1m 26s',
+    '',
+    '❯ check the installer terminal',
+    '',
+    '  Ran 1 shell command',
+    '',
+    '⏺ The installer terminal is waiting at:',
+    '',
+    '  ==> Do you want to proceed with the installation? [y/n]',
+    '',
+    '  Type y and press Enter when ready.',
+    '',
+    '✻ Churned for 1m 49s · done 1:08 AM · 1 monitor still running',
+    '',
+    rule,
+    '❯\u00a0',
+    rule,
+    `  ◯ general-purpose (review worker) … ${secs}s · ↓ ${tokens}k tokens`,
+    '  ⏵⏵ auto mode on · 1 background agent · ↓ to manage',
+  ].join('\n');
+
+  // Idle transcript above the input box stays identical while the footer agent timer ticks -> sends with --if working.
+  let idleReads = 0;
+  const idleCalls = [];
+  const idleTransport = new OrchestratorTransport({
+    screenStabilityMs: 10, isHookIdle: () => true,
+    execFileImpl: (_file, args, _options, callback) => {
+      idleCalls.push(args);
+      if (args[0] === 'get') callback(null, JSON.stringify({ address: 't1k', state: 'live', status: { app: 'claude-code', state: 'working' } }), '');
+      else if (args[0] === 'read') callback(null, ++idleReads === 1 ? idleWithBgAgent(50, '113.7') : idleWithBgAgent(52, '115.4'), '');
+      else callback(null, JSON.stringify({ turn: 8, started: true }), '');
+    },
+  });
+  assert.deepEqual(await idleTransport.send({ ...request, retry: false }), { status: 'sent', transport: 'hc-send' });
+  assert.deepEqual(idleCalls, [
+    ['get', 'orch', '--json'], ['read', 'orch'], ['read', 'orch'], ['send', 'orch', '--if', 'working', '--json', request.text],
+  ]);
+
+  // Active top-level spinner above the input box's top rule still blocks delivery.
+  let activeReads = 0;
+  const activeScreen = secs => [
+    '❯ run the tests',
+    '',
+    `✻ Working… (${secs}s · ↓ 1.2k tokens)`,
+    '',
+    rule,
+    '❯\u00a0',
+    rule,
+    '  ⏵⏵ auto mode on · 1 monitor · ↓ to manage',
+  ].join('\n');
+  const activeCalls = [];
+  const activeTransport = new OrchestratorTransport({
+    screenStabilityMs: 10, isHookIdle: () => true,
+    execFileImpl: (_file, args, _options, callback) => {
+      activeCalls.push(args);
+      if (args[0] === 'get') callback(null, JSON.stringify({ address: 't1k', state: 'live', status: { app: 'claude-code', state: 'working' } }), '');
+      else if (args[0] === 'read') callback(null, activeScreen(12 + ++activeReads), '');
+      else assert.fail('must not send while active turn spinner changes above the input box');
+    },
+  });
+  assert.deepEqual(await activeTransport.send({ ...request, retry: false }), { status: 'busy' });
+  assert.equal(activeCalls.filter(args => args[0] === 'send').length, 0);
+
+  // Stable permission and question dialogs refuse to send even when hc still reports working.
+  const dialogs = [
+    [
+      '⏺ Running command',
+      rule,
+      ' Bash command',
+      '   rm -rf /tmp/scratch',
+      '',
+      ' Do you want to proceed?',
+      ' ❯ 1. Yes',
+      '   2. Yes, and don\'t ask again',
+      '   3. No',
+      '',
+      ' Esc to cancel · Tab to amend',
+    ].join('\n'),
+    [
+      rule,
+      ' Which approach should we take?',
+      ' ❯ 1. Option A',
+      '   2. Option B',
+      ' Enter to select · ↑/↓ to navigate · Esc to cancel',
+    ].join('\n'),
+  ];
+  for (const dialogScreen of dialogs) {
+    assert.equal(parseScreen(dialogScreen).dialog, true);
+    const dialogCalls = [];
+    const dialogTransport = new OrchestratorTransport({
+      screenStabilityMs: 10, isHookIdle: () => true,
+      execFileImpl: (_file, args, _options, callback) => {
+        dialogCalls.push(args);
+        if (args[0] === 'get') callback(null, JSON.stringify({ address: 't1k', state: 'live', status: { app: 'claude-code', state: 'working' } }), '');
+        else if (args[0] === 'read') callback(null, dialogScreen, '');
+        else assert.fail('must not send when a permission or question dialog is visible');
+      },
+    });
+    assert.deepEqual(await dialogTransport.send({ ...request, retry: false }), { status: 'busy' });
+    assert.equal(dialogCalls.filter(args => args[0] === 'send').length, 0);
+  }
+
+  // Captured idle screen with a half-typed single-line or multi-line draft in the input box refuses to send.
+  const draftScreens = [
+    [
+      '✻ Churned for 1m 49s · done 1:08 AM · 1 monitor still running',
+      '',
+      rule,
+      '❯\u00a0can you check the deploy',
+      rule,
+      '  ⏵⏵ auto mode on · 1 monitor · ↓ to manage',
+    ].join('\n'),
+    [
+      '✻ Churned for 1m 49s · done 1:08 AM · 1 monitor still running',
+      '',
+      rule,
+      '❯\u00a0first line of draft',
+      '  second line of draft',
+      rule,
+      '  ⏵⏵ auto mode on · 1 monitor · ↓ to manage',
+    ].join('\n'),
+  ];
+  for (const draftScreen of draftScreens) {
+    assert.equal(parseScreen(draftScreen).draft, true);
+    const draftCalls = [];
+    const progress = [];
+    const draftTransport = new OrchestratorTransport({
+      screenStabilityMs: 10, isHookIdle: () => true,
+      execFileImpl: (_file, args, _options, callback) => {
+        draftCalls.push(args);
+        if (args[0] === 'get') callback(null, JSON.stringify({ address: 't1k', state: 'live', status: { app: 'claude-code', state: 'working' } }), '');
+        else if (args[0] === 'read') callback(null, draftScreen, '');
+        else assert.fail('must not send when the input box contains a half-typed draft');
+      },
+    });
+    assert.deepEqual(await draftTransport.send({ ...request, retry: false, onProgress: event => progress.push(event) }), { status: 'busy' });
+    assert.equal(draftCalls.filter(args => args[0] === 'send').length, 0);
+    assert.equal(progress.at(-1).terminalState, 'screen_draft');
+  }
 });

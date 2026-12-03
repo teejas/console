@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { blockedNotice } from './blocked-alerts.mjs';
 import { TranscriptBuffer } from './transcript-buffer.mjs';
 
@@ -24,12 +25,33 @@ function replyWeight(text) {
   return weight;
 }
 
-function safeTranscript(text) {
-  return text.toWellFormed().replace(/[\x00-\x1f\x7f-\x9f]/g, ' ').replace(/\s+/g, ' ')
-    .replace(/\[(?=voice)/gi, '(').trim();
+function safeTranscript(turns, maxChars = 4000) {
+  let prompt = '', hasUser = false;
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const prefix = `${turns[i].role === 'user' ? 'User' : 'Assistant'}: `;
+    const text = turns[i].text.toWellFormed().replace(/[\x00-\x1f\x7f-\x9f]/g, ' ').replace(/\s+/g, ' ')
+      .replace(/\[(?=voice)/gi, '(').trim();
+    const turn = prefix + text;
+    if (turn.length + (prompt ? prompt.length + 1 : 0) > maxChars) {
+      if (!prompt) {
+        const truncatedPrefix = prefix + '(truncated) ';
+        // A tail slice can begin with the second half of a surrogate pair.
+        const tail = text.slice(-(maxChars - truncatedPrefix.length)).replace(/^[\uDC00-\uDFFF]/u, '');
+        prompt = truncatedPrefix + tail; hasUser = turns[i].role === 'user';
+      }
+      break;
+    }
+    prompt = turn + (prompt ? ` ${prompt}` : '');
+    hasUser ||= turns[i].role === 'user';
+  }
+  // Assistant context must not crowd the latest user request out of the cap.
+  const latestUser = turns.findLastIndex(turn => turn.role === 'user');
+  if (!hasUser && latestUser >= 0) return safeTranscript(turns.slice(0, latestUser + 1), maxChars);
+  return prompt;
 }
 
-function spokenReply(message, maxChars) {
+export function spokenReply(message, maxChars = 1400) {
+  message = typeof message === 'string' ? message.split(/\r?\n\s*\r?\n|(?:^|\r?\n)\s*---(?:\s|$)/)[0] : message;
   const text = (typeof message === 'string' ? message : '').toWellFormed()
     .replace(/```[^\n]*\n?([\s\S]*?)```/g, '$1')
     .replace(/!?\[([^\]]+)\]\([^)]*\)/g, '$1')
@@ -64,18 +86,56 @@ function filler(text) {
   return !words || /^(?:(?:hello|hi|hey|go ahead|okay|ok|yes|yep|alright|all right|thanks|thank you|you there|are you there|still there)\s*)+$/.test(words);
 }
 
+const stopWords = new Set([
+  'a', 'an', 'and', 'are', 'as', 'at', 'be', 'been', 'but', 'by', 'd', 'for', 'from',
+  'got', 'had', 'has', 'have', 'he', 'her', 'here', 'his', 'i', 'if', 'in', 'is',
+  'it', 'its', 'just', 'll', 'm', 'me', 'my', 'of', 'on', 'or', 'our', 're', 's',
+  'she', 'so', 't', 'that', 'the', 'their', 'them', 'there', 'they', 'this', 'to',
+  'up', 'us', 've', 'was', 'we', 'were', 'what', 'when', 'will', 'with', 'you', 'your',
+]);
+
+function answerTokens(text) {
+  const words = normalizedWords(text).split(' ').filter(Boolean);
+  if (!words.length) return [];
+  const content = [...new Set(words.filter(word => word.length > 1 && !stopWords.has(word)))];
+  return content.length ? content : [...new Set(words)];
+}
+
+export function matchSpokenAnswer(answerText, outputText) {
+  const tokens = answerTokens(answerText);
+  if (!tokens.length) return null;
+  const outputWords = new Set(normalizedWords(outputText).split(' ').filter(Boolean));
+  if (!outputWords.size) return null;
+  const matched = tokens.filter(token => outputWords.has(token));
+  const required = tokens.length <= 2 ? tokens.length : Math.min(5, Math.ceil(tokens.length * 0.5));
+  return matched.length >= required ? matched : null;
+}
+
+function consumeMatchedWords(text, matched) {
+  let result = text;
+  for (const word of matched) {
+    result = result.replace(new RegExp(`(?<![\\p{L}\\p{N}])${word}(?![\\p{L}\\p{N}])`, 'iu'), ' ');
+  }
+  return result;
+}
+
 export class VoiceBridge {
   constructor({ sessionId, sendSideband, sendToOrchestrator, writePendingRequest = () => {},
     clearPendingRequest = () => {}, now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout,
-    config = {}, log = () => {}, notifyBlocked }) {
+    config = {}, log = () => {}, notifyBlocked, createRequest, retireRequest, answerRequest,
+    markAnswerSpoken, isOrchestratorBlocked }) {
     Object.assign(this, { sessionId, sendSideband, sendToOrchestrator, writePendingRequest,
-      clearPendingRequest, now, setTimer, clearTimer, log, notifyBlocked });
+      clearPendingRequest, now, setTimer, clearTimer, log, notifyBlocked, createRequest, retireRequest,
+      answerRequest, markAnswerSpoken, isOrchestratorBlocked });
     this.config = { transcriptGraceMs: 350, transcriptMaxGraceMs: 700, stillWorkingMs: 6000,
-      requestTimeoutMs: 45_000, replyTimeoutMs: 120_000, maxCommentaryChars: 1400, ...config };
+      requestTimeoutMs: 45_000, replyTimeoutMs: 120_000, maxCommentaryChars: 1400, maxAnswerRetries: 2, ...config };
+    this.config.answerRetryMs ??= this.config.transcriptGraceMs;
+    this.config.answerRetryMaxMs ??= Math.max(this.config.transcriptMaxGraceMs, this.config.answerRetryMs);
     this.transcript = new TranscriptBuffer({ now, sessionStartMs: this.config.sessionStartMs ?? now(),
       maxTimestampMs: 2 * (this.config.maxSessionMs ?? 1_800_000), futureMarginMs: this.config.transcriptFutureMarginMs });
     this.seenIds = new Set(); this.supersededIds = new Set(); this.deliveredIds = new Set();
     this.retiredReasons = new Map(); this.followUps = []; this.followUpTimer = null;
+    this.unspokenAnswers = [];
     this.seq = 0; this.pending = null; this.inFlight = null; this.closed = false;
     this.consumedThroughMs = -Infinity; this.emptyDelegations = 0; this.transcriptRejectReasons = new Set();
   }
@@ -106,6 +166,7 @@ export class VoiceBridge {
     this.inFlight = null;
     this.clearTimer(active.stillTimer); this.clearTimer(active.timeoutTimer);
     if (reason) { this.supersededIds.add(active.requestId); this.retiredReasons.set(active.requestId, reason); }
+    this.retireRequest?.(active.requestId, reason);
     active.controller.abort(); this.clearPending();
     return active;
   }
@@ -123,6 +184,8 @@ export class VoiceBridge {
       this.closed = true;
       if (this.pending) this.clearTimer(this.pending.timer);
       this.clearTimer(this.followUpTimer); this.followUps = [];
+      for (const item of this.unspokenAnswers) this.clearTimer(item.retryTimer);
+      this.unspokenAnswers = [];
       this.pending = null;
       if (!this.retire('closed')) this.clearPending();
       return;
@@ -134,7 +197,13 @@ export class VoiceBridge {
         this.record('transcript_rejected', this.inFlight?.requestId, { reason: result.reason,
           end_ms: result.endMs, elapsedMs: result.elapsedMs, ceilingMs: result.ceilingMs });
       }
-      if (result.accepted && event.type === 'session.input_transcript.delta') this.emptyDelegations = 0;
+      if (result.accepted && event.type === 'session.input_transcript.delta') {
+        this.emptyDelegations = 0;
+        if (event.delta.trim()) this.onUserSpeechDuringAnswer();
+      }
+      if (result.accepted && event.type === 'session.output_transcript.delta') {
+        this.observeOutputTranscript(event);
+      }
       if (result.accepted && event.type === 'session.input_transcript.delta' && this.pending
           && event.start_ms <= this.pending.offsetMs + 500) {
         this.supersedeForSpeech(this.pending); this.debounce(this.pending);
@@ -156,11 +225,12 @@ export class VoiceBridge {
   }
 
   speech(pending) {
-    return this.transcript.assembleForDelegation(pending.offsetMs, { afterMs: pending.afterMs, includeUserTurns: true });
+    return this.transcript.assembleForDelegation(pending.offsetMs,
+      { afterMs: Math.max(pending.afterMs, this.consumedThroughMs), includeUserTurns: true });
   }
 
   withdrawalFrom(speech) {
-    for (const text of [speech.userTexts.join(' ').trim(), speech.latestUserText.trim()]) {
+    for (const text of [speech.newUserTexts.join(' ').trim(), (speech.newUserTexts.at(-1) ?? '').trim()]) {
       const match = text.match(withdrawal);
       if (!match) continue;
       const tail = match[1].trim();
@@ -187,10 +257,7 @@ export class VoiceBridge {
     }, Math.max(0, due - this.now()));
   }
 
-  nextId() {
-    const short = this.sessionId.replace(/[^A-Za-z0-9_-]/g, '').slice(-12) || 'session';
-    return `v-${short}-${++this.seq}`;
-  }
+  nextId() { return `v-${randomUUID()}`; }
 
   dispatch(pending) {
     const { delegationId, offsetMs, protectedId } = pending;
@@ -217,11 +284,10 @@ export class VoiceBridge {
       this.scheduleFollowUp(); return;
     }
     this.emptyDelegations = 0;
-    const transcript = this.transcript.assembleForDelegation(offsetMs);
-    this.consumedThroughMs = Math.max(this.consumedThroughMs, transcript.maxEndMs ?? -Infinity);
+    const transcript = current;
     let followUpTo = this.protected(active) ? active.requestId : protectedId || pending.followUpTo;
     let supersedesId = pending.supersedesId;
-    let promptText = safeTranscript(transcript.promptText);
+    let promptText = safeTranscript(transcript.promptTurns);
     let answerContext = active?.answerContext || pending.answerContext;
     const withdrawn = this.withdrawalFrom(current);
     if (withdrawn) {
@@ -232,17 +298,23 @@ export class VoiceBridge {
       this.record('withdrawn', id);
       this.emit('session.thinking.append', delegationId, 'User withdrew the previous request; ignore earlier lookup.');
       const remainder = withdrawn.remainder.trim();
-      if (!remainder) return;
+      if (!remainder) {
+        this.consumedThroughMs = Math.max(this.consumedThroughMs, current.maxEndMs);
+        return;
+      }
       const context = remainder === withdrawn.original ? '' : ` (full utterance: ${JSON.stringify(withdrawn.original)})`;
-      promptText = safeTranscript(`User: ${remainder}${context}`);
+      promptText = safeTranscript([{ role: 'user', text: `${remainder}${context}` }]);
       supersedesId = id; followUpTo = undefined; answerContext = undefined;
     }
     const ignorable = text => filler(text) && !(answerContext?.spoken && confirmation(text));
-    if (!withdrawn && (this.protected(active) || protectedId) && current.userTexts.every(ignorable)) {
+    if (!withdrawn && (this.protected(active) || protectedId) && current.newUserTexts.every(ignorable)) {
       if (active) this.reassure(active, delegationId, true);
       this.scheduleFollowUp(); return;
     }
     const job = { requestId: this.nextId(), delegationId, promptText, supersedesId, followUpTo, answerContext,
+      offsetMs, afterMs: Math.max(pending.afterMs, this.consumedThroughMs), transcriptEndMs: transcript.maxEndMs,
+      transcriptTiming: { segmentCount: transcript.segmentCount, firstSegmentStartMs: transcript.firstSegmentStartMs,
+        lastSegmentEndMs: transcript.lastSegmentEndMs },
       withdrawal: Boolean(withdrawn), waitingOnOwnRequest: Boolean(withdrawn && supersedesId) };
     if (!withdrawn && (this.protected(active) || this.followUps.length)) {
       const replaced = this.followUps.pop();
@@ -267,11 +339,13 @@ export class VoiceBridge {
   }
 
   reassure(active, delegationId = active.delegationId, force = false, reason = 'own_request') {
+    if (this.isOrchestratorBlocked?.()) return;
     if (active.busyReason !== reason) { this.record('busy', active.requestId, { reason }); active.busyReason = reason; }
     if (force || !active.stillWorkingSent) {
       active.stillWorkingSent = true; this.clearTimer(active.stillTimer);
-      this.emit('session.commentary.append', delegationId, reason === 'own_request'
-        ? 'Still working on your last request.' : 'Sending your request — one moment.');
+      this.emit('session.commentary.append', delegationId, reason === 'delivery_unconfirmed'
+        ? 'Still trying to confirm your request.' : reason === 'own_request'
+          ? 'Still working on your last request.' : 'Sending your request — one moment.');
     }
   }
 
@@ -289,13 +363,28 @@ export class VoiceBridge {
   }
 
   start(job) {
+    // A queued follow-up may have been assembled before its parent was sent.
+    // Rebase it on confirmed delivery, retaining the parent text if delivery failed.
+    if (!job.withdrawal && job.afterMs < this.consumedThroughMs) {
+      const transcript = this.speech(job);
+      if (transcript.empty) { this.scheduleFollowUp(); return; }
+      job = { ...job, afterMs: this.consumedThroughMs, promptText: safeTranscript(transcript.promptTurns),
+        transcriptEndMs: transcript.maxEndMs,
+        transcriptTiming: { segmentCount: transcript.segmentCount, firstSegmentStartMs: transcript.firstSegmentStartMs,
+          lastSegmentEndMs: transcript.lastSegmentEndMs } };
+    }
     const startedAtMs = this.now();
     const active = { ...job, answerContext: job.answerContext || { spoken: false },
       sessionId: this.sessionId, sentAtMs: startedAtMs, sent: false, sending: false,
       stillWorkingSent: false, controller: new AbortController() };
     this.inFlight = active; this.record('dispatch', active.requestId,
-      { ...(job.followUpTo ? { followUpTo: job.followUpTo } : {}), ...(job.supersedesId ? { supersedesId: job.supersedesId } : {}) });
-    try { this.writePendingRequest({ id: active.requestId, sentAtMs: active.sentAtMs }); }
+      { ...job.transcriptTiming, ...(job.followUpTo ? { followUpTo: job.followUpTo } : {}),
+        ...(job.supersedesId ? { supersedesId: job.supersedesId } : {}) });
+    try {
+      this.createRequest?.({ id: active.requestId, sessionId: this.sessionId, transcript: job.promptText,
+        supersedesId: job.supersedesId, followUpTo: job.followUpTo });
+      this.writePendingRequest({ id: active.requestId, sentAtMs: active.sentAtMs });
+    }
     catch { this.deliveryFailed(active); return; }
     this.armTimers(active);
     const relation = job.followUpTo ? ` (Follow-up to ${job.followUpTo})` : job.supersedesId ? ` (Supersedes ${job.supersedesId})` : job.withdrawal ? ' (Supersedes prior request)' : '';
@@ -306,6 +395,10 @@ export class VoiceBridge {
         onProgress: event => {
           if (this.inFlight !== active || this.closed) return;
           if (event.phase === 'sending') active.sending = true;
+          if (event.phase === 'unconfirmed') {
+            active.sending = true;
+            this.reassure(active, active.delegationId, false, 'delivery_unconfirmed');
+          }
           if (event.phase === 'busy') active.sending = false;
           if (event.phase === 'blocked') this.markBlocked(active, event.kind);
           if (event.phase === 'sent') this.markSent(active, event.terminalState);
@@ -317,6 +410,8 @@ export class VoiceBridge {
     if (this.closed || this.inFlight !== active) return;
     if (!active.sent) {
       active.sent = true; active.sending = false; active.stillWorkingSent = false;
+      // Unsent jobs never consume speech, so supersede/failure keeps their text available.
+      this.consumedThroughMs = Math.max(this.consumedThroughMs, active.transcriptEndMs ?? -Infinity);
       const sentAtMs = this.now();
       try { this.writePendingRequest({ id: active.requestId, sentAtMs }); active.sentAtMs = sentAtMs; }
       catch { this.record('pending_write_failed', active.requestId); }
@@ -346,17 +441,24 @@ export class VoiceBridge {
       if (result.completion) this.observeDelivery(active, result.completion);
     } else if (result?.status === 'busy') {
       active.sending = false;
-      this.reassure(active, active.delegationId, false, active.followUpTo || active.sent || active.waitingOnOwnRequest ? 'own_request' : 'delivery_retry');
+      if (result.terminalState === 'working' && !active.workingReceiptSent) {
+        active.workingReceiptSent = true; active.stillWorkingSent = true; this.clearTimer(active.stillTimer);
+        this.emit('session.commentary.append', active.delegationId, "Got it, I'll answer when I finish what I'm doing.");
+      } else if (result.terminalState !== 'working') {
+        this.reassure(active, active.delegationId, false, active.followUpTo || active.sent || active.waitingOnOwnRequest ? 'own_request' : 'delivery_retry');
+      }
       if (result.completion) this.observeDelivery(active, result.completion);
     } else if (result?.status === 'sent') this.markSent(active, result.terminalState);
-    else this.deliveryFailed(active);
+    else this.deliveryFailed(active, result?.reason);
   }
 
-  deliveryFailed(active) {
+  deliveryFailed(active, reason = 'delivery_failed') {
     if (this.closed || this.inFlight !== active) return;
-    this.record('delivery_failed', active.requestId); this.retire('delivery_failed');
-    this.emit('session.commentary.append', active.delegationId, active.blockedKind ? blockedNotice(active.blockedKind)
-      : "I couldn't reach your orchestrator right now. Check the terminal.");
+    this.record('delivery_failed', active.requestId, { reason }); this.retire('delivery_failed');
+    if (active.blockedKind && this.notifyBlocked) this.notifyBlocked(active.blockedKind);
+    else this.emit('session.commentary.append', active.delegationId, active.blockedKind ? blockedNotice(active.blockedKind)
+      : reason === 'send_timeout' ? "I couldn't confirm it reached your orchestrator. Check the terminal."
+        : "I couldn't reach your orchestrator right now. Check the terminal.");
     this.scheduleFollowUp();
   }
 
@@ -378,9 +480,64 @@ export class VoiceBridge {
     this.deliveredIds.add(id); this.record('hook_accepted', id); this.retire(false);
     const content = failed === true || hookEvent === 'StopFailure'
       ? 'The orchestrator hit an error handling that request — check chat for details.' : spokenReply(message, this.config.maxCommentaryChars);
+    this.answerRequest?.({ id, message, spokenText: content, failed: failed === true || hookEvent === 'StopFailure' });
     active.answerContext.spoken = true;
+    this.trackSpokenAnswer({ id, spokenText: content });
     this.emit('session.commentary.append', active.delegationId, content, `ans_${id}`);
     this.scheduleFollowUp();
     return { accepted: true };
+  }
+
+  trackSpokenAnswer({ id, spokenText } = {}) {
+    if (this.closed || !id || typeof spokenText !== 'string' || !spokenText.trim()) return;
+    if (this.unspokenAnswers.some(item => item.id === id)) return;
+    if (this.unspokenAnswers.length >= 20) {
+      const dropped = this.unspokenAnswers.shift();
+      this.clearTimer(dropped.retryTimer);
+    }
+    this.unspokenAnswers.push({ id, spokenText, output: '', lastStartMs: null, retries: 0, retryTimer: null, retryStartMs: null });
+  }
+
+  onUserSpeechDuringAnswer() {
+    if (this.closed || !this.unspokenAnswers.length) return;
+    for (const item of this.unspokenAnswers) {
+      if (item.retries >= this.config.maxAnswerRetries) continue;
+      if (item.retryStartMs === null) item.retryStartMs = this.now();
+      this.clearTimer(item.retryTimer);
+      const due = Math.min(this.now() + this.config.answerRetryMs, item.retryStartMs + this.config.answerRetryMaxMs);
+      item.retryTimer = this.setTimer(() => {
+        item.retryTimer = null;
+        item.retryStartMs = null;
+        if (this.closed || !this.unspokenAnswers.includes(item) || item.retries >= this.config.maxAnswerRetries) return;
+        item.retries++;
+        this.record('answer_resent', item.id, { attempt: item.retries });
+        this.emit('session.instructions.append', null, `Immediately tell the caller: ${item.spokenText}`,
+          `ans_retry_${item.id}_${item.retries}`);
+      }, Math.max(0, due - this.now()));
+    }
+  }
+
+  observeOutputTranscript(event) {
+    if (this.closed || !this.unspokenAnswers.length) return;
+    for (const item of this.unspokenAnswers) {
+      const sameStart = item.lastStartMs === event.start_ms;
+      if (!sameStart && item.output && event.delta && !/\s$/.test(item.output) && !/^\s/.test(event.delta)) {
+        item.output += ' ';
+      }
+      item.output = (item.output + event.delta).slice(-4000);
+      item.lastStartMs = event.start_ms;
+    }
+    for (let i = 0; i < this.unspokenAnswers.length; ) {
+      const item = this.unspokenAnswers[i];
+      const matched = matchSpokenAnswer(item.spokenText, item.output);
+      if (!matched) { i++; continue; }
+      this.clearTimer(item.retryTimer);
+      this.unspokenAnswers.splice(i, 1);
+      this.markAnswerSpoken?.(item.id);
+      this.record('answer_spoken', item.id);
+      for (let j = i; j < this.unspokenAnswers.length; j++) {
+        this.unspokenAnswers[j].output = consumeMatchedWords(this.unspokenAnswers[j].output, matched);
+      }
+    }
   }
 }
