@@ -109,6 +109,32 @@ settings, and with no entitlements on the helper binary itself. It is launched
 by absolute path with no shell, no inherited environment, and no unrelated key
 or pointer data sent to JavaScript.
 
+## Dev-mode self-update
+
+In unpacked development runs (`!app.isPackaged`), the shell can watch its own
+files and apply updates automatically without a manual quit. It is **off by
+default** and never runs in packaged `.app` bundles.
+
+Enable it either by adding `"devReload": true` to
+`~/.config/console-desktop/config.json` or by passing `--dev-reload` on launch.
+Turn it off by setting `"devReload": false` (or removing the key) and omitting
+`--dev-reload`.
+
+- Watches only the app's own local directories (`src/`, `main/`, `preload/`,
+  `build/ptt-helper`, `package.json`), never remote input, with a 1.5 s
+  debounce for multi-file extracts.
+- Preload or bundled local UI changes re-read local assets and call
+  `webContents.reloadIgnoringCache()`.
+- Main-process changes save the current window position/size (`0600` in
+  `userData/window-bounds.json`), stop the helper cleanly, and call
+  `app.relaunch(); app.exit(0)`.
+- Helper binary (`build/ptt-helper`) changes send `cancel`/`up` and reset PTT
+  state before stopping the old helper and spawning the new binary so no key
+  sticks down.
+- Updates never interrupt an active call or held/latched PTT state: while busy,
+  the shell shows `Update ready, applies after the call.` through the existing
+  status channel and applies the update as soon as the call ends.
+
 ## Headless checks (Mini or laptop)
 
 ```sh

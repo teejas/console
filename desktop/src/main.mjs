@@ -1,8 +1,10 @@
 import { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, nativeTheme, protocol, session, systemPreferences, Tray } from 'electron';
 import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { appearanceMetrics, defaultConfigPath, loadConfig, mergeSettings, saveConfig } from './config.mjs';
+import { createDevReloader, isDevReloadEnabled, loadWindowBounds, saveWindowBounds } from './dev-reload.mjs';
 import { escapeHtml, installGuards, installSettingsSessionGuards, installSettingsWindowGuards, isAllowedUrl, isTrustedIpc, isTrustedSettingsIpc, OFFLINE_URL, SETTINGS_CSP, SETTINGS_URL } from './security.mjs';
 import { initialState, shortcutWarning, transition, trayState } from './state.mjs';
 import { createShutdown } from './shutdown.mjs';
@@ -18,6 +20,7 @@ let settingsSession;
 let tray;
 let config;
 let configPath;
+let boundsPath;
 let state = initialState;
 let readyToQuit = false;
 let pendingClose;
@@ -32,6 +35,8 @@ let helperGeneration = 0;
 let lastLoggedMic = null;
 let pttHint = '';
 let pttHintTimer;
+let updatePendingNotice = '';
+let devReloader;
 let saveQueue = Promise.resolve();
 
 function contents() { return window && !window.isDestroyed() ? window.webContents : null; }
@@ -83,6 +88,14 @@ function showDisconnectedHint() {
   renderTray();
   send('capabilities', undefined, capabilities());
 }
+function isBusyForReload() {
+  const snap = ptt?.snapshot();
+  return state.quitting || state.phase !== 'idle' || state.latched || state.pttActive
+    || snap?.held === true || snap?.active === true || snap?.latched === true;
+}
+function flushDevReload() {
+  devReloader?.flush();
+}
 async function loadLocalAssets() {
   const [rawOffline, settingsHtml, settingsCss, settingsJs] = await Promise.all([
     readFile(new URL('./offline.html', import.meta.url), 'utf8'),
@@ -96,6 +109,35 @@ async function loadLocalAssets() {
     [`${SETTINGS_URL}settings.css`, { body: settingsCss, headers: { 'Content-Type': 'text/css; charset=utf-8', 'X-Content-Type-Options': 'nosniff' } }],
     [`${SETTINGS_URL}settings.js`, { body: settingsJs, headers: { 'Content-Type': 'text/javascript; charset=utf-8', 'X-Content-Type-Options': 'nosniff' } }],
   ]);
+}
+function respawnPttHelper() {
+  // Always clear any held/latched state before replacing the helper so no key sticks down.
+  ptt?.handle('cancel');
+  ptt?.handle('up');
+  ptt?.reset();
+  globalShortcut.unregisterAll();
+  state = { ...state, shortcutRegistered: false };
+  startPttHelper({ restarted: true });
+}
+async function reloadLocalWindows() {
+  await loadLocalAssets();
+  const wc = contents();
+  if (wc && !wc.isDestroyed()) wc.reloadIgnoringCache();
+  const swc = settingsContents();
+  if (swc && !swc.isDestroyed()) swc.reloadIgnoringCache();
+}
+function relaunchForDevUpdate() {
+  clearPttHint({ publish: false });
+  clearInterval(availabilityTimer);
+  ptt?.handle('cancel');
+  ptt?.handle('up');
+  ptt?.reset();
+  stopHelper?.();
+  globalShortcut.unregisterAll();
+  if (window && !window.isDestroyed() && boundsPath) saveWindowBounds(boundsPath, window.getBounds());
+  console.info('[dev-reload] relaunching after main-process change');
+  app.relaunch();
+  app.exit(0);
 }
 function dispatch(event) {
   const previousPhase = state.phase;
@@ -112,6 +154,7 @@ function dispatch(event) {
   }
   renderTray();
   if (previousPhase !== state.phase && state.phase === 'connected') send('capabilities', undefined, capabilities());
+  if (state.phase === 'idle') flushDevReload();
 }
 function capabilities() {
   const fallbackWarning = helperReason === 'starting' ? '' : shortcutWarning(state, config.muteShortcut);
@@ -121,7 +164,7 @@ function capabilities() {
   const hint = state.phase === 'connected' ? '' : pttHint;
   return { pushToTalk: state.pttAvailable, modifier: config.ptt.modifier, muteShortcut: config.muteShortcut,
     shortcutRegistered: state.shortcutRegistered, startMuted: true,
-    warning: [reason, fallbackWarning, hint].filter(Boolean).join(' ') };
+    warning: [reason, fallbackWarning, hint, updatePendingNotice].filter(Boolean).join(' ') };
 }
 function reconcileFallbackShortcut() {
   globalShortcut.unregisterAll();
@@ -146,6 +189,7 @@ function installPttController() {
       }
       if (state.phase === 'connected') send('set-mic', undefined, target);
       renderTray();
+      if (!target.pttActive && !target.latched) flushDevReload();
     },
   });
 }
@@ -280,9 +324,11 @@ function requestClose() {
   return promise;
 }
 const shutdown = createShutdown({ disconnect: () => {
+  devReloader?.stop();
   clearPttHint({ publish: false });
   ptt?.reset();
   stopHelper?.();
+  if (window && !window.isDestroyed() && boundsPath) saveWindowBounds(boundsPath, window.getBounds());
   if (settingsWindow && !settingsWindow.isDestroyed()) settingsWindow.close();
   state = transition(state, { type: 'quit' }).state;
   clearInterval(availabilityTimer);
@@ -300,7 +346,7 @@ app.on('before-quit', event => {
     app.quit();
   });
 });
-app.on('will-quit', () => { clearTimeout(pttHintTimer); clearInterval(availabilityTimer); stopHelper?.(); globalShortcut.unregisterAll(); });
+app.on('will-quit', () => { devReloader?.stop(); clearTimeout(pttHintTimer); clearInterval(availabilityTimer); stopHelper?.(); globalShortcut.unregisterAll(); });
 app.on('activate', () => { if (window) show(); });
 
 if (!app.requestSingleInstanceLock()) {
@@ -312,6 +358,8 @@ if (!app.requestSingleInstanceLock()) {
     nativeTheme.themeSource = 'dark';
     configPath = defaultConfigPath();
     config = loadConfig(configPath);
+    boundsPath = join(app.getPath('userData'), 'window-bounds.json');
+    const savedBounds = loadWindowBounds(boundsPath);
     await loadLocalAssets();
     const voiceSession = session.fromPartition('persist:voice');
     voiceSession.protocol.handle('app', request => request.url === OFFLINE_URL
@@ -325,7 +373,8 @@ if (!app.requestSingleInstanceLock()) {
       return asset ? new Response(asset.body, { headers: asset.headers }) : new Response('Not found', { status: 404 });
     });
     window = new BrowserWindow({
-      width: 1100, height: 800,
+      width: savedBounds?.width ?? 1100, height: savedBounds?.height ?? 800,
+      ...(savedBounds ? { x: savedBounds.x, y: savedBounds.y } : {}),
       title: 'Console Voice',
       transparent: true, backgroundColor: '#00000000',
       titleBarStyle: 'hiddenInset',
@@ -397,6 +446,22 @@ if (!app.requestSingleInstanceLock()) {
     tray = new Tray(nativeImage.createFromPath(fileURLToPath(new URL('../assets/mic-offTemplate.png', import.meta.url))));
     installPttController();
     startPttHelper();
+    if (isDevReloadEnabled({ config, argv: process.argv, isPackaged: app.isPackaged })) {
+      console.info('[dev-reload] enabled');
+      devReloader = createDevReloader({
+        appDir: app.getAppPath(),
+        isBusy: isBusyForReload,
+        onRelaunch: relaunchForDevUpdate,
+        onReload: reloadLocalWindows,
+        onRespawnHelper: respawnPttHelper,
+        onDeferred: deferred => {
+          updatePendingNotice = deferred ? 'Update ready, applies after the call.' : '';
+          renderTray();
+          send('capabilities', undefined, capabilities());
+        },
+        onLog: entry => console.info(`[dev-reload] ${entry}`),
+      });
+    }
     const checkAvailability = createAvailabilityCheck({
       shouldCheck: () => !state.quitting && !!contents() && isAllowedUrl(contents().getURL(), config.allowedOrigin),
       check: async () => {
