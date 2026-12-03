@@ -395,14 +395,15 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
         if (typeof body.id !== 'string' || !/^[A-Za-z0-9_-]+$/.test(body.id) || typeof body.message !== 'string') {
           throw new RequestError(400, 'Invalid hook reply');
         }
-        // Older hooks may omit this telemetry-only field. Never trust an env parent
-        // or let a telemetry join change the inbox's session matching rules.
-        if (Object.hasOwn(body, 'orch_session_id') && (typeof body.orch_session_id !== 'string'
-            || safeAttributes({ 'orch.session_id': body.orch_session_id })['orch.session_id'] !== body.orch_session_id
-            || body.orch_session_id !== body.sessionId)) {
-          throw new RequestError(400, 'Invalid orchestrator session join');
-        }
+        // Invalid telemetry metadata must not interfere with reply delivery.
         requestId = body.id;
+        let orchSessionId = body.orch_session_id;
+        if (Object.hasOwn(body, 'orch_session_id') && (typeof orchSessionId !== 'string'
+            || safeAttributes({ 'orch.session_id': orchSessionId })['orch.session_id'] !== orchSessionId
+            || orchSessionId !== body.sessionId)) {
+          orchSessionId = undefined;
+          requestLog({ event: 'hook.orch_session_id_invalid', requestId });
+        }
         inbox.expire();
         const entry = inbox.entries.get(body.id);
         if (entry?.state === 'answered') { json(res, 200, { accepted: false, duplicate: true }); return; }
@@ -425,8 +426,8 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
           json(res, 409, { accepted: false, error: 'No matching active request' }); return;
         }
         sessionId = entry.sessionId;
-        if (body.orch_session_id && entry.orch_session_id !== body.orch_session_id) {
-          inbox.transition(entry.id, entry.state, { orch_session_id: body.orch_session_id });
+        if (orchSessionId && entry.orch_session_id !== orchSessionId) {
+          inbox.transition(entry.id, entry.state, { orch_session_id: orchSessionId });
         }
         const spokenText = body.failed ? 'The orchestrator hit an error handling that request — check chat for details.'
           : spokenReply(body.message, config.maxCommentaryChars);

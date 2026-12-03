@@ -886,17 +886,33 @@ test('Stop session joins the request span and JSONL context, with only allowlist
   assert.equal(sink.spans.length, 1);
 });
 
-test('invalid or mismatched session joins are rejected before mutating inbox state', async t => {
-  const sink = await mockTelemetry(t), f = await fixture(t, { telemetry: sink.telemetry });
-  await f.create(); const request = await f.delegate();
-  const before = readFileSync(path.join(f.stateDir, 'inbox.jsonl'), 'utf8');
-  for (const session of [null, {}, [], '', 'different-session', 'private session text', 'sk-fakeSecret12345678', 'fake-session\n', 'a'.repeat(129)]) {
-    const response = await f.hook({ id: request.requestId, message: 'Fake reply.', ...orchIdentity, orch_session_id: session });
-    assert.equal(response.status, 400);
-    assert.equal(readFileSync(path.join(f.stateDir, 'inbox.jsonl'), 'utf8'), before);
-  }
-  assert.equal(sink.spans.length, 0);
-});
+for (const [label, session] of Object.entries({ null: null, object: {}, array: [], empty: '',
+  mismatched: 'different-session', malformed: 'private session text', secret: 'sk-fakeSecret12345678',
+  newline: 'fake-session\n', oversized: 'a'.repeat(129),
+})) {
+  test(`${label} orch_session_id is ignored without dropping the reply or logging its value`, async t => {
+    const sink = await mockTelemetry(t), f = await fixture(t, { telemetry: sink.telemetry });
+    await f.create(); const request = await f.delegate();
+    const response = await f.hook({ id: request.requestId, message: 'Fake reply.', hookEvent: 'Stop',
+      ...orchIdentity, orch_session_id: session });
+    assert.equal(response.status, 200); assert.equal((await response.json()).accepted, true);
+    await until(f.bus, () => f.upstream.clients[0].received.some(event => event.event_id === `ans_${request.requestId}`));
+    assert.equal(f.upstream.clients[0].received.find(event => event.event_id === `ans_${request.requestId}`).content, 'Fake reply.');
+    const entry = readInbox(f.stateDir).get(request.requestId);
+    assert.equal(entry.state, 'answered'); assert.equal(entry.orch_session_id, undefined);
+    await until(sink.bus, () => sink.spans.length === 1);
+    assert.equal(spanAttributes(sink.spans[0])['orch.session_id'], undefined);
+    assert.equal(spanAttributes(sink.spans[0])['event.name'], 'answered');
+    const invalid = f.logs.filter(row => row.event === 'hook.orch_session_id_invalid');
+    assert.equal(invalid.length, 1); assert.equal(invalid[0].requestId, request.requestId);
+    assert.equal(Object.hasOwn(invalid[0], 'orch_session_id'), false);
+    assert.equal(Object.hasOwn(invalid[0], 'orch.session_id'), false);
+    if (typeof session === 'string' && session) {
+      assert.equal(JSON.stringify(f.logs).includes(JSON.stringify(session).slice(1, -1)), false);
+      assert.equal(JSON.stringify(sink.payloads).includes(JSON.stringify(session).slice(1, -1)), false);
+    }
+  });
+}
 
 for (const lateAfter of ['answer_timeout', 'session_closed']) {
   test(`late reply after ${lateAfter} keeps request outcome and joins a reply span in the original trace`, async t => {

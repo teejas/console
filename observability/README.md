@@ -478,17 +478,20 @@ requeues, compaction and recovery. Request JSONL records include `trace_id` and
 `span_id`, even when export is disabled. No legacy `pending-request.json` file
 is created.
 
-Each request span ends once, with `event.name` set to `answered`, `superseded`,
-`failed` or `timed_out`. Closing voice while an already delivered request awaits
-its answer ends the span as `delivered`; closing before delivery ends it as
-`failed`. `duration_ms` measures the dispatch-to-outcome window. JSONL also
-records a `request.finished` event with the outcome and duration.
+Each request span ends once. A span ends as `delivered` only when the voice
+session closes after the request was sent and before another outcome. Otherwise,
+a sent request ends as `answered`, `timed_out`, `superseded` or `failed` in
+`event.name`. Closing before delivery ends it as `failed`. `duration_ms` measures
+the dispatch-to-outcome window. JSONL also records a `request.finished` event
+with the outcome and duration.
 
 Stop and StopFailure send `orch_session_id` from hook input. The authenticated
-reply endpoint validates its shape and requires it to match the hook identity's
-`sessionId`. This telemetry field is stored separately from the inbox's existing
-session-matching identity. Older hooks may omit it. Request spans and associated
-JSONL records attach the safe `orch.session_id` from this join or an existing
+reply endpoint validates its shape and checks it against the hook identity's
+`sessionId`. Invalid or mismatched values are treated as absent: the server skips
+the join, logs `hook.orch_session_id_invalid` without the value, and continues
+normal reply delivery. This telemetry field is stored separately from the inbox's
+existing session-matching identity. Older hooks may omit it. Request spans and
+associated JSONL records attach the safe `orch.session_id` from this join or an existing
 inbox acknowledgement. Use that session ID and the request's time window to
 find the orchestrator interaction; Stop's environment or payload does not supply
 a trace parent.
