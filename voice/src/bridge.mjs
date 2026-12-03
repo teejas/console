@@ -1,10 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { blockedNotice } from './blocked-alerts.mjs';
+import { FloorGate } from './floor-gate.mjs';
 import { TranscriptBuffer } from './transcript-buffer.mjs';
 import { DEFAULT_SETTINGS } from './settings-schema.mjs';
 
 const withdrawal = /^(?:(?:actually|okay|ok|oh)[,\s]+)*(?:never\s*mind(?:\s+that)?|cancel\s+that|forget\s+it|scratch\s+that)\b(.*)$/is;
 const clippedSuffix = ' Check chat for the full details.';
+const topicAnchorPrefix = 'Regarding your earlier request: ';
 
 function plainWithdrawal(text) {
   let remaining = text;
@@ -74,6 +76,11 @@ export function spokenReply(message, maxChars = 1400) {
   return prefix.trimEnd() + suffix;
 }
 
+function formatOutboxReply(spokenText, anchored, maxChars) {
+  if (!anchored || spokenText.startsWith(topicAnchorPrefix)) return spokenText;
+  return spokenReply(`${topicAnchorPrefix}${spokenText}`, maxChars);
+}
+
 function normalizedWords(text) {
   return text.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim();
 }
@@ -112,34 +119,68 @@ export function matchSpokenAnswer(answerText, outputText) {
   return matched.length >= required ? matched : null;
 }
 
-function consumeMatchedWords(text, matched) {
-  let result = text;
-  for (const word of matched) {
-    result = result.replace(new RegExp(`(?<![\\p{L}\\p{N}])${word}(?![\\p{L}\\p{N}])`, 'iu'), ' ');
-  }
-  return result;
-}
-
 export class VoiceBridge {
+  /** @param {Record<string, any>} options */
   constructor({ sessionId, sendSideband, sendToOrchestrator, writePendingRequest = () => {},
     clearPendingRequest = () => {}, now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout,
     config = {}, getSettings, log = () => {}, notifyBlocked, createRequest, retireRequest, answerRequest,
-    markAnswerSpoken, isOrchestratorBlocked, telemetry, requestAttributes = (_id) => ({}) }) {
-    Object.assign(this, { sessionId, sendSideband, sendToOrchestrator, writePendingRequest,
-      clearPendingRequest, setTimer, clearTimer, log, notifyBlocked, createRequest, retireRequest,
-      answerRequest, markAnswerSpoken, isOrchestratorBlocked, getSettings });
-    this.now = now; this.telemetry = telemetry; this.requestAttributes = requestAttributes;
-    this.config = { transcriptGraceMs: 350, transcriptMaxGraceMs: 700, stillWorkingMs: 6000,
-      ...DEFAULT_SETTINGS, maxCommentaryChars: 1400, maxAnswerRetries: 2, ...config };
-    this.config.answerRetryMs ??= this.config.transcriptGraceMs;
-    this.config.answerRetryMaxMs ??= Math.max(this.config.transcriptMaxGraceMs, this.config.answerRetryMs);
-    this.transcript = new TranscriptBuffer({ now, sessionStartMs: this.config.sessionStartMs ?? now(),
-      maxWindowMs: this.snapshotSettings().transcriptWindowMs,
-      maxTimestampMs: 2 * (this.config.maxSessionMs ?? 1_800_000), futureMarginMs: this.config.transcriptFutureMarginMs });
+    markAnswerSpoken, markReplyState, isOrchestratorBlocked, telemetry, requestAttributes = (_id) => ({}) }) {
+    this.sessionId = sessionId;
+    this.sendSideband = sendSideband;
+    this.sendToOrchestrator = sendToOrchestrator;
+    this.writePendingRequest = writePendingRequest;
+    this.clearPendingRequest = clearPendingRequest;
+    this.now = now;
+    this.setTimer = setTimer;
+    this.clearTimer = clearTimer;
+    this.log = log;
+    this.notifyBlocked = notifyBlocked;
+    this.createRequest = createRequest;
+    this.retireRequest = retireRequest;
+    this.answerRequest = answerRequest;
+    this.markAnswerSpoken = markAnswerSpoken;
+    this.markReplyState = markReplyState;
+    this.isOrchestratorBlocked = isOrchestratorBlocked;
+    this.getSettings = getSettings;
+    this.telemetry = telemetry;
+    this.requestAttributes = requestAttributes;
+    /** @type {Record<string, any>} */
+    this.config = {
+      transcriptGraceMs: 350, transcriptMaxGraceMs: 700, stillWorkingMs: 6000,
+      ...DEFAULT_SETTINGS,
+      maxCommentaryChars: 1400, outboxCap: 5, replyStaleMs: 300_000,
+      speakConfirmTimeoutMs: 5000, maxSpeakRetries: 2,
+      ...config,
+    };
+    const initialSettings = this.snapshotSettings();
+    this.transcript = new TranscriptBuffer({
+      now, sessionStartMs: this.config.sessionStartMs ?? now(),
+      maxWindowMs: initialSettings.transcriptWindowMs,
+      maxTimestampMs: 2 * (this.config.maxSessionMs ?? 1_800_000),
+      futureMarginMs: this.config.transcriptFutureMarginMs,
+    });
     this.transcriptWindowMs = this.transcript.maxWindowMs;
+    this.floor = new FloorGate({
+      now,
+      hasPendingDelegation: () => Boolean(this.pending),
+      userHoldOffMs: initialSettings.userHoldOffMs,
+      pttUserHoldOffMs: initialSettings.pttUserHoldOffMs,
+      assistantHoldOffMs: initialSettings.assistantHoldOffMs,
+      userRmsThreshold: initialSettings.userRmsThreshold,
+      assistantRmsThreshold: initialSettings.assistantRmsThreshold,
+    });
     this.seenIds = new Set(); this.supersededIds = new Set(); this.deliveredIds = new Set();
     this.retiredReasons = new Map(); this.followUps = []; this.followUpTimer = null;
-    this.unspokenAnswers = [];
+    /** @type {any[]} */
+    this.replyOutbox = [];
+    /** @type {any} */
+    this.drainingReply = null;
+    this.drainTimer = null;
+    this.replySeq = 0;
+    this.userTurnSeq = 0;
+    this.lastDispatchedTurnSeq = 0;
+    this.requestTurnSeq = new Map();
+    this.requestTraceparent = new Map();
     this.seq = 0; this.pending = null; this.inFlight = null; this.closed = false;
     this.consumedThroughMs = -Infinity; this.emptyDelegations = 0; this.transcriptRejectReasons = new Set();
   }
@@ -147,6 +188,8 @@ export class VoiceBridge {
   onSettingsReload(settings) {
     this.transcriptWindowMs = settings.transcriptWindowMs;
     this.updateTranscriptRetention();
+    this.floor.updateConfig(settings);
+    this.scheduleDrain();
   }
 
   updateTranscriptRetention() {
@@ -163,7 +206,9 @@ export class VoiceBridge {
   }
 
   record(event, requestId, details = {}) {
-    const span = this.inFlight && this.inFlight.requestId === requestId ? this.inFlight.span : null;
+    const span = this.inFlight && this.inFlight.requestId === requestId ? this.inFlight.span
+      : this.drainingReply && this.drainingReply.id === requestId ? this.drainingReply.deliverySpan
+      : this.replyOutbox.find(item => item.kind === 'reply' && item.id === requestId)?.deliverySpan ?? null;
     try { this.log({ event, sessionId: this.sessionId, requestId: requestId ?? null,
       ...(span ? { trace_id: span.traceId, span_id: span.spanId, correlation_id: requestId } : {}), ...details }); } catch {}
   }
@@ -192,6 +237,23 @@ export class VoiceBridge {
     this.record('request.finished', active.requestId, { outcome, duration_ms });
   }
 
+  endDeliverySpan(item, outcome, { countDrop = false } = {}) {
+    if (!item || item.kind !== 'reply') return;
+    const baseAttrs = { ...this.requestAttributes(item.id), 'voice.request_id': item.id, correlation_id: item.id };
+    if (item.deliverySpan && !item.deliverySpanEnded) {
+      item.deliverySpanEnded = true;
+      const duration_ms = Math.max(0, this.now() - item.queuedAtMs);
+      item.deliverySpan.end({ ...baseAttrs, 'event.name': outcome, duration_ms });
+    }
+    if (countDrop) this.telemetry?.counter('reply_outbox_dropped', 1, baseAttrs);
+  }
+
+  deliveryTraceDetails(item) {
+    return item?.deliverySpan
+      ? { trace_id: item.deliverySpan.traceId, span_id: item.deliverySpan.spanId, correlation_id: item.id }
+      : {};
+  }
+
   retire(reason = 'superseded', outcome) {
     const active = this.inFlight;
     if (!active) return null;
@@ -207,6 +269,14 @@ export class VoiceBridge {
     return active;
   }
 
+  /** @param {{ role?: 'user' | 'assistant', active?: boolean, rms?: number }} [sample] */
+  onAudioActivity(sample) {
+    if (this.closed) return;
+    const result = this.floor.onAudioActivity(sample);
+    if (result.active && result.role === 'user') this.requeueDraining('user_speech');
+    if (result.changed) this.scheduleDrain();
+  }
+
   onSidebandEvent(event) {
     if (this.closed || !event || typeof event.type !== 'string'
         || ['session.input_audio.append', 'session.output_audio.delta'].includes(event.type)) return;
@@ -216,12 +286,31 @@ export class VoiceBridge {
       this.seenIds.add(event.event_id);
       if (this.seenIds.size > 2000) this.seenIds.delete(this.seenIds.values().next().value);
     }
+    if (event.type === 'session.input_audio.muted' || event.type === 'session.input_audio.unmuted') {
+      this.floor.onMuteChange(event.type === 'session.input_audio.muted');
+      this.scheduleDrain();
+      return;
+    }
     if (event.type === 'session.closed') {
       this.closed = true;
       if (this.pending) this.clearTimer(this.pending.timer);
       this.clearTimer(this.followUpTimer); this.followUps = [];
-      for (const item of this.unspokenAnswers) this.clearTimer(item.retryTimer);
-      this.unspokenAnswers = [];
+      this.clearTimer(this.drainTimer); this.drainTimer = null;
+      if (this.drainingReply) {
+        const draining = this.drainingReply;
+        this.clearTimer(draining.confirmTimer);
+        this.drainingReply = null;
+        this.markReplyState?.(draining.id, 'queued');
+        this.endDeliverySpan(draining, 'deferred_on_close', { countDrop: true });
+        this.record('reply_dropped', draining.id, { ...this.deliveryTraceDetails(draining), reason: 'deferred_on_close' });
+      }
+      for (const item of this.replyOutbox) {
+        if (item.kind === 'reply') {
+          this.endDeliverySpan(item, 'deferred_on_close', { countDrop: true });
+          this.record('reply_dropped', item.id, { ...this.deliveryTraceDetails(item), reason: 'deferred_on_close' });
+        }
+      }
+      this.replyOutbox = [];
       this.pending = null;
       if (!this.retire('closed')) this.clearPending();
       return;
@@ -236,10 +325,18 @@ export class VoiceBridge {
       }
       if (result.accepted && event.type === 'session.input_transcript.delta') {
         this.emptyDelegations = 0;
-        if (event.delta.trim()) this.onUserSpeechDuringAnswer();
+        if (event.delta.trim()) {
+          const userHoldOff = this.floor.inputMuted ? this.floor.pttUserHoldOffMs : this.floor.userHoldOffMs;
+          if (this.now() - this.floor.lastUserActivityMs >= userHoldOff) this.userTurnSeq++;
+          this.floor.onTranscript({ role: 'user', text: event.delta });
+          this.requeueDraining('user_speech');
+          this.scheduleDrain();
+        }
       }
       if (result.accepted && event.type === 'session.output_transcript.delta') {
+        if (event.delta.trim()) this.floor.onTranscript({ role: 'assistant', text: event.delta });
         this.observeOutputTranscript(event);
+        this.scheduleDrain();
       }
       if (result.accepted && event.type === 'session.input_transcript.delta' && this.pending
           && event.start_ms <= this.pending.offsetMs + 500) {
@@ -259,6 +356,7 @@ export class VoiceBridge {
     const settings = this.snapshotSettings();
     this.pending = { settings, delegationId: event.delegation.id, offsetMs: event.offset_ms,
       createdAt: this.now(), supersedesId, protectedId, followUpTo, answerContext, afterMs: this.consumedThroughMs };
+    this.clearTimer(this.drainTimer); this.drainTimer = null;
     this.supersedeForSpeech(this.pending); this.debounce(this.pending);
   }
 
@@ -292,6 +390,7 @@ export class VoiceBridge {
     pending.timer = this.setTimer(() => {
       if (this.closed || this.pending !== pending) return;
       this.pending = null; this.dispatch(pending);
+      this.scheduleDrain();
     }, Math.max(0, due - this.now()));
   }
 
@@ -312,14 +411,18 @@ export class VoiceBridge {
       if (this.emptyDelegations >= 3) {
         if (this.emptyDelegations === 3) {
           this.record('transcript_stalled', active?.requestId, { reason: 'no_new_user_delta' });
-          this.emit('session.commentary.append', delegationId, "Your transcript isn't reaching the bridge. Please disconnect and reconnect.");
+          this.enqueueNotice({ key: 'transcript_stalled', delegationId,
+            content: "Your transcript isn't reaching the bridge. Please disconnect and reconnect.", priority: 'urgent' });
         }
         if (active?.deferredReply) { const reply = active.deferredReply; delete active.deferredReply; this.onHookReply(reply); }
         this.scheduleFollowUp(); return;
       }
       if (this.protected(active)) this.reassure(active, delegationId, true);
       else if (active?.deferredReply) { const reply = active.deferredReply; delete active.deferredReply; this.onHookReply(reply); }
-      else if (!protectedId) this.emit('session.commentary.append', delegationId, "I didn't catch that clearly — could you repeat your request?");
+      else if (!protectedId) {
+        this.enqueueNotice({ key: 'clarification', delegationId,
+          content: "I didn't catch that clearly — could you repeat your request?", priority: 'normal' });
+      }
       this.scheduleFollowUp(); return;
     }
     this.emptyDelegations = 0;
@@ -330,10 +433,13 @@ export class VoiceBridge {
     let answerContext = active?.answerContext || pending.answerContext;
     const withdrawn = this.withdrawalFrom(current);
     if (withdrawn) {
-      const id = active?.requestId || this.followUps[0]?.requestId || protectedId;
+      const targetIds = new Set([active?.requestId, ...this.followUps.map(job => job.requestId), protectedId].filter(Boolean));
+      const droppedOutboxId = this.dropOutboxRepliesForWithdrawal(targetIds, !active && !this.followUps.length);
+      const id = active?.requestId || this.followUps[0]?.requestId || protectedId || droppedOutboxId;
       this.retire('withdrawn');
       for (const job of this.followUps) { this.supersededIds.add(job.requestId); this.retiredReasons.set(job.requestId, 'withdrawn'); }
       this.followUps = []; this.clearTimer(this.followUpTimer); this.followUpTimer = null;
+      for (const targetId of targetIds) this.dropNoticesForRequest(targetId);
       this.record('withdrawn', id);
       this.emit('session.thinking.append', delegationId, 'User withdrew the previous request; ignore earlier lookup.');
       const remainder = withdrawn.remainder.trim();
@@ -350,11 +456,16 @@ export class VoiceBridge {
       if (active) this.reassure(active, delegationId, true);
       this.scheduleFollowUp(); return;
     }
+    if (this.userTurnSeq === this.lastDispatchedTurnSeq) this.userTurnSeq++;
+    this.lastDispatchedTurnSeq = this.userTurnSeq;
+    const originTurnSeq = this.userTurnSeq;
     const job = { settings, requestId: this.nextId(), delegationId, promptText, supersedesId, followUpTo, answerContext,
       offsetMs, afterMs: Math.max(pending.afterMs, this.consumedThroughMs), transcriptEndMs: transcript.maxEndMs,
+      originTurnSeq,
       transcriptTiming: { segmentCount: transcript.segmentCount, firstSegmentStartMs: transcript.firstSegmentStartMs,
         lastSegmentEndMs: transcript.lastSegmentEndMs },
       withdrawal: Boolean(withdrawn), waitingOnOwnRequest: Boolean(withdrawn && supersedesId) };
+    if (supersedesId) this.dropOutboxReplyById(supersedesId, 'superseded');
     if (!withdrawn && (this.protected(active) || this.followUps.length)) {
       const replaced = this.followUps.pop();
       if (replaced) { this.supersededIds.add(replaced.requestId); this.retiredReasons.set(replaced.requestId, 'superseded'); }
@@ -382,9 +493,15 @@ export class VoiceBridge {
     if (active.busyReason !== reason) { this.record('busy', active.requestId, { reason }); active.busyReason = reason; }
     if (force || !active.stillWorkingSent) {
       active.stillWorkingSent = true; this.clearTimer(active.stillTimer);
-      this.emit('session.commentary.append', delegationId, reason === 'delivery_unconfirmed'
-        ? 'Still trying to confirm your request.' : reason === 'own_request'
-          ? 'Still working on your last request.' : 'Sending your request — one moment.');
+      this.enqueueNotice({
+        key: 'status_notice',
+        requestId: active.requestId,
+        delegationId,
+        content: reason === 'delivery_unconfirmed'
+          ? 'Still trying to confirm your request.' : reason === 'own_request'
+            ? 'Still working on your last request.' : 'Sending your request — one moment.',
+        priority: 'normal',
+      });
     }
   }
 
@@ -396,7 +513,12 @@ export class VoiceBridge {
     active.timeoutTimer = this.setTimer(() => {
       if (this.inFlight !== active) return;
       this.record('timeout', active.requestId); this.retire('timeout');
-      this.emit('session.commentary.append', active.delegationId, "The orchestrator is still working — I'll leave the full answer in chat.");
+      this.enqueueNotice({
+        key: 'status_notice',
+        delegationId: active.delegationId,
+        content: "The orchestrator is still working — I'll leave the full answer in chat.",
+        priority: 'urgent',
+      });
       this.scheduleFollowUp();
     }, active.sent ? active.answerTimeoutMs : active.queueTimeoutMs);
   }
@@ -418,12 +540,19 @@ export class VoiceBridge {
       attributes: { 'voice.request_id': job.requestId, correlation_id: job.requestId },
     });
     const context = span ? { traceparent: span.traceparent, correlation_id: job.requestId } : {};
-    const active = { ...job, answerContext: job.answerContext || { spoken: false },
+    const originTurnSeq = job.originTurnSeq ?? this.userTurnSeq;
+    const active = { ...job, originTurnSeq, answerContext: job.answerContext || { spoken: false },
       sessionId: this.sessionId, startedAtMs, span, context,
       answerTimeoutMs: job.settings.answerTimeoutMs,
       queueTimeoutMs: job.settings.pendingTtlMs,
       sentAtMs: startedAtMs, sent: false, sending: false,
       stillWorkingSent: false, controller: new AbortController() };
+    this.requestTurnSeq.set(active.requestId, originTurnSeq);
+    if (this.requestTurnSeq.size > 200) this.requestTurnSeq.delete(this.requestTurnSeq.keys().next().value);
+    if (span?.traceparent) {
+      this.requestTraceparent.set(active.requestId, span.traceparent);
+      if (this.requestTraceparent.size > 200) this.requestTraceparent.delete(this.requestTraceparent.keys().next().value);
+    }
     this.inFlight = active; this.record('dispatch', active.requestId,
       { ...job.transcriptTiming, ...(job.followUpTo ? { followUpTo: job.followUpTo } : {}),
         ...(job.supersedesId ? { supersedesId: job.supersedesId } : {}) });
@@ -466,7 +595,13 @@ export class VoiceBridge {
     }
     if (terminalState === 'working' && !active.workingReceiptSent) {
       active.workingReceiptSent = true; active.stillWorkingSent = true; this.clearTimer(active.stillTimer);
-      this.emit('session.commentary.append', active.delegationId, "Got it, I'll answer when I finish what I'm doing.");
+      this.enqueueNotice({
+        key: 'status_notice',
+        requestId: active.requestId,
+        delegationId: active.delegationId,
+        content: "Got it, I'll answer when I finish what I'm doing.",
+        priority: 'normal',
+      });
     }
   }
 
@@ -477,7 +612,14 @@ export class VoiceBridge {
     if (active.blockedKind === kind) return;
     active.blockedKind = kind; this.record('blocked', active.requestId, { kind });
     if (this.notifyBlocked) this.notifyBlocked(kind);
-    else this.emit('session.commentary.append', active.delegationId, blockedNotice(kind));
+    else {
+      this.enqueueNotice({
+        key: 'blocked_status',
+        delegationId: active.delegationId,
+        content: blockedNotice(kind),
+        priority: 'urgent',
+      });
+    }
   }
 
   observeDelivery(active, result) {
@@ -490,7 +632,13 @@ export class VoiceBridge {
       active.sending = false;
       if (result.terminalState === 'working' && !active.workingReceiptSent) {
         active.workingReceiptSent = true; active.stillWorkingSent = true; this.clearTimer(active.stillTimer);
-        this.emit('session.commentary.append', active.delegationId, "Got it, I'll answer when I finish what I'm doing.");
+        this.enqueueNotice({
+          key: 'status_notice',
+          requestId: active.requestId,
+          delegationId: active.delegationId,
+          content: "Got it, I'll answer when I finish what I'm doing.",
+          priority: 'normal',
+        });
       } else if (result.terminalState !== 'working') {
         this.reassure(active, active.delegationId, false, active.followUpTo || active.sent || active.waitingOnOwnRequest ? 'own_request' : 'delivery_retry');
       }
@@ -503,13 +651,20 @@ export class VoiceBridge {
     if (this.closed || this.inFlight !== active) return;
     this.record('delivery_failed', active.requestId, { reason }); this.retire('delivery_failed');
     if (active.blockedKind && this.notifyBlocked) this.notifyBlocked(active.blockedKind);
-    else this.emit('session.commentary.append', active.delegationId, active.blockedKind ? blockedNotice(active.blockedKind)
-      : reason === 'send_timeout' ? "I couldn't confirm it reached your orchestrator. Check the terminal."
-        : "I couldn't reach your orchestrator right now. Check the terminal.");
+    else {
+      this.enqueueNotice({
+        key: 'status_notice',
+        delegationId: active.delegationId,
+        content: active.blockedKind ? blockedNotice(active.blockedKind)
+          : reason === 'send_timeout' ? "I couldn't confirm it reached your orchestrator. Check the terminal."
+            : "I couldn't reach your orchestrator right now. Check the terminal.",
+        priority: 'urgent',
+      });
+    }
     this.scheduleFollowUp();
   }
 
-  onHookReply({ id, message, hookEvent, failed } = {}) {
+  onHookReply({ id, message, hookEvent, failed } = /** @type {any} */ ({})) {
     const active = this.inFlight;
     const reason = this.closed ? 'closed' : this.retiredReasons.get(id) || (this.deliveredIds.has(id) ? 'duplicate'
       : !active ? 'no_in_flight' : active.requestId !== id ? 'id_mismatch' : null);
@@ -524,50 +679,256 @@ export class VoiceBridge {
       active.deferredReply = { id, message, hookEvent, failed }; return { accepted: true, deferred: true };
     }
     if (this.pending) this.pending.protectedId = active.requestId;
+    const isFailed = failed === true || hookEvent === 'StopFailure';
     this.deliveredIds.add(id); this.record('hook_accepted', id);
-    this.retire(false, failed === true || hookEvent === 'StopFailure' ? 'failed' : 'answered');
-    const content = failed === true || hookEvent === 'StopFailure'
+    this.retire(false, isFailed ? 'failed' : 'answered');
+    const content = isFailed
       ? 'The orchestrator hit an error handling that request — check chat for details.' : spokenReply(message, this.config.maxCommentaryChars);
-    this.answerRequest?.({ id, message, spokenText: content, failed: failed === true || hookEvent === 'StopFailure' });
+    const priority = isFailed ? 'urgent' : 'normal';
+    const queuedAtMs = this.now();
+    this.answerRequest?.({ id, message, spokenText: content, failed: isFailed, priority, queuedAtMs });
     active.answerContext.spoken = true;
-    this.trackSpokenAnswer({ id, spokenText: content });
-    this.emit('session.commentary.append', active.delegationId, content, `ans_${id}`);
+    this.dropNoticesForRequest(id);
+    this.enqueueReply({
+      id,
+      delegationId: active.delegationId,
+      spokenText: content,
+      priority,
+      originTurnSeq: active.originTurnSeq,
+      queuedAtMs,
+      late: false,
+      traceparent: active.context?.traceparent,
+    });
     this.scheduleFollowUp();
     return { accepted: true };
   }
 
-  trackSpokenAnswer({ id, spokenText } = {}) {
-    if (this.closed || !id || typeof spokenText !== 'string' || !spokenText.trim()) return;
-    if (this.unspokenAnswers.some(item => item.id === id)) return;
-    if (this.unspokenAnswers.length >= 20) {
-      const dropped = this.unspokenAnswers.shift();
-      this.clearTimer(dropped.retryTimer);
+  /** @param {Record<string, any>} item */
+  insertOutboxItem(item) {
+    if (item.kind === 'reply') {
+      const cap = this.config.outboxCap;
+      while (this.replyOutbox.filter(entry => entry.kind === 'reply').length >= cap) {
+        const dropIndex = this.replyOutbox.findIndex(entry => entry.kind === 'reply' && entry.priority !== 'urgent');
+        const index = dropIndex >= 0 ? dropIndex : this.replyOutbox.findIndex(entry => entry.kind === 'reply');
+        if (index < 0) break;
+        const [dropped] = this.replyOutbox.splice(index, 1);
+        this.markReplyState?.(dropped.id, 'stale');
+        this.endDeliverySpan(dropped, 'stale', { countDrop: true });
+        this.record('reply_dropped', dropped.id, { ...this.deliveryTraceDetails(dropped), reason: 'outbox_cap' });
+      }
     }
-    this.unspokenAnswers.push({ id, spokenText, output: '', lastStartMs: null, retries: 0, retryTimer: null, retryStartMs: null });
+    this.replyOutbox.push(item);
+    this.replyOutbox.sort((a, b) => (a.priority === 'urgent' ? 0 : 1) - (b.priority === 'urgent' ? 0 : 1) || a.seq - b.seq);
   }
 
-  onUserSpeechDuringAnswer() {
-    if (this.closed || !this.unspokenAnswers.length) return;
-    for (const item of this.unspokenAnswers) {
-      if (item.retries >= this.config.maxAnswerRetries) continue;
-      if (item.retryStartMs === null) item.retryStartMs = this.now();
-      this.clearTimer(item.retryTimer);
-      const due = Math.min(this.now() + this.config.answerRetryMs, item.retryStartMs + this.config.answerRetryMaxMs);
-      item.retryTimer = this.setTimer(() => {
-        item.retryTimer = null;
-        item.retryStartMs = null;
-        if (this.closed || !this.unspokenAnswers.includes(item) || item.retries >= this.config.maxAnswerRetries) return;
-        item.retries++;
-        this.record('answer_resent', item.id, { attempt: item.retries });
-        this.emit('session.instructions.append', null, `Immediately tell the caller: ${item.spokenText}`,
-          `ans_retry_${item.id}_${item.retries}`);
-      }, Math.max(0, due - this.now()));
+  /**
+   * Enqueue a durable orchestrator reply (in-flight or same-session late) into the floor-gated outbox.
+   * @param {{ id?: string, delegationId?: string | null, spokenText?: string, priority?: 'urgent' | 'normal', originTurnSeq?: number, queuedAtMs?: number, late?: boolean, traceparent?: string }} [options]
+   */
+  enqueueReply({ id, delegationId = null, spokenText, priority = 'normal', originTurnSeq, queuedAtMs, late = false, traceparent } = {}) {
+    if (this.closed || !id || typeof spokenText !== 'string' || !spokenText.trim()) return false;
+    if (this.drainingReply?.id === id || this.replyOutbox.some(item => item.kind === 'reply' && item.id === id)) return false;
+    const now = this.now();
+    const queuedAt = Number.isFinite(queuedAtMs) ? queuedAtMs : now;
+    const resolvedPriority = priority === 'urgent' ? 'urgent' : 'normal';
+    const resolvedOrigin = originTurnSeq ?? this.requestTurnSeq.get(id) ?? 0;
+    const parent = traceparent ?? this.requestTraceparent.get(id);
+    const item = {
+      kind: 'reply',
+      id,
+      delegationId,
+      spokenText,
+      priority: resolvedPriority,
+      originTurnSeq: resolvedOrigin,
+      queuedAtMs: queuedAt,
+      staleAtMs: queuedAt + this.config.replyStaleMs,
+      late: Boolean(late),
+      attempts: 0,
+      seq: ++this.replySeq,
+      traceparent: parent,
+      deliverySpan: null,
+      deliverySpanEnded: false,
+    };
+    this.insertOutboxItem(item);
+    const queueDepth = this.replyOutbox.filter(entry => entry.kind === 'reply').length;
+    const baseAttrs = { ...this.requestAttributes(id), 'voice.request_id': id, correlation_id: id, 'queue.depth': queueDepth };
+    item.deliverySpan = this.telemetry?.startSpan('voice.reply.delivery', { parent, attributes: baseAttrs }) ?? null;
+    this.telemetry?.counter('reply_outbox_enqueued', 1, baseAttrs);
+    this.record('reply_queued', id, {
+      queueDepth,
+      priority: resolvedPriority,
+      late: Boolean(late),
+    });
+    this.scheduleDrain();
+    return true;
+  }
+
+  /**
+   * Enqueue an ephemeral status notice or blocked alert into the same floor-gated outbox.
+   * @param {{ key?: string, requestId?: string | null, delegationId?: string | null, content?: string, priority?: 'urgent' | 'normal', eventId?: string, staleMs?: number }} [options]
+   */
+  enqueueNotice({ key, requestId = null, delegationId = null, content, priority = 'normal', eventId, staleMs } = {}) {
+    if (this.closed || typeof content !== 'string' || !content.trim()) return false;
+    if (key) {
+      for (let i = this.replyOutbox.length - 1; i >= 0; i--) {
+        if (this.replyOutbox[i].kind === 'notice' && this.replyOutbox[i].key === key) this.replyOutbox.splice(i, 1);
+      }
     }
+    const now = this.now();
+    this.insertOutboxItem({
+      kind: 'notice',
+      key: key ?? null,
+      requestId,
+      delegationId,
+      content,
+      priority: priority === 'urgent' ? 'urgent' : 'normal',
+      eventId,
+      staleAtMs: Number.isFinite(staleMs) ? now + staleMs : Infinity,
+      seq: ++this.replySeq,
+    });
+    this.scheduleDrain();
+    return true;
+  }
+
+  dropNoticesForRequest(requestId) {
+    if (!requestId) return;
+    for (let i = this.replyOutbox.length - 1; i >= 0; i--) {
+      if (this.replyOutbox[i].kind === 'notice' && this.replyOutbox[i].requestId === requestId) {
+        this.replyOutbox.splice(i, 1);
+      }
+    }
+  }
+
+  dropOutboxReplyById(id, reason) {
+    if (this.drainingReply?.id === id) {
+      const item = this.drainingReply;
+      this.clearTimer(item.confirmTimer);
+      this.drainingReply = null;
+      this.markReplyState?.(item.id, reason);
+      this.endDeliverySpan(item, reason, { countDrop: true });
+      this.record('reply_dropped', item.id, { ...this.deliveryTraceDetails(item), reason });
+      return item.id;
+    }
+    const idx = this.replyOutbox.findIndex(entry => entry.kind === 'reply' && entry.id === id);
+    if (idx < 0) return null;
+    const [item] = this.replyOutbox.splice(idx, 1);
+    this.markReplyState?.(item.id, reason);
+    this.endDeliverySpan(item, reason, { countDrop: true });
+    this.record('reply_dropped', item.id, { ...this.deliveryTraceDetails(item), reason });
+    return item.id;
+  }
+
+  dropOutboxRepliesForWithdrawal(targetIds, fallbackLatest) {
+    let droppedId = null;
+    for (const id of targetIds) droppedId ||= this.dropOutboxReplyById(id, 'withdrawn');
+    if (!droppedId && fallbackLatest) {
+      const latest = this.drainingReply ?? this.replyOutbox
+        .filter(entry => entry.kind === 'reply')
+        .sort((a, b) => b.seq - a.seq)[0];
+      if (latest) droppedId = this.dropOutboxReplyById(latest.id, 'withdrawn');
+    }
+    return droppedId;
+  }
+
+  pruneStaleOutbox(now) {
+    for (let i = this.replyOutbox.length - 1; i >= 0; i--) {
+      const item = this.replyOutbox[i];
+      if (item.staleAtMs <= now) {
+        this.replyOutbox.splice(i, 1);
+        if (item.kind === 'reply') {
+          this.markReplyState?.(item.id, 'stale');
+          this.endDeliverySpan(item, 'stale', { countDrop: true });
+          this.record('reply_dropped', item.id, { ...this.deliveryTraceDetails(item), reason: 'stale' });
+        }
+      }
+    }
+  }
+
+  scheduleDrain() {
+    this.clearTimer(this.drainTimer); this.drainTimer = null;
+    if (this.closed || this.drainingReply || !this.replyOutbox.length) return;
+    const now = this.now();
+    this.pruneStaleOutbox(now);
+    if (!this.replyOutbox.length) return;
+    const waitMs = this.floor.msUntilIdle(now);
+    if (waitMs === 0) {
+      this.drainNext(now);
+      return;
+    }
+    if (Number.isFinite(waitMs)) {
+      this.drainTimer = this.setTimer(() => {
+        this.drainTimer = null;
+        this.scheduleDrain();
+      }, waitMs);
+    }
+  }
+
+  drainNext(now) {
+    const item = this.replyOutbox.shift();
+    if (item.kind === 'notice') {
+      this.emit('session.commentary.append', item.delegationId ?? null, item.content, item.eventId);
+      this.floor.noteAssistantActivity(now);
+      this.scheduleDrain();
+      return;
+    }
+    item.attempts++;
+    const anchored = item.originTurnSeq < this.userTurnSeq;
+    const content = formatOutboxReply(item.spokenText, anchored, this.config.maxCommentaryChars);
+    const eventId = item.attempts === 1 ? `ans_${item.id}` : `ans_${item.id}_try${item.attempts}`;
+    item.output = '';
+    item.lastStartMs = null;
+    item.emittedAtMs = now;
+    this.drainingReply = item;
+    this.markReplyState?.(item.id, 'draining');
+    const waitMs = Math.max(0, now - item.queuedAtMs);
+    this.telemetry?.log('reply.draining',
+      { ...this.requestAttributes(item.id), 'voice.request_id': item.id, correlation_id: item.id, duration_ms: waitMs },
+      { traceparent: item.deliverySpan?.traceparent ?? item.traceparent });
+    this.record('reply_draining', item.id, {
+      attempt: item.attempts,
+      waitMs,
+      anchored,
+    });
+    this.emit('session.commentary.append', item.delegationId ?? null, content, eventId);
+    item.confirmTimer = this.setTimer(() => this.handleReplyStall(item), this.config.speakConfirmTimeoutMs);
+  }
+
+  requeueDraining(reason) {
+    const item = this.drainingReply;
+    if (this.closed || !item) return;
+    this.clearTimer(item.confirmTimer); item.confirmTimer = null;
+    this.drainingReply = null;
+    if (item.attempts < this.config.maxSpeakRetries) {
+      this.insertOutboxItem(item);
+      this.markReplyState?.(item.id, 'queued');
+      this.telemetry?.counter('reply_outbox_requeued', 1, {
+        ...this.requestAttributes(item.id), 'voice.request_id': item.id, correlation_id: item.id, 'failure.count': item.attempts,
+      });
+      this.record('reply_requeued', item.id, { reason, attempt: item.attempts });
+    } else {
+      this.markReplyState?.(item.id, 'speak_failed');
+      this.endDeliverySpan(item, 'speak_failed', { countDrop: true });
+      this.record('reply_dropped', item.id, { ...this.deliveryTraceDetails(item), reason: 'speak_failed', attempt: item.attempts });
+    }
+    this.scheduleDrain();
+  }
+
+  handleReplyStall(item) {
+    if (this.closed || this.drainingReply !== item) return;
+    this.requeueDraining('speak_timeout');
   }
 
   observeOutputTranscript(event) {
-    if (this.closed || !this.unspokenAnswers.length) return;
-    for (const item of this.unspokenAnswers) {
+    if (this.closed) return;
+    // Match against both the active draining reply and any previously emitted
+    // reply that was re-parked (e.g. after barge-in or echo) so late try1 speech
+    // confirms it instead of triggering a duplicate try2.
+    const candidates = [
+      ...(this.drainingReply ? [this.drainingReply] : []),
+      ...this.replyOutbox.filter(entry => entry.kind === 'reply' && entry.attempts > 0),
+    ];
+    if (!candidates.length) return;
+    for (const item of candidates) {
       const sameStart = item.lastStartMs === event.start_ms;
       if (!sameStart && item.output && event.delta && !/\s$/.test(item.output) && !/^\s/.test(event.delta)) {
         item.output += ' ';
@@ -575,17 +936,21 @@ export class VoiceBridge {
       item.output = (item.output + event.delta).slice(-4000);
       item.lastStartMs = event.start_ms;
     }
-    for (let i = 0; i < this.unspokenAnswers.length; ) {
-      const item = this.unspokenAnswers[i];
-      const matched = matchSpokenAnswer(item.spokenText, item.output);
-      if (!matched) { i++; continue; }
-      this.clearTimer(item.retryTimer);
-      this.unspokenAnswers.splice(i, 1);
-      this.markAnswerSpoken?.(item.id);
-      this.record('answer_spoken', item.id);
-      for (let j = i; j < this.unspokenAnswers.length; j++) {
-        this.unspokenAnswers[j].output = consumeMatchedWords(this.unspokenAnswers[j].output, matched);
+    for (const item of candidates) {
+      if (!matchSpokenAnswer(item.spokenText, item.output)) continue;
+      if (item === this.drainingReply) {
+        this.clearTimer(item.confirmTimer); item.confirmTimer = null;
+        this.drainingReply = null;
+      } else {
+        const idx = this.replyOutbox.indexOf(item);
+        if (idx >= 0) this.replyOutbox.splice(idx, 1);
       }
+      this.markReplyState?.(item.id, 'spoken');
+      this.markAnswerSpoken?.(item.id);
+      this.endDeliverySpan(item, 'spoken');
+      this.record('answer_spoken', item.id, this.deliveryTraceDetails(item));
+      this.scheduleDrain();
+      return;
     }
   }
 }

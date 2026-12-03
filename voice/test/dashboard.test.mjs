@@ -56,8 +56,9 @@ test('inbox API returns only 24-hour public entries, all states, newest first, a
   assert.equal(response.status, 200); assert.equal(response.headers['cache-control'], 'no-store');
   assert.deepEqual(response.body.entries.map(entry => entry.state), [...states].reverse());
   for (const entry of response.body.entries) {
-    assert.deepEqual(Object.keys(entry).sort(), ['id', 'createdAtMs', 'transcript', 'state', 'replyText'].sort());
+    assert.deepEqual(Object.keys(entry).sort(), ['id', 'createdAtMs', 'transcript', 'state', 'replyText', 'replySpoken', 'replyState'].sort());
     assert.equal(entry.replyText, entry.state === 'answered' ? 'Public answer.' : null);
+    assert.equal(entry.replySpoken, entry.state === 'answered' ? false : null);
   }
   for (const hidden of [fakeToken, fakeKey, secretPath, 'private-session', 'Old private text', 'Hidden until answered']) {
     assert.ok(!response.text.includes(hidden)); assert.ok(!JSON.stringify(f.logs).includes(hidden));
@@ -241,6 +242,28 @@ test('inbox groups unanswered requests first, sorts each group newest first, and
   assert.deepEqual(order(), ['pending-new', 'acked', 'pending-old', 'answered', 'expired', 'withdrawn', 'delivered']);
   assert.equal(rows().at(-1), deliveredRow);
   assert.equal(deliveredRow.children[2].textContent, 'Done.');
+});
+
+test('inbox renders an unread pill for answered entries with replySpoken false and removes it once spoken', async () => {
+  const b = await browserFixture();
+  b.context.renderInbox([
+    { id: 'v-unread', createdAtMs: 2000, state: 'answered', transcript: 'Unread Q', replyText: 'Unread A.', replySpoken: false, replyState: 'queued' },
+    { id: 'v-spoken', createdAtMs: 1000, state: 'answered', transcript: 'Spoken Q', replyText: 'Spoken A.', replySpoken: true, replyState: 'spoken' },
+  ]);
+  const rows = () => b.get('voiceInbox').children;
+  assert.equal(rows()[0].children[0].children.length, 3);
+  assert.equal(rows()[0].children[0].children[2].className, 'state-pill state-unread');
+  assert.equal(rows()[0].children[0].children[2].textContent, 'unread');
+  assert.equal(rows()[1].children[0].children.length, 2);
+
+  // Transitioning replySpoken from false to true removes the unread badge in place.
+  const rowRef = rows()[0];
+  b.context.renderInbox([
+    { id: 'v-unread', createdAtMs: 2000, state: 'answered', transcript: 'Unread Q', replyText: 'Unread A.', replySpoken: true, replyState: 'spoken' },
+    { id: 'v-spoken', createdAtMs: 1000, state: 'answered', transcript: 'Spoken Q', replyText: 'Spoken A.', replySpoken: true, replyState: 'spoken' },
+  ]);
+  assert.equal(rows()[0], rowRef);
+  assert.equal(rows()[0].children[0].children.length, 2);
 });
 
 test('Todoit renders ten rows, priority and due/when, urgency, and highlighted decide/awaiting titles without HTML', async () => {
@@ -574,14 +597,15 @@ function changeSetting(browser, key, value) {
   const { input } = setting(browser, key); input.value = value; input.listeners.input();
 }
 
-test('Settings renders all ten effective values, ranges and defaults in a collapsible form', async () => {
+test('Settings renders all fifteen effective values, ranges and defaults in a collapsible form', async () => {
   const b = await browserFixture();
-  assert.equal(b.get('settingsFields').children.length, 10);
+  assert.equal(b.get('settingsFields').children.length, Object.keys(DEFAULT_SETTINGS).length);
   assert.equal(b.get('saveSettings').disabled, true);
   for (const [key, value] of Object.entries(DEFAULT_SETTINGS)) {
     const control = setting(b, key);
     assert.equal(control.input.value, String(value)); assert.equal(control.input.min, String(SETTINGS_RANGES[key].min));
-    assert.equal(control.input.max, String(SETTINGS_RANGES[key].max)); assert.equal(control.input.step, '1');
+    assert.equal(control.input.max, String(SETTINGS_RANGES[key].max));
+    assert.equal(control.input.step, String(SETTINGS_RANGES[key].step ?? 1));
     assert.match(control.hint.textContent, /default/);
     assert.equal(control.input['aria-describedby'], `${control.hint.id} ${control.error.id}`);
   }
@@ -597,7 +621,11 @@ test('Settings rejects range, integer, empty and sum errors inline before POST',
     assert.match(setting(b, 'settleMs').error.textContent, /whole number/);
     assert.equal(setting(b, 'settleMs').input['aria-invalid'], 'true');
   }
-  changeSetting(b, 'settleMs', '2000'); changeSetting(b, 'requestTimeoutMs', '35000');
+  changeSetting(b, 'settleMs', '2000');
+  changeSetting(b, 'userRmsThreshold', '0'); await vm.runInContext('saveSettings()', b.context);
+  assert.match(setting(b, 'userRmsThreshold').error.textContent, /Use a number/);
+  changeSetting(b, 'userRmsThreshold', '0.015');
+  changeSetting(b, 'requestTimeoutMs', '35000');
   await vm.runInContext('saveSettings()', b.context);
   assert.match(setting(b, 'requestTimeoutMs').error.textContent, /Must exceed/);
   assert.equal(posts.length, 0); assert.match(b.get('settingsStatus').textContent, /highlighted/);

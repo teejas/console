@@ -3,11 +3,15 @@ export const SETTINGS_RANGES = Object.freeze(Object.fromEntries(Object.entries({
   settleMs: [500, 10000], stabilityGapMs: [300, 5000], requestTimeoutMs: [15000, 180000],
   answerTimeoutMs: [30000, 600000], pendingTtlMs: [60000, 3600000], transcriptWindowMs: [120000, 1800000],
   transcriptCapChars: [1000, 20000],
-}).map(([key, [min, max]]) => [key, Object.freeze({ min, max })])));
+  userHoldOffMs: [300, 5000], pttUserHoldOffMs: [100, 3000], assistantHoldOffMs: [200, 3000],
+  userRmsThreshold: [0.001, 0.5, 0.001], assistantRmsThreshold: [0.001, 0.5, 0.001],
+}).map(([key, [min, max, step]]) => [key, Object.freeze(step === undefined ? { min, max } : { min, max, step })])));
 
 export const DEFAULT_SETTINGS = Object.freeze({
   presendMs: 5000, sendMs: 15000, ackWaitMs: 15000, settleMs: 2000, stabilityGapMs: 1000,
   requestTimeoutMs: 45000, answerTimeoutMs: 120000, pendingTtlMs: 900000, transcriptWindowMs: 600000, transcriptCapChars: 4000,
+  userHoldOffMs: 1500, pttUserHoldOffMs: 500, assistantHoldOffMs: 800,
+  userRmsThreshold: 0.015, assistantRmsThreshold: 0.008,
 });
 
 export class SettingsValidationError extends Error {
@@ -23,8 +27,16 @@ export function validateSettings(patch, previous = DEFAULT_SETTINGS) {
   for (const [key, value] of Object.entries(patch)) {
     if (!Object.hasOwn(SETTINGS_RANGES, key)) errors[key] = 'Unknown setting.';
     else {
-      const { min, max } = SETTINGS_RANGES[key];
-      if (!Number.isInteger(value) || value < min || value > max) errors[key] = `Use a whole number from ${min} to ${max}.`;
+      const range = SETTINGS_RANGES[key];
+      const isFloat = range.step !== undefined && !Number.isInteger(range.step);
+      const valid = isFloat
+        ? typeof value === 'number' && Number.isFinite(value) && value >= range.min && value <= range.max
+        : Number.isInteger(value) && value >= range.min && value <= range.max;
+      if (!valid) {
+        errors[key] = isFloat
+          ? `Use a number from ${range.min} to ${range.max}.`
+          : `Use a whole number from ${range.min} to ${range.max}.`;
+      }
     }
   }
   const values = { ...previous, ...patch };
