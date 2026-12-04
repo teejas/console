@@ -324,7 +324,8 @@ From the same environment that runs the voice server, check the phone's identity
 TAILSCALE_BE_CLI=1 "$VOICE_TAILSCALE_BIN" whois --json --proto=tcp '<PHONE_TAILNET_IP>:443'
 ```
 
-Confirm `Node.MachineAuthorized: true`, absent/empty `Node.Tags`,
+Peers can omit `Node.MachineAuthorized`; reject an explicit `false`.
+Confirm absent/empty `Node.Tags`,
 `Node.Hostinfo.ShareeNode` is not true, `Node.Addresses` contains the phone's IP,
 and `UserProfile.LoginName` matches the configured login. Set these in the private
 launcher environment or `voice/.env.local` (`0600`):

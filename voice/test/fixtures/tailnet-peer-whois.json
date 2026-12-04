@@ -1,0 +1,29 @@
+{
+  "Node": {
+    "ID": 2,
+    "StableID": "nExamplePhone",
+    "Name": "phone.example.test.",
+    "User": 1,
+    "Addresses": [
+      "100.64.0.2/32",
+      "fd7a:115c:a1e0::2/128"
+    ],
+    "AllowedIPs": [
+      "100.64.0.2/32",
+      "fd7a:115c:a1e0::2/128"
+    ],
+    "Hostinfo": {
+      "OS": "iOS",
+      "Hostname": "phone"
+    },
+    "Online": true,
+    "ComputedName": "phone",
+    "ComputedNameWithHost": "phone"
+  },
+  "UserProfile": {
+    "ID": 1,
+    "LoginName": "user@example.com",
+    "DisplayName": "Example User",
+    "ProfilePicURL": ""
+  }
+}
