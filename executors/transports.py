@@ -11,7 +11,7 @@ import time
 import tomllib
 
 from .cloud_transport import CloudTransport
-from .contract import ExecutorTransport, RunHandle, RunState, StateStore, infer_run_routing
+from .contract import InteractiveTransport, RunHandle, RunState, StateStore, infer_run_routing
 from .exec_runner import (ExecutorError, GIT_FLAGS, Git, MAX_REPORT, RunResult, TaskSpec, TERMINAL,
                           atomic_json, clean_report, hex_value, iso_now, load_executor_settings,
                           local_telemetry_environment, private_write, valid_traceparent,
@@ -153,7 +153,7 @@ def interactive_harness_argv(task: TaskSpec, run_dir: str, orch_address: str, *,
             '-c', 'features.browser_use=false', '-m', task.model, message]
 
 
-class HcTransport(ExecutorTransport):
+class HcTransport(InteractiveTransport):
     def __init__(self, repositories, *, target=None, orch_address=None, hc_bin='hc', settings=None,
                  state_root=None, handoff_root=None, command=subprocess.run, exec_timeout_s=600,
                  environ=None, sleep=time.sleep, harness_bins=None):
@@ -194,15 +194,39 @@ class HcTransport(ExecutorTransport):
     def harness_bin(self, harness: str) -> str:
         return self.harness_bins.get(harness, harness)
 
-    def find_task_terminals(self, run_id: str) -> list[dict]:
-        listing = json.loads(self.hc('ls', '--all', '--json', '--label', f'task={run_id}').stdout)
-        rows = listing['terminals']
-        # The server-side task filter is authoritative. Remote rows omit
-        # labels or return null, so do not re-filter using local row labels.
+    @staticmethod
+    def snapshot_rows(snapshot, key):
+        rows = snapshot.get(key) if isinstance(snapshot, dict) else snapshot
+        if not isinstance(rows, list):
+            raise ExecutorError('INVALID_SNAPSHOT')
+        return rows
+
+    def scoped_terminals(self, rows):
         if self.machine == 'local':
             return [row for row in rows if row.get('address') and '/' not in row['address'] and not row.get('machine')]
         return [row for row in rows
                 if row.get('address', '').startswith(self.machine + '/') or row.get('machine') == self.machine]
+
+    def find_task_terminals(self, run_id: str, *, terminals_snapshot=None) -> list[dict]:
+        if terminals_snapshot is not None:
+            rows = self.scoped_terminals(self.snapshot_rows(terminals_snapshot, 'terminals'))
+            # A null label set cannot prove identity or exclude duplicate matches.
+            # Keep the server-side label lookup authoritative in that case.
+            if all(isinstance(row.get('labels'), dict) for row in rows):
+                matches = [row for row in rows if row['labels'].get('exec.run_id') == run_id]
+                if matches:
+                    return matches
+                return [row for row in rows if row['labels'].get('task') == run_id
+                        and 'exec.run_id' not in row['labels']]
+        for key in ('exec.run_id', 'task'):
+            listing = json.loads(self.hc('ls', '--all', '--json', '--label', f'{key}={run_id}').stdout)
+            rows = self.scoped_terminals(self.snapshot_rows(listing, 'terminals'))
+            if key == 'task':
+                rows = [row for row in rows if not isinstance(row.get('labels'), dict)
+                        or row['labels'].get('exec.run_id', run_id) == run_id]
+            if rows:
+                return rows
+        return []
 
     def require_run_target(self, state):
         transport, target = infer_run_routing(state, self.settings, state_root=self.store.root)
@@ -229,11 +253,15 @@ class HcTransport(ExecutorTransport):
     def remote_git(self, cwd, *args, check=True):
         return self.exec('git', *GIT_FLAGS, '-C', cwd, *args, cwd=cwd, check=check)
 
-    def connected(self):
+    def connected(self, *, terminals_snapshot=None, machines_snapshot=None):
         if self.machine == 'local':
+            if terminals_snapshot is not None:
+                self.snapshot_rows(terminals_snapshot, 'terminals')
+                return True
             return self.hc('ls', '--json', check=False).returncode == 0
-        value = json.loads(self.hc('machine', 'ls', '--json').stdout)
-        return any(row.get('name') == self.machine and row.get('state') == 'connected' for row in value['machines'])
+        value = machines_snapshot if machines_snapshot is not None else json.loads(self.hc('machine', 'ls', '--json').stdout)
+        return any(row.get('name') == self.machine and row.get('state') == 'connected'
+                   for row in self.snapshot_rows(value, 'machines'))
 
     def resolve_home(self):
         if self.home is None:
@@ -334,6 +362,8 @@ class HcTransport(ExecutorTransport):
         task = TaskSpec.from_dict(task.to_dict())
         if task.harness not in ('claude', 'codex'):
             raise ExecutorError('HARNESS_NOT_SUPPORTED')
+        if task.target is not None and task.target != self.target:
+            raise ExecutorError('RUN_TARGET_MISMATCH')
         if task.repo not in self.repositories:
             raise ExecutorError('UNTRUSTED_REF')
         repository = self.repositories[task.repo]
@@ -378,8 +408,10 @@ class HcTransport(ExecutorTransport):
             self.store.update(task.run_id, out_created=True)
             self.hc('file', 'write', *self.on_args, brief_path, input=task.brief.encode('utf-8'))
             self.exec('chmod', '0600', brief_path)
-            labels = {'role': 'executor', 'executor': 'laptop', 'task': task.run_id, 'repo': task.repo,
-                      'branch': task.branch, 'worktree': worktree}
+            labels = {'role': 'executor', 'brief': brief_path, 'task': task.run_id, **task.labels,
+                      'exec.run_id': task.run_id, 'exec.transport': 'hc', 'exec.target': self.target,
+                      'executor': 'laptop' if self.target == self.settings.get('laptop_machine') else self.target,
+                      'repo': task.repo, 'branch': task.branch, 'worktree': worktree}
             # Keep default --parent (orch) and omit --no-notify so the session is
             # visible under orch in Herdr and auto-notifies on blocked/error/exit.
             args = ['run', '--bg', '--json', *self.on_args, '--cwd', worktree,
@@ -452,6 +484,79 @@ class HcTransport(ExecutorTransport):
             raise ExecutorError('ARTIFACT_TOO_LARGE')
         return response.stdout
 
+    def attach_target(self, handle: RunHandle) -> dict | None:
+        state = self.store.read(handle.run_id)
+        self.require_run_target(state)
+        if not state.get('terminal') or state.get('cleaned'):
+            return None
+        return {'kind': 'hc', 'address': self.address(state['terminal'])}
+
+    def record_blocked(self, handle, terminal, info, *, screen=None, kind=None):
+        if screen is None:
+            try:
+                response = self.hc('read', '--lines', '0', terminal, check=False)
+                screen = response.stdout.decode('utf-8', 'replace') if response.returncode == 0 else ''
+            except ExecutorError:
+                screen = ''
+        state = self.store.read(handle.run_id)
+        self.require_run_target(state)
+        status = info.get('status')
+        if not isinstance(status, dict):
+            status = {}
+        self.store.update(handle.run_id, 'blocked' if state['state'] not in TERMINAL else None,
+                          terminal=terminal, terminal_name=info.get('name') or state.get('name'),
+                          agent_status='blocked', blocked_kind=kind or status.get('kind') or status.get('blocked_kind')
+                          or detect_screen_prompt(screen), blocked_screen=screen_excerpt(screen))
+
+    def send(self, handle: RunHandle, text: str) -> None:
+        state = self.store.read(handle.run_id)
+        self.require_run_target(state)
+        if state['state'] == 'blocked':
+            raise ExecutorError('RUN_BLOCKED')
+        if state.get('send_disabled'):
+            raise ExecutorError('SEND_DISABLED', state.get('send_disabled_reason') or '')
+        if state['task']['harness'] not in ('claude', 'codex'):
+            raise ExecutorError('HARNESS_NOT_SUPPORTED')
+        if not isinstance(text, str) or not text.strip():
+            raise ExecutorError('INVALID_MESSAGE')
+        if state.get('cleaned'):
+            raise ExecutorError('RUN_NOT_RUNNING')
+        terminal = self.address(state['terminal'])
+        try:
+            info = json.loads(self.hc('get', terminal, '--json').stdout)
+        except (ValueError, TypeError):
+            raise ExecutorError('HC_FAILED') from None
+        if not isinstance(info, dict):
+            raise ExecutorError('HC_FAILED')
+        if info.get('state') != 'live':
+            raise ExecutorError('RUN_NOT_RUNNING')
+        status = info.get('status')
+        if not isinstance(status, dict):
+            status = {}
+        status_state = status.get('state')
+        if status_state == 'blocked':
+            self.record_blocked(handle, terminal, info)
+            raise ExecutorError('RUN_BLOCKED')
+        if status_state not in ('idle', 'done', None):
+            raise ExecutorError('SESSION_NOT_IDLE')
+        # Trust/startup prompts may precede the first OSC status update.
+        screen = self.hc('read', '--lines', '0', terminal).stdout.decode('utf-8', 'replace')
+        kind = detect_screen_prompt(screen)
+        if kind is not None:
+            self.record_blocked(handle, terminal, info, screen=screen, kind=kind)
+            raise ExecutorError('RUN_BLOCKED')
+        if status_state is None:
+            raise ExecutorError('SESSION_NOT_IDLE')
+        args = ['send', *(['--if', 'idle'] if status_state == 'idle' else []), terminal, text]
+        response = self.hc(*args, check=False)
+        if response.returncode == 9:
+            self.record_blocked(handle, terminal, info)
+            raise ExecutorError('RUN_BLOCKED')
+        if response.returncode == 10:
+            raise ExecutorError('SESSION_NOT_IDLE')
+        if response.returncode:
+            raise ExecutorError('HC_FAILED')
+
     def mark_reported(self, handle: RunHandle, message: str | None = None):
         state = self.store.read(handle.run_id)
         self.require_run_target(state)
@@ -471,16 +576,16 @@ class HcTransport(ExecutorTransport):
             'screen': screen_excerpt(state.get('blocked_screen') or ''),
         }
 
-    def status(self, handle):
+    def status(self, handle, *, terminals_snapshot=None, machines_snapshot=None):
         state = self.store.read(handle.run_id)
         self.require_run_target(state)
         if state['state'] in TERMINAL or state['state'] == 'queued':
             return RunState(state['state'])
         try:
-            if not self.connected():
+            if not self.connected(terminals_snapshot=terminals_snapshot, machines_snapshot=machines_snapshot):
                 self.store.update(handle.run_id, 'outcome_unknown')
                 return RunState.OUTCOME_UNKNOWN
-            matches = self.find_task_terminals(handle.run_id)
+            matches = self.find_task_terminals(handle.run_id, terminals_snapshot=terminals_snapshot)
             if len(matches) != 1:
                 self.store.update(handle.run_id, 'outcome_unknown')
                 return RunState.OUTCOME_UNKNOWN
@@ -658,7 +763,7 @@ class HcTransport(ExecutorTransport):
         self.store.update(handle.run_id, cancel_requested=True)
         current = self.status(handle)
         if current in (RunState.RUNNING, RunState.BLOCKED):
-            self.hc('kill', self.store.handle(handle.run_id, settings=self.settings).terminal)
+            self.hc('kill', self.address(self.store.handle(handle.run_id, settings=self.settings).terminal))
         elif current.value not in TERMINAL:
             self.store.update(handle.run_id, 'outcome_unknown')
 
@@ -783,13 +888,36 @@ class LaptopTransport(HcTransport):
 
 
 class ExecutorRouter:
-    def __init__(self, repositories, laptop, cloud=None, command=subprocess.run, settings=None, *, environ=None):
+    def __init__(self, repositories, laptop=None, cloud=None, command=subprocess.run, settings=None, *, environ=None,
+                 hc_factory=None):
         self.settings = validate_executor_settings(settings) if settings is not None else load_executor_settings()
         self.repositories = repositories
         self.laptop = laptop
         self.cloud = cloud or CloudTransport()
         self.command = command
         self.environ = os.environ if environ is None else environ
+        self.hc_factory = hc_factory
+        self.hc_transports = {}
+        if laptop is not None:
+            target = laptop.target if isinstance(laptop, HcTransport) else (self.settings.get('laptop_machine') or 'local')
+            self.hc_transports[target] = laptop
+
+    def hc_transport(self, target):
+        if not isinstance(target, str) or target == 'cloud' or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', target):
+            raise ExecutorError('INVALID_TARGET')
+        if target not in self.hc_transports:
+            if self.hc_factory is not None:
+                transport = self.hc_factory(target)
+            else:
+                options = {'command': self.command, 'environ': self.environ}
+                if isinstance(self.laptop, HcTransport):
+                    options = {'state_root': self.laptop.store.root, 'handoff_root': self.laptop.handoff,
+                               'hc_bin': self.laptop.hc_bin, 'exec_timeout_s': self.laptop.exec_timeout_s,
+                               'sleep': self.laptop.sleep, 'harness_bins': self.laptop.harness_bins,
+                               'command': self.laptop.command, 'environ': self.laptop.environ}
+                transport = HcTransport(self.repositories, target=target, settings=self.settings, **options)
+            self.hc_transports[target] = transport
+        return self.hc_transports[target]
 
     def start(self, task):
         task = TaskSpec.from_dict(task.to_dict())
@@ -797,12 +925,18 @@ class ExecutorRouter:
         parent = self.environ.get('TRACEPARENT')
         if valid_traceparent(parent):
             task = dataclasses.replace(task, traceparent=parent, correlation_id=parent.split('-')[1])
+        if task.target == 'cloud':
+            return self.cloud.start(task)
         try:
             if task.repo not in self.repositories:
                 raise ExecutorError('UNTRUSTED_REF')
-            verify_trust(task, Git(self.repositories[task.repo].mini_path, self.command), fresh=True, settings=self.settings)
+            verify_trust(task, Git(self.repositories[task.repo].mini_path, self.command),
+                         fresh=True, require_clean=True, settings=self.settings)
         except ExecutorError as error:
-            if error.code not in {'UNTRUSTED_REF', 'DIRTY_WORKTREE'}:
+            if error.code not in {'UNTRUSTED_REF', 'DIRTY_WORKTREE'} or task.target is not None:
                 raise
-            return self.cloud.start(task)  # Untrusted work never falls back to the laptop.
-        return self.laptop.start(task)
+            return self.cloud.start(task)  # Only automatic routing may move untrusted work to cloud.
+        target = task.target or self.settings.get('default_target') or self.settings.get('laptop_machine') or 'local'
+        if target == 'cloud':
+            return self.cloud.start(task)
+        return self.hc_transport(target).start(task)

@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock
 
-from executors.contract import ExecutorTransport, RunState, StateStore, infer_run_routing
+from executors.contract import ExecutorTransport, InteractiveTransport, RunState, StateStore, infer_run_routing
 from executors.exec_runner import ExecutorError, MAX_REPORT, atomic_json
 from executors.transports import (ExecutorRouter, HcTransport, LaptopTransport, Repository,
                                   absolute_remote, interactive_harness_argv, repositories_from_settings)
@@ -52,6 +52,8 @@ class FakeHC:
         self.stay_live_after_kill = False
         self.wait_handler = None
         self.run_handler = None
+        self.label_rows = None
+        self.send_handler = None
 
     def __call__(self, argv, **kwargs):
         if argv[0] == 'git':
@@ -111,7 +113,16 @@ class FakeHC:
         if args[0] == 'ls':
             if '--all' not in args and not self.online:
                 return completed(argv, 1)
-            return completed(argv, stdout=json.dumps({'terminals': self.rows}).encode())
+            rows = self.rows
+            if '--label' in args:
+                selector = args[args.index('--label') + 1]
+                if self.label_rows is not None:
+                    rows = self.label_rows.get(selector, [])
+                else:
+                    key, value = selector.split('=', 1)
+                    rows = [row for row in rows if not isinstance(row.get('labels'), dict)
+                            or row['labels'].get(key) == value]
+            return completed(argv, stdout=json.dumps({'terminals': rows}).encode())
         if args[0] == 'get':
             address = args[1]
             info = self.terminal_info.get(address)
@@ -126,6 +137,8 @@ class FakeHC:
             if self.wait_handler:
                 return self.wait_handler(argv)
             return completed(argv, stdout=b'{}')
+        if args[0] == 'send':
+            return self.send_handler(argv) if self.send_handler else completed(argv)
         if args[0] == 'kill':
             address = args[1]
             if not self.stay_live_after_kill:
@@ -739,8 +752,9 @@ class TransportTests(unittest.TestCase):
             laptop.start.assert_not_called()
         self.fake.git.ancestor = True
         self.fake.git.dirty = True
-        router.start(spec)
-        laptop.start.assert_called_once_with(spec)
+        with self.assertRaisesRegex(ExecutorError, 'CLOUD_NOT_CONFIGURED'):
+            router.start(spec)
+        laptop.start.assert_not_called()
 
     def test_stream_drop_persists_outcome_unknown(self):
         spec = task()
@@ -1006,7 +1020,7 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(len(self.fake.calls), before3)
 
 
-class HcTransportTests(unittest.TestCase):
+class HcTransportFixture:
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
@@ -1034,6 +1048,7 @@ class HcTransportTests(unittest.TestCase):
         fake.rows = [row]; fake.terminal_info[address] = dict(row)
         return address
 
+class HcTransportTests(HcTransportFixture, unittest.TestCase):
     def test_local_launch_uses_core_home_bare_addresses_and_one_trust_fetch(self):
         transport, fake = self.transport()
         fake.remote_ancestor = False  # A second remote trust pass would reject this.
@@ -1228,3 +1243,324 @@ class HcTransportTests(unittest.TestCase):
         atomic_json(store.root / spec.run_id / 'state.json', state)
         handle = store.handle(spec.run_id, settings=self.settings)
         self.assertEqual((handle.transport, handle.target), ('hc', 'workstation'))
+
+
+class InteractiveTransportTests(HcTransportFixture, unittest.TestCase):
+    def assert_error(self, code, operation, *args, **kwargs):
+        with self.assertRaises(ExecutorError) as failure:
+            operation(*args, **kwargs)
+        self.assertEqual(failure.exception.code, code)
+
+    def test_launch_labels_keep_authoritative_identity_and_caller_metadata(self):
+        for target in ('local', 'workstation', SETTINGS['laptop_machine']):
+            transport, fake = self.transport(target)
+            spec = task(labels={'role': 'planning', 'brief': '/srv/briefs/plan.md',
+                                'task': 'review plan', 'milestone': 'one=two'})
+            handle = transport.start(spec)
+            run = next(argv for argv, _ in fake.calls if argv[1] == 'run')
+            labels = dict(run[i + 1].split('=', 1) for i, arg in enumerate(run) if arg == '--label')
+            self.assertEqual(labels, {**dict(spec.labels), 'exec.run_id': spec.run_id,
+                'exec.transport': 'hc', 'exec.target': target, 'executor': 'laptop' if target == SETTINGS['laptop_machine'] else target,
+                'repo': spec.repo, 'branch': spec.branch, 'worktree': handle.worktree})
+            self.assertIsInstance(transport, InteractiveTransport)
+            self.assertEqual(transport.capabilities, {'interactive', 'send', 'attach', 'labels'})
+        transport, fake = self.transport(); spec = task(); transport.start(spec)
+        run = next(argv for argv, _ in fake.calls if argv[1] == 'run')
+        labels = dict(run[i + 1].split('=', 1) for i, arg in enumerate(run) if arg == '--label')
+        self.assertEqual(labels['task'], spec.run_id)
+        self.assertEqual(labels['role'], 'executor')
+        self.assertEqual(labels['brief'], transport.store.read(spec.run_id)['out'] + '/brief.md')
+
+    def test_primary_label_lookup_wins_and_legacy_fallback_stays_target_scoped(self):
+        transport, fake = self.transport(); run_id = task().run_id
+        current = {'address': 't42', 'labels': None}
+        legacy = {'address': 't43', 'labels': None}
+        foreign = {'address': 'workstation/t42', 'labels': None}
+        primary_key, legacy_key = 'exec.run_id=' + run_id, 'task=' + run_id
+        fake.label_rows = {primary_key: [foreign, current], legacy_key: [legacy]}
+        self.assertEqual(transport.find_task_terminals(run_id), [current])
+        self.assertEqual([argv[-1] for argv, _ in fake.calls], [primary_key])
+        fake.calls.clear(); fake.label_rows[primary_key] = [foreign]
+        self.assertEqual(transport.find_task_terminals(run_id), [legacy])
+        self.assertEqual([argv[-1] for argv, _ in fake.calls], [primary_key, legacy_key])
+        fake.label_rows[legacy_key] = []
+        self.assertEqual(transport.find_task_terminals(run_id), [])
+
+    def test_complete_snapshots_support_primary_and_v4_lookup_without_queries(self):
+        transport, fake = self.transport(); run_id = task().run_id
+        current = {'address': 't42', 'labels': {'exec.run_id': run_id, 'task': 'human phrase'}}
+        legacy = {'address': 't43', 'labels': {'task': run_id}}
+        collision = {'address': 't44', 'labels': {'exec.run_id': 'different-run', 'task': run_id}}
+        foreign = {'address': 'workstation/t45', 'labels': None}
+        self.assertEqual(transport.find_task_terminals(run_id, terminals_snapshot={'terminals': [current, legacy, foreign]}), [current])
+        self.assertEqual(transport.find_task_terminals(run_id, terminals_snapshot=[legacy, collision, foreign]), [legacy])
+        self.assertEqual(transport.find_task_terminals(run_id, terminals_snapshot=[collision]), [])
+        self.assertEqual(fake.calls, [])
+        # Even a server-side v4 filter must not override a known foreign exec.run_id.
+        fake.label_rows = {'task=' + run_id: [collision]}
+        self.assertEqual(transport.find_task_terminals(run_id), [])
+
+    def test_opaque_snapshot_labels_use_server_filters_and_do_not_hide_duplicates(self):
+        transport, fake = self.transport(); run_id = task().run_id
+        known = {'address': 't42', 'labels': {'exec.run_id': run_id}}
+        opaque = {'address': 't43', 'labels': None}
+        fake.label_rows = {'exec.run_id=' + run_id: [known, opaque]}
+        self.assertEqual(transport.find_task_terminals(run_id, terminals_snapshot=[known, opaque]), [known, opaque])
+        self.assertEqual(len(fake.calls), 1)
+        fake.calls.clear(); fake.label_rows = {'task=' + run_id: [opaque]}
+        self.assertEqual(transport.find_task_terminals(run_id, terminals_snapshot=[opaque]), [opaque])
+        self.assertEqual([argv[-1] for argv, _ in fake.calls], ['exec.run_id=' + run_id, 'task=' + run_id])
+
+    def test_status_reuses_shared_terminal_and_machine_snapshots_for_multiple_runs(self):
+        for target in ('local', 'workstation'):
+            transport, fake = self.transport(target); handles = []; rows = []
+            for i in range(2):
+                spec = task(); handle = transport.start(spec); handles.append(handle)
+                address = transport.address('t' + str(42 + i))
+                transport.store.update(spec.run_id, terminal=address)
+                labels = {'exec.run_id': spec.run_id, 'task': 'human phrase'} if i == 0 else {'task': spec.run_id}
+                row = {'address': address, 'state': 'live', 'status': {'state': 'working'}, 'labels': labels}
+                rows.append(row); fake.terminal_info[address] = row
+            snapshot = {'terminals': rows}; machines = {'machines': [{'name': target, 'state': 'connected'}]}
+            before = len(fake.calls)
+            for handle in handles:
+                self.assertEqual(transport.status(handle, terminals_snapshot=snapshot, machines_snapshot=machines), RunState.RUNNING)
+            commands = [argv for argv, _ in fake.calls[before:]]
+            self.assertEqual([argv[1] for argv in commands], ['get', 'get'])
+
+    def test_empty_disconnected_and_malformed_snapshots_fail_closed_without_discovery(self):
+        for target, terminals, machines in (('local', [], []), ('workstation', [], []),
+                                            ('local', {}, []), ('workstation', [], {})):
+            transport, fake = self.transport(target); handle = transport.start(task()); before = len(fake.calls)
+            self.assertEqual(transport.status(handle, terminals_snapshot=terminals, machines_snapshot=machines), RunState.OUTCOME_UNKNOWN)
+            self.assertEqual(len(fake.calls), before)
+        transport, fake = self.transport(); spec = task(); handle = transport.start(spec)
+        duplicate = [{'address': 't42', 'labels': {'exec.run_id': spec.run_id}},
+                     {'address': 't43', 'labels': {'exec.run_id': spec.run_id}}]
+        self.assertEqual(transport.status(handle, terminals_snapshot=duplicate), RunState.OUTCOME_UNKNOWN)
+
+    def test_send_refuses_stored_blocked_and_disabled_runs_without_hc_input(self):
+        transport, fake = self.transport(); handle = transport.start(task())
+        transport.store.update(handle.run_id, 'blocked')
+        before = len(fake.calls)
+        self.assert_error('RUN_BLOCKED', transport.send, handle, 'next task')
+        self.assertEqual(len(fake.calls), before)
+        transport.store.update(handle.run_id, 'running', send_disabled=True, send_disabled_reason='permission rules require approval')
+        self.assert_error('SEND_DISABLED', transport.send, handle, 'next task')
+        self.assertEqual(len(fake.calls), before)
+
+    def test_idle_and_done_steering_use_expected_hc_guards_for_each_osc_harness(self):
+        for target in ('local', 'workstation'):
+            for harness, model in (('claude', 'claude-sonnet-5-5'), ('codex', 'gpt-5.4')):
+                for status in ('idle', 'done'):
+                    transport, fake = self.transport(target)
+                    spec = task(harness=harness, model=model); handle = transport.start(spec)
+                    address = self.terminal(transport, fake, spec, status=status)
+                    before = len(fake.calls); self.assertIsNone(transport.send(handle, 'next task'))
+                    commands = [argv for argv, _ in fake.calls[before:]]
+                    self.assertEqual(commands[-1], ['hc', 'send', *(['--if', 'idle'] if status == 'idle' else []), address, 'next task'])
+                    self.assertEqual([argv[1] for argv in commands], ['get', 'read', 'send'])
+                    self.assertFalse(any('--force' in argv or argv[1] == 'keys' for argv in commands))
+
+    def test_trust_and_permission_prompts_block_steering_for_each_harness(self):
+        for harness, model in (('claude', 'claude-sonnet-5-5'), ('codex', 'gpt-5.4')):
+            for status, screen in ((None, b'Is this a directory you trust?\n'),
+                                   ('idle', b'Do you trust the files in this folder?\n'),
+                                   ('done', b'Do you want to allow this command? [y/n]\n'),
+                                   ('blocked', b'Approve command? [y/n]\n')):
+                transport, fake = self.transport(); spec = task(harness=harness, model=model)
+                handle = transport.start(spec); self.terminal(transport, fake, spec, status=status)
+                fake.screen = screen; before = len(fake.calls)
+                self.assert_error('RUN_BLOCKED', transport.send, handle, 'next task')
+                self.assertEqual(transport.store.read(handle.run_id)['state'], 'blocked')
+                self.assertTrue(transport.blocked_prompt(handle)['screen'])
+                self.assertFalse(any(argv[1] in ('send', 'keys') for argv, _ in fake.calls[before:]))
+
+    def test_send_races_never_force_or_retry_and_blocked_excerpts_are_bounded(self):
+        for returncode, expected in ((9, 'RUN_BLOCKED'), (10, 'SESSION_NOT_IDLE'), (1, 'HC_FAILED')):
+            transport, fake = self.transport(); spec = task(); handle = transport.start(spec)
+            self.terminal(transport, fake, spec, status='idle')
+            def race(argv):
+                fake.screen = ('unrelated output\n' + 'x' * 400 + '\n' * 2 + 'Approve command? [y/n]\n').encode()
+                return completed(argv, returncode)
+            fake.send_handler = race; before = len(fake.calls)
+            self.assert_error(expected, transport.send, handle, 'next task')
+            commands = [argv for argv, _ in fake.calls[before:]]
+            self.assertEqual(sum(argv[1] == 'send' for argv in commands), 1)
+            self.assertFalse(any('--force' in argv or argv[1] == 'keys' for argv in commands))
+            if returncode == 9:
+                state = transport.store.read(handle.run_id)
+                self.assertEqual(state['state'], 'blocked')
+                self.assertLessEqual(len(state['blocked_screen'].splitlines()), 5)
+                self.assertTrue(all(len(line) <= 200 for line in state['blocked_screen'].splitlines()))
+
+    def test_busy_unknown_exited_cleaned_or_invalid_steering_is_never_delivered(self):
+        for status in ('working', 'error', None):
+            transport, fake = self.transport(); spec = task(); handle = transport.start(spec)
+            self.terminal(transport, fake, spec, status=status); before = len(fake.calls)
+            self.assert_error('SESSION_NOT_IDLE', transport.send, handle, 'next task')
+            self.assertFalse(any(argv[1] == 'send' for argv, _ in fake.calls[before:]))
+        transport, fake = self.transport(); spec = task(); handle = transport.start(spec)
+        self.terminal(transport, fake, spec, state='finished')
+        self.assert_error('RUN_NOT_RUNNING', transport.send, handle, 'next task')
+        transport.store.update(handle.run_id, cleaned=True)
+        before = len(fake.calls)
+        self.assert_error('RUN_NOT_RUNNING', transport.send, handle, 'next task')
+        self.assertEqual(len(fake.calls), before)
+        transport.store.update(handle.run_id, cleaned=False)
+        for message in ('', '   ', None):
+            self.assert_error('INVALID_MESSAGE', transport.send, handle, message)
+        raw = task(harness='opencode', model='provider/model-1', agent='managed').to_dict()
+        raw['run_id'] = spec.run_id; raw['branch'] = spec.branch
+        transport.store.update(handle.run_id, task=raw)
+        before = len(fake.calls)
+        self.assert_error('HARNESS_NOT_SUPPORTED', transport.send, handle, 'next task')
+        self.assertEqual(len(fake.calls), before)
+
+    def test_malformed_live_state_and_unreadable_screens_never_receive_text(self):
+        for payload in (b'{bad json', b'[]'):
+            transport, fake = self.transport(); handle = transport.start(task())
+            original = transport.hc
+            def malformed(*args, **kwargs):
+                return completed(args, stdout=payload) if args[0] == 'get' else original(*args, **kwargs)
+            transport.hc = malformed
+            before = len(fake.calls)
+            self.assert_error('HC_FAILED', transport.send, handle, 'next task')
+            self.assertFalse(any(argv[1] == 'send' for argv, _ in fake.calls[before:]))
+        for status, expected in (('idle', 'HC_FAILED'), ('blocked', 'RUN_BLOCKED')):
+            transport, fake = self.transport(); spec = task(); handle = transport.start(spec)
+            self.terminal(transport, fake, spec, status=status)
+            original = transport.hc
+            def unreadable(*args, **kwargs):
+                if args[0] == 'read':
+                    if kwargs.get('check', True):
+                        raise ExecutorError('HC_FAILED')
+                    return completed(args, 1)
+                return original(*args, **kwargs)
+            transport.hc = unreadable
+            self.assert_error(expected, transport.send, handle, 'next task')
+            self.assertFalse(any(argv[1] == 'send' for argv, _ in fake.calls))
+            if status == 'blocked':
+                self.assertEqual(transport.store.read(handle.run_id)['blocked_screen'], '')
+
+    def test_attach_is_read_only_and_cancel_revalidates_saved_terminal_addresses(self):
+        for target in ('local', 'workstation'):
+            transport, fake = self.transport(target); spec = task(); handle = transport.start(spec)
+            before = len(fake.calls)
+            self.assertEqual(transport.attach_target(handle), {'kind': 'hc', 'address': transport.address('t42')})
+            self.assertEqual(len(fake.calls), before)
+            transport.status = Mock(return_value=RunState.RUNNING)
+            transport.store.update(handle.run_id, terminal='other/t42')
+            self.assert_error('INVALID_TERMINAL', transport.cancel, handle)
+            self.assert_error('INVALID_TERMINAL', transport.attach_target, handle)
+            self.assert_error('INVALID_TERMINAL', transport.send, handle, 'next task')
+            self.assertEqual(len(fake.calls), before)
+            transport.store.update(handle.run_id, terminal='t42')
+            transport.cancel(handle)
+            self.assertEqual(fake.calls[-1][0], ['hc', 'kill', transport.address('t42')])
+            transport.store.update(handle.run_id, cleaned=True)
+            self.assertIsNone(transport.attach_target(handle))
+        transport, fake = self.transport(); spec = task()
+        transport.store.create(spec, transport='hc', target='local')
+        self.assertIsNone(transport.attach_target(transport.store.handle(spec.run_id)))
+
+    def test_existing_open_completed_session_can_receive_a_new_milestone(self):
+        transport, fake = self.transport(); spec = task(); handle = transport.start(spec)
+        self.terminal(transport, fake, spec, status='done')
+        transport.store.update(handle.run_id, 'succeeded', collected=True)
+        transport.send(handle, 'next milestone')
+        self.assertEqual(transport.store.read(handle.run_id)['state'], 'succeeded')
+        self.assertEqual(fake.calls[-1][0], ['hc', 'send', 't42', 'next milestone'])
+
+    def test_router_builds_cached_targets_with_the_existing_transport_backend_and_roots(self):
+        template, fake = self.transport(SETTINGS['laptop_machine'])
+        template.environ = {'OTEL_EXPORTER_OTLP_ENDPOINT': 'http://127.0.0.1:4318'}
+        fake.files[f'{LAPTOP_HOME}/.claude.json'] = claude_trusted('/srv/local/console')
+        router = ExecutorRouter(self.repos, template, command=FakeGit(), settings=self.settings, environ={})
+        local = router.hc_transport('local')
+        self.assertIs(local, router.hc_transport('local'))
+        self.assertIs(router.hc_transport(SETTINGS['laptop_machine']), template)
+        self.assertIs(local.command, fake)
+        self.assertIs(local.environ, template.environ)
+        self.assertEqual(local.store.root, template.store.root)
+        self.assertEqual(local.handoff, template.handoff)
+        handle = router.start(task(target='local'))
+        self.assertEqual((handle.target, handle.terminal), ('local', 't42'))
+        router = ExecutorRouter(self.repos, command=fake, settings=self.settings, environ={})
+        self.assertIs(router.hc_transport('local').command, fake)
+
+    def test_direct_transport_refuses_a_conflicting_explicit_target_before_preparation(self):
+        transport, fake = self.transport()
+        self.assert_error('RUN_TARGET_MISMATCH', transport.start, task(target='workstation'))
+        self.assertEqual(fake.calls, []); self.assertEqual(fake.git.calls, [])
+
+
+class TargetRouterTests(unittest.TestCase):
+    def setUp(self):
+        self.repos = {'console': Repository(Path('/srv/controller/console'), 'repos/console')}
+        self.settings = {**SETTINGS, 'default_target': 'local'}
+        self.git = FakeGit(); self.laptop = Mock(); self.cloud = Mock()
+        self.targets = {target: Mock() for target in ('local', 'workstation')}
+        self.factory = Mock(side_effect=lambda target: self.targets[target])
+        self.router = ExecutorRouter(self.repos, self.laptop, self.cloud, command=self.git,
+                                     settings=self.settings, environ={}, hc_factory=self.factory)
+
+    def test_trusted_work_honors_explicit_targets_and_default_precedence(self):
+        for target in ('local', 'workstation', SETTINGS['laptop_machine'], 'cloud'):
+            spec = task(target=target)
+            self.router.start(spec)
+            selected = self.cloud if target == 'cloud' else self.laptop if target == SETTINGS['laptop_machine'] else self.targets[target]
+            selected.start.assert_called_with(spec)
+        self.router.start(task()); self.targets['local'].start.assert_called()
+        self.assertEqual(self.factory.call_count, 2)  # Cached per named/local transport.
+        for settings, expected in ((SETTINGS, SETTINGS['laptop_machine']),
+                                    ({'trusted_repositories': SETTINGS['trusted_repositories']}, 'local'),
+                                    ({**self.settings, 'default_target': 'cloud'}, 'cloud')):
+            factory = Mock(); cloud = Mock()
+            router = ExecutorRouter(self.repos, cloud=cloud, command=FakeGit(), settings=settings, environ={}, hc_factory=factory)
+            router.start(task())
+            if expected == 'cloud':
+                cloud.start.assert_called_once(); factory.assert_not_called()
+            else:
+                factory.assert_called_once_with(expected)
+
+    def test_explicit_hc_targets_refuse_untrusted_or_dirty_sources_without_cloud_fallback(self):
+        for target in ('local', 'workstation'):
+            for scenario in ('unknown-repo', 'foreign-origin', 'foreign-ref', 'dirty'):
+                git = FakeGit(); cloud = Mock(); factory = Mock()
+                value = task(target=target, repo='foreign/repo') if scenario == 'unknown-repo' else task(target=target)
+                if scenario == 'foreign-origin': git.origin = b'git@github.com:foreign/repo.git'
+                if scenario == 'foreign-ref': git.ancestor = False
+                if scenario == 'dirty': git.dirty = True
+                router = ExecutorRouter(self.repos, cloud=cloud, command=git, settings=self.settings, environ={}, hc_factory=factory)
+                with self.subTest(target=target, scenario=scenario), self.assertRaises(ExecutorError) as failure:
+                    router.start(value)
+                self.assertEqual(failure.exception.code, 'DIRTY_WORKTREE' if scenario == 'dirty' else 'UNTRUSTED_REF')
+                cloud.start.assert_not_called(); factory.assert_not_called()
+
+    def test_only_automatic_or_explicit_cloud_routing_may_send_untrusted_work_to_cloud(self):
+        for dirty in (False, True):
+            self.git.ancestor = dirty; self.git.dirty = dirty
+            spec = task()
+            self.router.start(spec)
+            self.cloud.start.assert_called_with(spec)
+            self.factory.assert_not_called(); self.laptop.start.assert_not_called()
+        self.git.calls.clear()
+        spec = task(target='cloud', repo='foreign/repo')
+        self.router.start(spec)
+        self.cloud.start.assert_called_with(spec)
+        self.assertEqual(self.git.calls, [])
+
+    def test_git_errors_are_not_silently_rerouted_and_invalid_defaults_fail_closed(self):
+        self.git.fail = 'fetch'
+        with self.assertRaises(ExecutorError) as failure:
+            self.router.start(task())
+        self.assertEqual(failure.exception.code, 'GIT_FAILED')
+        self.cloud.start.assert_not_called(); self.factory.assert_not_called()
+        for target in (['local'], 'bad/path'):
+            router = ExecutorRouter(self.repos, command=FakeGit(), settings={**self.settings, 'default_target': target},
+                                    environ={}, hc_factory=self.factory)
+            with self.assertRaisesRegex(ExecutorError, 'INVALID_TARGET'):
+                router.start(task())
+        with self.assertRaisesRegex(ExecutorError, 'INVALID_TARGET'):
+            self.router.hc_transport([])
