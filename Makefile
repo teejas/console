@@ -14,7 +14,7 @@ setup:
 
 ci: test typecheck coverage secrets monitoring-coverage actionlint-local
 
-test: test-voice test-python test-observability test-ci test-desktop test-desktop-canvas
+test: test-orch test-voice test-python test-observability test-ci test-desktop test-desktop-canvas
 test-voice:
 	$(NODE) --test voice/test/*.test.mjs
 test-python:
@@ -63,3 +63,9 @@ voice-tls-rogue-test:
 .PHONY: test-phase2
 test-phase2:
 	$(NODE) --test voice/test/*phase2*.test.mjs voice/test/session-socket-transport.test.mjs voice/test/secretary-tool.test.mjs
+
+.PHONY: test-orch check-orch-codex
+test-orch:
+	$(NODE) --test orch-telemetry/test/*.test.mjs
+check-orch-codex:
+	$(NODE) orch-telemetry/scripts/check-codex-strings.mjs

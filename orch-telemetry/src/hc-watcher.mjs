@@ -1,0 +1,277 @@
+import { statSync, readdirSync, existsSync, unlinkSync } from 'node:fs';
+import path from 'node:path';
+import { writePrivateJson, writePrivateText } from '../../voice/src/private-state.mjs';
+import { readPrivateJson } from './task-store.mjs';
+import { MANAGED_ROLES, SCREEN_POLL_MS, STARTUP_WINDOW_MAX_MS, stateOf, harnessOf, quietStates,
+  screenHash, startupDialog } from './screen.mjs';
+import { drainReceipts } from './report-queue.mjs';
+import { safeKey, workerAlert } from './alert-router.mjs';
+
+export const noopTelemetry = { log() {}, count() {}, span() {} };
+const reportStat = file => { try { const s = statSync(file); return s.isFile() && s.size > 0 ? s.mtimeMs : 0; } catch { return 0; } };
+// Bound filesystem work; never follow symlinks or descend into dependency trees.
+export function worktreeStamp(root) {
+  if (!root) return 0;
+  let latest = 0, remaining = 2000;
+  const walk = (dir, depth) => {
+    if (depth > 6 || remaining <= 0) return;
+    try {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        if (--remaining < 0) break;
+        if (entry.isSymbolicLink() || ['.git', 'node_modules', '.venv', 'coverage'].includes(entry.name)) continue;
+        const file = path.join(dir, entry.name);
+        if (entry.isDirectory()) walk(file, depth + 1);
+        else latest = Math.max(latest, statSync(file).mtimeMs);
+      }
+    } catch { /* A disappearing worktree is handled by its terminal state. */ }
+  };
+  walk(root, 0); return latest;
+}
+
+export function localCommandTokens(command) {
+  if (typeof command !== 'string' || command.length > 64 * 1024 || /[;&|`$<>()\n]/.test(command)) return [];
+  const parts = command.match(/"[^"\n]*"|'[^'\n]*'|[^\s"']+/g) ?? [];
+  return parts.map(part => /^["']/.test(part) ? part.slice(1, -1) : part);
+}
+
+export class HcWatcher {
+  constructor({ store, router, now = Date.now, readScreen = async () => '', telemetry = noopTelemetry,
+    // Safe NB1 default until a harness has passed the trusted no-prompt probe.
+    startupWithoutTask = [], retryMode = 'B', sendIdle = null, readOrch = null, modeAValidated = false, modeAStillValid = () => modeAValidated }) {
+    if (retryMode === 'A' && (!modeAValidated || !sendIdle || !readOrch)) throw new Error('mode_a_requires_probe');
+    Object.assign(this, { store, router, now, readScreen, telemetry, startupWithoutTask, retryMode, sendIdle, readOrch, modeAStillValid });
+    this.file = path.join(store.dir, 'watcher-state.json');
+    this.saved = readPrivateJson(this.file, { spool: [], activeOrchBlockedIncident: null, blockedPendingSince: null, episodes: {} });
+    this.saved.episodes ??= {};
+    this.rows = new Map(); this.workers = new Map(); this.connected = false; this.lastHcHeartbeatMs = null;
+    this.lastHeartbeatWriteMs = -Infinity; this.lastAccountingMs = now(); this.idleSince = null;
+    this.syncFlag();
+  }
+  save() {
+    const serialized = JSON.stringify(this.saved);
+    if (serialized !== this.lastSaved) { writePrivateJson(this.file, this.saved); this.lastSaved = serialized; }
+    this.syncFlag();
+  }
+  syncFlag() {
+    const flag = path.join(this.store.dir, 'spool.flag');
+    if (this.saved.spool.length && !existsSync(flag)) writePrivateText(flag, 'pending\n');
+    else if (!this.saved.spool.length && existsSync(flag)) unlinkSync(flag);
+  }
+  observeLiveness() { this.connected = true; this.lastHcHeartbeatMs = this.now(); }
+  disconnect() { this.connected = false; }
+  snapshot(rows) {
+    const next = new Map(rows.map(row => [row.address, row]));
+    // Authoritative snapshots also acknowledge removed terminals, even after restart.
+    for (const task of this.store.list()) {
+      if (!task.closed && ((!next.has(task.terminal) && !task.terminal.includes('/')) || (next.has(task.terminal) && next.get(task.terminal).state !== 'live'))) {
+        this.ack(task.id, 'terminal_closed', true);
+      }
+      if (task.parentTaskId && !task.parentAcked) {
+        this.ack(task.parentTaskId, 'explicit_or_followup');
+        this.store.update(task.id, current => { current.parentAcked = true; });
+      }
+    }
+    this.rows = next;
+    for (const [address, worker] of this.workers) {
+      if (!next.has(address) || !MANAGED_ROLES.includes(next.get(address).labels?.role)) this.workers.delete(address);
+      else worker.row = next.get(address);
+    }
+    for (const row of rows) {
+      if (row.state !== 'live' || !MANAGED_ROLES.includes(row.labels?.role)) continue;
+      let worker = this.workers.get(row.address);
+      if (!worker) {
+        // NB5: startup begins when the managed role label first lands.
+        worker = { row, firstSeenAtMs: this.now(), seenKnownState: false, lastChangeMs: this.now(),
+          lastPollMs: -Infinity, hash: null, turn: row.turn, block: this.saved.episodes[row.address] ?? null };
+        this.workers.set(row.address, worker);
+      }
+      if (row.status?.state && stateOf(row) !== 'unknown') worker.seenKnownState = true;
+      if (row.status?.state === 'working' && worker.previousState !== 'working') {
+        const task = this.taskFor(row);
+        if (task) this.store.update(task.id, current => { current.lastWorkStartMs = this.now(); });
+      }
+      if (row.turn !== worker.turn) { worker.lastChangeMs = this.now(); worker.turn = row.turn; }
+      worker.previousState = row.status?.state; worker.row = row;
+    }
+    const orch = this.orch();
+    this.idleSince = orch?.status?.state === 'idle' ? this.idleSince ?? this.now() : null;
+  }
+  orch() { return [...this.rows.values()].find(row => row.name === 'orch' || row.labels?.role === 'orchestrator'); }
+  taskFor(row) {
+    const tasks = this.store.list();
+    const labeled = tasks.find(task => task.id === row.labels?.task_id && !task.closed);
+    return labeled ?? tasks.find(task => task.terminal === row.address && !task.closed);
+  }
+  ack(id, source, closed = false) {
+    const task = this.store.update(id, current => {
+      current.ackedAtMs = this.now(); current.ackedReportMtimeMs = Math.max(current.reportMtimeMs ?? 0, reportStat(current.reportPath));
+      current.pendingSinceMs = null; current.ackSource = source; current.closed ||= closed;
+    });
+    this.saved.spool = this.saved.spool.filter(item => item.taskId !== id); this.save();
+    return task;
+  }
+  enqueue({ taskId, source, target = 'orch', message }) {
+    const task = this.store.get(taskId);
+    if (!task || task.closed || source !== task.terminal || target !== 'orch'
+        || typeof message !== 'string' || !message.trim() || Buffer.byteLength(message) > 16 * 1024) throw new Error('invalid_spool_item');
+    if (!this.saved.spool.some(item => item.taskId === taskId)) {
+      this.saved.spool.push({ taskId, source, target, message, createdAtMs: this.now(), attempts: 0, nextAttemptMs: this.now() });
+      this.telemetry.log('hc.send_refused', { 'task.id': taskId }); this.save();
+    }
+  }
+  claim() {
+    // A durable lease is redeliverable after timeout: a hook dying after the HTTP
+    // response must not permanently drain the spool. Confirmation acks the lease.
+    const items = this.saved.spool.filter(item => !item.leaseUntilMs || item.leaseUntilMs <= this.now()).slice(0, 10);
+    for (const item of items) item.leaseUntilMs = this.now() + 30_000;
+    this.save(); return items.map(({ taskId, message }) => ({ taskId, message }));
+  }
+  hook(input) {
+    if (input.kind === 'confirm_claim' && Array.isArray(input.taskIds)) {
+      for (const id of input.taskIds) if (this.saved.spool.some(item => item.taskId === id && item.leaseUntilMs > this.now())) this.ack(id, 'hook_read');
+    } else if (input.kind === 'read_report' && typeof input.path === 'string') {
+      for (const task of this.store.list()) if (!task.closed && input.path === task.reportPath) this.ack(task.id, 'hook_read');
+    } else if (input.kind === 'bash_access') {
+      const tokens = localCommandTokens(input.command);
+      if (tokens.length && ['cat', 'head', 'tail', 'sed', 'rg'].includes(path.basename(tokens[0]))) {
+        for (const task of this.store.list()) if (!task.closed && tokens.slice(1).includes(task.reportPath)) this.ack(task.id, 'hook_read');
+      } else if (tokens.length >= 4 && path.basename(tokens[0]) === 'hc' && tokens[1] === 'send') {
+        const terminal = tokens[2];
+        for (const task of this.store.list()) if (!task.closed && task.terminal === terminal) this.ack(task.id, 'explicit_or_followup');
+      }
+    } else if (input.kind === 'followup' && typeof input.terminal === 'string') {
+      for (const task of this.store.list()) if (!task.closed && input.terminal === task.terminal) this.ack(task.id, 'explicit_or_followup');
+    }
+  }
+  scanReports() {
+    const orch = this.orch();
+    for (const original of this.store.list()) {
+      if (original.closed) continue;
+      const row = this.rows.get(original.terminal);
+      if (!row) continue;
+      const declared = row.labels?.report;
+      const reportPath = typeof declared === 'string' && path.isAbsolute(declared) ? declared : original.reportPath;
+      const mtime = reportStat(reportPath);
+      this.store.update(original.id, task => {
+        task.reportPath = reportPath;
+        const fresh = mtime >= task.dispatchStartedAtMs && mtime > 0;
+        const rearm = task.ackedAtMs == null || (mtime > task.ackedReportMtimeMs && task.lastWorkStartMs > task.ackedAtMs);
+        if (fresh && rearm && task.pendingSinceMs == null) {
+          task.pendingSinceMs = this.now(); task.orchWasBlockedAtReport = orch?.status?.state === 'blocked';
+          task.orchTurnAtReport = orch?.turn ?? 0;
+        }
+        task.reportMtimeMs = Math.max(task.reportMtimeMs ?? 0, mtime);
+      });
+      const task = this.store.get(original.id);
+      if (task.pendingSinceMs != null && !task.orchWasBlockedAtReport && orch?.state === 'live'
+          && ['idle', 'done', 'working'].includes(orch.status?.state) && orch.turn > task.orchTurnAtReport) this.ack(task.id, 'orch_turn_advanced');
+    }
+  }
+  startup(worker, harness) {
+    return ['codex', 'claude'].includes(harness) && stateOf(worker.row) === 'unknown'
+      && !worker.seenKnownState && this.now() - worker.firstSeenAtMs <= STARTUP_WINDOW_MAX_MS;
+  }
+  async pollWorker(worker) {
+    const row = worker.row, task = this.taskFor(row), harness = harnessOf(row, task);
+    const startup = this.startup(worker, harness), active = task && task.pendingSinceMs == null
+      && (task.ackedAtMs == null ? !(task.reportMtimeMs >= task.dispatchStartedAtMs)
+        : task.lastWorkStartMs > task.ackedAtMs && task.reportMtimeMs <= task.ackedReportMtimeMs);
+    if ((startup || active || (worker.block && !['unknown', 'blocked'].includes(stateOf(row)))) && this.now() - worker.lastPollMs >= SCREEN_POLL_MS) {
+      worker.lastPollMs = this.now();
+      try {
+        const text = await this.readScreen(row.address);
+        const hash = screenHash(text);
+        const stamp = `${task?.reportMtimeMs ?? 0}:${worktreeStamp(task?.worktree)}`;
+        if (hash !== worker.hash || stamp !== worker.stamp) worker.lastChangeMs = this.now();
+        worker.hash = hash; worker.stamp = stamp;
+        if (startup) {
+          const kind = startupDialog(text, harness);
+          const launch = task?.dispatchStartedAtMs ?? worker.firstSeenAtMs;
+          const genericArmed = Boolean(active) || this.startupWithoutTask.includes(harness);
+          if (kind || (genericArmed && this.now() - launch > 120_000 && this.now() - worker.lastChangeMs > 120_000)) {
+            worker.block ??= { since: this.now(), kind: kind ?? 'unknown', immediate: true, hash };
+          }
+        }
+        if (worker.block && !['unknown', 'blocked'].includes(stateOf(row)) && hash !== worker.block.hash) worker.block = null;
+      } catch { /* Screen read errors never become screen contents or alerts. */ }
+    }
+    if (row.status?.state === 'blocked') worker.block ??= { since: this.now(), kind: ['permission', 'question', 'auth'].includes(row.status.kind)
+      ? row.status.kind : 'permission', immediate: false, hash: worker.hash };
+    const alerts = [];
+    if (worker.block && (worker.block.immediate || this.now() - worker.block.since >= 180_000)) {
+      alerts.push(workerAlert('worker_blocked', row, `worker_blocked:${safeKey(row.address)}:${worker.block.since}`, worker.block.kind));
+    }
+    const timeout = Number(row.labels?.stall_timeout_s);
+    const stallMs = Number.isFinite(timeout) && timeout > 0 ? timeout * 1000 : harness === 'shell' ? 600_000 : 900_000;
+    if (!worker.block && !quietStates.has(row.status?.state) && (stateOf(row) !== 'unknown' || active)
+        && (active || stateOf(row) !== 'unknown') && worker.hash && this.now() - worker.lastChangeMs >= stallMs) {
+      alerts.push(workerAlert('stalled_run_no_output', row, `stalled:${safeKey(row.address)}:${worker.lastChangeMs}`));
+    }
+    return alerts;
+  }
+  async retry() {
+    if (this.retryMode === 'A' && !this.modeAStillValid()) { this.retryMode = 'B'; return; }
+    if (this.retryMode !== 'A' || this.idleSince == null || this.now() - this.idleSince < 5000) return;
+    for (const item of [...this.saved.spool]) {
+      if (item.nextAttemptMs > this.now()) continue;
+      const status = await this.readOrch();
+      if (status.state !== 'idle' || status.dialog || status.draft) return;
+      try { await this.sendIdle(item.message); this.ack(item.taskId, 'hc_send_delivered'); }
+      catch {
+        item.nextAttemptMs = this.now() + [10_000, 30_000, 60_000][Math.min(item.attempts++, 2)]; this.save();
+      }
+    }
+  }
+  async tick() {
+    drainReceipts(this);
+    this.saved.spool = this.saved.spool.filter(item => {
+      const task = this.store.get(item.taskId);
+      return task && !task.closed && !(task.ackedAtMs >= item.createdAtMs && task.pendingSinceMs == null);
+    });
+    this.scanReports();
+    const desired = [];
+    // Two reads at a time; each injected production read has a bounded timeout.
+    const workers = [...this.workers.values()];
+    for (let i = 0; i < workers.length; i += 2) desired.push(...(await Promise.all(workers.slice(i, i + 2).map(worker => this.pollWorker(worker)))).flat());
+    const orch = this.orch();
+    const tasks = this.store.list().filter(task => !task.closed && task.pendingSinceMs != null);
+    const ids = [...new Set([...tasks.map(task => task.id), ...this.saved.spool.map(item => item.taskId)])];
+    if (ids.length && orch?.status?.state === 'blocked') this.saved.blockedPendingSince ??= this.now();
+    else this.saved.blockedPendingSince = null;
+    if (!this.saved.activeOrchBlockedIncident && this.saved.blockedPendingSince != null
+        && this.now() - this.saved.blockedPendingSince >= 120_000) {
+      this.saved.activeOrchBlockedIncident = { key: `orch_blocked_pending:${ids[0]}` }; this.save();
+    }
+    if (!ids.length) this.saved.activeOrchBlockedIncident = null;
+    if (this.saved.activeOrchBlockedIncident) {
+      desired.push({ ...this.saved.activeOrchBlockedIncident, kind: 'orch_blocked_with_pending_work',
+        title: `alert: orch blocked with ${ids.length} pending reports`, voice: null });
+    } else if (orch?.status?.state !== 'blocked') {
+      for (const task of tasks) {
+        const row = this.rows.get(task.terminal);
+        if (MANAGED_ROLES.includes(row?.labels?.role) && quietStates.has(row.status?.state)
+            && this.now() - task.pendingSinceMs >= 300_000) desired.push(workerAlert('unacked_report', row, `unacked_report:${task.id}`));
+      }
+      for (const item of this.saved.spool) if (this.now() - item.createdAtMs >= 300_000) {
+        const row = this.rows.get(item.source);
+        if (row && !desired.some(alert => alert.key === `unacked_report:${item.taskId}`)) desired.push(workerAlert('hc_send_refused', row, `send_refused:${item.taskId}`));
+      }
+    }
+    this.saved.episodes = Object.fromEntries([...this.workers].filter(([, worker]) => worker.block).map(([address, worker]) => [address, worker.block]));
+    this.save();
+    await this.router.reconcile(desired);
+    await this.retry();
+    const elapsed = Math.max(0, this.now() - this.lastAccountingMs) / 1000;
+    for (const row of this.rows.values()) if (row.state === 'live' && (MANAGED_ROLES.includes(row.labels?.role) || row === orch)) {
+      this.telemetry.count('orch.state.seconds', elapsed, { 'orch.state': stateOf(row), 'worker.harness': harnessOf(row, this.taskFor(row)) });
+    }
+    this.lastAccountingMs = this.now();
+    if (this.connected && this.lastHcHeartbeatMs != null && this.now() - this.lastHcHeartbeatMs <= 30_000
+        && this.now() - this.lastHeartbeatWriteMs >= 60_000) {
+      writePrivateJson(path.join(this.store.dir, 'watcher-heartbeat.json'), { updated_at_ms: this.now(), pid: process.pid,
+        hc_connected: true, last_hc_heartbeat_ms: this.lastHcHeartbeatMs });
+      this.lastHeartbeatWriteMs = this.now();
+    }
+    return desired;
+  }
+}

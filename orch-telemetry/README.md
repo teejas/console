@@ -1,0 +1,159 @@
+# Orchestrator watcher
+
+`orch-watch` detects blocked workers, stalled tasks, and completed reports waiting
+behind the coordinator. It is a standalone local process; PR 1 has no OTel SDK
+or collector dependency. Nothing starts when this repository is installed.
+
+Tests use temporary private state, fake clocks, fake hc streams, and mock sinks:
+
+```sh
+make test-orch
+make check-orch-codex  # Local contract check; requires installed Codex 0.173.0.
+make ci
+```
+
+`test/fixtures/codex-0.173-trust.txt` is a real `hc read --lines 60` capture from
+Codex 0.173.0 in a new, untrusted, empty Git repository, captured 2026-12-04. Only
+the scratch path was replaced with `/tmp/example-project`. No trust or permission
+prompt was answered. Startup update checks were disabled for that invocation;
+the earlier update dialog was closed by killing its scratch process.
+
+## Register work and report
+
+Launch and label a worker, then register its actual assignment before sending its
+brief. Merely priming a persistent terminal to wait for work creates no task.
+Metadata and reports remain private; use absolute paths for files.
+
+```sh
+hc label t7 role=implementation branch=example report=/tmp/example/report.md
+node orch-telemetry/bin/orch-task.mjs register \
+  --terminal t7 --role implementation --harness codex \
+  --branch example --report /tmp/example/report.md --worktree /tmp/example
+# Save the returned opaque task id in the private brief and the terminal label:
+hc label t7 task_id=tsk_1234abcd
+node orch-telemetry/bin/hc-report.mjs --task tsk_1234abcd --source t7 'Report ready'
+node orch-telemetry/bin/orch-task.mjs ack tsk_1234abcd
+node orch-telemetry/bin/orch-task.mjs finish tsk_1234abcd shipped
+```
+
+`register --parent ID` gives a review its parent's trace id and acknowledges the
+parent handoff. A successful `hc-report` acknowledges delivery immediately. A
+refused or uncertain send is spooled and returns 3; exit 1 means neither delivery
+nor a durable local receipt could be confirmed. If the watcher is down, the
+wrapper writes a private receipt for ingestion after restart. Report bodies and
+raw send messages are never printed by the wrapper.
+
+The watcher checks nonempty report mtimes at least every 30 seconds (currently
+once per tick), as well as hc state changes. Delivery acknowledgements come from
+`hc-report`, a nonblocked coordinator turn advance, successful report reads in a
+verified coordinator hook, explicit ack/follow-up, review registration, or worker
+closure. A cosmetic same-turn rewrite cannot re-arm delivery. A new work turn
+and a newer report are both required. Terminal closure permanently closes a task.
+Bash read/follow-up recognition intentionally accepts only simple literal commands;
+complex shell commands can use explicit `orch-task ack`.
+
+## Configuration
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `ORCH_WATCH_STATE_DIR` | `~/.local/state/console-orch` | Private tasks, spool, alert records, token, heartbeat |
+| `ORCH_WATCH_PORT` | `4792` | Bearer-authenticated HTTP listener on `127.0.0.1` |
+| `ORCH_HC_BIN` | `hc` | Installed hc; use an absolute path for Mode A |
+| `ORCH_WATCH_RETRY_MODE` | `B` | Hook-only delivery; `A` requires a passing current probe |
+| `ORCH_STARTUP_KNOWN_IDLE` | empty | Comma-separated `codex,claude`, only after trusted no-prompt checks pass |
+| `ORCH_TODOIT_BIN` | `todoit` | Todoit executable on the destination machine |
+| `ORCH_TODOIT_MACHINE` | unset | If set, call todoit through `hc exec --on MACHINE` |
+| `ORCH_WATCH_HEARTBEAT_PATH` | unset | Opt-in hook and voice-server liveness checks |
+
+Directories must be owned by the current user and mode 0700; files are atomic
+0600 writes. Existing insecure state is rejected. A second watcher with the same
+state directory cannot start. A crash can leave `watcher.lock` or `tasks.lock`;
+inspect the owning process before removing a stale lock and restarting.
+
+All watcher endpoints require its separate `hook-token` via `loadHookToken`.
+Voice notices reuse `voice/bin/notify.mjs` and the voice server's own token and
+configuration. Their credentials are independent.
+
+Todoit adds use priority 1 and a due time of the destination machine's following
+midnight. Durable markers prevent duplicate rows after lost responses. Existing
+`decide:` rows mentioning the worker or its private branch are reused without
+ownership; the watcher never auto-completes those manual rows. Sink failures
+remain on disk and retry after the laptop wakes. Herdr receives one OSC 9 per
+episode and an OSC 7501 badge while alerts remain active. Voice uses fixed safe
+phrases only, never screen text or branch names. Explicit `blocked` workers are
+spoken by the existing `BlockedAlerts` path, with zero extra watcher voice calls.
+
+## Activation checklist (separate approval)
+
+1. Review the PR and approve activation. Keep all state and actual host paths out
+   of this public repository. Set the todoit destination variables to the existing
+   queue owner. Do not install a launch agent.
+2. Run fresh Codex and Claude with no prompt in a trusted scratch directory and
+   inspect `hc get` for up to 120 seconds. If a harness reports a known idle state,
+   it may be added to `ORCH_STARTUP_KNOWN_IDLE`. If it does not, leave it absent:
+   its generic 120-second static-screen alert requires an active unreported task.
+   Per-harness trust-screen detection remains active without any task record.
+   Never answer trust/permission prompts during these checks.
+3. Default to Mode B. If Mode A is desired, run the explicit scratch diagnostic:
+   `ORCH_HC_BIN=/absolute/path/to/hc node orch-telemetry/scripts/probe-hc-send-if.mjs`.
+   It uses disposable programs reporting synthetic OSC states, testing both the
+   quiet-wait race and a block between paste and Enter. It never answers a real
+   dialog. A scratch `PostToolUse` hook with matcher `AskUserQuestion` must run
+   `node /absolute/repo/orch-telemetry/scripts/record-hook-probe.mjs`. Set its
+   private `ORCH_HOOK_PROBE_FILE` output path in that scratch launch environment
+   and use the same path when invoking the send probe. This independently confirms
+   `PostToolUse` after a scratch `AskUserQuestion` answer. The logger saves only the event, tool
+   name, verification result, and time; no question or answer is saved.
+   Without both races and that evidence the result is FAIL and Mode B remains
+   required. Proof expires after 24 hours and is bound to the hc binary hash.
+4. Start a kept background terminal with the chosen private environment:
+   `hc run --bg --keep --name orch-watch node /absolute/repo/orch-telemetry/bin/orch-watch.mjs`.
+   This is the first step that enables alerts. No watcher is started by tests.
+5. Set `ORCH_WATCH_HEARTBEAT_PATH` to the private heartbeat file in the coordinator's
+   launch environment. Keep the existing identity checks. Use the checked-in
+   `voice/hooks/inject-voice-inbox.mjs` for synchronous `UserPromptSubmit`,
+   `PostToolUse`, and `PostToolUseFailure` hooks, and `stop-voice-reply.mjs` for
+   `Stop`. Merge with existing hook entries rather than replacing them. These
+   hooks must remain synchronous to return `hookSpecificOutput.additionalContext`.
+   No `StopFailure` context is used. Mode B never sends hc wake-ups.
+6. For the voice-server stale watcher check, set the same heartbeat path in its
+   launch environment and restart only after separate approval. Its 60-second
+   maintenance check opens one row after two consecutive stale ticks. Test
+   todoit add/update/complete, background OSC rendering, hook delivery, and
+   heartbeat staleness for one minute with a scratch task.
+
+Rollback: `hc kill orch-watch`, remove the new hook/environment entries, and
+restart only processes whose environment was changed. Preserve private state
+until pending reports and alert rows have been reconciled.
+
+## Limits
+
+Only roles `implementation`, `pr-review`, `pr-watch`, and `planning` are managed.
+Unlabeled sessions, servers, secretary, and standalone coordinator dialogs do not
+alert. Harness resolution is task record, then hc `status.app`, then the exact
+basename of `foreground.argv[0]`; command arguments and `foreground.name` are
+never scanned for harness names.
+
+Screen reads are capped at 60 lines / 128 KiB, with concurrency 2 and a 20-second
+per-worker cadence, for active unreported tasks or a Codex/Claude startup window.
+The 30-minute window begins when its managed role is first observed and resets
+in memory on watcher restart. Resolving an existing block may perform one final
+read after a known state returns. Static-screen startup fallback is conservatively
+task-gated until a harness passes the trusted-startup check. Codex confirmation
+matching is intentionally omitted; trust matching uses the captured UI strings.
+Worktree progress scans stop at 2,000 entries / six levels and skip dependency
+trees and symlinks; deeper activity can require an explicit stall timeout label.
+
+An open coordinator-backlog incident freezes one key until *all* pending work
+drains, across working/blocked flips and partial acknowledgements. Standalone
+dialogs never open one. Mode B reports wait for the next verified coordinator
+hook if the coordinator has no active turn. Claims use a 30-second lease before
+confirmation, allowing recovery if a hook fails before delivery.
+
+An off-call voice notice is not retried at the next call; todoit and Herdr remain
+the durable/desktop surfaces. A null-to-blocked transition can cause one repeat
+spoken notice from existing `BlockedAlerts`, with no extra watcher alert row.
+A hung hc stream stops the heartbeat even if the watcher event loop is alive.
+If neither coordinator hooks nor the manually started voice server run, there is
+no independent stale watcher detection. No launchd supervision or phone push is
+included. No live activation or collector validation is claimed by fixture tests.

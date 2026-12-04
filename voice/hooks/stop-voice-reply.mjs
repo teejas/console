@@ -1,3 +1,4 @@
+import { watcherHookContext, mergeHookContext } from '../src/orch-watch.mjs';
 import { pathToFileURL } from 'node:url';
 import { voiceEnv, voiceStateDir } from '../src/config.mjs';
 import { effectiveState, readInbox, sameSession } from '../src/inbox.mjs';
@@ -8,7 +9,7 @@ const failureTypes = new Set(['rate_limit', 'authentication_failed', 'oauth_org_
   'account_on_hold', 'billing_error', 'invalid_request', 'model_not_found', 'server_error',
   'max_output_tokens', 'cloud_credential_error', 'unknown']);
 
-export async function stopVoiceReply({ input, env = process.env, fetchImpl = fetch, now = Date.now,
+async function stopVoiceOnly({ input, env = process.env, fetchImpl = fetch, now = Date.now,
   identityImpl = hookIdentity, signal = hookSignal(), ...options }) {
   try {
     env = voiceEnv(env);
@@ -57,6 +58,20 @@ export async function stopVoiceReply({ input, env = process.env, fetchImpl = fet
     }
     try { await hookPost('state', { ...identity, hookEvent }, { env, fetchImpl, signal }); } catch {}
     return answered;
+  } catch { return false; }
+}
+
+/** @param {any} options */
+export async function stopVoiceReply(options) {
+  try {
+    const { input, env = process.env, identityImpl = hookIdentity, signal = hookSignal() } = options;
+    if (!isTopLevelHook(input) || !['Stop', 'StopFailure'].includes(input.hook_event_name)) return false;
+    const identity = await withinDeadline(() => identityImpl({ ...options, input, env, signal }), signal);
+    if (!identity) return false;
+    const extra = input.hook_event_name === 'Stop' && !input.stop_hook_active
+      ? await watcherHookContext({ input, env, fetchImpl: options.fetchImpl, now: options.now }) : null;
+    const output = await stopVoiceOnly({ ...options, identityImpl: async () => identity, signal });
+    return mergeHookContext(output, extra);
   } catch { return false; }
 }
 

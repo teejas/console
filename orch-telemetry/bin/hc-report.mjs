@@ -1,0 +1,33 @@
+#!/usr/bin/env node
+import { parseArgs } from 'node:util';
+import { pathToFileURL } from 'node:url';
+import { exec } from '../src/hc-client.mjs';
+import { queueReceipt } from '../src/report-queue.mjs';
+import { watcherPost } from '../src/client.mjs';
+
+export async function hcReport(args, { env = process.env, execImpl = exec, post = watcherPost, queue = queueReceipt } = {}) {
+  try {
+    const { values, positionals } = parseArgs({ args, allowPositionals: true, options: { task: { type: 'string' }, source: { type: 'string' } } });
+    if (!/^tsk_[a-f0-9]{8}$/.test(values.task || '') || !values.source || positionals.length !== 1 || !positionals[0].trim()) return 2;
+    let delivered = false;
+    try {
+      const result = await execImpl(env.ORCH_HC_BIN || 'hc', ['send', '--json', 'orch', positionals[0]],
+        { encoding: 'utf8', timeout: 10_000, maxBuffer: 64 * 1024, shell: false });
+      const send = JSON.parse(result.stdout);
+      delivered = Number.isInteger(send.turn) && !send.error;
+    } catch { /* Any uncertain/refused send is spooled without printing the body. */ }
+    if (delivered) {
+      try { await post('report-delivered', { taskId: values.task }, { env }); }
+      catch { queue({ taskId: values.task, source: values.source, delivered: true }, { env }); }
+      return 0;
+    }
+    const receipt = { taskId: values.task, source: values.source, target: 'orch', message: positionals[0] };
+    try { await post('spool-enqueue', receipt, { env }); }
+    catch { queue(receipt, { env }); }
+    return 3;
+  } catch { return 1; }
+}
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  process.exitCode = await hcReport(process.argv.slice(2));
+  if (process.exitCode === 1) process.stderr.write('report_delivery_unavailable\n');
+}

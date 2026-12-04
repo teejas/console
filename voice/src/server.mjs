@@ -1,3 +1,6 @@
+import { promisify } from 'node:util';
+import { WatcherLiveness } from './orch-watch.mjs';
+import { todoitSink } from '../../orch-telemetry/src/sinks.mjs';
 import { wasEscalationSent, escalationHandbackTiming } from './secretary-escalations.mjs';
 import { randomUUID } from 'node:crypto';
 import { SessionSocketTransport, readTarget, registerSocket, loadSocketRegistration, TESTED_CLAUDE_SOCKET_VERSIONS } from './session-socket-transport.mjs';
@@ -93,14 +96,14 @@ export function loadTailnetTlsCredentials(config, { now = Date.now } = {}) {
 /**
  * @param {{ config: any, apiKey: string, fetchImpl?: typeof fetch, WebSocketImpl?: typeof WebSocket,
  *   transport?: any, bridgeSetTimer?: any, bridgeClearTimer?: any, hcExecFileImpl?: any, deliverySetTimer?: any, deliveryClearTimer?: any, readTargetImpl?: any, socketTransport?: any, hookToken?: string, canvasToken?: string, canvasStore?: CanvasStore,
- *   todoitExecFileImpl?: any, dashboardAssets?: DashboardAssets, stateDir?: string, now?: () => number,
+ *   todoitExecFileImpl?: any, dashboardAssets?: DashboardAssets, watcherHeartbeatPath?: string, stateDir?: string, now?: () => number,
  *   closeTimeoutMs?: number, closeRetryMs?: number, statusRetentionMs?: number, hookIdleSettleMs?: any,
  *   screenStabilityMs?: any, readOrchestratorStatus?: any, readManagedTerminalsImpl?: any, log?: (entry: any) => void,
  *   telemetry?: ReturnType<typeof createTelemetry>, tailnetWhois?: import('./tailnet-whois.mjs').TailnetWhois,
  *   allowLoopbackTlsForTest?: boolean }} options
  */
 export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketImpl = WebSocket,
-  transport, bridgeSetTimer, bridgeClearTimer, hcExecFileImpl, deliverySetTimer, deliveryClearTimer, readTargetImpl, socketTransport, hookToken, canvasToken, canvasStore, todoitExecFileImpl, dashboardAssets = new DashboardAssets({ file: indexUrl }), stateDir = config.stateDir, now = Date.now, closeTimeoutMs = 10_000,
+  transport, bridgeSetTimer, bridgeClearTimer, hcExecFileImpl, deliverySetTimer, deliveryClearTimer, readTargetImpl, socketTransport, hookToken, canvasToken, canvasStore, todoitExecFileImpl, dashboardAssets = new DashboardAssets({ file: indexUrl }), watcherHeartbeatPath = process.env.ORCH_WATCH_HEARTBEAT_PATH, stateDir = config.stateDir, now = Date.now, closeTimeoutMs = 10_000,
   closeRetryMs = 10_000, statusRetentionMs = 30_000, hookIdleSettleMs, screenStabilityMs, readOrchestratorStatus, readManagedTerminalsImpl,
   log = createJsonlLogger(config), telemetry = createTelemetry(), tailnetWhois, allowLoopbackTlsForTest = false }) {
   if (config.host !== '127.0.0.1') throw new Error('Server must bind to 127.0.0.1');
@@ -263,6 +266,10 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
   const deliveryTimer = clientMode ? setInterval(() => { void delivery.poll(); }, 2000) : null;
   const retentionTimer = clientMode ? setInterval(() => inbox.compact(), 3_600_000) : null;
   deliveryTimer?.unref(); retentionTimer?.unref();
+  const watcherLiveness = watcherHeartbeatPath ? new WatcherLiveness({ file: watcherHeartbeatPath, now,
+    todoit: todoitSink({ bin: config.todoitBin, ...(todoitExecFileImpl ? { execImpl: promisify(todoitExecFileImpl) } : {}) }) }) : null;
+  const watcherMaintenanceTimer = watcherLiveness ? setInterval(() => { void watcherLiveness.tick(); }, 60_000) : null;
+  watcherMaintenanceTimer?.unref();
 
   function surfacePriorSessionReplies({ includeSameSession = false } = {}) {
     if (!active?.started || active.closing || active.ended) return;
@@ -471,7 +478,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
       syncOrchIdleFlag(false);
       dashboardAssets.close(); settings.close();
       canvasHandler?.closeAllStreams();
-      clearInterval(deliveryTimer); clearInterval(retentionTimer); delivery?.close();
+      clearInterval(deliveryTimer); clearInterval(retentionTimer); clearInterval(watcherMaintenanceTimer); delivery?.close();
       if (creating) { try { await creating; } catch {} }
       const tracked = [...sessions.values()];
       for (const session of tracked) { clearTimeout(session.retryTimer); clearTimeout(session.pruneTimer); }

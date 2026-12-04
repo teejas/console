@@ -1,0 +1,94 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync, utimesSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { heartbeatStale, watcherHookContext, mergeHookContext, WatcherLiveness } from '../src/orch-watch.mjs';
+import { ensureHookToken } from '../src/config.mjs';
+import { injectVoiceInbox } from '../hooks/inject-voice-inbox.mjs';
+import { stopVoiceReply } from '../hooks/stop-voice-reply.mjs';
+
+function fixture(t) {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'voice-orch-watch-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'watcher-heartbeat.json');
+  let clock = Date.now();
+  const fresh = () => { writeFileSync(file, '{}', { mode: 0o600 }); utimesSync(file, new Date(clock), new Date(clock)); };
+  fresh(); ensureHookToken(dir);
+  const env = { ORCH_WATCH_STATE_DIR: dir, ORCH_WATCH_HEARTBEAT_PATH: file, VOICE_STATE_DIR: dir };
+  return { dir, file, env, fresh, now: () => clock, advance: ms => { clock += ms; } };
+}
+
+test('per-turn heartbeat fast path needs no HTTP; stale warning once per 15 minutes', async t => {
+  const f = fixture(t), input = { hook_event_name: 'UserPromptSubmit' }; let requests = 0;
+  const options = { ...f, input, fetchImpl: async () => { requests++; throw new Error(); } };
+  assert.equal(heartbeatStale(f.file, f.now()), false);
+  assert.equal(await watcherHookContext(options), null); assert.equal(requests, 0);
+  f.advance(180_001);
+  const output = await watcherHookContext(options); assert.match(output.hookSpecificOutput.additionalContext, /heartbeat stale/);
+  assert.equal(await watcherHookContext(options), null); assert.equal(requests, 0);
+  f.advance(900_000); assert.ok(await watcherHookContext(options));
+  f.fresh(); assert.equal(await watcherHookContext(options), null);
+  assert.equal(await watcherHookContext({ ...options, env: {} }), null);
+  assert.equal(await watcherHookContext({ ...options, input: { hook_event_name: 'StopFailure' } }), null);
+  assert.equal(heartbeatStale(path.join(f.dir, 'missing'), f.now()), true);
+});
+
+for (const hookEvent of ['PostToolUse', 'PostToolUseFailure', 'UserPromptSubmit', 'Stop']) {
+  test(`Mode B ${hookEvent} outputs additionalContext, confirms lease, and fails open`, async t => {
+    const f = fixture(t), calls = []; writeFileSync(path.join(f.dir, 'spool.flag'), 'pending', { mode: 0o600 });
+    const options = { ...f, input: { hook_event_name: hookEvent }, fetchImpl: async (url, init) => {
+      calls.push([url, JSON.parse(init.body), init]);
+      return { ok: true, json: async () => url.endsWith('/spool-claim') ? { items: [{ taskId: 'tsk_1234abcd', message: 'worker report ready' }] } : { ok: true } };
+    } };
+    const output = await watcherHookContext(options);
+    assert.equal(output.hookSpecificOutput.hookEventName, hookEvent);
+    assert.match(output.hookSpecificOutput.additionalContext, /worker report ready/);
+    assert.equal(calls.length, 2); assert.deepEqual(calls[1][1], { kind: 'confirm_claim', taskIds: ['tsk_1234abcd'] });
+    assert.ok(calls.every(([, , init]) => init.headers.Authorization.startsWith('Bearer ')));
+    assert.equal(await watcherHookContext({ ...options, fetchImpl: async () => { throw new Error('down'); } }), null);
+    assert.equal(await watcherHookContext({ ...options, fetchImpl: async () => ({ ok: false }) }), null);
+    assert.equal(await watcherHookContext({ ...options, fetchImpl: async () => ({ ok: true, json: async () => ({}) }) }), null);
+    assert.equal(await watcherHookContext({ ...options, env: { ...f.env, ORCH_WATCH_PORT: 'bad' } }), null);
+  });
+}
+
+test('successful Read and Bash access are sent locally; hook output merges without losing decisions', async t => {
+  const f = fixture(t), calls = [];
+  const fetchImpl = async (url, init) => { calls.push(JSON.parse(init.body)); return { ok: true, json: async () => ({}) }; };
+  await watcherHookContext({ ...f, fetchImpl, input: { hook_event_name: 'PostToolUse', tool_name: 'Read', tool_input: { file_path: '/tmp/example/report.md' } } });
+  await watcherHookContext({ ...f, fetchImpl, input: { hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: { command: "cat '/tmp/example/report.md'" } } });
+  assert.deepEqual(calls, [{ kind: 'read_report', path: '/tmp/example/report.md' }, { kind: 'bash_access', command: "cat '/tmp/example/report.md'" }]);
+  const extra = { hookSpecificOutput: { hookEventName: 'Stop', additionalContext: 'pending reports' } };
+  const previous = { decision: 'block', reason: 'existing reason', hookSpecificOutput: { hookEventName: 'Stop', additionalContext: 'voice transcript' } };
+  assert.equal(mergeHookContext(previous, extra).decision, 'block');
+  assert.equal(mergeHookContext(previous, extra).hookSpecificOutput.additionalContext, 'voice transcript\n\npending reports');
+  assert.equal(mergeHookContext(null, extra), extra); assert.equal(mergeHookContext(previous, null), previous);
+});
+
+test('hook integration requires verified top-level identity and preserves watcher feedback if voice is down', async t => {
+  const f = fixture(t); f.advance(180_001);
+  const input = { hook_event_name: 'UserPromptSubmit', session_id: 'test-session', prompt: 'hello' };
+  const options = { ...f, input, identityImpl: async () => ({ terminalId: 't1', sessionId: 'test-session', interactivePid: 123 }), fetchImpl: async () => { throw new Error('voice down'); } };
+  assert.equal(await injectVoiceInbox({ ...options, identityImpl: async () => null }), null);
+  assert.equal(await injectVoiceInbox({ ...options, input: { ...input, agent_id: 'subagent' } }), null);
+  const output = await injectVoiceInbox(options); assert.match(output.hookSpecificOutput.additionalContext, /heartbeat stale/);
+  f.advance(900_000);
+  const stopped = await stopVoiceReply({ ...options, input: { ...input, hook_event_name: 'Stop' } });
+  assert.match(stopped.hookSpecificOutput.additionalContext, /heartbeat stale/);
+  assert.equal(await stopVoiceReply({ ...options, identityImpl: async () => null, input: { ...input, hook_event_name: 'Stop' } }), false);
+  assert.equal(await stopVoiceReply({ ...options, input: { ...input, hook_event_name: 'StopFailure' } }), false);
+});
+
+test('voice maintenance opens one durable stale row after two ticks, retries sink failure, completes on recovery', async t => {
+  const f = fixture(t), calls = []; let asleep = true;
+  const todoit = { find: async () => null, open: async alert => {
+    if (asleep) throw new Error('asleep'); calls.push(['add', alert]); return { id: 'row', owned: true };
+  }, complete: async id => calls.push(['complete', id]) };
+  const check = new WatcherLiveness({ file: f.file, now: f.now, todoit });
+  f.advance(180_001); await check.tick(); assert.equal(calls.length, 0);
+  await check.tick(); assert.equal(calls.length, 0); asleep = false;
+  await check.tick(); await check.tick(); assert.equal(calls.length, 1); assert.equal(calls[0][1].title, 'alert: orch-watch dead or hung');
+  check.busy = true; await check.tick(); assert.equal(calls.length, 1); check.busy = false;
+  f.fresh(); await check.tick(); assert.deepEqual(calls.at(-1), ['complete', 'row']);
+  await check.tick(); assert.equal(calls.length, 2);
+});

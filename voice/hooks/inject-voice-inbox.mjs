@@ -1,8 +1,9 @@
+import { watcherHookContext, mergeHookContext } from '../src/orch-watch.mjs';
 import { voiceEnv } from '../src/config.mjs';
 import { pathToFileURL } from 'node:url';
 import { hookIdentity, hookPost, pendingFlag, readHookInput, reminder, hookSignal, withinDeadline, isTopLevelHook } from './hook-client.mjs';
 
-export async function injectVoiceInbox({ input, env = process.env, identityImpl = hookIdentity, signal = hookSignal(), ...options }) {
+async function injectVoiceOnly({ input, env = process.env, identityImpl = hookIdentity, signal = hookSignal(), ...options }) {
   try {
     env = voiceEnv(env);
     if (!isTopLevelHook(input)) return null;
@@ -30,6 +31,20 @@ export async function injectVoiceInbox({ input, env = process.env, identityImpl 
     }
     const result = await hookPost('claim', { ...identity, hookEvent, ...(env.CLAUDE_CODE_MESSAGING_SOCKET ? { socketPath: env.CLAUDE_CODE_MESSAGING_SOCKET } : {}) }, { env, ...options, signal });
     return result.ok ? reminder(result.entry, hookEvent) : null;
+  } catch { return null; }
+}
+
+// Resolve the existing top-level interactive identity once for both hook clients.
+/** @param {any} options */
+export async function injectVoiceInbox(options) {
+  try {
+    const { input, env = process.env, identityImpl = hookIdentity, signal = hookSignal() } = options;
+    if (!isTopLevelHook(input)) return null;
+    const identity = await withinDeadline(() => identityImpl({ ...options, input, env, signal }), signal);
+    if (!identity) return null;
+    const extra = await watcherHookContext({ input, env, fetchImpl: options.fetchImpl, now: options.now });
+    const output = await injectVoiceOnly({ ...options, identityImpl: async () => identity, signal });
+    return mergeHookContext(output, extra);
   } catch { return null; }
 }
 
