@@ -451,8 +451,8 @@ SendMessage requires exact orch/@orch, no alternate session routing, and a
 `[voice-escalation:<v-id>]` prefix matching an acked or recently answered front
 request. PreToolUse creates an exclusive 60-second reservation; PostToolUse marks
 it sent, and PostToolUseFailure releases it. Reservations belong to their native
-tool-use IDs so a late failure cannot clear another call. State lives privately
-in `front-escalations.json`; an interrupted operation lock fails closed until
+tool-use IDs so a late failure cannot clear another call. Send dedupe lasts four hours; minimal sent provenance is retained through the
+24-hour maximum update window. State lives privately in `front-escalations.json`; an interrupted operation lock fails closed until
 an operator inspects and removes it. The gate blocks on policy denial, malformed
 input, missing script, spawn failure, timeout and uncaught errors (`onFailure:
 block`, shell `|| exit 2`, and in-process handlers).

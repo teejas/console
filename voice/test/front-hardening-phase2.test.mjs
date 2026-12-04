@@ -59,7 +59,7 @@ test('reservation expiry permits retry, but stale failure cannot clear a newer r
   f.inbox.answer('v-2', {}); f.advance(300001);
   assert.equal(await decision({ ...f.options, input: f.input('PreToolUse', 'v-2', 'after-five-minutes') }), 'deny');
   // Sent records expire without losing a newer active request's reservation.
-  assert.equal(reserveEscalation(f.dir, 'v-new', 'new', f.now + 14_400_001), true);
+  assert.equal(reserveEscalation(f.dir, 'v-new', 'new', f.now + 86_400_001), true);
   assert.equal(readEscalations(f.dir).records.some(record => record.id === 'v-1'), false);
 });
 test('recent answered requests may escalate, while pending, unknown, malformed and non-front requests cannot', async t => {
@@ -208,4 +208,20 @@ test('registration uses its own 8.5 second signal through a classification delay
     execImpl: async () => ({ stdout: '2.1.336' }), fetchImpl: async () => Response.json({ ok: true }),
   });
   assert.equal(durations[0], 8500); assert.equal(attempts, 2);
+});
+
+
+test('sent provenance survives housekeeping for a configured update window longer than four hours', t => {
+  const f = fixture(t); f.create(); f.inbox.answer('v-1', { spokenText: 'Receipt', replySpoken: true });
+  reserveEscalation(f.dir, 'v-1', 'seed', f.now); finishEscalation(f.dir, 'v-1', 'seed', true, f.now);
+  f.advance(8 * 3_600_000);
+  reserveEscalation(f.dir, 'v-other', 'other', f.now); // Exercises ordinary state-file housekeeping.
+  assert.equal(wasEscalationSent(f.dir, 'v-1', f.now), false);
+  assert.equal(wasEscalationSent(f.dir, 'v-1', f.now, 86_400_000), true);
+  const longWindow = new VoiceInbox({ stateDir: f.dir, now: () => f.now, escalationUpdateTtlMs: 86_400_000 });
+  assert.ok(longWindow.recordUpdate('v-1', { updateId: 'u-long', spokenText: 'Slow task finished.' }));
+  assert.equal(reserveEscalation(f.dir, 'v-1', 'after-dedupe-ttl', f.now), true);
+  finishEscalation(f.dir, 'v-1', 'after-dedupe-ttl', true, f.now);
+  f.advance(16 * 3_600_000);
+  assert.equal(longWindow.recordUpdate('v-1', { updateId: 'u-expired', spokenText: 'Too late.' }), null);
 });

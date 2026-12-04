@@ -1,6 +1,7 @@
 import { closeSync, constants, lstatSync, openSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
+import { RETENTION_MS } from './inbox.mjs';
 import { loadPrivateFile } from './config.mjs';
 import { ensureStateDirectory, writePrivateJson } from './private-state.mjs';
 
@@ -20,6 +21,8 @@ export function readEscalations(stateDir) {
   return stateSchema.parse(JSON.parse(loadPrivateFile(file, { exactMode: 0o600, requireOwner: true })));
 }
 
+// Sent provenance remains available for the full configurable update window;
+// its send-dedupe validity is still four hours.
 // The synchronous read/modify/rename is protected across hook processes. A
 // leftover operation lock fails closed and requires explicit operator recovery.
 function change(stateDir, now, update) {
@@ -28,7 +31,7 @@ function change(stateDir, now, update) {
   const fd = openSync(lock, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
   try {
     const state = readEscalations(stateDir);
-    state.records = state.records.filter(record => now - record.atMs < (record.status === 'reserved' ? RESERVATION_TTL_MS : SENT_TTL_MS));
+    state.records = state.records.filter(record => now - record.atMs < (record.status === 'reserved' ? RESERVATION_TTL_MS : RETENTION_MS));
     const changed = update(state.records);
     if (changed) writePrivateJson(path.join(stateDir, 'front-escalations.json'), stateSchema.parse(state));
     return changed;
@@ -37,7 +40,12 @@ function change(stateDir, now, update) {
 export function reserveEscalation(stateDir, id, owner, now = Date.now()) {
   recordSchema.parse({ id, owner, status: 'reserved', atMs: now });
   return change(stateDir, now, records => {
-    if (records.some(record => record.id === id)) return false;
+    const previous = records.findIndex(record => record.id === id);
+    if (previous >= 0) {
+      const record = records[previous];
+      if (record.status === 'reserved' || now - record.atMs < SENT_TTL_MS) return false;
+      records.splice(previous, 1);
+    }
     records.push({ id, owner, status: 'reserved', atMs: now }); return true;
   });
 }
