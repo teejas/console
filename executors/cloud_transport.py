@@ -8,7 +8,7 @@ import re
 import subprocess
 import time
 
-from .cloud_protocol import (BOTO3_PIN, CloudConfig, FAILURE, cloud_task, public_repo_url,
+from .cloud_protocol import (BOTO3_PIN, CloudConfig, FAILURE, cloud_task, cloud_wire_task, public_repo_url,
                             summary_reader, viewer_event)
 from .contract import ExecutorTransport, RunHandle, RunState, StateStore
 from .exec_runner import (ExecutorError, GIT_FLAGS, Git, MAX_PATCH, MAX_REPORT, RunResult,
@@ -32,7 +32,7 @@ class CloudTransport(ExecutorTransport):
 
     def handle(self, run_id):
         stored = self.store.read(run_id)
-        return RunHandle(run_id, transport='cloud', terminal=stored['terminal'], worktree=stored['worktree'])
+        return RunHandle(run_id, transport='cloud', target='cloud', terminal=stored['terminal'], worktree=stored['worktree'])
 
     def hc(self, *args, timeout=45, check=True):
         try:
@@ -49,9 +49,9 @@ class CloudTransport(ExecutorTransport):
                 str(self.script), '--config', str(out / 'cloud.json'), '--out', str(out)]
 
     def start(self, task):
-        self.require_config(); task = cloud_task(task.to_dict())
+        self.require_config(); cloud_wire_task(task); task = cloud_task(task.to_dict())
         if task.repo != self.config.public_repo: raise ExecutorError('POC_PUBLIC_REPO_ONLY')
-        state = self.store.create(task)
+        state = self.store.create(task, transport='cloud', target='cloud')
         if state['state'] != 'queued': return self.handle(task.run_id)
         out = (self.store.root / task.run_id).resolve()
         repo = self.repos / task.repo
@@ -198,7 +198,7 @@ class CloudTransport(ExecutorTransport):
         self.store.update(handle.run_id, collected=True, **({'worktree': str(review.worktree), 'quarantine_head': review.head_sha} if review else {}))
         return result
 
-    def cleanup(self, handle):
+    def cleanup(self, handle, *, dismiss_failed=False):
         self.require_config(); state = self.store.read(handle.run_id)
         if state['state'] not in TERMINAL: raise ExecutorError('RUN_NOT_FINISHED')
         if state['state'] != 'succeeded' or not state.get('collected'): raise ExecutorError('KEEP_FAILED_WORKTREE')

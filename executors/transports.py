@@ -294,9 +294,9 @@ class LaptopTransport(ExecutorTransport):
         if task.repo not in self.repositories:
             raise ExecutorError('UNTRUSTED_REF')
         verify_trust(task, Git(self.repositories[task.repo].mini_path, self.command), fresh=True, settings=self.settings)
-        state = self.store.create(task)
+        state = self.store.create(task, transport='hc', target=self.machine)
         if state['state'] != 'queued' or not self.connected():
-            return self.store.handle(task.run_id)
+            return self.store.handle(task.run_id, settings=self.settings)
         repo, worktree, out = self.paths(task)
         # Read-only trust check before any remote mutation; never auto-seed trust.
         self.verify_main_checkout_trusted(task.harness, repo)
@@ -312,7 +312,7 @@ class LaptopTransport(ExecutorTransport):
                               agent_status=None)
         except ExecutorError as error:
             if error.code == 'STATE_CONFLICT':
-                return self.store.handle(task.run_id)
+                return self.store.handle(task.run_id, settings=self.settings)
             raise
         try:
             self.remote_git(repo, 'fetch', 'origin', '+refs/heads/main:refs/remotes/origin/main', task.base_sha)
@@ -337,7 +337,7 @@ class LaptopTransport(ExecutorTransport):
                 args += ['--label', f'{key}={value}']
             if self.store.read(task.run_id)['cancel_requested']:
                 self.store.update(task.run_id, 'cancelled')
-                return self.store.handle(task.run_id)
+                return self.store.handle(task.run_id, settings=self.settings)
             harness_cmd = interactive_harness_argv(task, out, self.orch_address, binary=binary)
             telemetry_env = local_telemetry_environment(self.environ)
             if valid_traceparent(task.traceparent):
@@ -375,7 +375,7 @@ class LaptopTransport(ExecutorTransport):
             self.store.update(task.run_id, 'outcome_unknown')
         except (ValueError, KeyError):
             self.store.update(task.run_id, 'outcome_unknown')
-        return self.store.handle(task.run_id)
+        return self.store.handle(task.run_id, settings=self.settings)
 
     def address(self, address):
         if not isinstance(address, str) or not re.fullmatch(r'(?:' + re.escape(self.machine) + r'/)?t[0-9a-z]+', address):
@@ -602,7 +602,7 @@ class LaptopTransport(ExecutorTransport):
         self.store.update(handle.run_id, cancel_requested=True)
         current = self.status(handle)
         if current in (RunState.RUNNING, RunState.BLOCKED):
-            self.hc('kill', self.store.handle(handle.run_id).terminal)
+            self.hc('kill', self.store.handle(handle.run_id, settings=self.settings).terminal)
         elif current.value not in TERMINAL:
             self.store.update(handle.run_id, 'outcome_unknown')
 

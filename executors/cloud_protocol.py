@@ -86,6 +86,16 @@ def cloud_task(value):
     return task
 
 
+def cloud_wire_task(task):
+    """Project the control-plane task onto the deployed v4 worker contract."""
+    if getattr(task, 'no_worktree', False):
+        raise ExecutorError('CLOUD_WORKTREE_REQUIRED')
+    task = cloud_task(task.to_dict())
+    fields = {'run_id', 'repo', 'base_sha', 'branch', 'harness', 'model', 'brief',
+              'creds', 'timeout_s', 'traceparent', 'correlation_id'}
+    return {key: value for key, value in task.to_dict().items() if key in fields}
+
+
 def viewer_event(value):
     if not isinstance(value, dict) or not isinstance(value.get('event_type'), str) or value['event_type'] not in EVENTS:
         return None

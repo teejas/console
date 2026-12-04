@@ -42,6 +42,7 @@ class RunHandle:
     transport: str = 'laptop'
     terminal: str | None = None
     worktree: str | None = None
+    target: str | None = None
 
     def __post_init__(self):
         try:
@@ -49,6 +50,26 @@ class RunHandle:
                 raise ValueError()
         except (ValueError, TypeError, AttributeError):
             raise ExecutorError('INVALID_RUN_ID') from None
+
+
+def infer_run_routing(state, settings=None):
+    """Recover v4 routing without treating a legacy remote run as local."""
+    transport, target = state.get('transport'), state.get('target')
+    if transport is not None and target is not None:
+        return transport, target
+    if transport is None:
+        cloud_config = Path(state['out']) / 'cloud.json' if state.get('out') else None
+        transport = ('cloud' if (state.get('name') is None and state.get('harness_bin') is None)
+                     or (cloud_config is not None and cloud_config.is_file()) else 'hc')
+    if target is None:
+        if transport == 'cloud':
+            target = 'cloud'
+        else:
+            terminal = state.get('terminal') or ''
+            target = terminal.split('/', 1)[0] if '/' in terminal else (settings or {}).get('laptop_machine')
+            if not target:
+                raise ExecutorError('LEGACY_TARGET_UNKNOWN')
+    return transport, target
 
 
 class StateStore:
@@ -72,7 +93,7 @@ class StateStore:
             finally:
                 fcntl.flock(lock, fcntl.LOCK_UN)
 
-    def create(self, task):
+    def create(self, task, *, transport=None, target=None):
         with self.locked(task.run_id):
             state_path = self.root / task.run_id / 'state.json'
             if state_path.exists():
@@ -82,6 +103,10 @@ class StateStore:
                 return value
             value = {'state': 'queued', 'task': task.to_dict(), 'terminal': None, 'worktree': None,
                      'cancel_requested': False, 'collected': False}
+            if transport is not None:
+                value['transport'] = transport
+            if target is not None:
+                value['target'] = target
             atomic_json(state_path, value)
             return value
 
@@ -99,12 +124,45 @@ class StateStore:
             atomic_json(self.root / run_id / 'state.json', value)
             return value
 
-    def handle(self, run_id):
+    def handle(self, run_id, *, settings=None):
         value = self.read(run_id)
-        return RunHandle(run_id, terminal=value['terminal'], worktree=value['worktree'])
+        transport, target = infer_run_routing(value, settings)
+        return RunHandle(run_id, transport=transport, target=target,
+                         terminal=value['terminal'], worktree=value['worktree'])
+
+    def list_runs(self):
+        runs = []
+        if not self.root.exists():
+            return runs
+        for directory in sorted(self.root.iterdir()):
+            try:
+                RunHandle(directory.name)
+                state_path = directory / 'state.json'
+                if directory.is_symlink() or not directory.is_dir() or state_path.is_symlink():
+                    continue
+                value = self.read(directory.name)
+                if (isinstance(value, dict) and isinstance(value.get('task'), dict)
+                        and value['task'].get('run_id') == directory.name):
+                    RunState(value['state'])
+                    runs.append(value)
+            except (ExecutorError, OSError, ValueError, KeyError, TypeError):
+                continue
+        return runs
+
+    def resolve_run_id(self, ref):
+        if not isinstance(ref, str) or len(ref) < 8:
+            raise ExecutorError('RUN_NOT_FOUND')
+        matches = [run['task']['run_id'] for run in self.list_runs() if run['task']['run_id'].startswith(ref)]
+        if not matches:
+            raise ExecutorError('RUN_NOT_FOUND')
+        if len(matches) != 1:
+            raise ExecutorError('RUN_ID_AMBIGUOUS')
+        return matches[0]
 
 
 class ExecutorTransport(ABC):
+    capabilities: frozenset[str] = frozenset()
+
     @abstractmethod
     def start(self, task: TaskSpec) -> RunHandle: ...
     @abstractmethod
@@ -116,7 +174,20 @@ class ExecutorTransport(ABC):
     @abstractmethod
     def collect(self, handle: RunHandle) -> RunResult: ...
     @abstractmethod
-    def cleanup(self, handle: RunHandle): ...
+    def cleanup(self, handle: RunHandle, *, dismiss_failed: bool = False): ...
+
+
+class InteractiveTransport(ExecutorTransport):
+    capabilities = frozenset({'interactive', 'send', 'attach', 'labels'})
+
+    @abstractmethod
+    def send(self, handle: RunHandle, text: str) -> None: ...
+    @abstractmethod
+    def blocked_prompt(self, handle: RunHandle) -> dict | None: ...
+    @abstractmethod
+    def mark_reported(self, handle: RunHandle, message: str | None = None) -> None: ...
+    @abstractmethod
+    def attach_target(self, handle: RunHandle) -> dict | None: ...
 
 
 def __getattr__(name):

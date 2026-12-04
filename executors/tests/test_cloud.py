@@ -16,7 +16,7 @@ from unittest.mock import Mock, patch
 
 from executors import cloud_invoke
 from executors.cloud_protocol import (BOTO3_PIN, COUNTS, FAILURE, MAX_SECONDS,
-    CloudConfig, cloud_task, save_artifacts, summary_reader, viewer_event)
+    CloudConfig, cloud_task, cloud_wire_task, save_artifacts, summary_reader, viewer_event)
 from executors.cloud_transport import CloudTransport
 from executors.contract import RunState
 from executors.exec_runner import (CLOUD_MODEL, ExecutorError, MAX_PATCH, Runner,
@@ -372,3 +372,34 @@ class CloudRunnerTests(unittest.TestCase):
                 self.assertFalse(any('get-url' in argv or 'merge-base' in argv for argv, _ in git.calls))
                 if scenario == 'ok': self.assertIn(CLOUD_MODEL, popen.call_args.args[0])
                 else: popen.assert_not_called()
+
+
+class CloudWireCompatibilityTests(unittest.TestCase):
+    def test_projection_and_invocation_match_frozen_v4_worker_schema(self):
+        from jsonschema import Draft202012Validator, FormatChecker
+        schema = json.loads(Path(__file__).with_name('fixtures').joinpath('task.v4.schema.json').read_text())
+        validator = Draft202012Validator(schema, format_checker=FormatChecker())
+        local = spec(target='cloud', labels={'role': 'implementation', 'task': 'review fixture'})
+        wire = cloud_wire_task(local)
+        self.assertFalse(validator.is_valid(local.to_dict()))
+        validator.validate(wire)
+        self.assertEqual(set(wire), {'run_id', 'repo', 'base_sha', 'branch', 'harness', 'model', 'brief', 'creds', 'timeout_s'})
+        traced = dataclasses.replace(local, traceparent='00-' + 'a' * 32 + '-' + 'b' * 16 + '-01', correlation_id='fixture')
+        validator.validate(cloud_wire_task(traced))
+        self.assertEqual(cloud_wire_task(traced)['correlation_id'], 'fixture')
+        with tempfile.TemporaryDirectory() as directory:
+            client = Mock()
+            client.invoke_agent_runtime.return_value = {'contentType': 'text/event-stream', 'response': Body([final_event(result(local))])}
+            cloud_invoke.Invocation(local, CONFIG, directory, client, output=io.StringIO()).run()
+            payload = json.loads(client.invoke_agent_runtime.call_args.kwargs['payload'])
+            validator.validate(payload['task'])
+            self.assertEqual(payload['task'], wire)
+        self.assertEqual(local.labels['role'], 'implementation')
+        with self.assertRaisesRegex(ExecutorError, 'CLOUD_WORKTREE_REQUIRED'):
+            cloud_wire_task(SimpleNamespace(no_worktree=True))
+
+    def test_cloud_cleanup_has_shared_keyword_contract(self):
+        import inspect
+        parameter = inspect.signature(CloudTransport.cleanup).parameters['dismiss_failed']
+        self.assertEqual(parameter.kind, inspect.Parameter.KEYWORD_ONLY)
+        self.assertIs(parameter.default, False)

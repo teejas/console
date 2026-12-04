@@ -17,7 +17,7 @@ if __package__ in (None, ''):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from executors.cloud_protocol import (MAX_FRAME, MAX_STREAM, CloudConfig,
-    FAILURE, cloud_task, public_repo_url, save_artifacts, viewer_event)
+    FAILURE, cloud_task, cloud_wire_task, public_repo_url, save_artifacts, viewer_event)
 from executors.exec_runner import ExecutorError, MAX_EVENTS, atomic_json, private_write
 
 
@@ -117,7 +117,7 @@ class Invocation:
             if self.cancelled: raise ExecutorError('CANCELLED')
             response = self.client.invoke_agent_runtime(agentRuntimeArn=self.config.runtime_arn,
                 runtimeSessionId=self.task.run_id, qualifier='DEFAULT', contentType='application/json',
-                accept='text/event-stream', payload=json.dumps({'task': self.task.to_dict(),
+                accept='text/event-stream', payload=json.dumps({'task': cloud_wire_task(self.task),
                     'repo_url': public_repo_url(self.task.repo)}).encode())
             self.body = response['response']
             if response.get('contentType', '').split(';')[0] != 'text/event-stream':

@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "executor-task-v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "run_id",
+    "repo",
+    "base_sha",
+    "branch",
+    "harness",
+    "model",
+    "brief"
+  ],
+  "properties": {
+    "run_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?(?![\\s\\S])"
+    },
+    "base_sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}(?![\\s\\S])"
+    },
+    "branch": {
+      "type": "string",
+      "pattern": "^exec/[0-9a-f-]{36}(?![\\s\\S])"
+    },
+    "harness": {
+      "enum": [
+        "claude",
+        "codex"
+      ]
+    },
+    "model": {
+      "type": "string",
+      "pattern": "^(?:claude-[a-z0-9]+(?:-[a-z0-9]+)*-[0-9]+|(?!.*-latest$)(?:gpt-[0-9]+(?:\\.[0-9]+)*(?:-[a-z0-9]+)*|o[0-9]+(?:-[a-z0-9]+)*-[0-9]{4}-[0-9]{2}-[0-9]{2}))(?![\\s\\S])"
+    },
+    "creds": {
+      "type": "array",
+      "maxItems": 0,
+      "default": []
+    },
+    "brief": {
+      "type": "string",
+      "maxLength": 1048576,
+      "description": "UTF-8 encoding must also be <= 1 MiB; enforced by TaskSpec."
+    },
+    "traceparent": {
+      "type": "string",
+      "pattern": "^00-(?!0{32}-)[0-9a-f]{32}-(?!0{16}-)[0-9a-f]{16}-[0-9a-f]{2}(?![\\s\\S])"
+    },
+    "correlation_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}(?![\\s\\S])"
+    },
+    "timeout_s": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 86400,
+      "default": 3600
+    }
+  }
+}

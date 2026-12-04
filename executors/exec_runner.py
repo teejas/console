@@ -33,6 +33,9 @@ MAX_EVENTS = 20 * 1024 * 1024
 CLOUD_MODEL = 'us.anthropic.claude-sonnet-5-5'
 CLAUDE_MODEL_RE = re.compile(r'claude-[a-z0-9]+(?:-[a-z0-9]+)*-[0-9]+')
 CODEX_MODEL_RE = re.compile(r'(?!.*-latest$)(?:gpt-[0-9]+(?:\.[0-9]+)*(?:-[a-z0-9]+)*|o[0-9]+(?:-[a-z0-9]+)*-[0-9]{4}-[0-9]{2}-[0-9]{2})')
+OPENCODE_MODEL_RE = re.compile(r'[a-z0-9][a-z0-9_-]*/(?!.*-latest$)(?!(?:opus|sonnet|haiku|default|auto|best|opusplan|o3)$)[a-z0-9][a-z0-9._-]*[a-z0-9]')
+AGENT_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}')
+MODEL_PATTERNS = {'claude': CLAUDE_MODEL_RE, 'codex': CODEX_MODEL_RE, 'opencode': OPENCODE_MODEL_RE}
 TERMINAL = frozenset({'succeeded', 'failed', 'timed_out', 'rate_limited', 'cancelled'})
 GIT_FLAGS = ['--no-pager', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=', '-c', 'diff.external=', '-c', 'core.attributesFile=/dev/null']
 
@@ -88,7 +91,7 @@ def validate_harness_bins(value):
         raise ExecutorError('EXECUTOR_CONFIG_INVALID')
     validated = {}
     for key, binary in value.items():
-        if key not in ('claude', 'codex') or not isinstance(binary, str) or not binary.startswith('/') or binary.endswith('/'):
+        if key not in MODEL_PATTERNS or not isinstance(binary, str) or not binary.startswith('/') or binary.endswith('/'):
             raise ExecutorError('EXECUTOR_CONFIG_INVALID')
         if any(ch in binary for ch in '\0\n\r~') or '..' in PurePosixPath(binary).parts:
             raise ExecutorError('EXECUTOR_CONFIG_INVALID')
@@ -105,10 +108,26 @@ def validate_executor_settings(value):
     hosts = value.get('git_hosts', ['github.com'])
     if not isinstance(hosts, list) or not all(isinstance(host, str) and re.fullmatch(r'[A-Za-z0-9.-]+', host) for host in hosts):
         raise ExecutorError('EXECUTOR_CONFIG_INVALID')
+    result = {**value, 'git_hosts': hosts}
     if 'harness_bins' in value:
-        validated_bins = validate_harness_bins(value['harness_bins'])
-        return {**value, 'git_hosts': hosts, 'harness_bins': validated_bins}
-    return {**value, 'git_hosts': hosts}
+        result['harness_bins'] = validate_harness_bins(value['harness_bins'])
+    if 'harness_defaults' in value:
+        defaults = value['harness_defaults']
+        if not isinstance(defaults, dict):
+            raise ExecutorError('EXECUTOR_CONFIG_INVALID')
+        for harness, options in defaults.items():
+            if harness not in MODEL_PATTERNS or not isinstance(options, dict) or set(options) - {'model', 'agent'}:
+                raise ExecutorError('EXECUTOR_CONFIG_INVALID')
+            if 'model' in options and (not isinstance(options['model'], str) or not MODEL_PATTERNS[harness].fullmatch(options['model'])):
+                raise ExecutorError('EXECUTOR_CONFIG_INVALID')
+            if 'agent' in options and (harness != 'opencode' or not isinstance(options['agent'], str) or not AGENT_RE.fullmatch(options['agent'])):
+                raise ExecutorError('EXECUTOR_CONFIG_INVALID')
+    if 'claude_additional_dirs' in value:
+        dirs = value['claude_additional_dirs']
+        if not isinstance(dirs, list) or any(not isinstance(d, str) or not d or any(ch in d for ch in '\0\n\r~')
+                                              or '..' in PurePosixPath(d).parts for d in dirs):
+            raise ExecutorError('EXECUTOR_CONFIG_INVALID')
+    return result
 
 
 def hex_value(value, length):
@@ -156,6 +175,9 @@ class TaskSpec:
     timeout_s: int = 3600
     traceparent: str | None = None
     correlation_id: str | None = None
+    agent: str | None = None
+    target: str | None = None
+    labels: dict = dataclasses.field(default_factory=dict)
 
     def __post_init__(self):
         validate_contract(self.to_dict(), TASK_VALIDATOR, 'INVALID_TASK', TASK_ERROR_CODES)
@@ -164,11 +186,20 @@ class TaskSpec:
         if self.branch != f'exec/{self.run_id}':
             raise ExecutorError('INVALID_BRANCH', 'Use exec/<run_id>')
         object.__setattr__(self, 'creds', tuple(self.creds))
-        model_re = CLAUDE_MODEL_RE if self.harness == 'claude' else CODEX_MODEL_RE
+        model_re = MODEL_PATTERNS[self.harness]
         if not model_re.fullmatch(self.model):
             raise ExecutorError('INVALID_MODEL')
         if len(self.brief.encode('utf-8')) > MAX_BRIEF:
             raise ExecutorError('BRIEF_TOO_LARGE')
+        if self.harness == 'opencode' and self.agent is None:
+            raise ExecutorError('AGENT_REQUIRED')
+        if 'task' in self.labels:
+            try:
+                uuid.UUID(self.labels['task'])
+            except ValueError:
+                pass
+            else:
+                raise ExecutorError('UUID_TASK_LABEL_FORBIDDEN')
 
     @classmethod
     def from_dict(cls, value):
@@ -180,7 +211,8 @@ class TaskSpec:
         if isinstance(self.creds, tuple):
             value['creds'] = list(self.creds)
         return {key: item for key, item in value.items()
-                if key not in ('traceparent', 'correlation_id') or item is not None}
+                if (key not in ('traceparent', 'correlation_id', 'agent', 'target') or item is not None)
+                and (key != 'labels' or item != {})}
 
 
 @dataclasses.dataclass(frozen=True)

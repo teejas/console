@@ -12,7 +12,8 @@ from unittest.mock import Mock, patch
 import sys
 import time
 
-from executors.contract import CloudTransport, RunHandle, RunState, StateStore
+from executors.contract import (CloudTransport, ExecutorTransport, InteractiveTransport,
+                                RunHandle, RunState, StateStore, infer_run_routing)
 from executors.exec_runner import (ExecutorError, Git, MAX_BRIEF, MAX_EVENTS, MAX_PATCH, MAX_REPORT,
                                   RunResult, Runner, TaskSpec, clean_report, harness_argv, iso_now, scrub_environment, verify_trust)
 from helpers import BASE, HEAD, FakeGit, FakeProcess, SETTINGS, result, task
@@ -509,3 +510,108 @@ class LifetimeGuardTests(unittest.TestCase):
                         except ProcessLookupError: pass
                     if process.poll() is None: process.kill()
                     process.communicate(timeout=5)
+
+
+class ExtensionContractTests(unittest.TestCase):
+    def test_per_harness_model_schema_and_optional_metadata(self):
+        from executors.exec_runner import TASK_VALIDATOR
+        examples = [('claude', 'claude-opus-5-5', None), ('codex', 'gpt-5.4', None),
+                    ('opencode', 'provider/model-1', 'managed')]
+        for harness, model, agent in examples:
+            spec = task(harness=harness, model=model, agent=agent, target='local',
+                        labels={'role': 'planning', 'task': 'review plan', 'custom.key': 'value'})
+            self.assertEqual(TaskSpec.from_dict(spec.to_dict()), spec)
+            TASK_VALIDATOR.validate(spec.to_dict())
+            for other_harness, _, other_agent in examples:
+                if other_harness != harness:
+                    raw = {**spec.to_dict(), 'harness': other_harness}
+                    raw.pop('agent', None)
+                    if other_agent:
+                        raw['agent'] = other_agent
+                    self.assertFalse(TASK_VALIDATOR.is_valid(raw))
+        raw = task().to_dict()
+        for field in ('target', 'labels', 'agent'):
+            self.assertNotIn(field, raw)
+        with self.assertRaisesRegex(ExecutorError, 'AGENT_REQUIRED'):
+            task(harness='opencode', model='provider/model-1')
+        for alias in ('opus', 'sonnet', 'haiku', 'auto', 'default', 'best', 'opusplan', 'o3', 'model-latest'):
+            with self.subTest(alias=alias), self.assertRaisesRegex(ExecutorError, 'INVALID_MODEL'):
+                task(harness='opencode', model='provider/' + alias, agent='managed')
+
+    def test_metadata_rejects_reserved_labels_collisions_and_invalid_fields(self):
+        invalid = [{'agent': 'managed'}, {'target': '../host'}, {'target': 'host\n'},
+                   {'labels': None}, {'labels': []}, {'labels': {'custom': ''}},
+                   {'labels': {'custom': 'a' * 257}}, {'labels': {'custom': 'bad\nvalue'}},
+                   {'labels': {f'key{i}': 'value' for i in range(17)}}]
+        for key in ('exec.run_id', 'herdr.test', 'executor', 'repo', 'branch', 'worktree', 'cwd', 'trust', 'Upper'):
+            invalid.append({'labels': {key: 'fake'}})
+        for override in invalid:
+            with self.subTest(override=override), self.assertRaises(ExecutorError):
+                task(**override)
+        spec = task()
+        for value in (spec.run_id, spec.run_id.replace('-', ''), '{' + spec.run_id + '}'):
+            with self.subTest(value=value), self.assertRaisesRegex(ExecutorError, 'UUID_TASK_LABEL_FORBIDDEN'):
+                task(labels={'task': value})
+        for agent in ('bad agent', 'bad\n', 'x' * 65):
+            with self.assertRaises(ExecutorError):
+                task(harness='opencode', model='provider/model-1', agent=agent)
+
+    def test_transport_contract_keeps_core_lifecycle_and_interactive_abstract_methods(self):
+        core = {'start', 'stream', 'status', 'cancel', 'collect', 'cleanup'}
+        self.assertEqual(ExecutorTransport.__abstractmethods__, core)
+        self.assertEqual(InteractiveTransport.__abstractmethods__, core | {'send', 'blocked_prompt', 'mark_reported', 'attach_target'})
+        self.assertEqual(InteractiveTransport.capabilities, {'interactive', 'send', 'attach', 'labels'})
+        with self.assertRaises(TypeError):
+            InteractiveTransport()
+
+    def test_legacy_routing_and_persisted_handles(self):
+        settings = {'default_target': 'local', 'laptop_machine': 'workstation'}
+        legacy = {'name': 'exec-fixture', 'harness_bin': 'codex', 'repo_path': '/srv/repo', 'terminal': 'workstation/t8q'}
+        self.assertEqual(infer_run_routing(legacy, settings), ('hc', 'workstation'))
+        self.assertEqual(infer_run_routing({**legacy, 'terminal': 't8q'}, settings), ('hc', 'workstation'))
+        with self.assertRaisesRegex(ExecutorError, 'LEGACY_TARGET_UNKNOWN'):
+            infer_run_routing({**legacy, 'terminal': 't8q'}, {'default_target': 'local'})
+        self.assertEqual(infer_run_routing({'repo_path': '/srv/repo', 'terminal': 't7'}, settings), ('cloud', 'cloud'))
+        self.assertEqual(infer_run_routing({**legacy, 'transport': 'hc', 'target': 'local'}, settings), ('hc', 'local'))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'cloud.json').write_text('{}')
+            self.assertEqual(infer_run_routing({**legacy, 'out': str(root)}, settings), ('cloud', 'cloud'))
+            store = StateStore(root / 'runs'); spec = task()
+            store.create(spec, transport='hc', target='local')
+            handle = store.handle(spec.run_id)
+            self.assertEqual((handle.transport, handle.target), ('hc', 'local'))
+            legacy['task'] = spec.to_dict()
+            legacy.update(state='running', worktree='/srv/worktree', terminal='t8q')
+            from executors.exec_runner import atomic_json
+            atomic_json(store.root / spec.run_id / 'state.json', legacy)
+            handle = store.handle(spec.run_id, settings=settings)
+            self.assertEqual((handle.transport, handle.target), ('hc', 'workstation'))
+
+    def test_run_listing_and_prefix_lookup_skip_invalid_entries(self):
+        from executors.exec_runner import atomic_json
+        with tempfile.TemporaryDirectory() as directory:
+            store = StateStore(Path(directory) / 'runs')
+            self.assertEqual(store.list_runs(), [])
+            ids = ['12345678-0000-4000-8000-000000000001', '12345678-0000-4000-8000-000000000002']
+            for run_id in ids:
+                store.create(task(run_id=run_id), transport='hc', target='local')
+            for name, value in [('not-a-uuid', {}), ('22222222-0000-4000-8000-000000000001', {}),
+                                ('22222222-0000-4000-8000-000000000002', []),
+                                ('22222222-0000-4000-8000-000000000003', {'task': {'run_id': 'other'}})]:
+                atomic_json(store.root / name / 'state.json', value)
+            broken = store.root / '33333333-0000-4000-8000-000000000001'
+            broken.mkdir(); (broken / 'state.json').write_text('invalid json')
+            (store.root / '44444444-0000-4000-8000-000000000001').symlink_to(store.root / ids[0], target_is_directory=True)
+            missing = store.root / '55555555-0000-4000-8000-000000000001'; missing.mkdir()
+            (missing / 'state.json').symlink_to(store.root / ids[0] / 'state.json')
+            self.assertEqual([run['task']['run_id'] for run in store.list_runs()], ids)
+            self.assertEqual(store.resolve_run_id(ids[0]), ids[0])
+            unique = task(run_id='87654321-0000-4000-8000-000000000001')
+            store.create(unique)
+            self.assertEqual(store.resolve_run_id('87654321'), unique.run_id)
+            with self.assertRaisesRegex(ExecutorError, 'RUN_ID_AMBIGUOUS'):
+                store.resolve_run_id('12345678')
+            for ref in ('1234567', 'missing-id', '99999999-0000-4000-8000-000000000001'):
+                with self.assertRaisesRegex(ExecutorError, 'RUN_NOT_FOUND'):
+                    store.resolve_run_id(ref)
