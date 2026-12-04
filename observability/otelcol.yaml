@@ -108,6 +108,11 @@ processors:
       - failure.count
       - spool.oldest_age_s
       - session.close_confirmed
+      - http.route
+      - http.request.method
+      - speech_to_dispatch_ms
+      - speech_to_first_audio_ms
+      - speech_to_spoken_ms
     blocked_values:
       - '(?i)bearer\s+\S+'
       - '(?i)sk-[a-z0-9_-]{8,}'
@@ -117,10 +122,6 @@ processors:
       - 'AKIA[A-Z0-9]{16}'
       - '(?:^|[^A-Za-z0-9/+])(?:[A-Za-z0-9/+]{40}|[A-Za-z0-9/+]{39}=|[A-Za-z0-9/+]{38}==)(?:$|[^A-Za-z0-9/+=])'
       - 'eyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+'
-  batch:
-    send_batch_size: 128
-    send_batch_max_size: 128
-    timeout: 1s
 
 exporters:
   otlp_http/logs:
@@ -135,6 +136,11 @@ exporters:
       queue_size: 256
       num_consumers: 1
       block_on_overflow: false
+      batch:
+        sizer: items
+        flush_timeout: 1s
+        min_size: 128
+        max_size: 128
     retry_on_failure:
       enabled: true
       initial_interval: 1s
@@ -152,6 +158,11 @@ exporters:
       queue_size: 256
       num_consumers: 1
       block_on_overflow: false
+      batch:
+        sizer: items
+        flush_timeout: 1s
+        min_size: 128
+        max_size: 128
     retry_on_failure:
       enabled: true
       initial_interval: 1s
@@ -169,6 +180,11 @@ exporters:
       queue_size: 256
       num_consumers: 1
       block_on_overflow: false
+      batch:
+        sizer: items
+        flush_timeout: 1s
+        min_size: 128
+        max_size: 128
     retry_on_failure:
       enabled: true
       initial_interval: 1s
@@ -185,13 +201,13 @@ service:
   pipelines:
     logs:
       receivers: [otlp]
-      processors: [memory_limiter, transform/sanitize_surfaces, redaction, batch]
+      processors: [memory_limiter, transform/sanitize_surfaces, redaction]
       exporters: [otlp_http/logs]
     traces:
       receivers: [otlp]
-      processors: [memory_limiter, transform/sanitize_surfaces, redaction, batch]
+      processors: [memory_limiter, transform/sanitize_surfaces, redaction]
       exporters: [otlp_http/traces]
     metrics:
       receivers: [otlp]
-      processors: [memory_limiter, transform/sanitize_surfaces, redaction, batch]
+      processors: [memory_limiter, transform/sanitize_surfaces, redaction]
       exporters: [otlp_http/metrics]

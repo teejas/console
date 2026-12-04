@@ -23,7 +23,7 @@ function until(bus, predicate) {
   if (predicate()) return Promise.resolve();
   return new Promise((resolve, reject) => {
     const check = () => { if (predicate()) { clearTimeout(timer); bus.off('change', check); resolve(); } };
-    const timer = setTimeout(() => { bus.off('change', check); reject(new Error('Local mock condition timed out')); }, 3000);
+    const timer = setTimeout(() => { bus.off('change', check); reject(new Error('Local mock condition timed out')); }, 5000);
     bus.on('change', check); check();
   });
 }
@@ -897,16 +897,27 @@ async function mockTelemetry(t) {
     req.on('end', () => {
       assert.ok(['/v1/traces', '/v1/metrics', '/v1/logs'].includes(req.url));
       const payload = JSON.parse(text); payloads.push(payload);
-      if (req.url === '/v1/traces') spans.push(...payload.resourceSpans[0].scopeSpans[0].spans);
-      if (req.url === '/v1/metrics') metrics.push(...payload.resourceMetrics[0].scopeMetrics[0].metrics);
-      if (req.url === '/v1/logs') logs.push(...payload.resourceLogs[0].scopeLogs[0].logRecords);
+      if (req.url === '/v1/traces') {
+        for (const rs of payload.resourceSpans ?? []) for (const ss of rs.scopeSpans ?? []) spans.push(...(ss.spans ?? []));
+      }
+      if (req.url === '/v1/metrics') {
+        for (const rm of payload.resourceMetrics ?? []) for (const sm of rm.scopeMetrics ?? []) metrics.push(...(sm.metrics ?? []));
+      }
+      if (req.url === '/v1/logs') {
+        for (const rl of payload.resourceLogs ?? []) for (const sl of rl.scopeLogs ?? []) logs.push(...(sl.logRecords ?? []));
+      }
       res.end('{}'); bus.emit('change');
     });
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
-  const telemetry = createTelemetry({ env: { OTEL_EXPORTER_OTLP_ENDPOINT: `http://127.0.0.1:${server.address().port}` }, maxInFlight: 8 });
-  t.after(() => { telemetry.close(); server.closeAllConnections(); server.close(); });
-  return { telemetry, spans, metrics, logs, payloads, bus };
+  const telemetry = createTelemetry({
+    env: { OTEL_EXPORTER_OTLP_ENDPOINT: `http://127.0.0.1:${server.address().port}` },
+    spanScheduleDelayMs: 25,
+    logScheduleDelayMs: 25,
+    metricExportIntervalMs: 50,
+  });
+  t.after(async () => { await telemetry.close(); server.closeAllConnections(); server.close(); });
+  return { telemetry, spans, metrics, logs, payloads, bus, flush: () => telemetry.flush() };
 }
 const spanAttributes = span => Object.fromEntries(span.attributes.map(item => [item.key, Object.values(item.value)[0]]));
 const orchIdentity = { sessionId: 'fake-orch-session', terminalId: 'fake-orch-terminal', interactivePid: 42 };
@@ -923,8 +934,10 @@ test('Stop session joins the request span and JSONL context, with only allowlist
   };
   const response = await f.hook(body);
   assert.equal(response.status, 200); assert.equal((await response.json()).accepted, true);
-  await until(sink.bus, () => sink.spans.length === 1);
-  const span = sink.spans[0], attrs = spanAttributes(span);
+  await sink.flush();
+  const requestSpans = () => sink.spans.filter(s => s.name === 'voice.request');
+  await until(sink.bus, () => requestSpans().length === 1);
+  const span = requestSpans()[0], attrs = spanAttributes(span);
   assert.equal(span.name, 'voice.request'); assert.equal(span.traceId, context.traceId); assert.equal(span.spanId, context.spanId);
   assert.equal(span.parentSpanId, undefined); // Stop's purported parent is ignored.
   assert.equal(attrs['orch.session_id'], orchIdentity.sessionId);
@@ -943,7 +956,8 @@ test('Stop session joins the request span and JSONL context, with only allowlist
     assert.equal(wire.includes(privateText), false, privateText);
   }
   assert.equal((await (await f.hook(body)).json()).duplicate, true);
-  assert.equal(sink.spans.length, 1);
+  await sink.flush();
+  assert.equal(requestSpans().length, 1);
 });
 
 for (const [label, session] of Object.entries({ null: null, object: {}, array: [], empty: '',
@@ -960,9 +974,11 @@ for (const [label, session] of Object.entries({ null: null, object: {}, array: [
     assert.equal(f.upstream.clients[0].received.find(event => event.event_id === `ans_${request.requestId}`).content, 'Fake reply.');
     const entry = readInbox(f.stateDir).get(request.requestId);
     assert.equal(entry.state, 'answered'); assert.equal(entry.orch_session_id, undefined);
-    await until(sink.bus, () => sink.spans.length === 1);
-    assert.equal(spanAttributes(sink.spans[0])['orch.session_id'], undefined);
-    assert.equal(spanAttributes(sink.spans[0])['event.name'], 'answered');
+    await sink.flush();
+    const requestSpans = () => sink.spans.filter(s => s.name === 'voice.request');
+    await until(sink.bus, () => requestSpans().length === 1);
+    assert.equal(spanAttributes(requestSpans()[0])['orch.session_id'], undefined);
+    assert.equal(spanAttributes(requestSpans()[0])['event.name'], 'answered');
     const invalid = f.logs.filter(row => row.event === 'hook.orch_session_id_invalid');
     assert.equal(invalid.length, 1); assert.equal(invalid[0].requestId, request.requestId);
     assert.equal(Object.hasOwn(invalid[0], 'orch_session_id'), false);
@@ -987,7 +1003,9 @@ for (const lateAfter of ['answer_timeout', 'session_closed']) {
     const response = await f.hook({ id: request.requestId, message: 'Fake late reply.', hookEvent: 'Stop',
       ...orchIdentity, orch_session_id: orchIdentity.sessionId });
     assert.equal(response.status, 200); assert.equal((await response.json()).accepted, true);
-    await until(sink.bus, () => sink.spans.length === 2);
+    await sink.flush();
+    const coreSpans = () => sink.spans.filter(s => s.name === 'voice.request' || s.name === 'voice.reply');
+    await until(sink.bus, () => coreSpans().length === 2);
     const original = sink.spans.find(span => span.name === 'voice.request');
     const reply = sink.spans.find(span => span.name === 'voice.reply');
     assert.equal(original.traceId, context.traceId); assert.equal(original.spanId, context.spanId);
@@ -1001,7 +1019,8 @@ for (const lateAfter of ['answer_timeout', 'session_closed']) {
     assert.equal(row.trace_id, reply.traceId); assert.equal(row.span_id, reply.spanId);
     assert.equal(row['orch.session_id'], orchIdentity.sessionId);
     assert.equal((await (await f.hook({ id: request.requestId, message: 'Duplicate.' })).json()).duplicate, true);
-    assert.equal(sink.spans.length, 2);
+    await sink.flush();
+    assert.equal(coreSpans().length, 2);
   });
 }
 
@@ -1020,6 +1039,8 @@ test('voice.reply.delivery joins the voice.request trace end to end over OTLP wi
   assert.equal(response.status, 200);
   await until(f.bus, () => client.received.some(event => event.event_id === `ans_${request.requestId}`));
   client.send({ type: 'session.output_transcript.delta', event_id: 'out-deliv', start_ms: 2500, end_ms: 2800, delta: 'Confidential deployment result.' });
+  await until(f.bus, () => readInbox(f.stateDir).get(request.requestId).replyState === 'spoken');
+  await sink.flush();
   await until(sink.bus, () => sink.spans.some(span => span.name === 'voice.reply.delivery'));
   const delivery = sink.spans.find(span => span.name === 'voice.reply.delivery');
   const attrs = spanAttributes(delivery);
@@ -1033,4 +1054,88 @@ test('voice.reply.delivery joins the voice.request trace end to end over OTLP wi
   assert.ok(sink.metrics.some(metric => metric.name === 'reply_outbox_enqueued'));
   assert.ok(sink.logs.some(record => record.attributes?.some(a => a.key === 'event.name' && a.value?.stringValue === 'reply.draining')));
   assert.equal(JSON.stringify(sink.payloads).includes('Confidential deployment result'), false);
+});
+
+async function spawnServerForSigterm(t, otlpEndpoint) {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'voice-sigterm-'));
+  const keyPath = path.join(stateDir, 'fake-key');
+  writeFileSync(keyPath, apiKey, { mode: 0o600 });
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const child = spawn(process.execPath, [new URL('../src/server.mjs', import.meta.url).pathname], {
+    env: {
+      ...process.env,
+      HOST: '127.0.0.1',
+      PORT: '0',
+      VOICE_MODE: 'client',
+      OPENAI_KEY_FILE: keyPath,
+      VOICE_STATE_DIR: stateDir,
+      VOICE_SETTINGS_PATH: path.join(stateDir, 'settings.json'),
+      OTEL_EXPORTER_OTLP_ENDPOINT: otlpEndpoint,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  t.after(() => { if (child.exitCode === null && !child.signalCode) child.kill('SIGKILL'); });
+  const bus = new EventEmitter();
+  let buffered = '', listening = false;
+  child.stdout.on('data', chunk => {
+    buffered += chunk;
+    const lines = buffered.split('\n'); buffered = lines.pop();
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      if (JSON.parse(line).event === 'server.listening') { listening = true; bus.emit('change'); }
+    }
+  });
+  await until(bus, () => listening);
+  return { child, stateDir };
+}
+
+test('SIGTERM flushes exactly one server.stop to a responsive OTLP sink before exiting 0', async t => {
+  const logs = [];
+  const sinkServer = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', chunk => { body += chunk; });
+    req.on('end', () => {
+      if (req.url === '/v1/logs' && body) {
+        const parsed = JSON.parse(body);
+        for (const rl of parsed.resourceLogs ?? []) {
+          for (const sl of rl.scopeLogs ?? []) logs.push(...(sl.logRecords ?? []));
+        }
+      }
+      res.end('{}');
+    });
+  });
+  sinkServer.listen(0, '127.0.0.1'); await once(sinkServer, 'listening');
+  t.after(() => { sinkServer.closeAllConnections(); sinkServer.close(); });
+  const endpoint = `http://127.0.0.1:${sinkServer.address().port}`;
+
+  const { child } = await spawnServerForSigterm(t, endpoint);
+  const exited = once(child, 'exit');
+  const guard = setTimeout(() => child.kill('SIGKILL'), 4000);
+  child.kill('SIGTERM');
+  const [code, signal] = await exited;
+  clearTimeout(guard);
+  assert.equal(code, 0);
+  assert.equal(signal, null);
+  const stops = logs.filter(r => r.attributes?.some(a => a.key === 'event.name' && a.value?.stringValue === 'server.stop'));
+  assert.equal(stops.length, 1);
+  assert.equal(stops[0].attributes.find(a => a.key === 'session.close_confirmed')?.value?.boolValue, true);
+});
+
+test('SIGTERM exits within ~2.5 s when the OTLP sink hangs', async t => {
+  const hungServer = http.createServer(() => { /* intentionally never responds */ });
+  hungServer.listen(0, '127.0.0.1'); await once(hungServer, 'listening');
+  t.after(() => { hungServer.closeAllConnections(); hungServer.close(); });
+  const endpoint = `http://127.0.0.1:${hungServer.address().port}`;
+
+  const { child } = await spawnServerForSigterm(t, endpoint);
+  const started = performance.now();
+  const exited = once(child, 'exit');
+  const guard = setTimeout(() => child.kill('SIGKILL'), 5000);
+  child.kill('SIGTERM');
+  const [code, signal] = await exited;
+  clearTimeout(guard);
+  const elapsed = performance.now() - started;
+  assert.equal(code, 0);
+  assert.equal(signal, null);
+  assert.ok(elapsed >= 1800 && elapsed < 3500, `expected bounded ~2 s SIGTERM exit on hung sink, got ${Math.round(elapsed)} ms`);
 });

@@ -109,14 +109,38 @@ function answerTokens(text) {
   return content.length ? content : [...new Set(words)];
 }
 
-export function matchSpokenAnswer(answerText, outputText) {
+function hasOpeningAnchor(opening, outputWordList) {
+  const needed = Math.min(2, opening.length);
+  if (needed === 1) return outputWordList.includes(opening[0]);
+  for (let i = 0; i < opening.length - 1; i++) {
+    for (let p = 0; p < outputWordList.length; p++) {
+      if (outputWordList[p] !== opening[i]) continue;
+      const limit = Math.min(outputWordList.length, p + 10);
+      for (let q = p + 1; q < limit; q++) {
+        for (let j = i + 1; j < opening.length; j++) {
+          if (outputWordList[q] === opening[j]) return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/** @param {string} answerText @param {string} outputText @param {{ onAnchorMiss?: () => void }} [options] */
+export function matchSpokenAnswer(answerText, outputText, { onAnchorMiss } = {}) {
   const tokens = answerTokens(answerText);
   if (!tokens.length) return null;
-  const outputWords = new Set(normalizedWords(outputText).split(' ').filter(Boolean));
-  if (!outputWords.size) return null;
+  const outputWordList = normalizedWords(outputText).split(' ').filter(Boolean);
+  if (!outputWordList.length) return null;
+  const outputWords = new Set(outputWordList);
   const matched = tokens.filter(token => outputWords.has(token));
   const required = tokens.length <= 2 ? tokens.length : Math.min(5, Math.ceil(tokens.length * 0.5));
-  return matched.length >= required ? matched : null;
+  if (matched.length < required) return null;
+  if (!hasOpeningAnchor(tokens.slice(0, 4), outputWordList)) {
+    onAnchorMiss?.();
+    return null;
+  }
+  return matched;
 }
 
 export class VoiceBridge {
@@ -150,6 +174,8 @@ export class VoiceBridge {
       ...DEFAULT_SETTINGS,
       maxCommentaryChars: 1400, outboxCap: 5, replyStaleMs: 300_000,
       speakConfirmTimeoutMs: 5000, maxSpeakRetries: 2,
+      // Give buffered try1 speech up to 2.5 s after barge-in/echo re-park before firing try2.
+      try2GraceMs: 2500,
       ...config,
     };
     const initialSettings = this.snapshotSettings();
@@ -182,7 +208,8 @@ export class VoiceBridge {
     this.requestTurnSeq = new Map();
     this.requestTraceparent = new Map();
     this.seq = 0; this.pending = null; this.inFlight = null; this.closed = false;
-    this.consumedThroughMs = -Infinity; this.emptyDelegations = 0; this.transcriptRejectReasons = new Set();
+    this.consumedThroughMs = -Infinity; this.maxOutputEndMs = -Infinity;
+    this.emptyDelegations = 0; this.transcriptRejectReasons = new Set();
   }
 
   onSettingsReload(settings) {
@@ -850,7 +877,9 @@ export class VoiceBridge {
     const now = this.now();
     this.pruneStaleOutbox(now);
     if (!this.replyOutbox.length) return;
-    const waitMs = this.floor.msUntilIdle(now);
+    const nextItem = this.replyOutbox[0];
+    const retryWaitMs = nextItem?.retryNotBeforeMs ? Math.max(0, nextItem.retryNotBeforeMs - now) : 0;
+    const waitMs = Math.max(this.floor.msUntilIdle(now), retryWaitMs);
     if (waitMs === 0) {
       this.drainNext(now);
       return;
@@ -878,6 +907,9 @@ export class VoiceBridge {
     item.output = '';
     item.lastStartMs = null;
     item.emittedAtMs = now;
+    item.minOutputEndMs = this.maxOutputEndMs;
+    item.retryNotBeforeMs = null;
+    item.anchorMissCounted = false;
     this.drainingReply = item;
     this.markReplyState?.(item.id, 'draining');
     const waitMs = Math.max(0, now - item.queuedAtMs);
@@ -899,6 +931,8 @@ export class VoiceBridge {
     this.clearTimer(item.confirmTimer); item.confirmTimer = null;
     this.drainingReply = null;
     if (item.attempts < this.config.maxSpeakRetries) {
+      const now = this.now();
+      item.retryNotBeforeMs = reason === 'speak_timeout' ? now : now + this.config.try2GraceMs;
       this.insertOutboxItem(item);
       this.markReplyState?.(item.id, 'queued');
       this.telemetry?.counter('reply_outbox_requeued', 1, {
@@ -906,9 +940,10 @@ export class VoiceBridge {
       });
       this.record('reply_requeued', item.id, { reason, attempt: item.attempts });
     } else {
-      this.markReplyState?.(item.id, 'speak_failed');
-      this.endDeliverySpan(item, 'speak_failed', { countDrop: true });
-      this.record('reply_dropped', item.id, { ...this.deliveryTraceDetails(item), reason: 'speak_failed', attempt: item.attempts });
+      const outcome = reason === 'speak_timeout' ? 'speak_failed' : 'interrupted';
+      this.markReplyState?.(item.id, outcome);
+      this.endDeliverySpan(item, outcome, { countDrop: true });
+      this.record('reply_dropped', item.id, { ...this.deliveryTraceDetails(item), reason: outcome, attempt: item.attempts });
     }
     this.scheduleDrain();
   }
@@ -920,6 +955,7 @@ export class VoiceBridge {
 
   observeOutputTranscript(event) {
     if (this.closed) return;
+    if (Number.isFinite(event.end_ms)) this.maxOutputEndMs = Math.max(this.maxOutputEndMs, event.end_ms);
     // Match against both the active draining reply and any previously emitted
     // reply that was re-parked (e.g. after barge-in or echo) so late try1 speech
     // confirms it instead of triggering a duplicate try2.
@@ -929,6 +965,7 @@ export class VoiceBridge {
     ];
     if (!candidates.length) return;
     for (const item of candidates) {
+      if (Number.isFinite(event.end_ms) && event.end_ms <= item.minOutputEndMs) continue;
       const sameStart = item.lastStartMs === event.start_ms;
       if (!sameStart && item.output && event.delta && !/\s$/.test(item.output) && !/^\s/.test(event.delta)) {
         item.output += ' ';
@@ -937,7 +974,15 @@ export class VoiceBridge {
       item.lastStartMs = event.start_ms;
     }
     for (const item of candidates) {
-      if (!matchSpokenAnswer(item.spokenText, item.output)) continue;
+      if (Number.isFinite(event.end_ms) && event.end_ms <= item.minOutputEndMs) continue;
+      const matched = matchSpokenAnswer(item.spokenText, item.output, {
+        onAnchorMiss: () => {
+          if (item.anchorMissCounted) return;
+          item.anchorMissCounted = true;
+          this.telemetry?.counter('reply_match_anchor_miss', 1, { error_class: 'opening_anchor_miss' });
+        },
+      });
+      if (!matched) continue;
       if (item === this.drainingReply) {
         this.clearTimer(item.confirmTimer); item.confirmTimer = null;
         this.drainingReply = null;

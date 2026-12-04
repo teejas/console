@@ -33,6 +33,9 @@ function typescriptDiagnostics(configPaths) {
   return found;
 }
 
+if (!existsSync('voice/node_modules/@opentelemetry/api/package.json')) {
+  throw new Error('Missing voice telemetry dependencies: run npm --prefix voice ci --ignore-scripts');
+}
 const diagnostics = typescriptDiagnostics(['voice/jsconfig.json', 'observability/jsconfig.json']);
 const interpreter = path.join(root, '.venv/bin/python');
 if (!existsSync(interpreter)) throw new Error('Create the pinned .venv and run make setup before typecheck');

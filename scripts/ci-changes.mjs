@@ -24,7 +24,12 @@ function detect(event, eventName) {
       || /^(?:\.github|scripts)\//.test(file)
       || /(?:^|\/)(?:jsconfig|tsconfig)[^/]*\.json$/.test(file)) return all();
     if (file.startsWith('docs/') || /(?:^|\/)README\.md$/.test(file) || file === 'LICENSE') continue;
-    if (file.startsWith('voice/')) changed.voice = true;
+    if (file.startsWith('voice/')) {
+      changed.voice = true;
+      if (['voice/src/telemetry.mjs', 'voice/package.json', 'voice/package-lock.json'].includes(file)) {
+        changed.observability = true;
+      }
+    }
     else if (file.startsWith('desktop/')) changed.desktop = true;
     else if (/^(?:executors|cloud-worker)\//.test(file) || ['.coveragerc', 'pytest.ini', 'pyrightconfig.json'].includes(file)) changed.python = true;
     else if (file.startsWith('observability/')) changed.observability = true;

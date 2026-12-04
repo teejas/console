@@ -225,7 +225,7 @@ docker compose -f compose.yaml down -v
   `http://openobserve:5080/api/default`.
 - **Surface sanitization (`transform/sanitize_surfaces`):** Every logs, traces
   and metrics pipeline runs `transform/sanitize_surfaces` (`error_mode: propagate`)
-  before `redaction`, `batch`, and persistent storage. Because `redaction`
+  before `redaction` and exporter-level `sending_queue.batch` + persistent storage. Because `redaction`
   targets attribute maps (and does not scrub span/metric names, span links,
   exemplars, or free-text fields), `transform/sanitize_surfaces` enforces:
   - **All signals (scope):** drop `scope.attributes` (`set(scope.attributes, nil)`);
@@ -246,11 +246,15 @@ docker compose -f compose.yaml down -v
   Slack (`xox[abpr]-`), AWS access key (`AKIA...`), 40-character AWS-secret
   shapes, and JWT patterns, and `summary: silent` avoids echoing rejected key
   names.
-- **Persistent queues and container hardening:** Exporters use `otlp_http/*`
-  (the canonical non-deprecated exporter type in `otelcol-contrib 0.166.0`,
-  where `otlphttp` is deprecated). Each signal has one persistent exporter queue
-  stored in the `otelcol_queue` named volume (`/var/lib/otelcol/queue`), bounded
-  by both `sending_queue` (`sizer: requests`, `queue_size: 256`,
+- **Persistent queues, exporter batching, and container hardening:** Exporters
+  use `otlp_http/*` (the canonical non-deprecated exporter type in
+  `otelcol-contrib 0.166.0`, where `otlphttp` is deprecated). Batching runs on
+  each exporter via `sending_queue.batch` (`sizer: items`, `flush_timeout: 1s`,
+  `min_size: 128`, `max_size: 128`) rather than the deprecated `batch`
+  processor; `batch.sizer: items` is set explicitly because `sending_queue.sizer`
+  is `requests`. Each signal has one persistent exporter queue stored in the
+  `otelcol_queue` named volume (`/var/lib/otelcol/queue`), bounded by both
+  `sending_queue` (`sizer: requests`, `queue_size: 256`,
   `block_on_overflow: false`) and `file_storage.max_size` (`67108864` bytes =
   **64 MiB per bbolt database**, 192 MiB across the three exporters). Retries
   use `max_elapsed_time: 0` so retained data can survive overnight sleep. Both
@@ -354,14 +358,40 @@ local harnesses still target their **own loopback collector**.
 
 ## Voice emitter and executor API
 
-`voice/src/telemetry.mjs` has no dependencies. `createTelemetry()` silently drops
-exports unless `OTEL_EXPORTER_OTLP_ENDPOINT` is a valid loopback HTTP(S) URL. It
-appends `/v1/traces`, `/v1/metrics` or `/v1/logs`. No endpoint means no network
-activity. At most two requests are in flight, each with a 200 ms absolute deadline
-and 32 KiB payload cap. Busy/down/slow sinks drop data without retries; sockets
-and timers do not keep Node alive. Log bodies are always blank. Names must be
-static identifiers, and attributes must be allowlisted scalar metadata: no free
-text, nested objects, prompts, transcripts, replies or credentials.
+`voice/src/telemetry.mjs` wraps the lean OpenTelemetry JS SDK (8 exact-pinned
+`@opentelemetry/*` packages in `voice/package.json` + `voice/package-lock.json`,
+no auto-instrumentation or `sdk-node`). The SDK is lazy-loaded via
+`createRequire` only when `OTEL_EXPORTER_OTLP_ENDPOINT` is a valid loopback
+HTTP(S) URL; when unset or invalid, zero OTel packages load and all calls are
+silent no-ops (and if `voice/node_modules` is absent, it fails open to the
+no-op emitter). It exports OTLP/HTTP JSON to `/v1/traces`, `/v1/metrics`, and
+`/v1/logs` using `BatchSpanProcessor` (1 s delay, 2048 queue, 512 batch),
+`BatchLogRecordProcessor` (1 s delay, 2048 queue, 512 batch), and
+`PeriodicExportingMetricReader` (10 s interval, 2000-series cardinality limit,
+`LOWMEMORY` temporality). Export retries follow the OTLP/HTTP spec (429/502/503/504
+and `Retry-After`; never 400). Idle timers and keep-alive sockets are `unref()`'d
+so they do not keep Node alive, while `close({ timeoutMs: 2000 })` flushes
+pending batches within a bounded 2-second deadline. Reproducible overhead
+measured via `voice/scripts/bench-telemetry.mjs` on Node `v22.22.2` (4 runs
+each): disabled +24.4 ms wall / +7.4 MB RSS over empty Node (zero OTel packages
+loaded), enabled +77.1 ms wall / +20.9 MB RSS (median 129.0 ms / 56.8 MB vs
+51.9 ms / 35.9 MB baseline).
+
+Export and queue-full drops are tracked in-process and exported as a cumulative
+`ObservableCounter` named `telemetry.dropped` with low-cardinality `error_class`
+(`span_queue_full`, `log_queue_full`, `span_export_failed`, `log_export_failed`,
+`metric_export_failed`). Because `LOWMEMORY` exports synchronous counters
+(`empty_transcript`, `reply_outbox_*`) as **DELTA** (`aggregationTemporality: 1`)
+and `telemetry.dropped` as **CUMULATIVE** (`aggregationTemporality: 2`), drop
+totals survive multi-interval collector outages without losing counts; query
+`telemetry.dropped` with `max` or `last` per `error_class` (never `sum(value)`
+across time buckets). `server.mjs` also writes a rate-limited local JSONL
+summary (`telemetry.dropped`, at most once per 60 s per `error_class`).
+
+Log bodies are always blank. Names must be static identifiers, and attributes
+must be allowlisted scalar metadata (`SAFE_ATTRIBUTE_KEYS`, kept in parity with
+`otelcol.yaml`): no free text, nested objects, prompts, transcripts, replies,
+ambient `OTEL_RESOURCE_ATTRIBUTES`, or credentials.
 
 ```js
 import { createTelemetry } from './voice/src/telemetry.mjs';
@@ -373,8 +403,9 @@ const request = telemetry.startSpan('voice.request', {
 // Persist request.traceparent, traceId and spanId beside the pending request.
 request.end({ 'orch.session_id': 'fake-orch-session', duration_ms: 42 });
 telemetry.counter('empty_transcript');
-telemetry.log('hook.accepted', { 'orch.session_id': 'fake-orch-session' }, request);
-// close() aborts outstanding work; there is deliberately no flush/shutdown wait.
+telemetry.log('session.close', { 'orch.session_id': 'fake-orch-session' }, request);
+await telemetry.flush();
+await telemetry.close({ timeoutMs: 2000 });
 ```
 
 `parseTraceparent` returns `{traceId, spanId, traceFlags}` or `null` and

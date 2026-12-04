@@ -1,7 +1,9 @@
 # Console Voice
 
 The client-mode voice server owns a durable inbox and 24-hour conversation
-history. Run the dependency-free suite with `npm test` in `voice/` (Node 22+).
+history. Install the lean OpenTelemetry SDK dependencies with
+`npm --prefix voice ci --ignore-scripts` and run the suite with `npm test` in
+`voice/` (Node 22.15+).
 Tests use temporary state, fake credentials, mocked hc calls, and loopback ports;
 they never send requests to a live terminal.
 
@@ -70,11 +72,25 @@ still expire after `VOICE_INBOX_DELIVERED_TTL_MS` (default 1800000).
 
 A speech timeout or voice-session disconnect keeps inbox state. Late answers
 store the full reply, spoken summary, and delivery status. When the original
-call is still live they are sent on the spoken path (`session.instructions.append`);
-when surfaced in a new session (including after a server restart), up to five
-retained answers are added silently as `session.thinking.append` with
-`delegation_id: null`. `replySpoken` is set only when a matching output
-transcript is observed.
+call is still live they drain through the floor-gated reply outbox on
+`session.commentary.append`; when surfaced in a new session (including after a
+server restart), up to five retained answers are added silently as
+`session.thinking.append` with `delegation_id: null`. `replySpoken` is set only
+when post-send output transcript deltas (strictly newer than the output
+watermark captured when the attempt was emitted) match both content-token
+coverage and a paraphrase-tolerant opening anchor (at least 2 of the first 4
+content tokens in order within a 10-word window; anchor misses increment
+`reply_match_anchor_miss`).
+
+When user speech or echo interrupts a draining `try1` reply, the bridge
+re-parks it with a bounded `try2GraceMs` window (`2500 ms` from the re-park,
+subject to `replyStaleMs` and floor idle hold-off) so buffered `try1` speech
+that starts speaking shortly after the pause confirms `spoken` and suppresses a
+duplicate `try2`. A `speak_timeout` (`5000 ms` with no matching output) retries
+as soon as the floor is idle (`retryNotBeforeMs = now`). If `try2` hits
+`speak_timeout`, the reply ends as `speak_failed`; if `try2` is interrupted by
+user speech or echo, it ends as `interrupted` (eligible for silent surfacing on
+reconnect without re-queueing).
 
 `GET /api/history?limit=50&since=<milliseconds>` uses ordinary dashboard client
 authorization and `Cache-Control: no-store`. The dashboard loads history on

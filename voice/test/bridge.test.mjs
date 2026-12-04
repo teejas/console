@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { VoiceBridge } from '../src/bridge.mjs';
+import { matchSpokenAnswer, VoiceBridge } from '../src/bridge.mjs';
 import { createTelemetry, parseTraceparent } from '../src/telemetry.mjs';
 import { DEFAULT_SETTINGS, validateSettings } from '../src/settings-schema.mjs';
 
@@ -818,8 +818,8 @@ test('barge-in while draining re-parks reply in outbox without instructions.appe
   assert.ok(f.logs.some(event => event.event === 'reply_requeued' && event.reason === 'user_speech'));
   assert.equal(f.events.filter(event => event.type === 'session.instructions.append').length, 0);
 
-  // Waits full 1500 ms user hold-off, then retries cleanly via commentary.append with fresh event_id.
-  f.time.advance(1499);
+  // Waits bounded try2GraceMs (2500 ms, > 1500 ms user hold-off), then retries cleanly via commentary.append with fresh event_id.
+  f.time.advance(2499);
   assert.equal(f.events.length, 1);
   f.time.advance(1);
   assert.equal(f.events.length, 2);
@@ -1468,4 +1468,121 @@ test('reply outbox telemetry links voice.reply.delivery to voice.request and rec
   assert.equal(deliverySpan2.ends[0]['event.name'], 'withdrawn');
   assert.ok(telemetry.counters.some(([name]) => name === 'reply_outbox_dropped'));
   assert.ok(!JSON.stringify([telemetry.spans, telemetry.counters, telemetry.logs]).includes('secret text'));
+});
+
+test('pre-send output watermark (including while idle) ignores stale deltas and prevents try1 text from confirming try2', () => {
+  const f = fixture();
+  // Output spoken while nothing is draining still raises maxOutputEndMs.
+  transcript(f, 'assistant', 'Staging deploy succeeded on branch alpha.', 1000, 1500, 'out-idle');
+  assert.equal(f.bridge.maxOutputEndMs, 1500);
+
+  f.time.advance(2000);
+  f.bridge.enqueueReply({ id: 'wm-1', spokenText: 'Staging deploy succeeded on branch alpha.', originTurnSeq: 0 });
+  assert.equal(f.events.length, 1);
+  assert.equal(f.bridge.drainingReply.minOutputEndMs, 1500);
+
+  // Trailing/replayed delta at or before minOutputEndMs cannot confirm wm-1.
+  transcript(f, 'assistant', 'Staging deploy succeeded on branch alpha.', 1200, 1500, 'out-stale');
+  assert.deepEqual(f.spokenIds, []);
+  assert.equal(f.bridge.drainingReply?.id, 'wm-1');
+
+  // Partial try1 output arrives at end_ms = 2400, then user interrupts, then try2 fires at +2500 ms.
+  transcript(f, 'assistant', 'Staging deploy ', 2100, 2400, 'out-try1-partial');
+  transcript(f, 'user', 'Hold on', 2500, 2600, 'u-int');
+  f.time.advance(2500);
+  assert.equal(f.events.length, 2);
+  assert.equal(f.events[1].event_id, 'ans_wm-1_try2');
+  assert.equal(f.bridge.drainingReply.minOutputEndMs, 2400);
+  assert.equal(f.bridge.drainingReply.output, '');
+
+  // Pre-try2 tail (end_ms <= 2400) cannot confirm try2; fresh post-try2 output does.
+  transcript(f, 'assistant', 'Staging deploy succeeded on branch alpha.', 2200, 2400, 'out-pre-try2');
+  assert.deepEqual(f.spokenIds, []);
+  transcript(f, 'assistant', 'Staging deploy succeeded on branch alpha.', 5200, 5600, 'out-post-try2');
+  assert.deepEqual(f.spokenIds, ['wm-1']);
+});
+
+test('matchSpokenAnswer accepts GPT-Live opening paraphrases and rejects tail-only or reversed matches with reply_match_anchor_miss', () => {
+  const answer = 'The build passed on branch alpha after three retries in CI.';
+  // Realistic GPT-Live paraphrases keep >= 2 of the first 4 content tokens in order within 10 words.
+  assert.ok(matchSpokenAnswer(answer, "Your build's done and passed on branch alpha after three retries in CI."));
+  assert.ok(matchSpokenAnswer(answer, 'Regarding your earlier request: it passed on branch alpha after three retries.'));
+  // Widely separated opening words (> 10 words apart) or reversed opening words reject.
+  let misses = 0;
+  assert.equal(matchSpokenAnswer(
+    answer,
+    'build one two three four five six seven eight nine ten eleven passed three retries ci',
+    { onAnchorMiss: () => misses++ },
+  ), null);
+  assert.equal(misses, 1);
+  assert.equal(matchSpokenAnswer(
+    'Alpha beta gamma delta epsilon zeta eta theta.',
+    'Delta epsilon zeta eta theta beta alpha.',
+    { onAnchorMiss: () => misses++ },
+  ), null);
+  assert.equal(misses, 2);
+
+  // Tail-only match on the bridge increments low-cardinality reply_match_anchor_miss once per attempt.
+  const telemetry = telemetryProbe();
+  const f = fixture({ telemetry });
+  f.bridge.enqueueReply({
+    id: 'anchor-1',
+    spokenText: 'Database migration completed cleanly across staging cluster nodes with zero errors.',
+    originTurnSeq: 0,
+  });
+  transcript(f, 'assistant', 'Across staging cluster nodes with zero errors.', 1000, 1200, 'out-tail-1');
+  transcript(f, 'assistant', 'Still zero errors on cluster nodes.', 1300, 1500, 'out-tail-2');
+  assert.deepEqual(f.spokenIds, []);
+  const anchorMisses = telemetry.counters.filter(([name]) => name === 'reply_match_anchor_miss');
+  assert.equal(anchorMisses.length, 1);
+  assert.deepEqual(anchorMisses[0], ['reply_match_anchor_miss', 1, { error_class: 'opening_anchor_miss' }]);
+
+  // Once the opening words arrive in order, the reply confirms spoken.
+  transcript(f, 'assistant', 'Your database migration completed cleanly across staging cluster nodes.', 1600, 2000, 'out-full');
+  assert.deepEqual(f.spokenIds, ['anchor-1']);
+});
+
+test('try2 barge-in records interrupted instead of speak_failed while try2 timeout still records speak_failed', () => {
+  const telemetry = telemetryProbe();
+  const f = fixture({ telemetry, config: { maxSpeakRetries: 2, try2GraceMs: 2500 } });
+  f.bridge.enqueueReply({ id: 'int-1', spokenText: 'Staging deploy succeeded on branch alpha.', originTurnSeq: 0 });
+  assert.equal(f.events.length, 1);
+  // Barge-in on try1 -> requeued, then try2 drains after try2GraceMs.
+  transcript(f, 'user', 'One moment', 1000, 1100, 'u-1');
+  f.time.advance(2500);
+  assert.equal(f.events.length, 2);
+  assert.equal(f.events[1].event_id, 'ans_int-1_try2');
+  // Second barge-in on try2 -> terminal outcome is 'interrupted', NOT 'speak_failed'.
+  transcript(f, 'user', 'Wait again', 4000, 4100, 'u-2');
+  assert.equal(f.bridge.drainingReply, null);
+  assert.equal(f.bridge.replyOutbox.length, 0);
+  assert.equal(f.replyStates.at(-1).state, 'interrupted');
+  const dropLog = f.logs.find(entry => entry.event === 'reply_dropped' && entry.requestId === 'int-1');
+  assert.equal(dropLog.reason, 'interrupted');
+  const deliverySpan = telemetry.spans.find(s => s.name === 'voice.reply.delivery');
+  assert.equal(deliverySpan.ends[0]['event.name'], 'interrupted');
+});
+
+test('slow try1 speech arriving at t + 2000 ms suppresses try2 while silence past 2500 ms sends try2', () => {
+  // Case 1: slow try1 arrives at t + 2000 ms (after 1500 ms floor hold-off, before 2500 ms try2GraceMs) -> suppresses try2.
+  const f = fixture();
+  f.bridge.enqueueReply({ id: 'slow-1', spokenText: 'Staging deploy succeeded on branch alpha.', originTurnSeq: 0 });
+  transcript(f, 'user', 'Uh huh', 1000, 1100, 'u-slow');
+  assert.equal(f.bridge.drainingReply, null);
+  f.time.advance(2000);
+  assert.equal(f.events.length, 1); // try2 has NOT fired yet at +2000 ms!
+  transcript(f, 'assistant', 'Staging deploy succeeded on branch alpha.', 3100, 3500, 'out-slow-try1');
+  assert.deepEqual(f.spokenIds, ['slow-1']);
+  f.time.advance(3000);
+  assert.equal(f.events.length, 1); // try2 never fires.
+
+  // Case 2: silence past 2500 ms sends try2.
+  const g = fixture();
+  g.bridge.enqueueReply({ id: 'silent-1', spokenText: 'Staging deploy succeeded on branch alpha.', originTurnSeq: 0 });
+  transcript(g, 'user', 'Uh huh', 1000, 1100, 'u-silent');
+  g.time.advance(2499);
+  assert.equal(g.events.length, 1);
+  g.time.advance(1);
+  assert.equal(g.events.length, 2);
+  assert.equal(g.events[1].event_id, 'ans_silent-1_try2');
 });

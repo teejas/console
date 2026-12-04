@@ -169,7 +169,7 @@ print(json.dumps({'states': [s.value for s in RunState], 'phases': sorted(Execut
 
 /** @returns {string[]} */
 export function telemetryPrimitives() {
-  return Object.keys(createTelemetry({ env: {} })).filter(name => name !== 'close').sort();
+  return Object.keys(createTelemetry({ env: {} })).filter(name => !['close', 'flush'].includes(name)).sort();
 }
 
 /**
@@ -373,7 +373,7 @@ export async function startReceiver() {
 
 // These scenarios drive production paths; only external IO and clocks are fake.
 /** @param {NodeJS.ProcessEnv} env @param {string} outcome */
-function bridgeScenario(env, outcome) {
+async function bridgeScenario(env, outcome) {
   const telemetry = createTelemetry({ env });
   let now = 0;
   const timers = new Map();
@@ -396,7 +396,8 @@ function bridgeScenario(env, outcome) {
       assert.ok(callback, 'the real answer deadline must be armed'); callback();
     }
   }
-  return () => { bridge.onSidebandEvent({ type: 'session.closed' }); telemetry.close(); };
+  await telemetry.flush();
+  return async () => { await telemetry.close(); bridge.onSidebandEvent({ type: 'session.closed' }); };
 }
 
 /** @param {() => boolean} predicate */
@@ -474,6 +475,7 @@ async function hookScenario(env, mode) {
     assert.equal(entry.state, 'answered');
     assert.equal(entry.orch_session_id, mode === 'invalid' ? undefined : identity.sessionId);
     assert.equal(entry.late, mode === 'late');
+    await telemetry.flush();
     return cleanup;
   } catch (error) { await cleanup(); throw error; }
 }
@@ -518,7 +520,8 @@ async function replyOutboxScenario(env, mode) {
         delta: 'Staging deploy succeeded on branch alpha.' });
     }
   }
-  return () => { bridge.onSidebandEvent({ type: 'session.closed' }); telemetry.close(); };
+  await telemetry.flush();
+  return async () => { await telemetry.close(); bridge.onSidebandEvent({ type: 'session.closed' }); };
 }
 
 /** @param {NodeJS.ProcessEnv} env @param {'denied' | 'failed' | 'expiring'} mode */
@@ -540,8 +543,9 @@ async function tailnetScenario(env, mode) {
       TAILSCALE_HOST: host, ALLOWED_TAILSCALE_LOGIN: 'user@example.com',
       VOICE_TAILNET_TLS_KEY: path.join(dir, 'leaf.key'), VOICE_TAILNET_TLS_CERT: path.join(dir, 'leaf.pem') });
     config.tailnetTls.bindHost = '127.0.0.1';
+    const telemetry = createTelemetry({ env });
     server = createAppServer({ config, apiKey: 'fake-monitoring-api-key', log: () => {},
-      telemetry: createTelemetry({ env }), allowLoopbackTlsForTest: true,
+      telemetry, allowLoopbackTlsForTest: true,
       tailnetWhois: { lookup: async () => mode === 'denied'
         ? { ok: false, kind: 'denied', reason: 'whois_login_mismatch' }
         : { ok: false, kind: 'whois_failed', reason: 'whois_exec_error' }, clearCache: () => {} } });
@@ -557,6 +561,7 @@ async function tailnetScenario(env, mode) {
       });
       request.once('error', reject);
     });
+    await telemetry.flush();
     return cleanup;
   } catch (error) { await cleanup(); throw error; }
 }
@@ -567,9 +572,9 @@ export const scenarios = {
   'voice-tailnet-auth-denied': env => tailnetScenario(env, 'denied'),
   'voice-tailnet-whois-failed': env => tailnetScenario(env, 'failed'),
   'voice-tls-cert-expiring': env => tailnetScenario(env, 'expiring'),
-  'telemetry-span': env => { createTelemetry({ env }).startSpan('monitoring.coverage.probe').end(); },
-  'telemetry-counter': env => { createTelemetry({ env }).counter('monitoring.coverage.probe'); },
-  'telemetry-log': env => { createTelemetry({ env }).log('monitoring.coverage.probe'); },
+  'telemetry-span': async env => { const t = createTelemetry({ env }); t.startSpan('monitoring.coverage.probe').end(); await t.flush(); return () => t.close(); },
+  'telemetry-counter': async env => { const t = createTelemetry({ env }); t.counter('monitoring.coverage.probe'); await t.flush(); return () => t.close(); },
+  'telemetry-log': async env => { const t = createTelemetry({ env }); t.log('monitoring.coverage.probe'); await t.flush(); return () => t.close(); },
   'voice-request-answered': env => bridgeScenario(env, 'answered'),
   'voice-request-delivered': env => bridgeScenario(env, 'delivered'),
   'voice-request-superseded': env => bridgeScenario(env, 'superseded'),

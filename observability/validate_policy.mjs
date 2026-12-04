@@ -110,8 +110,9 @@ test('collector pipelines, container endpoints, queue bounds, allowlist parity, 
   assert.equal(base.processors.redaction.summary, 'silent');
   assert.deepEqual(base.processors.redaction.allowed_keys, [...SAFE_ATTRIBUTE_KEYS]);
   assert.equal(base.processors['transform/sanitize_surfaces'].error_mode, 'propagate');
+  assert.equal(base.processors.batch, undefined);
 
-  const expectedProcessors = ['memory_limiter', 'transform/sanitize_surfaces', 'redaction', 'batch'];
+  const expectedProcessors = ['memory_limiter', 'transform/sanitize_surfaces', 'redaction'];
   for (const signal of ['logs', 'traces', 'metrics']) {
     assert.deepEqual(base.service.pipelines[signal].processors, expectedProcessors);
     assert.deepEqual(tailnet.service.pipelines[signal].processors, expectedProcessors);
@@ -122,6 +123,12 @@ test('collector pipelines, container endpoints, queue bounds, allowlist parity, 
     assert.equal(exporter.sending_queue.sizer, 'requests');
     assert.equal(exporter.sending_queue.queue_size, 256);
     assert.equal(exporter.sending_queue.block_on_overflow, false);
+    assert.deepEqual(exporter.sending_queue.batch, {
+      sizer: 'items',
+      flush_timeout: '1s',
+      min_size: 128,
+      max_size: 128,
+    });
     assert.equal(exporter.retry_on_failure.max_elapsed_time, 0);
   }
   assert.equal(tailnet.receivers['otlp/tailnet'].protocols.http.auth.authenticator, 'bearertokenauth/tailnet');

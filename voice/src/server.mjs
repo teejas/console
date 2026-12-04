@@ -127,6 +127,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
   let canvasHandler = null;
   const orchIdleFlag = clientMode ? path.join(stateDir, 'orch-idle.flag') : null;
   let active = null, creating = null, stopping = false, inboxReady = false;
+  let shutdownPromise = null;
   let orchTurnState = null, idleSettleTimer = null;
   settings.subscribe(() => active?.bridge?.onSettingsReload(getSettings()));
   const syncOrchIdleFlag = isIdle => {
@@ -366,25 +367,30 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     }
   }
 
-  async function shutdown() {
-    stopping = true;
-    clearInterval(expiryTimer);
-    whois?.clearCache();
-    if (tlsServer?.listening) tlsServer.close();
-    tlsServer?.closeAllConnections();
-    clearTimeout(idleSettleTimer); idleSettleTimer = null;
-    syncOrchIdleFlag(false);
-    dashboardAssets.close(); settings.close();
-    canvasHandler?.closeAllStreams();
-    clearInterval(deliveryTimer); clearInterval(retentionTimer); delivery?.close();
-    if (creating) { try { await creating; } catch {} }
-    const tracked = [...sessions.values()];
-    for (const session of tracked) { clearTimeout(session.retryTimer); clearTimeout(session.pruneTimer); }
-    const results = await Promise.all(tracked.map(session => closeSession(session, 'server_shutdown')));
-    for (const session of tracked) forgetSession(session);
-    orchestrator?.close?.();
-    telemetry.close();
-    return results.every(Boolean);
+  function shutdown() {
+    shutdownPromise ??= (async () => {
+      stopping = true;
+      clearInterval(expiryTimer);
+      whois?.clearCache();
+      if (tlsServer?.listening) tlsServer.close();
+      tlsServer?.closeAllConnections();
+      clearTimeout(idleSettleTimer); idleSettleTimer = null;
+      syncOrchIdleFlag(false);
+      dashboardAssets.close(); settings.close();
+      canvasHandler?.closeAllStreams();
+      clearInterval(deliveryTimer); clearInterval(retentionTimer); delivery?.close();
+      if (creating) { try { await creating; } catch {} }
+      const tracked = [...sessions.values()];
+      for (const session of tracked) { clearTimeout(session.retryTimer); clearTimeout(session.pruneTimer); }
+      const results = await Promise.all(tracked.map(session => closeSession(session, 'server_shutdown')));
+      for (const session of tracked) forgetSession(session);
+      orchestrator?.close?.();
+      const confirmed = results.every(Boolean);
+      telemetry.log('server.stop', { 'session.close_confirmed': confirmed });
+      await telemetry.close({ timeoutMs: 2000 });
+      return confirmed;
+    })();
+    return shutdownPromise;
   }
 
   function recordTailnetAuthFailure(result) {
@@ -700,9 +706,13 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
   return server;
 }
 
-/** @param {{ config?: any, apiKey?: string, log?: (entry: any) => void, createServer?: typeof createAppServer }} [options] */
-export function main({ config = loadConfig(), apiKey = loadApiKey(config.keyPath), log = createJsonlLogger(config), createServer = createAppServer } = {}) {
-  const server = createServer({ config, apiKey, log });
+/** @param {{ config?: any, apiKey?: string, log?: (entry: any) => void, createServer?: typeof createAppServer, exit?: ((code?: number) => void) | null }} [options] */
+export function main({ config = loadConfig(), apiKey = loadApiKey(config.keyPath), log = createJsonlLogger(config), createServer = createAppServer, exit = null } = {}) {
+  const dropEvent = 'telemetry.dropped';
+  const telemetry = createTelemetry({
+    onDrop: drop => log({ ts: new Date().toISOString(), event: dropEvent, ...drop }),
+  });
+  const server = createServer({ config, apiKey, log, telemetry });
   let shuttingDown = false;
   const stop = async () => {
     if (shuttingDown) return;
@@ -710,7 +720,9 @@ export function main({ config = loadConfig(), apiKey = loadApiKey(config.keyPath
     server.close(); server.tlsServer?.close();
     const confirmed = await server.shutdown();
     server.closeAllConnections(); server.tlsServer?.closeAllConnections();
-    if (!confirmed) process.exitCode = 1;
+    const code = confirmed && !process.exitCode ? 0 : 1;
+    if (exit) exit(code);
+    else if (code) process.exitCode = code;
   };
   process.once('SIGINT', stop); process.once('SIGTERM', stop);
   server.once('close', () => { process.removeListener('SIGINT', stop); process.removeListener('SIGTERM', stop); });
@@ -733,7 +745,7 @@ export function main({ config = loadConfig(), apiKey = loadApiKey(config.keyPath
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  try { main(); } catch (error) {
+  try { main({ exit: process.exit }); } catch (error) {
     process.stderr.write(`${error.message}\n`);
     process.exitCode = 1;
   }
