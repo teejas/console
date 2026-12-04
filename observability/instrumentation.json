@@ -980,6 +980,61 @@
       "source": "cloud-worker/server.py",
       "status": "pending",
       "reason": "Application lifecycle point has no OTLP span or log; producer wiring is pending."
+    },
+    {
+      "id": "voice.session.auth.denied",
+      "component": "voice.session",
+      "kind": "session_transition",
+      "source": "voice/src/server.mjs",
+      "status": "covered",
+      "scenario": "voice-tailnet-auth-denied",
+      "signal": {
+        "type": "log",
+        "name": "auth.denied",
+        "attributes": {
+          "error_class": "whois_login_mismatch",
+          "http.status_code": 403
+        }
+      }
+    },
+    {
+      "id": "voice.session.auth.whois_failed",
+      "component": "voice.session",
+      "kind": "session_transition",
+      "source": "voice/src/server.mjs",
+      "status": "covered",
+      "scenario": "voice-tailnet-whois-failed",
+      "signal": {
+        "type": "log",
+        "name": "auth.whois_failed",
+        "attributes": {
+          "error_class": "whois_exec_error",
+          "http.status_code": 403
+        }
+      }
+    },
+    {
+      "id": "voice.session.tls.cert_expiring",
+      "component": "voice.session",
+      "kind": "session_transition",
+      "source": "voice/src/server.mjs",
+      "status": "covered",
+      "scenario": "voice-tls-cert-expiring",
+      "signal": {
+        "type": "log",
+        "name": "tls.cert_expiring",
+        "attributes": {
+          "error_class": "cert_expiring_soon"
+        }
+      }
+    },
+    {
+      "id": "voice.session.server.tailnet_listening",
+      "component": "voice.session",
+      "kind": "session_transition",
+      "source": "voice/src/server.mjs",
+      "status": "pending",
+      "reason": "Startup lifecycle log for tailnet HTTPS bind; mirrors server.listening without an OTLP signal."
     }
   ]
 }

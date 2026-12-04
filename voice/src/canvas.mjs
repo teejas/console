@@ -557,7 +557,7 @@ export function createCanvasHandler({
         return true;
       }
 
-      if (!authorizeClient || !authorizeClient(req).ok) {
+      if (!authorizeClient || !(await authorizeClient(req)).ok) {
         req.resume();
         sendJson(res, 403, { error: 'forbidden' });
         return true;

@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "total": 122,
+  "total": 110,
   "diagnostics": [
     {
       "file": "executors/cloud_invoke.py",
@@ -166,12 +166,6 @@
     },
     {
       "file": "voice/src/canvas.mjs",
-      "rule": "TS2322",
-      "message": "Type 'boolean' is not assignable to type 'true'.",
-      "count": 1
-    },
-    {
-      "file": "voice/src/canvas.mjs",
       "rule": "TS2339",
       "message": "Property 'data' does not exist on type '{}'.",
       "count": 2
@@ -204,42 +198,6 @@
       "file": "voice/src/canvas.mjs",
       "rule": "TS2339",
       "message": "Property 'title' does not exist on type '{}'.",
-      "count": 1
-    },
-    {
-      "file": "voice/src/canvas.mjs",
-      "rule": "TS2353",
-      "message": "Object literal may only specify known properties, and 'exactMode' does not exist in type '{ label?: string; requireOwner?: boolean; validate?: () => boolean; }'.",
-      "count": 1
-    },
-    {
-      "file": "voice/src/config.mjs",
-      "rule": "TS2322",
-      "message": "Type 'boolean' is not assignable to type 'true'.",
-      "count": 2
-    },
-    {
-      "file": "voice/src/config.mjs",
-      "rule": "TS2339",
-      "message": "Property 'exactMode' does not exist on type '{ label?: string; requireOwner?: boolean; validate?: () => boolean; }'.",
-      "count": 1
-    },
-    {
-      "file": "voice/src/config.mjs",
-      "rule": "TS2353",
-      "message": "Object literal may only specify known properties, and 'exactMode' does not exist in type '{ label?: string; requireOwner?: boolean; validate?: () => boolean; }'.",
-      "count": 1
-    },
-    {
-      "file": "voice/src/config.mjs",
-      "rule": "TS2554",
-      "message": "Expected 0 arguments, but got 1.",
-      "count": 1
-    },
-    {
-      "file": "voice/src/dashboard-assets.mjs",
-      "rule": "TS2339",
-      "message": "Property 'file' does not exist on type '{ debounceMs?: number; heartbeatMs?: number; watchImpl?: { (filename: PathLike, options?: BufferEncoding | WatchOptionsWithStringEncoding, listener?: WatchListener<...>): FSWatcher; (filename: PathLike, options: WatchOptionsWithBufferEncoding | \"buffer\", listener: WatchListener<...>): FSWatcher; (filename: PathLike,...'.",
       "count": 1
     },
     {
@@ -300,12 +258,6 @@
       "file": "voice/src/inbox-delivery.mjs",
       "rule": "TS2551",
       "message": "Property 'onDelivered' does not exist on type 'InboxDelivery'. Did you mean 'delivered'?",
-      "count": 1
-    },
-    {
-      "file": "voice/src/inbox.mjs",
-      "rule": "TS2353",
-      "message": "Object literal may only specify known properties, and 'exactMode' does not exist in type '{ label?: string; requireOwner?: boolean; validate?: () => boolean; }'.",
       "count": 1
     },
     {
@@ -414,7 +366,7 @@
       "file": "voice/src/server.mjs",
       "rule": "TS2339",
       "message": "Property 'port' does not exist on type 'string | AddressInfo'.\n  Property 'port' does not exist on type 'string'.",
-      "count": 3
+      "count": 2
     },
     {
       "file": "voice/src/server.mjs",
@@ -445,18 +397,6 @@
       "rule": "TS2339",
       "message": "Property 'upstreamStatus' does not exist on type 'UpstreamError'.",
       "count": 2
-    },
-    {
-      "file": "voice/src/server.mjs",
-      "rule": "TS2353",
-      "message": "Object literal may only specify known properties, and 'file' does not exist in type '{ debounceMs?: number; heartbeatMs?: number; watchImpl?: { (filename: PathLike, options?: BufferEncoding | WatchOptionsWithStringEncoding, listener?: WatchListener<...>): FSWatcher; (filename: PathLike, options: WatchOptionsWithBufferEncoding | \"buffer\", listener: WatchListener<...>): FSWatcher; (filename: PathLike,...'.",
-      "count": 1
-    },
-    {
-      "file": "voice/src/settings.mjs",
-      "rule": "TS2353",
-      "message": "Object literal may only specify known properties, and 'exactMode' does not exist in type '{ label?: string; requireOwner?: boolean; validate?: () => boolean; }'.",
-      "count": 1
     },
     {
       "file": "voice/src/settings.mjs",

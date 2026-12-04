@@ -266,3 +266,129 @@ Editing files does not restart the server.
 The shell gate also enters Node when a private config file is present, so a
 custom state directory in that file is respected. `VOICE_HC_BIN` and
 `VOICE_ORCH_TERMINAL` configure the server transport and hook identity check.
+
+## Direct Tailnet HTTPS (without `tailscale serve`)
+
+The optional listener serves the dashboard and client APIs to a phone over HTTPS.
+`VOICE_TAILNET_TLS=0` is the default. The desktop listener stays on
+`127.0.0.1:4791`; HTTPS binds only to the configured Tailscale IPv4 on port 4792.
+All `/internal/*` endpoints remain loopback-only, including hooks and canvas writes.
+
+The HTTPS listener rejects forwarded and `tailscale-user-*` headers, checks Host
+and the Origin of every request other than GET/HEAD, and resolves the socket peer
+using `tailscale whois --json --proto=tcp`. Only authorized, untagged, non-shared
+nodes with a matching peer address and `ALLOWED_TAILSCALE_LOGIN` can connect.
+Positive identity results are cached for 30 seconds (maximum 60); denials for 10
+seconds. Lookup errors deny access, with at most four concurrent subprocesses.
+No peer identity, address, headers or subprocess stderr enters auth telemetry.
+
+### Create and install the CA
+
+Run these commands manually on the server host. They do not change the macOS trust
+store, start the voice server, or configure Tailscale. Use a private configuration
+file and keep the CA passphrase in a password manager.
+
+```sh
+export TAILSCALE_BE_CLI=1
+export VOICE_TAILSCALE_BIN=$(command -v tailscale)
+export VOICE_TAILNET_TLS_BIND=$("$VOICE_TAILSCALE_BIN" ip -4)
+export TAILSCALE_HOST=$("$VOICE_TAILSCALE_BIN" status --json | node -e 'const s=JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(s.Self.DNSName.replace(/\.$/,""))')
+export VOICE_TAILNET_TLS_DIR="$HOME/.config/console-voice/tls"
+# Optional on macOS: select the system implementation explicitly.
+# export VOICE_OPENSSL_BIN=/usr/bin/openssl
+make voice-tls-init
+make voice-tls-verify
+```
+
+The helper uses OpenSSL (`VOICE_OPENSSL_BIN` overrides its location), an ECDSA P-256
+root named **Console Voice Local CA**, SHA-256 signatures, a five-year root and a
+90-day leaf. The root has critical DNS and IPv4 `/32` name constraints and
+`CA:true,pathlen:0`. DNS constraints permit the configured hostname and its
+subdomains. Leaf SANs contain the hostname and IPv4, with serverAuth EKU. The TLS
+directory must be `0700`; `ca.key`, `leaf.key` and `leaf.pem` must be user-owned
+regular files at `0600`. `ca.key` is AES-256 encrypted and never read by the server.
+Public `ca.pem` and `ca.cer` are `0644`. Initialization refuses to overwrite an
+existing CA. Certificates and keys must stay outside the repository.
+
+Transfer **only `ca.cer`** to the phone with AirDrop. Install **Console Voice Local
+CA** under **Settings → General → VPN & Device Management**, then enable full trust
+under **Settings → General → About → Certificate Trust Settings**. Check the profile
+constraints against `<TAILNET_HOST>` and `<TAILNET_IP>/32`. Taildrop is a fallback
+only if opening the transferred certificate triggers Profile Downloaded.
+
+### Preflight and enable
+
+From the same environment that runs the voice server, check the phone's identity:
+
+```sh
+TAILSCALE_BE_CLI=1 "$VOICE_TAILSCALE_BIN" whois --json --proto=tcp '<PHONE_TAILNET_IP>:443'
+```
+
+Confirm `Node.MachineAuthorized: true`, absent/empty `Node.Tags`,
+`Node.Hostinfo.ShareeNode` is not true, `Node.Addresses` contains the phone's IP,
+and `UserProfile.LoginName` matches the configured login. Set these in the private
+launcher environment or `voice/.env.local` (`0600`):
+
+```dotenv
+ALLOW_TAILSCALE=0
+VOICE_TAILNET_TLS=1
+VOICE_TAILNET_TLS_BIND=<TAILNET_IP>
+VOICE_TAILNET_TLS_PORT=4792
+TAILSCALE_HOST=example.ts.net
+ALLOWED_TAILSCALE_LOGIN=user@example.com
+VOICE_TAILSCALE_BIN=/opt/homebrew/bin/tailscale
+```
+
+Certificate paths default to `$VOICE_STATE_DIR/tls/leaf.pem` and `leaf.key`.
+`VOICE_TAILNET_TLS_CERT` and `VOICE_TAILNET_TLS_KEY` override them. The whois timeout
+is 2000 ms (`VOICE_TAILNET_WHOIS_TIMEOUT_MS`, 200–10000); its positive cache TTL is
+30000 ms (`VOICE_TAILNET_WHOIS_CACHE_TTL_MS`, 1000–60000). Port 0 is available for
+isolated tests. The bind address must be literal IPv4 in `100.64.0.0/10`.
+
+Restart the voice server **only with the operator's separate approval**. Confirm
+listeners with `lsof -nP -iTCP:4791 -iTCP:4792 -sTCP:LISTEN`: only loopback HTTP and
+the configured tailnet IPv4 HTTPS should appear. Verify the chain:
+
+```sh
+openssl s_client -connect "${VOICE_TAILNET_TLS_BIND}:4792" -servername "$TAILSCALE_HOST" \
+  -CAfile "$VOICE_TAILNET_TLS_DIR/ca.pem" -verify_return_error </dev/null
+curl --cacert "$VOICE_TAILNET_TLS_DIR/ca.pem" \
+  --resolve "${TAILSCALE_HOST}:4792:${VOICE_TAILNET_TLS_BIND}" \
+  -o /dev/null -w '%{http_code}\n' "https://${TAILSCALE_HOST}:4792/internal/canvas"
+curl --cacert "$VOICE_TAILNET_TLS_DIR/ca.pem" \
+  --resolve "${TAILSCALE_HOST}:4792:${VOICE_TAILNET_TLS_BIND}" \
+  -H 'tailscale-user-login: user@example.com' \
+  -o /dev/null -w '%{http_code}\n' "https://${TAILSCALE_HOST}:4792/api/health"
+```
+
+Both curl requests must return 403. On the phone, open
+`https://<TAILNET_HOST>:4792/` in Safari, confirm no certificate warning, grant
+microphone permission, and test audio. Check desktop access and local hooks too.
+For a one-time on-device name-constraint rejection test, run
+`make voice-tls-rogue-test`, open the printed tailnet-IP URL on port 4793 in Safari,
+and confirm a certificate error. Its temporary certificate includes a disallowed
+`example.com` SAN alongside the permitted IP. Ctrl-C stops it and deletes its
+temporary files. Do not bypass the warning.
+
+### Rotate and remove
+
+Rotate at about 75 days with the same environment:
+
+```sh
+make voice-tls-renew
+make voice-tls-verify
+```
+
+Then schedule an operator-approved restart outside an active call. The phone's CA
+trust stays valid through leaf rotations. Startup refuses expired/future leaves,
+wrong permissions, symlinked key/cert files and key/cert mismatches. JSONL and OTLP
+`tls.cert_expiring` warnings appear at startup and daily within 14 days of expiry,
+including expiration while running. There is no background certificate reload.
+An expired certificate prevents new browser TLS connections; existing WebRTC audio
+can continue until the call closes or its server-side session cap is reached.
+
+To disable, set `VOICE_TAILNET_TLS=0`, restart with operator approval, and confirm
+port 4792 is closed. For full removal, delete the private TLS directory and remove
+the CA profile under **Settings → General → VPN & Device Management** on the phone;
+confirm it is absent from Certificate Trust Settings. Never install this root on
+the server host. Removing the phone profile also revokes trust if the CA key is lost.
