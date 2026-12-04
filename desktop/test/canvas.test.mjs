@@ -30,10 +30,33 @@ import {
   createCanvasClient,
   createCanvasProtocolHandler,
   createCanvasViewController,
+  createSseParser,
   loadCanvasHostAssets,
 } from '../src/canvas-view.mjs';
 import { DEFAULT_PANEL_WIDTH, MIN_PANEL_WIDTH, MAX_PANEL_WIDTH } from '../src/canvas-layout.mjs';
 import { loadConfig, mergeSettings, saveConfig } from '../src/config.mjs';
+
+test('SSE parser treats CRLF split across chunks as one line ending', () => {
+  const events = [];
+  const parser = createSseParser(event => events.push(event));
+  parser.push('event: render\r\ndata: first\r');
+  parser.push('\ndata: second\r\n');
+  assert.deepEqual(events, []);
+  parser.push('\r');
+  parser.push('\n');
+  assert.deepEqual(events, [{ event: 'render', data: 'first\nsecond' }]);
+});
+
+test('SSE parser discards half-received events when the stream ends', () => {
+  for (const tail of ['data: partial', 'data: partial\n', 'event: render\ndata: partial\n']) {
+    const events = [];
+    const parser = createSseParser(event => events.push(event));
+    parser.push('data: complete\n\n');
+    parser.push(tail);
+    parser.end();
+    assert.deepEqual(events, [{ event: 'message', data: 'complete' }], tail);
+  }
+});
 
 function makeMockSession() {
   let proxyConfig = null;

@@ -1,6 +1,6 @@
 # Executors
 
-Python 3.11+ standard library implementation supporting two transports under
+Python 3.11+ implementation supporting two transports under
 one `ExecutorTransport` contract:
 
 - **Laptop transport (`LaptopTransport`):** launches **interactive** Claude Code
@@ -22,7 +22,8 @@ one `ExecutorTransport` contract:
 
 ## Verify locally
 
-Run `make test`, `make lint`, or `make check` here. The Makefile uses an
+Run `make setup` at the repository root first, then `make test`, `make lint`,
+or `make check` here. The Makefile prefers the root `.venv`, then an
 installed Python 3.12 (including an offline uv-managed runtime); override with
 `make PYTHON=/absolute/path/to/python3.11 test` when needed. Unit tests mock
 `hc`, `git`, settings reads, secret scanning, and harnesses — no live laptop or
@@ -30,9 +31,24 @@ cloud calls are made in tests. Offline integration tests use local Git, an
 installed `trufflehog` (verification and updates disabled), and Python sleeper
 processes. `make smoke` prints a reminder; it never starts a live run.
 
+Runtime dependencies are pinned in `requirements.in` and locked in
+`requirements.txt`: `jsonschema` enforces the published contracts, and
+`rfc3339-validator` enables the `date-time` format check. The cloud launcher
+passes this lockfile to `uv`, and the worker image installs it alongside both
+schemas. For a standalone executor host, install with
+`python3.12 -m pip install -r executors/requirements.txt`. Regenerate the runtime
+lock from the repository root with `uv pip compile executors/requirements.in
+--python-version 3.12 --universal --no-header --no-annotate --output-file
+executors/requirements.txt`, then regenerate the CI lock as described in
+[CI documentation](../docs/ci.md).
+
 ## Contract and components
 
-- `task.schema.json` and `result.schema.json`: `TaskSpec` validates types,
+- `task.schema.json` and `result.schema.json`: `jsonschema` validates task and
+  result fields, required keys, and formats, including timezone-bearing RFC 3339
+  timestamps. Wire results must include `usage` (explicit `null` is allowed);
+  omitted fields never acquire dataclass defaults during deserialization.
+  `TaskSpec` also validates
   UTF-8 byte limits (brief 1 MiB), canonical UUID and `exec/<run_id>` branch,
   `harness` in `{"claude", "codex"}` (with pinned Claude or Codex/OpenAI model
   IDs; aliases are rejected), and empty `creds`. `RunResult` allows `null` for

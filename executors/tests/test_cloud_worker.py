@@ -120,3 +120,8 @@ class RecipeTests(unittest.TestCase):
         self.assertIn('--platform=linux/arm64', dockerfile); self.assertIn('openssl-snapsafe-libs', dockerfile)
         self.assertIn('CLAUDE_CODE_VERSION=2.1.335', dockerfile)
         self.assertIn('executors/exec_runner.py', dockerfile); self.assertIn('USER worker', dockerfile)
+        allowed = (ROOT / 'cloud-worker/Dockerfile.dockerignore').read_text().splitlines()
+        for name in ('task.schema.json', 'result.schema.json', 'requirements.txt'):
+            self.assertIn('executors/' + name, dockerfile)
+            self.assertIn('!executors/' + name, allowed)
+        self.assertIn('python3.12 -m pip install --no-cache-dir -r executors/requirements.txt', dockerfile)

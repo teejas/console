@@ -1,4 +1,4 @@
-PYTHON ?= $(shell command -v python3.12 2>/dev/null || UV_NO_CACHE=1 uv python find --offline 3.12 2>/dev/null || command -v python3)
+PYTHON ?= $(if $(wildcard ../.venv/bin/python),$(abspath ../.venv/bin/python),$(shell command -v python3.12 2>/dev/null || UV_NO_CACHE=1 uv python find --offline 3.12 2>/dev/null || command -v python3))
 .PHONY: test test-cloud lint check smoke check-python
 check-python:
 	@$(PYTHON) -c 'import sys; assert sys.version_info >= (3,11), "Python 3.11+ required; set PYTHON=/absolute/path/to/python"'

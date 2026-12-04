@@ -3,3 +3,4 @@ pytest-cov==7.0.0
 coverage==7.13.4
 boto3==1.44.18
 botocore==1.44.18
+-r executors/requirements.in
