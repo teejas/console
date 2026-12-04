@@ -61,3 +61,39 @@ class SettingsTests(unittest.TestCase):
         ):
             with self.subTest(override=override), self.assertRaisesRegex(ExecutorError, 'EXECUTOR_CONFIG_INVALID'):
                 validate_executor_settings({**SETTINGS, **override})
+
+    def test_repository_machine_paths_preserve_legacy_fallbacks_and_support_named_only_configs(self):
+        from executors.transports import repositories_from_settings
+        legacy = repositories_from_settings({'repository_paths': {
+            'fixture': {'mini_path': '/srv/controller/repo', 'laptop_path': 'repos/repo'}}})['fixture']
+        self.assertEqual(legacy.path_for('local', 'laptop-fixture'), '/srv/controller/repo')
+        self.assertEqual(legacy.path_for('laptop-fixture', 'laptop-fixture'), 'repos/repo')
+        with self.assertRaises(ExecutorError) as missing:
+            legacy.path_for('workstation', 'laptop-fixture')
+        self.assertEqual(missing.exception.code, 'REPOSITORY_PATH_MISSING')
+        repo = repositories_from_settings({'repository_paths': {'fixture': {
+            'mini_path': '/srv/controller/repo', 'laptop_path': 'legacy/repo',
+            'machines': {'local': '/srv/local/repo', 'workstation': 'repos/repo', 'laptop-fixture': '/srv/laptop/repo'}}}})['fixture']
+        self.assertEqual(repo.path_for('local', 'laptop-fixture'), '/srv/local/repo')
+        self.assertEqual(repo.path_for('laptop-fixture', 'laptop-fixture'), '/srv/laptop/repo')
+        self.assertEqual(repo.path_for('workstation', 'laptop-fixture'), 'repos/repo')
+        local_only = repositories_from_settings({'repository_paths': {'fixture': {
+            'mini_path': '/srv/controller/repo', 'machines': {'local': '/srv/local/repo'}}}})['fixture']
+        self.assertEqual(local_only.path_for('local'), '/srv/local/repo')
+        with self.assertRaises(ExecutorError) as missing:
+            local_only.path_for('laptop-fixture', 'laptop-fixture')
+        self.assertEqual(missing.exception.code, 'REPOSITORY_PATH_MISSING')
+
+    def test_invalid_repository_machine_paths_fail_closed(self):
+        from executors.transports import repositories_from_settings
+        with self.assertRaisesRegex(ExecutorError, 'REPOSITORY_PATHS_REQUIRED'):
+            repositories_from_settings({})
+        for value in (None, {}, {'mini_path': 1}, {'mini_path': ''}, {'mini_path': '/srv/repo', 'machines': []},
+                      {'mini_path': '/srv/repo', 'machines': {'bad/path': '/srv/repo'}},
+                      {'mini_path': '/srv/repo', 'machines': {'cloud': '/srv/repo'}},
+                      {'mini_path': '/srv/repo', 'machines': {'workstation': '../escape'}},
+                      {'mini_path': '/srv/repo', 'machines': {'local': ''}},
+                      {'mini_path': '/srv/repo', 'machines': {'local': 1}},
+                      {'mini_path': '/srv/repo', 'laptop_path': 'bad\npath'}):
+            with self.subTest(value=value), self.assertRaisesRegex(ExecutorError, 'REPOSITORY_PATHS_INVALID'):
+                repositories_from_settings({'repository_paths': {'fixture': value}})

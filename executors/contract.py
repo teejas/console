@@ -52,15 +52,24 @@ class RunHandle:
             raise ExecutorError('INVALID_RUN_ID') from None
 
 
-def infer_run_routing(state, settings=None):
+def infer_run_routing(state, settings=None, *, state_root=None):
     """Recover v4 routing without treating a legacy remote run as local."""
     transport, target = state.get('transport'), state.get('target')
     if transport is not None and target is not None:
         return transport, target
     if transport is None:
-        cloud_config = Path(state['out']) / 'cloud.json' if state.get('out') else None
-        transport = ('cloud' if (state.get('name') is None and state.get('harness_bin') is None)
-                     or (cloud_config is not None and cloud_config.is_file()) else 'hc')
+        cloud_config = None
+        if state_root is not None and state.get('out'):
+            out = Path(state['out']).resolve()
+            if out.is_relative_to(Path(state_root).resolve()):
+                cloud_config = out / 'cloud.json'
+        if cloud_config is not None and cloud_config.is_file():
+            transport = 'cloud'
+        elif state.get('state') == 'queued' and not state.get('out'):
+            # v4 laptop starts can stop here before assigning a name or terminal.
+            transport = 'hc'
+        else:
+            transport = 'cloud' if state.get('name') is None and state.get('harness_bin') is None else 'hc'
     if target is None:
         if transport == 'cloud':
             target = 'cloud'
@@ -126,7 +135,7 @@ class StateStore:
 
     def handle(self, run_id, *, settings=None):
         value = self.read(run_id)
-        transport, target = infer_run_routing(value, settings)
+        transport, target = infer_run_routing(value, settings, state_root=self.root)
         return RunHandle(run_id, transport=transport, target=target,
                          terminal=value['terminal'], worktree=value['worktree'])
 

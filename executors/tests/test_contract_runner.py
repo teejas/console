@@ -576,7 +576,7 @@ class ExtensionContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / 'cloud.json').write_text('{}')
-            self.assertEqual(infer_run_routing({**legacy, 'out': str(root)}, settings), ('cloud', 'cloud'))
+            self.assertEqual(infer_run_routing({**legacy, 'out': str(root)}, settings, state_root=root), ('cloud', 'cloud'))
             store = StateStore(root / 'runs'); spec = task()
             store.create(spec, transport='hc', target='local')
             handle = store.handle(spec.run_id)
@@ -615,3 +615,19 @@ class ExtensionContractTests(unittest.TestCase):
             for ref in ('1234567', 'missing-id', '99999999-0000-4000-8000-000000000001'):
                 with self.assertRaisesRegex(ExecutorError, 'RUN_NOT_FOUND'):
                     store.resolve_run_id(ref)
+
+
+class LabelImmutabilityTests(unittest.TestCase):
+    def test_validated_labels_are_a_frozen_copy_and_still_serialize_and_replace(self):
+        labels = {'role': 'planning', 'task': 'review plan'}
+        spec = task(labels=labels)
+        labels['repo'] = 'misleading'; labels['task'] = spec.run_id
+        self.assertEqual(dict(spec.labels), {'role': 'planning', 'task': 'review plan'})
+        with self.assertRaises(TypeError):
+            spec.labels['repo'] = 'misleading'
+        wire = spec.to_dict(); wire['labels']['role'] = 'changed'
+        self.assertEqual(spec.labels['role'], 'planning')
+        replaced = dataclasses.replace(spec, traceparent=TRACEPARENT)
+        self.assertEqual(replaced.labels, spec.labels)
+        self.assertIsNot(replaced.labels, spec.labels)
+        self.assertEqual(TaskSpec.from_dict(json.loads(json.dumps(spec.to_dict()))), spec)

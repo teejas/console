@@ -403,3 +403,20 @@ class CloudWireCompatibilityTests(unittest.TestCase):
         parameter = inspect.signature(CloudTransport.cleanup).parameters['dismiss_failed']
         self.assertEqual(parameter.kind, inspect.Parameter.KEYWORD_ONLY)
         self.assertIs(parameter.default, False)
+
+    def test_real_v4_cloud_state_with_repo_path_recovers_as_cloud(self):
+        from executors.exec_runner import atomic_json
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); command = FakeLocal()
+            transport = CloudTransport(CONFIG, state_root=root / 'runs', repo_root=root / 'repos',
+                                       handoff_root=root / 'handoff', command=command)
+            local = spec(); transport.start(local)
+            state = transport.store.read(local.run_id)
+            self.assertTrue(state['repo_path']); self.assertNotIn('name', state)
+            self.assertNotIn('harness_bin', state)
+            state.pop('transport'); state.pop('target')
+            atomic_json(transport.store.root / local.run_id / 'state.json', state)
+            handle = transport.store.handle(local.run_id, settings={'default_target': 'local', 'laptop_machine': 'workstation'})
+            self.assertEqual((handle.transport, handle.target), ('cloud', 'cloud'))
+            command.rows = [{'address': 't7', 'state': 'live'}]
+            self.assertEqual(transport.status(handle), RunState.RUNNING)

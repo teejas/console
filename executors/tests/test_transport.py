@@ -5,10 +5,10 @@ import tempfile
 import unittest
 from unittest.mock import Mock
 
-from executors.contract import RunState
-from executors.exec_runner import ExecutorError, MAX_REPORT
-from executors.transports import (ExecutorRouter, LaptopTransport, Repository,
-                                  absolute_remote, interactive_harness_argv)
+from executors.contract import ExecutorTransport, RunState, StateStore, infer_run_routing
+from executors.exec_runner import ExecutorError, MAX_REPORT, atomic_json
+from executors.transports import (ExecutorRouter, HcTransport, LaptopTransport, Repository,
+                                  absolute_remote, interactive_harness_argv, repositories_from_settings)
 from helpers import BASE, HEAD, FakeGit, SETTINGS, completed, task
 
 LAPTOP_HOME = '/Users/laptop-owner'
@@ -24,8 +24,11 @@ def codex_trusted(path=MAIN_CHECKOUT, level='trusted'):
 
 
 class FakeHC:
-    def __init__(self):
+    def __init__(self, machine='laptop-fixture'):
         self.git = FakeGit()
+        self.machine = machine
+        self.main_checkout = MAIN_CHECKOUT
+        self.worktree_status_code = 0
         self.calls = []
         self.online = True
         self.remote_home = LAPTOP_HOME + '\n'
@@ -57,7 +60,7 @@ class FakeHC:
         args = argv[1:]
         if args[:3] == ['machine', 'ls', '--json']:
             state = 'connected' if self.online else 'unreachable'
-            return completed(argv, stdout=json.dumps({'machines': [{'name': 'laptop-fixture', 'state': state}]}).encode())
+            return completed(argv, stdout=json.dumps({'machines': [{'name': self.machine, 'state': state}]}).encode())
         if args[0] == 'exec':
             assert '--timeout' in args
             command = args[args.index('--') + 1:]
@@ -68,6 +71,8 @@ class FakeHC:
                     return completed(argv, 0 if self.remote_ancestor else 1)
                 if 'status' in command:
                     cwd = args[args.index('--cwd') + 1] if '--cwd' in args else ''
+                    if '/.worktrees/' in cwd and self.worktree_status_code:
+                        return completed(argv, self.worktree_status_code, stderr=b'fatal: cannot inspect worktree\n')
                     dirty = self.worktree_dirty if '/.worktrees/' in cwd else self.remote_dirty
                     return completed(argv, stdout=b' M uncommitted.py\n' if dirty else b'')
                 if 'worktree' in command and 'remove' in command and self.worktree_remove_dirty:
@@ -75,7 +80,7 @@ class FakeHC:
                 if command[-3:] == ['remote', 'get-url', 'origin']:
                     return completed(argv, stdout=self.remote_origin or self.git.origin)
                 if 'rev-parse' in command and 'info/exclude' in command:
-                    return completed(argv, stdout=f'{MAIN_CHECKOUT}/.git/info/exclude\n'.encode())
+                    return completed(argv, stdout=f'{self.main_checkout}/.git/info/exclude\n'.encode())
                 if 'rev-parse' in command:
                     return completed(argv, stdout=(self.remote_head + '\n').encode())
                 if 'diff' in command and '--stat' in command:
@@ -104,6 +109,8 @@ class FakeHC:
                 return self.run_handler(argv)
             return completed(argv, stdout=b'{"address":"t42"}')
         if args[0] == 'ls':
+            if '--all' not in args and not self.online:
+                return completed(argv, 1)
             return completed(argv, stdout=json.dumps({'terminals': self.rows}).encode())
         if args[0] == 'get':
             address = args[1]
@@ -997,3 +1004,227 @@ class TransportTests(unittest.TestCase):
         with self.assertRaisesRegex(ExecutorError, 'REFUSE_NON_EXEC_BRANCH'):
             self.transport.cleanup(handle3, dismiss_failed=True)
         self.assertEqual(len(self.fake.calls), before3)
+
+
+class HcTransportTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.settings = {**SETTINGS, 'default_target': 'local'}
+        self.repos = {'console': Repository(Path('/srv/controller/console'), 'personal/console/main',
+                      {'local': '/srv/local/console', 'workstation': 'projects/console'})}
+
+    def transport(self, target='local', *, settings=None):
+        fake = FakeHC(machine=target)
+        repo = self.repos['console'].path_for(target, SETTINGS['laptop_machine'])
+        repo = absolute_remote(LAPTOP_HOME, repo)
+        fake.main_checkout = repo
+        fake.files[f'{LAPTOP_HOME}/.claude.json'] = claude_trusted(repo)
+        fake.files[f'{LAPTOP_HOME}/.codex/config.toml'] = codex_trusted(repo)
+        transport = HcTransport(self.repos, target=target, settings=settings or self.settings, command=fake,
+                                state_root=self.root / target / 'runs', handoff_root=self.root / target / 'handoff',
+                                environ={}, sleep=lambda _: None)
+        return transport, fake
+
+    def terminal(self, transport, fake, spec, *, status=None, state='live'):
+        address = transport.address('t42')
+        row = {'address': address, 'name': 'exec-' + spec.run_id[:8], 'state': state,
+               'exit_code': 0 if state == 'finished' else None,
+               'status': {'state': status} if status else None, 'turn': 1, 'labels': None}
+        fake.rows = [row]; fake.terminal_info[address] = dict(row)
+        return address
+
+    def test_local_launch_uses_core_home_bare_addresses_and_one_trust_fetch(self):
+        transport, fake = self.transport()
+        fake.remote_ancestor = False  # A second remote trust pass would reject this.
+        spec = task(); handle = transport.start(spec)
+        stored = transport.store.read(spec.run_id)
+        self.assertEqual((handle.transport, handle.target, handle.terminal), ('hc', 'local', 't42'))
+        self.assertEqual(stored['repo_path'], '/srv/local/console')
+        self.assertTrue(stored['worktree'].startswith(LAPTOP_HOME + '/.worktrees/'))
+        self.assertEqual(transport.orch_address, 'orch')
+        self.assertEqual(len([argv for argv, _ in fake.git.calls if 'fetch' in argv]), 1)
+        self.assertTrue(all(argv[argv.index('-C') + 1] == '/srv/local/console' for argv, _ in fake.git.calls))
+        self.assertFalse(any('--on' in argv or argv[1] == 'machine' for argv, _ in fake.calls))
+        self.assertFalse(any(argv[1] == 'exec' and 'fetch' in argv for argv, _ in fake.calls))
+        self.assertIn(['hc', 'ls', '--json'], [argv for argv, _ in fake.calls])
+        run = next(argv for argv, _ in fake.calls if argv[1] == 'run')
+        self.assertIn('hc send orch', run[-1])
+        self.assertEqual(fake.files[stored['out'] + '/brief.md'], spec.brief.encode())
+        self.assertIn(b'/.exec/', fake.files['/srv/local/console/.git/info/exclude'])
+        self.assertTrue(any('chmod' in argv and '0600' in argv for argv, _ in fake.calls))
+        self.assertEqual(transport.resolve_home(), LAPTOP_HOME)
+        self.assertEqual(sum('printenv' in argv for argv, _ in fake.calls), 1)
+        self.assertIsInstance(transport, ExecutorTransport)
+        self.assertFalse(HcTransport.__abstractmethods__)
+
+    def test_named_target_uses_machine_map_and_scopes_all_remote_calls(self):
+        transport, fake = self.transport('workstation')
+        spec = task(); handle = transport.start(spec)
+        self.assertEqual((handle.target, handle.terminal), ('workstation', 'workstation/t42'))
+        self.assertEqual(transport.store.read(spec.run_id)['repo_path'], LAPTOP_HOME + '/projects/console')
+        self.assertEqual(transport.orch_address, 'mini-fixture/orch')
+        commands = [argv for argv, _ in fake.calls]
+        for argv in commands:
+            if argv[1] in ('exec', 'file', 'run'):
+                self.assertEqual(argv[argv.index('--on') + 1], 'workstation')
+        self.assertTrue(any('fetch' in argv for argv in commands))
+        self.terminal(transport, fake, spec, status='working')
+        self.assertEqual(transport.status(handle), RunState.RUNNING)
+        self.assertEqual(transport.address('t42'), 'workstation/t42')
+        with self.assertRaisesRegex(ExecutorError, 'INVALID_TERMINAL'):
+            transport.address('other/t42')
+
+    def test_local_collection_and_cleanup_keep_reports_and_use_only_local_commands(self):
+        transport, fake = self.transport(); spec = task(); handle = transport.start(spec)
+        stored = transport.store.read(spec.run_id)
+        self.terminal(transport, fake, spec, status='done')
+        fake.files[stored['out'] + '/report.md'] = b'done locally\n'
+        self.assertEqual(transport.status(handle), RunState.SUCCEEDED)
+        result = transport.collect(handle)
+        self.assertEqual(result.head_sha, HEAD)
+        self.assertEqual((transport.handoff / spec.run_id / 'report.md').read_bytes(), b'done locally\n')
+        transport.cleanup(handle)
+        self.assertTrue(transport.store.read(spec.run_id)['cleaned'])
+        commands = [argv for argv, _ in fake.calls]
+        self.assertIn(['hc', 'kill', 't42'], commands)
+        self.assertIn(['hc', 'rm', 't42'], commands)
+        self.assertTrue(any('worktree' in argv and 'remove' in argv for argv in commands))
+        self.assertFalse(any('--on' in argv for argv in commands))
+
+    def test_target_defaults_orch_resolution_and_invalid_addresses(self):
+        transport, _ = self.transport()
+        for raw in ('workstation/t42', 'local/t42', '../t42', 't42\n', ''):
+            with self.subTest(raw=raw), self.assertRaisesRegex(ExecutorError, 'INVALID_TERMINAL'):
+                transport.address(raw)
+        base = {'trusted_repositories': {}}
+        self.assertEqual(HcTransport({}, settings=base, environ={}).target, 'local')
+        self.assertEqual(HcTransport({}, settings=base, environ={}).orch_address, 'orch')
+        self.assertEqual(HcTransport({}, settings=base, environ={'HC_TERMINAL_ID': 't7'}).orch_address, 't7')
+        self.assertEqual(HcTransport({}, settings={**base, 'orch_terminal': 't8'}, environ={'HC_TERMINAL_ID': 't7'}).orch_address, 't8')
+        self.assertEqual(HcTransport({}, settings=self.settings, environ={}).target, 'local')
+        self.assertEqual(LaptopTransport({}, settings=self.settings, environ={}).target, SETTINGS['laptop_machine'])
+        with self.assertRaisesRegex(ExecutorError, 'LAPTOP_MACHINE_REQUIRED'):
+            LaptopTransport({}, settings=base)
+        for target in ('cloud', 'bad/path', '', 'x' * 65, 3):
+            with self.subTest(target=target), self.assertRaisesRegex(ExecutorError, 'INVALID_TARGET'):
+                HcTransport({}, target=target, settings=base)
+        for address in ('mini/orch', 'bad\n'):
+            with self.assertRaisesRegex(ExecutorError, 'ORCH_ADDRESS_REQUIRED'):
+                HcTransport({}, target='local', orch_address=address, settings=base)
+
+    def test_listing_never_crosses_local_or_named_target_scope(self):
+        local, fake = self.transport()
+        rows = [{'address': 't42', 'machine': None, 'labels': None},
+                {'address': 'workstation/t42', 'machine': None},
+                {'address': 't43', 'machine': 'workstation'},
+                {'address': 'other/t44'}, {'address': ''}]
+        fake.rows = rows
+        self.assertEqual(local.find_task_terminals(task().run_id), rows[:1])
+        remote, fake = self.transport('workstation'); fake.rows = rows
+        self.assertEqual(remote.find_task_terminals(task().run_id), rows[1:3])
+
+    def test_offline_local_run_stays_queued_and_never_prepares_or_launches(self):
+        transport, fake = self.transport(); fake.online = False
+        handle = transport.start(task())
+        self.assertEqual(transport.status(handle), RunState.QUEUED)
+        self.assertEqual(handle.target, 'local')
+        self.assertEqual([argv for argv, _ in fake.calls], [['hc', 'ls', '--json']])
+
+    def test_untrusted_local_ref_and_unsupported_opencode_fail_before_mutation(self):
+        transport, fake = self.transport(); fake.git.ancestor = False
+        with self.assertRaises(ExecutorError) as failure:
+            transport.start(task())
+        self.assertEqual(failure.exception.code, 'UNTRUSTED_REF')
+        self.assertEqual(fake.calls, [])
+        for target in ('local', 'workstation', SETTINGS['laptop_machine']):
+            transport, fake = self.transport(target)
+            spec = task(harness='opencode', model='provider/model-1', agent='managed')
+            with self.subTest(target=target), self.assertRaisesRegex(ExecutorError, 'HARNESS_NOT_SUPPORTED'):
+                transport.start(spec)
+            self.assertEqual(fake.calls, []); self.assertEqual(fake.git.calls, [])
+            self.assertFalse((transport.store.root / spec.run_id / 'state.json').exists())
+
+    def test_failed_or_dirty_git_status_stops_before_terminal_and_worktree_mutation(self):
+        for target in ('local', 'workstation'):
+            for code, dirty, expected in ((128, False, 'GIT_FAILED'), (0, True, 'DIRTY_WORKTREE')):
+                transport, fake = self.transport(target); spec = task(); handle = transport.start(spec)
+                self.terminal(transport, fake, spec, status='done')
+                transport.store.update(spec.run_id, 'succeeded', collected=True)
+                fake.worktree_status_code = code; fake.worktree_dirty = dirty
+                before = len(fake.calls)
+                with self.subTest(target=target, code=code), self.assertRaises(ExecutorError) as failure:
+                    transport.cleanup(handle)
+                self.assertEqual(failure.exception.code, expected)
+                commands = [argv for argv, _ in fake.calls[before:]]
+                self.assertTrue(any('status' in argv for argv in commands))
+                self.assertFalse(any(argv[1] in ('kill', 'rm') or 'remove' in argv or '-D' in argv for argv in commands))
+                self.assertFalse(transport.store.read(spec.run_id).get('cleaned', False))
+        transport, fake = self.transport(); handle = transport.start(task())
+        transport.store.update(handle.run_id, 'succeeded', collected=True, worktree=None)
+        before = len(fake.calls)
+        with self.assertRaises(ExecutorError) as failure:
+            transport.cleanup(handle)
+        self.assertEqual(failure.exception.code, 'GIT_FAILED')
+        self.assertEqual(len(fake.calls), before)
+
+    def test_local_trust_and_permission_screens_are_read_only_for_both_harnesses(self):
+        for harness, model in (('claude', 'claude-sonnet-5-5'), ('codex', 'gpt-5.4')):
+            for screen, status in ((b'Is this a directory you trust?\n', None),
+                                   (b'Allow this command? [y/n]\n', 'blocked')):
+                transport, fake = self.transport()
+                spec = task(harness=harness, model=model); handle = transport.start(spec)
+                self.terminal(transport, fake, spec, status=status)
+                fake.screen = screen; before = len(fake.calls)
+                with self.subTest(harness=harness, status=status):
+                    self.assertEqual(transport.status(handle), RunState.BLOCKED)
+                    self.assertTrue(transport.blocked_prompt(handle)['screen'])
+                commands = [argv for argv, _ in fake.calls[before:]]
+                self.assertFalse(any(argv[1] in ('send', 'keys', 'run', 'kill') or argv[1:3] == ['file', 'write'] for argv in commands))
+
+    def test_legacy_hc_state_uses_saved_machine_even_with_default_target_local(self):
+        transport, fake = self.transport('workstation'); spec = task(); handle = transport.start(spec)
+        self.terminal(transport, fake, spec, status='working')
+        state = transport.store.read(spec.run_id)
+        state.pop('transport'); state.pop('target')
+        atomic_json(transport.store.root / spec.run_id / 'state.json', state)
+        recovered = transport.store.handle(spec.run_id, settings=self.settings)
+        self.assertEqual((recovered.transport, recovered.target), ('hc', 'workstation'))
+        self.assertEqual(transport.status(recovered), RunState.RUNNING)
+        local = HcTransport(self.repos, target='local', settings=self.settings, command=fake,
+                            state_root=transport.store.root)
+        before = len(fake.calls)
+        for action in (local.status, local.cleanup, local.cancel, local.blocked_prompt, local.mark_reported):
+            with self.assertRaisesRegex(ExecutorError, 'RUN_TARGET_MISMATCH'):
+                action(recovered)
+        self.assertEqual(len(fake.calls), before)
+        transport.store.update(spec.run_id, 'succeeded', collected=True)
+        transport.cleanup(recovered)
+        self.assertTrue(transport.store.read(spec.run_id)['cleaned'])
+
+    def test_queued_v4_laptop_record_never_becomes_cloud_or_local(self):
+        settings = {**self.settings, 'laptop_machine': 'workstation'}
+        transport, fake = self.transport('workstation', settings=settings)
+        spec = task()
+        state = {'state': 'queued', 'task': spec.to_dict(), 'terminal': None, 'worktree': None,
+                 'cancel_requested': False, 'collected': False}
+        atomic_json(transport.store.root / spec.run_id / 'state.json', state)
+        fake.online = False
+        handle = transport.store.handle(spec.run_id, settings=settings)
+        self.assertEqual((handle.transport, handle.target), ('hc', 'workstation'))
+        self.assertEqual(transport.start(spec).target, 'workstation')
+        self.assertFalse(any(argv[1] == 'run' or 'worktree' in argv for argv, _ in fake.calls))
+        with self.assertRaisesRegex(ExecutorError, 'LEGACY_TARGET_UNKNOWN'):
+            infer_run_routing(state, {'default_target': 'local'})
+
+    def test_remote_cloud_json_cannot_override_a_legacy_hc_record(self):
+        store = StateStore(self.root / 'runs')
+        remote_out = self.root / 'remote-worktree' / '.exec'; remote_out.mkdir(parents=True)
+        (remote_out / 'cloud.json').write_text('{}')
+        spec = task()
+        state = {'state': 'running', 'task': spec.to_dict(), 'name': 'exec-fixture',
+                 'harness_bin': 'claude', 'terminal': 'workstation/t42', 'worktree': '/srv/worktree',
+                 'out': str(remote_out)}
+        atomic_json(store.root / spec.run_id / 'state.json', state)
+        handle = store.handle(spec.run_id, settings=self.settings)
+        self.assertEqual((handle.transport, handle.target), ('hc', 'workstation'))

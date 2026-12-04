@@ -18,6 +18,8 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Mapping
+from types import MappingProxyType
 from urllib.parse import urlparse
 import uuid
 
@@ -177,10 +179,11 @@ class TaskSpec:
     correlation_id: str | None = None
     agent: str | None = None
     target: str | None = None
-    labels: dict = dataclasses.field(default_factory=dict)
+    labels: Mapping[str, str] = dataclasses.field(default_factory=dict)
 
     def __post_init__(self):
-        validate_contract(self.to_dict(), TASK_VALIDATOR, 'INVALID_TASK', TASK_ERROR_CODES)
+        serialized = self.to_dict()
+        validate_contract(serialized, TASK_VALIDATOR, 'INVALID_TASK', TASK_ERROR_CODES)
         if str(uuid.UUID(self.run_id)) != self.run_id:
             raise ExecutorError('INVALID_RUN_ID')
         if self.branch != f'exec/{self.run_id}':
@@ -193,13 +196,15 @@ class TaskSpec:
             raise ExecutorError('BRIEF_TOO_LARGE')
         if self.harness == 'opencode' and self.agent is None:
             raise ExecutorError('AGENT_REQUIRED')
-        if 'task' in self.labels:
+        labels = serialized.get('labels', {})
+        if 'task' in labels:
             try:
-                uuid.UUID(self.labels['task'])
+                uuid.UUID(labels['task'])
             except ValueError:
                 pass
             else:
                 raise ExecutorError('UUID_TASK_LABEL_FORBIDDEN')
+        object.__setattr__(self, 'labels', MappingProxyType(labels))
 
     @classmethod
     def from_dict(cls, value):
@@ -207,7 +212,9 @@ class TaskSpec:
         return cls(**value)
 
     def to_dict(self):
-        value = dataclasses.asdict(self)
+        value = {field.name: getattr(self, field.name) for field in dataclasses.fields(self)}
+        if isinstance(self.labels, Mapping):
+            value['labels'] = dict(self.labels)
         if isinstance(self.creds, tuple):
             value['creds'] = list(self.creds)
         return {key: item for key, item in value.items()

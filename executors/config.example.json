@@ -12,7 +12,11 @@
   "repository_paths": {
     "console": {
       "mini_path": "~/src/console",
-      "laptop_path": "src/console"
+      "laptop_path": "src/console",
+      "machines": {
+        "local": "/absolute/path/to/console",
+        "workstation": "src/console"
+      }
     }
   },
   "harness_bins": {
@@ -20,5 +24,6 @@
     "codex": "/absolute/path/to/codex"
   },
   "git_author_name": "<AUTHOR_NAME>",
-  "git_author_email": "user@example.com"
+  "git_author_email": "user@example.com",
+  "default_target": "local"
 }

@@ -1,4 +1,4 @@
-"""hc laptop transport; every external call is injectable for offline testing."""
+"""Local and named hc transports with injectable external calls for offline tests."""
 from __future__ import annotations
 
 import dataclasses
@@ -11,7 +11,7 @@ import time
 import tomllib
 
 from .cloud_transport import CloudTransport
-from .contract import ExecutorTransport, RunHandle, RunState, StateStore
+from .contract import ExecutorTransport, RunHandle, RunState, StateStore, infer_run_routing
 from .exec_runner import (ExecutorError, GIT_FLAGS, Git, MAX_REPORT, RunResult, TaskSpec, TERMINAL,
                           atomic_json, clean_report, hex_value, iso_now, load_executor_settings,
                           local_telemetry_environment, private_write, valid_traceparent,
@@ -21,7 +21,17 @@ from .exec_runner import (ExecutorError, GIT_FLAGS, Git, MAX_REPORT, RunResult, 
 @dataclasses.dataclass(frozen=True)
 class Repository:
     mini_path: Path
-    laptop_path: str  # Relative to the resolved laptop HOME, or an absolute path.
+    laptop_path: str | None = None  # Relative to the target HOME, or absolute.
+    machines: dict[str, str] = dataclasses.field(default_factory=dict)
+
+    def path_for(self, target, laptop_machine=None):
+        if target in self.machines:
+            return self.machines[target]
+        if target == 'local':
+            return str(self.mini_path)
+        if target == laptop_machine and self.laptop_path:
+            return self.laptop_path
+        raise ExecutorError('REPOSITORY_PATH_MISSING', f'No repository path configured for {target}')
 
 
 def repositories_from_settings(settings):
@@ -29,8 +39,24 @@ def repositories_from_settings(settings):
     if not isinstance(paths, dict):
         raise ExecutorError('REPOSITORY_PATHS_REQUIRED')
     try:
-        return {name: Repository(Path(value['mini_path']).expanduser(), value['laptop_path']) for name, value in paths.items()}
-    except (KeyError, TypeError):
+        repositories = {}
+        for name, value in paths.items():
+            if not isinstance(value, dict) or not isinstance(value.get('mini_path'), str) or not value['mini_path']:
+                raise ValueError()
+            mini_path = Path(value['mini_path']).expanduser()
+            machines = value.get('machines', {})
+            laptop_path = value.get('laptop_path')
+            if not isinstance(machines, dict) or any(not isinstance(key, str) or key == 'cloud'
+                    or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', key) for key in machines):
+                raise ValueError()
+            absolute_remote('/', str(mini_path))
+            for path in machines.values():
+                absolute_remote('/', path)
+            if laptop_path is not None:
+                absolute_remote('/', laptop_path)
+            repositories[name] = Repository(mini_path, laptop_path, dict(machines))
+        return repositories
+    except (ExecutorError, KeyError, TypeError, ValueError):
         raise ExecutorError('REPOSITORY_PATHS_INVALID') from None
 
 
@@ -127,29 +153,35 @@ def interactive_harness_argv(task: TaskSpec, run_dir: str, orch_address: str, *,
             '-c', 'features.browser_use=false', '-m', task.model, message]
 
 
-class LaptopTransport(ExecutorTransport):
-    def __init__(self, repositories, *, machine=None, orch_address=None, hc_bin='hc', settings=None,
+class HcTransport(ExecutorTransport):
+    def __init__(self, repositories, *, target=None, orch_address=None, hc_bin='hc', settings=None,
                  state_root=None, handoff_root=None, command=subprocess.run, exec_timeout_s=600,
                  environ=None, sleep=time.sleep, harness_bins=None):
         if not 1 <= exec_timeout_s <= 600:
             raise ExecutorError('INVALID_EXEC_TIMEOUT')
         self.settings = validate_executor_settings(settings) if settings is not None else load_executor_settings()
-        machine = machine or self.settings.get('laptop_machine')
-        if not isinstance(machine, str) or not re.fullmatch(r'[A-Za-z0-9_-]+', machine):
-            raise ExecutorError('LAPTOP_MACHINE_REQUIRED')
+        machine = target if target is not None else (self.settings.get('default_target') or self.settings.get('laptop_machine') or 'local')
+        if not isinstance(machine, str) or machine == 'cloud' or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', machine):
+            raise ExecutorError('INVALID_TARGET')
         env = os.environ if environ is None else environ
         self.environ = env
         if orch_address is None:
             orch_address = self.settings.get('orch_address')
-            if orch_address is None and self.settings.get('mini_machine'):
-                target = self.settings.get('orch_terminal') or env.get('HC_TERMINAL_ID') or 'orch'
-                orch_address = f"{self.settings['mini_machine']}/{target}"
-        if not isinstance(orch_address, str) or not re.fullmatch(r'[A-Za-z0-9_-]+/[A-Za-z0-9_-]+', orch_address):
+            if orch_address is None:
+                terminal = self.settings.get('orch_terminal') or env.get('HC_TERMINAL_ID') or 'orch'
+                if machine == 'local':
+                    orch_address = terminal
+                elif self.settings.get('mini_machine'):
+                    orch_address = f"{self.settings['mini_machine']}/{terminal}"
+        address_pattern = r'[A-Za-z0-9_-]+' if machine == 'local' else r'[A-Za-z0-9_-]+/[A-Za-z0-9_-]+'
+        if not isinstance(orch_address, str) or not re.fullmatch(address_pattern, orch_address):
             raise ExecutorError('ORCH_ADDRESS_REQUIRED')
         raw_bins = harness_bins if harness_bins is not None else self.settings.get('harness_bins')
         self.harness_bins = validate_harness_bins(raw_bins)
         self.repositories = repositories
         self.machine = machine
+        self.target = machine
+        self.on_args = [] if machine == 'local' else ['--on', machine]
         self.orch_address = orch_address
         self.hc_bin = hc_bin
         self.command = command
@@ -167,8 +199,15 @@ class LaptopTransport(ExecutorTransport):
         rows = listing['terminals']
         # The server-side task filter is authoritative. Remote rows omit
         # labels or return null, so do not re-filter using local row labels.
+        if self.machine == 'local':
+            return [row for row in rows if row.get('address') and '/' not in row['address'] and not row.get('machine')]
         return [row for row in rows
                 if row.get('address', '').startswith(self.machine + '/') or row.get('machine') == self.machine]
+
+    def require_run_target(self, state):
+        transport, target = infer_run_routing(state, self.settings, state_root=self.store.root)
+        if transport != 'hc' or target != self.target:
+            raise ExecutorError('RUN_TARGET_MISMATCH')
 
     def hc(self, *args, input=None, check=True):
         try:
@@ -182,7 +221,7 @@ class LaptopTransport(ExecutorTransport):
 
     def exec(self, *argv, cwd=None, check=True):
         cwd = cwd or self.home
-        args = ['exec', '--on', self.machine, '--timeout', str(self.exec_timeout_s)]
+        args = ['exec', *self.on_args, '--timeout', str(self.exec_timeout_s)]
         if cwd:
             args += ['--cwd', cwd]
         return self.hc(*args, '--', *argv, check=check)
@@ -191,6 +230,8 @@ class LaptopTransport(ExecutorTransport):
         return self.exec('git', *GIT_FLAGS, '-C', cwd, *args, cwd=cwd, check=check)
 
     def connected(self):
+        if self.machine == 'local':
+            return self.hc('ls', '--json', check=False).returncode == 0
         value = json.loads(self.hc('machine', 'ls', '--json').stdout)
         return any(row.get('name') == self.machine and row.get('state') == 'connected' for row in value['machines'])
 
@@ -204,7 +245,7 @@ class LaptopTransport(ExecutorTransport):
 
     def paths(self, task):
         home = self.resolve_home()
-        repo = absolute_remote(home, self.repositories[task.repo].laptop_path)
+        repo = absolute_remote(home, self.repositories[task.repo].path_for(self.machine, self.settings.get('laptop_machine')))
         worktree = absolute_remote(home, f'.worktrees/{task.repo}/{task.branch}')
         # Store brief.md and report.md inside the worktree (.exec/, excluded via
         # git info/exclude) so interactive harnesses never need --add-dir.
@@ -215,7 +256,7 @@ class LaptopTransport(ExecutorTransport):
         exclude = self.remote_git(worktree, 'rev-parse', '--path-format=absolute', '--git-path', 'info/exclude').stdout.decode().strip()
         if not exclude.startswith('/') or any(ch in exclude for ch in '\0\n\r~') or '..' in PurePosixPath(exclude).parts:
             raise ExecutorError('INVALID_REMOTE_PATH')
-        response = self.hc('file', 'read', '--on', self.machine, exclude, check=False)
+        response = self.hc('file', 'read', *self.on_args, exclude, check=False)
         if response.returncode == 0:
             existing = response.stdout.decode('utf-8', 'replace')
         elif response.returncode == 3:
@@ -226,14 +267,14 @@ class LaptopTransport(ExecutorTransport):
         if '/.exec/' in lines or '.exec/' in lines:
             return
         prefix = existing if (not existing or existing.endswith('\n')) else existing + '\n'
-        self.hc('file', 'write', '--on', self.machine, exclude, input=(prefix + '/.exec/\n').encode('utf-8'))
+        self.hc('file', 'write', *self.on_args, exclude, input=(prefix + '/.exec/\n').encode('utf-8'))
 
     def verify_main_checkout_trusted(self, harness: str, main_checkout: str):
         home = self.resolve_home()
         target = str(PurePosixPath(main_checkout))
         if harness == 'claude':
             config_path = absolute_remote(home, '.claude.json')
-            response = self.hc('file', 'read', '--on', self.machine, config_path, check=False)
+            response = self.hc('file', 'read', *self.on_args, config_path, check=False)
             if response.returncode == 3:
                 raise ExecutorError(
                     'MAIN_CHECKOUT_UNTRUSTED',
@@ -261,7 +302,7 @@ class LaptopTransport(ExecutorTransport):
             return
         if harness == 'codex':
             config_path = absolute_remote(home, '.codex/config.toml')
-            response = self.hc('file', 'read', '--on', self.machine, config_path, check=False)
+            response = self.hc('file', 'read', *self.on_args, config_path, check=False)
             if response.returncode == 3:
                 raise ExecutorError(
                     'MAIN_CHECKOUT_UNTRUSTED',
@@ -291,10 +332,19 @@ class LaptopTransport(ExecutorTransport):
 
     def start(self, task):
         task = TaskSpec.from_dict(task.to_dict())
+        if task.harness not in ('claude', 'codex'):
+            raise ExecutorError('HARNESS_NOT_SUPPORTED')
         if task.repo not in self.repositories:
             raise ExecutorError('UNTRUSTED_REF')
-        verify_trust(task, Git(self.repositories[task.repo].mini_path, self.command), fresh=True, settings=self.settings)
+        repository = self.repositories[task.repo]
+        controller_path = repository.mini_path
+        if self.machine == 'local':
+            local_path = repository.path_for('local')
+            controller_path = Path(local_path if PurePosixPath(local_path).is_absolute()
+                                   else absolute_remote(self.resolve_home(), local_path))
+        verify_trust(task, Git(controller_path, self.command), fresh=True, settings=self.settings)
         state = self.store.create(task, transport='hc', target=self.machine)
+        self.require_run_target(state)
         if state['state'] != 'queued' or not self.connected():
             return self.store.handle(task.run_id, settings=self.settings)
         repo, worktree, out = self.paths(task)
@@ -315,23 +365,24 @@ class LaptopTransport(ExecutorTransport):
                 return self.store.handle(task.run_id, settings=self.settings)
             raise
         try:
-            self.remote_git(repo, 'fetch', 'origin', '+refs/heads/main:refs/remotes/origin/main', task.base_sha)
-            remote = Git(repo)
-            remote.run = lambda *args, input=None, check=True: self.remote_git(repo, *args, check=check)
-            verify_trust(task, remote, settings=self.settings)
+            if self.machine != 'local':
+                self.remote_git(repo, 'fetch', 'origin', '+refs/heads/main:refs/remotes/origin/main', task.base_sha)
+                remote = Git(repo)
+                remote.run = lambda *args, input=None, check=True: self.remote_git(repo, *args, check=check)
+                verify_trust(task, remote, settings=self.settings)
             self.remote_git(repo, 'worktree', 'add', '-b', task.branch, worktree, task.base_sha)
             self.store.update(task.run_id, worktree_created=True)
             self.ensure_worktree_exclude(worktree)
             brief_path = out + '/brief.md'
             self.exec('mkdir', '-p', '-m', '0700', out)
             self.store.update(task.run_id, out_created=True)
-            self.hc('file', 'write', '--on', self.machine, brief_path, input=task.brief.encode('utf-8'))
+            self.hc('file', 'write', *self.on_args, brief_path, input=task.brief.encode('utf-8'))
             self.exec('chmod', '0600', brief_path)
             labels = {'role': 'executor', 'executor': 'laptop', 'task': task.run_id, 'repo': task.repo,
                       'branch': task.branch, 'worktree': worktree}
             # Keep default --parent (orch) and omit --no-notify so the session is
             # visible under orch in Herdr and auto-notifies on blocked/error/exit.
-            args = ['run', '--bg', '--json', '--on', self.machine, '--cwd', worktree,
+            args = ['run', '--bg', '--json', *self.on_args, '--cwd', worktree,
                     '--name', name, '--outlive-parent']
             for key, value in labels.items():
                 args += ['--label', f'{key}={value}']
@@ -378,12 +429,13 @@ class LaptopTransport(ExecutorTransport):
         return self.store.handle(task.run_id, settings=self.settings)
 
     def address(self, address):
-        if not isinstance(address, str) or not re.fullmatch(r'(?:' + re.escape(self.machine) + r'/)?t[0-9a-z]+', address):
+        pattern = r't[0-9a-z]+' if self.machine == 'local' else r'(?:' + re.escape(self.machine) + r'/)?t[0-9a-z]+'
+        if not isinstance(address, str) or not re.fullmatch(pattern, address):
             raise ExecutorError('INVALID_TERMINAL')
-        return address if '/' in address else f'{self.machine}/{address}'
+        return address if self.machine == 'local' or '/' in address else f'{self.machine}/{address}'
 
     def report_exists(self, out: str) -> bool:
-        response = self.hc('file', 'read', '--on', self.machine, out + '/report.md', '--limit', '1', check=False)
+        response = self.hc('file', 'read', *self.on_args, out + '/report.md', '--limit', '1', check=False)
         if response.returncode == 0:
             return True
         if response.returncode == 3:
@@ -391,7 +443,7 @@ class LaptopTransport(ExecutorTransport):
         raise ExecutorError('HC_FAILED')
 
     def read_report(self, path: str) -> bytes:
-        response = self.hc('file', 'read', '--on', self.machine, path, check=False)
+        response = self.hc('file', 'read', *self.on_args, path, check=False)
         if response.returncode == 3:
             raise ExecutorError('REPORT_MISSING')
         if response.returncode:
@@ -402,12 +454,14 @@ class LaptopTransport(ExecutorTransport):
 
     def mark_reported(self, handle: RunHandle, message: str | None = None):
         state = self.store.read(handle.run_id)
+        self.require_run_target(state)
         if state['state'] in TERMINAL:
             return
         self.store.update(handle.run_id, reported=True, turn_advanced=True, report_message=message)
 
     def blocked_prompt(self, handle: RunHandle):
         state = self.store.read(handle.run_id)
+        self.require_run_target(state)
         if state['state'] != 'blocked':
             return None
         return {
@@ -419,6 +473,7 @@ class LaptopTransport(ExecutorTransport):
 
     def status(self, handle):
         state = self.store.read(handle.run_id)
+        self.require_run_target(state)
         if state['state'] in TERMINAL or state['state'] == 'queued':
             return RunState(state['state'])
         try:
@@ -594,6 +649,7 @@ class LaptopTransport(ExecutorTransport):
 
     def cancel(self, handle):
         state = self.store.read(handle.run_id)
+        self.require_run_target(state)
         if state['state'] in TERMINAL:
             return
         if state['state'] == 'queued':
@@ -610,6 +666,7 @@ class LaptopTransport(ExecutorTransport):
         if self.status(handle).value not in TERMINAL:
             raise ExecutorError('RUN_NOT_FINISHED')
         state = self.store.read(handle.run_id)
+        self.require_run_target(state)
         task = state['task']
         base_sha = task['base_sha']
         worktree = state['worktree']
@@ -646,6 +703,7 @@ class LaptopTransport(ExecutorTransport):
 
     def cleanup(self, handle, *, dismiss_failed=False):
         state = self.store.read(handle.run_id)
+        self.require_run_target(state)
         no_terminal_unknown = state['state'] == 'outcome_unknown' and not state.get('terminal')
         if state['state'] not in TERMINAL and not no_terminal_unknown:
             raise ExecutorError('RUN_NOT_FINISHED')
@@ -660,14 +718,17 @@ class LaptopTransport(ExecutorTransport):
         if worktree_created:
             if not isinstance(branch, str) or not branch.startswith('exec/'):
                 raise ExecutorError('REFUSE_NON_EXEC_BRANCH')
-            if state.get('worktree'):
-                dirty = self.remote_git(state['worktree'], 'status', '--porcelain', '--untracked-files=normal', check=False)
-                if dirty.returncode == 0 and dirty.stdout.strip():
-                    files = dirty.stdout.decode('utf-8', 'replace').strip()
-                    raise ExecutorError(
-                        'DIRTY_WORKTREE',
-                        f"Worktree {state['worktree']} has uncommitted changes; commit or discard them before cleanup:\n{files}",
-                    )
+            if not state.get('worktree'):
+                raise ExecutorError('GIT_FAILED', 'Missing worktree path')
+            dirty = self.remote_git(state['worktree'], 'status', '--porcelain', '--untracked-files=normal', check=False)
+            if dirty.returncode != 0:
+                raise ExecutorError('GIT_FAILED', dirty.stderr.decode('utf-8', 'replace').strip())
+            if dirty.stdout.strip():
+                files = dirty.stdout.decode('utf-8', 'replace').strip()
+                raise ExecutorError(
+                    'DIRTY_WORKTREE',
+                    f"Worktree {state['worktree']} has uncommitted changes; commit or discard them before cleanup:\n{files}",
+                )
         terminal = state.get('terminal')
         if not terminal and no_terminal_unknown:
             # If a launch drop actually created a terminal, kill/rm it before
@@ -676,6 +737,7 @@ class LaptopTransport(ExecutorTransport):
             if len(matches) == 1:
                 terminal = self.address(matches[0]['address'])
         if terminal:
+            terminal = self.address(terminal)
             info_resp = self.hc('get', terminal, '--json', check=False)
             if info_resp.returncode == 0:
                 info = json.loads(info_resp.stdout)
@@ -708,6 +770,16 @@ class LaptopTransport(ExecutorTransport):
                     raise ExecutorError('GIT_FAILED', detail)
             self.remote_git(state['repo_path'], 'branch', '-D', branch)
         self.store.update(handle.run_id, cleaned=True)
+
+
+class LaptopTransport(HcTransport):
+    """Backward-compatible named laptop transport, independent of default_target."""
+    def __init__(self, repositories, *, machine=None, settings=None, **kwargs):
+        settings = validate_executor_settings(settings) if settings is not None else load_executor_settings()
+        target = machine if machine is not None else settings.get('laptop_machine')
+        if not isinstance(target, str) or target in ('local', 'cloud') or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', target):
+            raise ExecutorError('LAPTOP_MACHINE_REQUIRED')
+        super().__init__(repositories, target=target, settings=settings, **kwargs)
 
 
 class ExecutorRouter:
