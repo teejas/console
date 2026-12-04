@@ -6,6 +6,7 @@ import { reserveEscalation, finishEscalation } from '../src/front-escalations.mj
 import { createTelemetry } from '../src/telemetry.mjs';
 import { isTopLevelHook, readHookInput } from './hook-client.mjs';
 
+/** @typedef {{ input: any, env?: NodeJS.ProcessEnv, now?: () => number, telemetry?: ReturnType<typeof createTelemetry> }} HookOptions */
 const sendInput = z.object({
   to: z.string(), message: z.string().min(1).max(64 * 1024), summary: z.string().optional(),
   notify_when_idle: z.boolean().optional(),
@@ -22,28 +23,32 @@ function escalationInput(input, env, event) {
       || typeof input.tool_use_id !== 'string' || !input.tool_use_id || input.tool_use_id.length > 256) return null;
   return parsed.data.message.match(/^\[voice-escalation:(v-[A-Za-z0-9_-]+)\](?:\s|$)/)?.[1] ?? null;
 }
-export async function gateFrontSendMessage({ input, env = process.env, now = Date.now, telemetry = createTelemetry({ env }) }) {
+/** @param {HookOptions} options */
+export async function gateFrontSendMessage({ input, env = process.env, now = Date.now, telemetry }) {
   let output = deny();
   try {
     env = voiceEnv(env);
+    telemetry ??= createTelemetry({ env });
     const id = escalationInput(input, env, 'PreToolUse');
     if (id) {
       const dir = voiceStateDir(env), entry = readInbox(dir).get(id), ts = now();
       const valid = entry?.targetName === 'front' && (effectiveState(entry, ts) === 'acked'
         || (entry.state === 'answered' && Number.isFinite(entry.answeredAtMs) && ts >= entry.answeredAtMs && ts - entry.answeredAtMs < 300_000));
-      if (valid && reserveEscalation(dir, id, input.tool_use_id, ts)) {
+      if (valid && reserveEscalation(dir, id, input.tool_use_id, ts, { telemetry })) {
         output = { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow', permissionDecisionReason: 'Validated voice escalation reservation.' } };
       }
     }
   } catch {}
-  telemetry.log('front.message_policy', { 'error_class': output.hookSpecificOutput.permissionDecision === 'deny' ? 'denied' : 'allowed' });
+  (telemetry ?? createTelemetry({ env })).log('front.message_policy', { 'error_class': output.hookSpecificOutput.permissionDecision === 'deny' ? 'denied' : 'allowed' });
   return output;
 }
-async function complete({ input, env = process.env, now = Date.now, telemetry = createTelemetry({ env }) }, sent) {
+/** @param {HookOptions} options @param {boolean} sent */
+async function complete({ input, env = process.env, now = Date.now, telemetry }, sent) {
   try {
     env = voiceEnv(env);
+    telemetry ??= createTelemetry({ env });
     const id = escalationInput(input, env, sent ? 'PostToolUse' : 'PostToolUseFailure');
-    if (!id || !finishEscalation(voiceStateDir(env), id, input.tool_use_id, sent, now())) return false;
+    if (!id || !finishEscalation(voiceStateDir(env), id, input.tool_use_id, sent, now(), { telemetry })) return false;
     telemetry.log(sent ? 'front.message_recorded' : 'front.message_cleared');
     return true;
   } catch { return false; }

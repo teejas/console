@@ -8,6 +8,7 @@ fi
 hc run --bg --name front --label role=voice-front --cwd "$FRONT_DIR" -- \
   claude --model claude-sonnet-5-5 --effort medium --name front \
   --permission-mode dontAsk \
+  --setting-sources project,local \
   --tools "Read,Glob,Grep,SendMessage,Bash" \
   --add-dir "$HOME/handoff" \
   --settings '{"crossSessionInbound":"accept"}'

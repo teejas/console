@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { VoiceInbox } from '../src/inbox.mjs';
 import { loadConfig } from '../src/config.mjs';
-import { readEscalations, reserveEscalation, finishEscalation, wasEscalationSent } from '../src/front-escalations.mjs';
+import { acquireEscalationLock, readEscalations, reserveEscalation, finishEscalation, wasEscalationSent } from '../src/front-escalations.mjs';
 import { gateFrontSendMessage, recordFrontSendMessage, clearFrontSendMessage } from '../hooks/gate-front-send-message.mjs';
 import { stopVoiceReply } from '../hooks/stop-voice-reply.mjs';
 import { frontTool, transcriptTail, readNotes } from '../bin/front-tool.mjs';
@@ -168,13 +168,14 @@ test('templates narrow working directories, pin the model/effort and record or c
   assert.equal(settings.permissions.blockReadsOutsideWorkingDirectories, true); assert.equal(settings.permissions.defaultMode, 'dontAsk');
   for (const tool of ['Read', 'Glob', 'Grep']) assert.ok(!settings.permissions.allow.includes(tool));
   for (const deny of ['Read(**/.env*)', 'Read(~/.config/gh/**)', 'Read(~/.aws/**)']) assert.ok(settings.permissions.deny.includes(deny));
+  for (const deny of ['Bash(gh *)', 'Bash(git *)', 'Bash(curl *)', 'Bash(ssh *)', 'Bash(hc *)']) assert.ok(settings.permissions.deny.includes(deny));
   assert.match(settings.hooks.PostToolUse[0].hooks[0].command, /--record-sent$/);
   assert.match(settings.hooks.PostToolUseFailure[0].hooks[0].command, /--clear-reserved$/);
   assert.match(settings.env.VOICE_STATE_DIR, /^\//);
   const launch = readFileSync('voice/templates/start-front.sh', 'utf8');
   assert.doesNotMatch(launch, /--allowedTools/); assert.match(launch, /--tools "Read,Glob,Grep,SendMessage,Bash"/);
   assert.equal((launch.match(/--add-dir/g) ?? []).length, 1); assert.match(launch, /--add-dir "\$HOME\/handoff"/);
-  assert.match(launch, /--model claude-sonnet-5-5 --effort medium/);
+  assert.match(launch, /--model claude-sonnet-5-5 --effort medium/); assert.match(launch, /--setting-sources project,local/);
   assert.equal(loadConfig({}).escalationUpdateTtlMs, 14_400_000);
   assert.equal(loadConfig({ VOICE_ESCALATION_UPDATE_TTL_MS: '86400000' }).escalationUpdateTtlMs, 86_400_000);
   for (const invalid of ['0', '-1', '86400001', 'NaN']) assert.throws(() => loadConfig({ VOICE_ESCALATION_UPDATE_TTL_MS: invalid }));
@@ -224,4 +225,68 @@ test('sent provenance survives housekeeping for a configured update window longe
   finishEscalation(f.dir, 'v-1', 'after-dedupe-ttl', true, f.now);
   f.advance(16 * 3_600_000);
   assert.equal(longWindow.recordUpdate('v-1', { updateId: 'u-expired', spokenText: 'Too late.' }), null);
+});
+
+
+test('stale locks recover only with dead owners and emit fixed diagnostics plus a counter', t => {
+  const f = fixture(t), events = [], metrics = [], signals = [];
+  const oldRelease = acquireEscalationLock(f.dir, f.now);
+  f.advance(31001);
+  const dead = () => { throw Object.assign(new Error('dead fixture owner'), { code: 'ESRCH' }); };
+  const release = acquireEscalationLock(f.dir, f.now, { killImpl: dead, log: event => events.push(event),
+    telemetry: { counter: (...args) => metrics.push(args), log: name => signals.push(name) } });
+  assert.deepEqual(events, [{ event: 'front.escalation_lock_recovered' }]);
+  assert.deepEqual(metrics, [['voice_front_escalation_lock_recovered', 1]]);
+  assert.deepEqual(signals, ['front.escalation_lock_recovered']);
+  assert.ok(!JSON.stringify(events).includes(f.dir));
+  oldRelease(); // A replaced holder cannot remove the new owner's lock.
+  assert.equal(existsSync(path.join(f.dir, 'front-escalations.lock')), true);
+  assert.throws(() => acquireEscalationLock(f.dir, f.now));
+  release(); release(); assert.equal(existsSync(path.join(f.dir, 'front-escalations.lock')), false);
+  assert.equal(readdirSync(f.dir).filter(name => name.startsWith('.front-escalations-')).length, 0);
+});
+test('young, live, unknown-liveness and unsafe stale locks remain fail closed', t => {
+  const f = fixture(t), lock = path.join(f.dir, 'front-escalations.lock');
+  const release = acquireEscalationLock(f.dir, f.now);
+  const dead = () => { throw Object.assign(new Error(), { code: 'ESRCH' }); };
+  assert.throws(() => acquireEscalationLock(f.dir, f.now + 29999, { killImpl: dead }));
+  f.advance(31001); assert.throws(() => acquireEscalationLock(f.dir, f.now)); // Current PID is alive.
+  assert.throws(() => acquireEscalationLock(f.dir, f.now, { killImpl: () => { throw Object.assign(new Error(), { code: 'EPERM' }); } }));
+  chmodSync(lock, 0o755); assert.throws(() => acquireEscalationLock(f.dir, f.now, { killImpl: dead })); chmodSync(lock, 0o700);
+  const owner = path.join(lock, readdirSync(lock)[0]); writeFileSync(owner, '{}');
+  assert.throws(() => acquireEscalationLock(f.dir, f.now, { killImpl: dead }));
+  release();
+});
+test('parallel hooks recover a crashed process lock without allowing duplicate escalation sends', async t => {
+  const f = fixture(t); f.create();
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import { acquireEscalationLock } from './voice/src/front-escalations.mjs';
+    acquireEscalationLock(process.env.VOICE_STATE_DIR); process.exit(0);
+  `], { env: { ...process.env, ...f.env, OTEL_EXPORTER_OTLP_ENDPOINT: '' } });
+  assert.equal(child.status, 0);
+  const lock = path.join(f.dir, 'front-escalations.lock'), file = path.join(lock, readdirSync(lock)[0]);
+  const owner = JSON.parse(readFileSync(file, 'utf8')); owner.acquiredAtMs -= 31001; writeFileSync(file, JSON.stringify(owner));
+  const oldTime = new Date(Date.now() - 31001); utimesSync(lock, oldTime, oldTime);
+  const results = await Promise.all(Array.from({ length: 4 }, async (_, i) => {
+    const hook = spawn(process.execPath, ['voice/hooks/gate-front-send-message.mjs'], {
+      env: { ...process.env, ...f.env, OTEL_EXPORTER_OTLP_ENDPOINT: '' }, stdio: ['pipe', 'ignore', 'ignore'] });
+    hook.stdin.end(JSON.stringify(f.input('PreToolUse', 'v-1', `recover-${i}`)));
+    return (await once(hook, 'exit'))[0];
+  }));
+  assert.equal(results.filter(code => code === 0).length, 1); assert.ok(results.every(code => [0, 2].includes(code)));
+  assert.equal(readEscalations(f.dir).records.length, 1); assert.equal(existsSync(lock), false);
+});
+test('orch-tail retains lowercase full git SHAs while redacting adjacent secret-shaped strings', async t => {
+  const { redactSecrets, containsSecret } = await import('../src/secret-redaction.mjs');
+  const { safeAttributes } = await import('../src/telemetry.mjs');
+  const f = fixture(t), sha = '0123456789abcdef'.repeat(2) + '01234567';
+  const secret = 'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd';
+  assert.equal(containsSecret(sha), false); assert.equal(redactSecrets(sha), sha);
+  assert.equal(containsSecret(secret), true); assert.equal(redactSecrets(secret), '[redacted]');
+  assert.equal(redactSecrets(`${sha} ${secret} ${sha}`), `${sha} [redacted] ${sha}`);
+  assert.equal(containsSecret(`${sha} ${secret}`), true);
+  assert.deepEqual(safeAttributes({ correlation_id: sha }), { correlation_id: sha });
+  const file = path.join(f.dir, 'transcript'); writeFileSync(file, JSON.stringify({ type: 'assistant', message: { content: `Commit ${sha}; credential ${secret}` } }));
+  const result = await frontTool(['orch-tail'], { env: { VOICE_ORCH_TRANSCRIPT: file } });
+  assert.ok(result.includes(sha)); assert.ok(!result.includes(secret)); assert.match(result, /\[redacted\]/);
 });

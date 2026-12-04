@@ -433,7 +433,10 @@ remote host. `VOICE_ORCH_NOTES_PATH` optionally overrides the fixed
 tail. There is no socket or session directory scan.
 
 Both settings and launch flags pin **claude-sonnet-5-5 / medium**, using the local
-Claude Code 2.1.336 `--effort` flag. `crossSessionInbound: accept` is passed with
+Claude Code 2.1.336 `--effort` flag. `--setting-sources project,local` excludes inherited user allow rules. Explicit
+Bash denies cover gh, git, curl, ssh and hc; front needs no direct hc exception,
+because status and queue calls run inside the vetted Node wrapper.
+`crossSessionInbound: accept` is passed with
 `--settings`; project settings alone cannot relax stricter inbound policy. The
 launcher exposes `Read,Glob,Grep,SendMessage,Bash` through `--tools` and adds only
 `$HOME/handoff` to the front working directory. `blockReadsOutsideWorkingDirectories`
@@ -452,8 +455,9 @@ SendMessage requires exact orch/@orch, no alternate session routing, and a
 request. PreToolUse creates an exclusive 60-second reservation; PostToolUse marks
 it sent, and PostToolUseFailure releases it. Reservations belong to their native
 tool-use IDs so a late failure cannot clear another call. Send dedupe lasts four hours; minimal sent provenance is retained through the
-24-hour maximum update window. State lives privately in `front-escalations.json`; an interrupted operation lock fails closed until
-an operator inspects and removes it. The gate blocks on policy denial, malformed
+24-hour maximum update window. State lives privately in `front-escalations.json`; a lock older than 30 seconds is recovered only after its owner PID is confirmed
+dead. Recovery emits a fixed diagnostic and a telemetry counter. Live owners,
+young locks and unreadable ownership metadata fail closed. The gate blocks on policy denial, malformed
 input, missing script, spawn failure, timeout and uncaught errors (`onFailure:
 block`, shell `|| exit 2`, and in-process handlers).
 
@@ -500,7 +504,9 @@ actual hook subprocesses. The operator-only live canary is explicitly opt-in:
 queued-frame blocking and native SendMessage input shape in one disposable Sonnet
 session, then removes it. It never addresses front or orch. Do not run it in CI.
 
-Before activation, verify the permission refusals, secret reads, missing gate and
+Gate #1 must explicitly refuse `gh pr create` and `git push`, even when the user
+settings allow them. Before activation, verify the other permission refusals,
+secret reads, missing gate and
 timed-out gate probes. Check orch's inbound policy and confirm actual receipt of
 a valid escalation with ListAgents denied. Then verify private registration,
 measure the explicit-state-directory hook fast path, run the hc smoke request,

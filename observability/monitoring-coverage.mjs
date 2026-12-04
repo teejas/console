@@ -6,7 +6,7 @@ import { chmodSync } from 'node:fs';
 import { InboxDelivery } from '../voice/src/inbox-delivery.mjs';
 import { SessionSocketTransport } from '../voice/src/session-socket-transport.mjs';
 import { registerFrontSocket } from '../voice/hooks/register-front-socket.mjs';
-import { reserveEscalation, finishEscalation } from '../voice/src/front-escalations.mjs';
+import { acquireEscalationLock, reserveEscalation, finishEscalation } from '../voice/src/front-escalations.mjs';
 import { gateFrontSendMessage, recordFrontSendMessage, clearFrontSendMessage } from '../voice/hooks/gate-front-send-message.mjs';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -204,6 +204,9 @@ export function enumerateAll({ executor = enumerateExecutor(), sources = {} } = 
   if (src('voice/src/server.mjs').includes("startSpan('voice.reply.update'")) add('voice.reply.update', 'voice.reply', 'span', 'voice/src/server.mjs');
   for (const e of group(enumerateEvents(src('voice/src/blocked-alerts.mjs')), 'blocked-alert events')) {
     add(`voice.alerts.${e}`, 'voice.alerts', 'alert_transition', 'voice/src/blocked-alerts.mjs');
+  }
+  for (const e of enumerateEvents(src('voice/src/front-escalations.mjs'))) {
+    add(`voice.front.${e}`, 'voice.front', 'lock_recovery', 'voice/src/front-escalations.mjs');
   }
   for (const file of ['voice/hooks/stop-voice-reply.mjs', 'voice/hooks/inject-voice-inbox.mjs', 'voice/hooks/register-front-socket.mjs', 'voice/hooks/gate-front-send-message.mjs']) {
     for (const name of group(enumerateExports(src(file)), 'hook exports')) add(`voice.hook.${name}`, 'voice.hook', 'hook', file);
@@ -659,6 +662,20 @@ async function frontMessageLifecycle(env) {
   } catch (error) { telemetry.close(); rmSync(stateDir, { recursive: true, force: true }); throw error; }
 }
 
+/** @param {NodeJS.ProcessEnv} env */
+function frontStaleLockScenario(env) {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'monitoring-front-lock-'));
+  const telemetry = createTelemetry({ env, maxInFlight: 32 });
+  const now = Date.now();
+  try {
+    const oldRelease = acquireEscalationLock(stateDir, now);
+    const release = acquireEscalationLock(stateDir, now + 31_000, { telemetry,
+      killImpl: () => { throw Object.assign(new Error('mock dead PID'), { code: 'ESRCH' }); } });
+    oldRelease(); release();
+    return () => { telemetry.close(); rmSync(stateDir, { recursive: true, force: true }); };
+  } catch (error) { telemetry.close(); rmSync(stateDir, { recursive: true, force: true }); throw error; }
+}
+
 // Each scenario drives real code with the given environment.
 /** @type {Record<string, (env: NodeJS.ProcessEnv) => void | (() => void | Promise<void>) | Promise<void | (() => void | Promise<void>)>>} */
 export const scenarios = {
@@ -668,6 +685,7 @@ export const scenarios = {
   'telemetry-span': async env => { const t = createTelemetry({ env }); t.startSpan('monitoring.coverage.probe').end(); await t.flush(); return () => t.close(); },
   'telemetry-counter': async env => { const t = createTelemetry({ env }); t.counter('monitoring.coverage.probe'); await t.flush(); return () => t.close(); },
   'telemetry-log': async env => { const t = createTelemetry({ env }); t.log('monitoring.coverage.probe'); await t.flush(); return () => t.close(); },
+  'front-stale-lock-recovery': env => frontStaleLockScenario(env),
   'front-message-lifecycle': env => frontMessageLifecycle(env),
   'voice-socket-recovery': env => socketRecoveryScenario(env),
   'voice-socket-version': env => hookScenario(env, 'socket-version'),

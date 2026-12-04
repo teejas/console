@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { test } from 'node:test';
 import { parse } from 'yaml';
-import { SECRET_TOKEN_PATTERNS } from '../voice/src/secret-redaction.mjs';
+import { SECRET_TOKEN_PATTERNS, SECRET_ALLOWED_VALUES } from '../voice/src/secret-redaction.mjs';
 import { SAFE_ATTRIBUTE_KEYS } from '../voice/src/telemetry.mjs';
 
 const dir = path.dirname(fileURLToPath(import.meta.url));
@@ -138,6 +138,8 @@ test('collector pipelines, container endpoints, queue bounds, allowlist parity, 
 
 test('collector blocked_values catches fake secrets including Slack and 40-char AWS-secret shapes without blocking safe IDs', () => {
   assert.deepEqual(base.processors.redaction.blocked_values, SECRET_TOKEN_PATTERNS);
+  assert.deepEqual(base.processors.redaction.allowed_values, SECRET_ALLOWED_VALUES);
+  const allowed = base.processors.redaction.allowed_values.map(compileRe2);
   const regexes = base.processors.redaction.blocked_values.map(compileRe2);
   const fakeSecrets = [
     'Bearer fake-token',
@@ -168,6 +170,7 @@ test('collector blocked_values catches fake secrets including Slack and 40-char 
   }
   const safeValues = [
     'a'.repeat(32),
+    '0123456789abcdef'.repeat(2) + '01234567',
     '12345678-1234-4123-8123-123456789012',
     'v-fake-1',
     'claude-sonnet-4-5-20250929',
@@ -177,7 +180,7 @@ test('collector blocked_values catches fake secrets including Slack and 40-char 
     'session.close',
   ];
   for (const value of safeValues) {
-    assert.equal(regexes.some(re => re.test(value)), false, `blocked_values falsely matched safe value: ${value}`);
+    assert.equal(!allowed.some(re => re.test(value)) && regexes.some(re => re.test(value)), false, `blocked_values falsely matched safe value: ${value}`);
   }
 });
 
@@ -207,8 +210,8 @@ test('transform/sanitize_surfaces covers scope attributes, log bodies, span link
   ];
   for (const stmt of nameStatements) {
     assert.ok(stmt, 'missing signal-name normalization statement');
-    const [allowRe, secretRe] = extractIsMatchPatterns(stmt).map(compileRe2);
-    const shouldRedact = value => !allowRe.test(value) || secretRe.test(value);
+    const [allowRe, secretRe, shaRe] = extractIsMatchPatterns(stmt).map(compileRe2);
+    const shouldRedact = value => !allowRe.test(value) || (secretRe.test(value) && !shaRe.test(value));
     for (const bad of [
       'xoxb-1234567890-FAKESECRET',
       'sk-fakeSecret12345678',
@@ -220,14 +223,14 @@ test('transform/sanitize_surfaces covers scope attributes, log bodies, span link
     ]) {
       assert.equal(shouldRedact(bad), true, `surface rule missed sensitive name: ${bad}`);
     }
-    for (const good of ['voice.request', 'empty_transcript', 'claude_code.interaction', 'claude_code.token.usage']) {
+    for (const good of ['voice.request', 'empty_transcript', 'claude_code.interaction', 'claude_code.token.usage', 'a' + 'f'.repeat(39)]) {
       assert.equal(shouldRedact(good), false, `surface rule rejected safe name: ${good}`);
     }
   }
 
   const scopeStmt = traces.scope.find(s => s.includes('scope.name'));
-  const [scopeAllowRe, scopeSecretRe] = extractIsMatchPatterns(scopeStmt).map(compileRe2);
-  const shouldRedactScope = value => !scopeAllowRe.test(value) || scopeSecretRe.test(value);
+  const [scopeAllowRe, scopeSecretRe, scopeShaRe] = extractIsMatchPatterns(scopeStmt).map(compileRe2);
+  const shouldRedactScope = value => !scopeAllowRe.test(value) || (scopeSecretRe.test(value) && !scopeShaRe.test(value));
   for (const good of ['console.voice', 'com.anthropic.claude_code', '@opentelemetry/instrumentation-http']) {
     assert.equal(shouldRedactScope(good), false, `scope rule rejected safe scope name: ${good}`);
   }

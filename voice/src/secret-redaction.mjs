@@ -12,22 +12,37 @@ export const SECRET_TOKEN_PATTERNS = Object.freeze([
 ]);
 const compile = (source, global = false) => new RegExp(source.replace(/^\(\?i\)/, ''),
   `${source.startsWith('(?i)') ? 'i' : ''}${global ? 'g' : ''}`);
+export const SECRET_ALLOWED_VALUES = Object.freeze(['^[0-9a-f]{40}$']);
+const allowed = SECRET_ALLOWED_VALUES.map(source => new RegExp(source));
 const matchers = SECRET_TOKEN_PATTERNS.map(source => compile(source));
-export const containsSecret = value => matchers.some(regex => regex.test(value));
+const isGitSha = value => allowed.some(regex => regex.test(value));
+
+function awsSecretMatches(value) {
+  const regex = compile(SECRET_TOKEN_PATTERNS[6], true), matches = [];
+  let match;
+  while ((match = regex.exec(value))) {
+    const start = match.index + (/^[^A-Za-z0-9/+]/.test(match[0]) ? 1 : 0);
+    const end = match.index + match[0].length - (/[^A-Za-z0-9/+=]$/.test(match[0]) ? 1 : 0);
+    matches.push({ start, end, value: value.slice(start, end) });
+    // Reuse the trailing delimiter for the next adjacent token, including when
+    // the previous token was an exempt SHA and did not change the text.
+    regex.lastIndex = end;
+  }
+  return matches;
+}
+export const containsSecret = value => matchers.some((regex, index) => index === 6
+  ? awsSecretMatches(value).some(match => !isGitSha(match.value)) : regex.test(value));
 
 export function redactSecrets(value) {
   let text = String(value);
   for (const [index, source] of SECRET_TOKEN_PATTERNS.entries()) {
-    const regex = compile(source, true);
-    // Preserve delimiters consumed by the RE2-compatible AWS-secret pattern, and
-    // repeat to catch adjacent secrets sharing the same delimiter.
-    let previous;
-    do {
-      previous = text;
-      text = text.replace(regex, match => index === 6
-        ? `${/^[^A-Za-z0-9/+]/.test(match) ? match[0] : ''}[redacted]${/[^A-Za-z0-9/+=]$/.test(match) ? match.at(-1) : ''}`
-        : '[redacted]');
-    } while (text !== previous);
+    if (index !== 6) { text = text.replace(compile(source, true), '[redacted]'); continue; }
+    const parts = []; let cursor = 0;
+    for (const match of awsSecretMatches(text)) {
+      if (isGitSha(match.value)) continue;
+      parts.push(text.slice(cursor, match.start), '[redacted]'); cursor = match.end;
+    }
+    text = parts.join('') + text.slice(cursor);
   }
   return text;
 }

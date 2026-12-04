@@ -1242,6 +1242,18 @@
         "type": "log",
         "name": "inbox.unanswered_stop"
       }
+    },
+    {
+      "id": "voice.front.front.escalation_lock_recovered",
+      "component": "voice.front",
+      "kind": "lock_recovery",
+      "source": "voice/src/front-escalations.mjs",
+      "status": "covered",
+      "scenario": "front-stale-lock-recovery",
+      "signal": {
+        "type": "counter",
+        "name": "voice_front_escalation_lock_recovered"
+      }
     }
   ]
 }

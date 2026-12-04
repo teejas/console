@@ -32,37 +32,37 @@ processors:
       - context: scope
         statements:
           - set(scope.attributes, nil)
-          - 'set(scope.name, "redacted.scope") where scope.name != "" and (not IsMatch(scope.name, "^[a-zA-Z0-9@_./:-]{1,128}$") or IsMatch(scope.name, "(?i:bearer\\s+|sk-[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9]{8,}|github_pat_[a-z0-9_]{8,}|xox[abprs]-[a-z0-9-]{8,})|(?:AKIA|ASIA)[A-Z0-9]{16}|eyJ[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+|(?:^|[^A-Za-z0-9/+])(?:[A-Za-z0-9/+]{40}|[A-Za-z0-9/+]{39}=|[A-Za-z0-9/+]{38}==)(?:$|[^A-Za-z0-9/+=])"))'
-          - 'set(scope.version, "") where scope.version != "" and (not IsMatch(scope.version, "^[a-zA-Z0-9_.-]{1,64}$") or IsMatch(scope.version, "(?i:bearer\\s+|sk-[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9]{8,}|github_pat_[a-z0-9_]{8,}|xox[abprs]-[a-z0-9-]{8,})|(?:AKIA|ASIA)[A-Z0-9]{16}|eyJ[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+|(?:^|[^A-Za-z0-9/+])(?:[A-Za-z0-9/+]{40}|[A-Za-z0-9/+]{39}=|[A-Za-z0-9/+]{38}==)(?:$|[^A-Za-z0-9/+=])"))'
+          - 'set(scope.name, "redacted.scope") where scope.name != "" and (not IsMatch(scope.name, "^[a-zA-Z0-9@_./:-]{1,128}$") or (IsMatch(scope.name, "(?i:bearer\\s+|sk-[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9]{8,}|github_pat_[a-z0-9_]{8,}|xox[abprs]-[a-z0-9-]{8,})|(?:AKIA|ASIA)[A-Z0-9]{16}|eyJ[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+|(?:^|[^A-Za-z0-9/+])(?:[A-Za-z0-9/+]{40}|[A-Za-z0-9/+]{39}=|[A-Za-z0-9/+]{38}==)(?:$|[^A-Za-z0-9/+=])") and not IsMatch(scope.name, "^[0-9a-f]{40}$")))'
+          - 'set(scope.version, "") where scope.version != "" and (not IsMatch(scope.version, "^[a-zA-Z0-9_.-]{1,64}$") or (IsMatch(scope.version, "(?i:bearer\\s+|sk-[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9]{8,}|github_pat_[a-z0-9_]{8,}|xox[abprs]-[a-z0-9-]{8,})|(?:AKIA|ASIA)[A-Z0-9]{16}|eyJ[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+|(?:^|[^A-Za-z0-9/+])(?:[A-Za-z0-9/+]{40}|[A-Za-z0-9/+]{39}=|[A-Za-z0-9/+]{38}==)(?:$|[^A-Za-z0-9/+=])") and not IsMatch(scope.version, "^[0-9a-f]{40}$")))'
       - context: log
         statements:
           - set(log.body, "")
-          - 'set(log.event_name, "redacted.event") where log.event_name != "" and (not IsMatch(log.event_name, "^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$") or IsMatch(log.event_name, "(?i:bearer\\s+|sk-[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9]{8,}|github_pat_[a-z0-9_]{8,}|xox[abprs]-[a-z0-9-]{8,})|(?:AKIA|ASIA)[A-Z0-9]{16}|eyJ[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+|(?:^|[^A-Za-z0-9/+])(?:[A-Za-z0-9/+]{40}|[A-Za-z0-9/+]{39}=|[A-Za-z0-9/+]{38}==)(?:$|[^A-Za-z0-9/+=])"))'
+          - 'set(log.event_name, "redacted.event") where log.event_name != "" and (not IsMatch(log.event_name, "^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$") or (IsMatch(log.event_name, "(?i:bearer\\s+|sk-[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9]{8,}|github_pat_[a-z0-9_]{8,}|xox[abprs]-[a-z0-9-]{8,})|(?:AKIA|ASIA)[A-Z0-9]{16}|eyJ[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+|(?:^|[^A-Za-z0-9/+])(?:[A-Za-z0-9/+]{40}|[A-Za-z0-9/+]{39}=|[A-Za-z0-9/+]{38}==)(?:$|[^A-Za-z0-9/+=])") and not IsMatch(log.event_name, "^[0-9a-f]{40}$")))'
           - 'set(log.severity_text, "") where log.severity_text != "" and not IsMatch(log.severity_text, "^(?i:TRACE|DEBUG|INFO|WARN|WARNING|ERROR|FATAL)[0-9]?$")'
     trace_statements:
       - context: scope
         statements:
           - set(scope.attributes, nil)
-          - 'set(scope.name, "redacted.scope") where scope.name != "" and (not IsMatch(scope.name, "^[a-zA-Z0-9@_./:-]{1,128}$") or IsMatch(scope.name, "(?i:bearer\\s+|sk-[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9]{8,}|github_pat_[a-z0-9_]{8,}|xox[abprs]-[a-z0-9-]{8,})|(?:AKIA|ASIA)[A-Z0-9]{16}|eyJ[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+|(?:^|[^A-Za-z0-9/+])(?:[A-Za-z0-9/+]{40}|[A-Za-z0-9/+]{39}=|[A-Za-z0-9/+]{38}==)(?:$|[^A-Za-z0-9/+=])"))'
-          - 'set(scope.version, "") where scope.version != "" and (not IsMatch(scope.version, "^[a-zA-Z0-9_.-]{1,64}$") or IsMatch(scope.version, "(?i:bearer\\s+|sk-[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9]{8,}|github_pat_[a-z0-9_]{8,}|xox[abprs]-[a-z0-9-]{8,})|(?:AKIA|ASIA)[A-Z0-9]{16}|eyJ[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+|(?:^|[^A-Za-z0-9/+])(?:[A-Za-z0-9/+]{40}|[A-Za-z0-9/+]{39}=|[A-Za-z0-9/+]{38}==)(?:$|[^A-Za-z0-9/+=])"))'
+          - 'set(scope.name, "redacted.scope") where scope.name != "" and (not IsMatch(scope.name, "^[a-zA-Z0-9@_./:-]{1,128}$") or (IsMatch(scope.name, "(?i:bearer\\s+|sk-[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9]{8,}|github_pat_[a-z0-9_]{8,}|xox[abprs]-[a-z0-9-]{8,})|(?:AKIA|ASIA)[A-Z0-9]{16}|eyJ[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+|(?:^|[^A-Za-z0-9/+])(?:[A-Za-z0-9/+]{40}|[A-Za-z0-9/+]{39}=|[A-Za-z0-9/+]{38}==)(?:$|[^A-Za-z0-9/+=])") and not IsMatch(scope.name, "^[0-9a-f]{40}$")))'
+          - 'set(scope.version, "") where scope.version != "" and (not IsMatch(scope.version, "^[a-zA-Z0-9_.-]{1,64}$") or (IsMatch(scope.version, "(?i:bearer\\s+|sk-[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9]{8,}|github_pat_[a-z0-9_]{8,}|xox[abprs]-[a-z0-9-]{8,})|(?:AKIA|ASIA)[A-Z0-9]{16}|eyJ[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+|(?:^|[^A-Za-z0-9/+])(?:[A-Za-z0-9/+]{40}|[A-Za-z0-9/+]{39}=|[A-Za-z0-9/+]{38}==)(?:$|[^A-Za-z0-9/+=])") and not IsMatch(scope.version, "^[0-9a-f]{40}$")))'
       - context: span
         statements:
           - set(span.links, nil)
           - set(span.status.message, "")
           - set(span.trace_state, "")
-          - 'set(span.name, "redacted.span") where not IsMatch(span.name, "^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$") or IsMatch(span.name, "(?i:bearer\\s+|sk-[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9]{8,}|github_pat_[a-z0-9_]{8,}|xox[abprs]-[a-z0-9-]{8,})|(?:AKIA|ASIA)[A-Z0-9]{16}|eyJ[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+|(?:^|[^A-Za-z0-9/+])(?:[A-Za-z0-9/+]{40}|[A-Za-z0-9/+]{39}=|[A-Za-z0-9/+]{38}==)(?:$|[^A-Za-z0-9/+=])")'
+          - 'set(span.name, "redacted.span") where not IsMatch(span.name, "^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$") or (IsMatch(span.name, "(?i:bearer\\s+|sk-[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9]{8,}|github_pat_[a-z0-9_]{8,}|xox[abprs]-[a-z0-9-]{8,})|(?:AKIA|ASIA)[A-Z0-9]{16}|eyJ[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+|(?:^|[^A-Za-z0-9/+])(?:[A-Za-z0-9/+]{40}|[A-Za-z0-9/+]{39}=|[A-Za-z0-9/+]{38}==)(?:$|[^A-Za-z0-9/+=])") and not IsMatch(span.name, "^[0-9a-f]{40}$"))'
       - context: spanevent
         statements:
-          - 'set(spanevent.name, "redacted.event") where not IsMatch(spanevent.name, "^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$") or IsMatch(spanevent.name, "(?i:bearer\\s+|sk-[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9]{8,}|github_pat_[a-z0-9_]{8,}|xox[abprs]-[a-z0-9-]{8,})|(?:AKIA|ASIA)[A-Z0-9]{16}|eyJ[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+|(?:^|[^A-Za-z0-9/+])(?:[A-Za-z0-9/+]{40}|[A-Za-z0-9/+]{39}=|[A-Za-z0-9/+]{38}==)(?:$|[^A-Za-z0-9/+=])")'
+          - 'set(spanevent.name, "redacted.event") where not IsMatch(spanevent.name, "^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$") or (IsMatch(spanevent.name, "(?i:bearer\\s+|sk-[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9]{8,}|github_pat_[a-z0-9_]{8,}|xox[abprs]-[a-z0-9-]{8,})|(?:AKIA|ASIA)[A-Z0-9]{16}|eyJ[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+|(?:^|[^A-Za-z0-9/+])(?:[A-Za-z0-9/+]{40}|[A-Za-z0-9/+]{39}=|[A-Za-z0-9/+]{38}==)(?:$|[^A-Za-z0-9/+=])") and not IsMatch(spanevent.name, "^[0-9a-f]{40}$"))'
     metric_statements:
       - context: scope
         statements:
           - set(scope.attributes, nil)
-          - 'set(scope.name, "redacted.scope") where scope.name != "" and (not IsMatch(scope.name, "^[a-zA-Z0-9@_./:-]{1,128}$") or IsMatch(scope.name, "(?i:bearer\\s+|sk-[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9]{8,}|github_pat_[a-z0-9_]{8,}|xox[abprs]-[a-z0-9-]{8,})|(?:AKIA|ASIA)[A-Z0-9]{16}|eyJ[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+|(?:^|[^A-Za-z0-9/+])(?:[A-Za-z0-9/+]{40}|[A-Za-z0-9/+]{39}=|[A-Za-z0-9/+]{38}==)(?:$|[^A-Za-z0-9/+=])"))'
-          - 'set(scope.version, "") where scope.version != "" and (not IsMatch(scope.version, "^[a-zA-Z0-9_.-]{1,64}$") or IsMatch(scope.version, "(?i:bearer\\s+|sk-[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9]{8,}|github_pat_[a-z0-9_]{8,}|xox[abprs]-[a-z0-9-]{8,})|(?:AKIA|ASIA)[A-Z0-9]{16}|eyJ[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+|(?:^|[^A-Za-z0-9/+])(?:[A-Za-z0-9/+]{40}|[A-Za-z0-9/+]{39}=|[A-Za-z0-9/+]{38}==)(?:$|[^A-Za-z0-9/+=])"))'
+          - 'set(scope.name, "redacted.scope") where scope.name != "" and (not IsMatch(scope.name, "^[a-zA-Z0-9@_./:-]{1,128}$") or (IsMatch(scope.name, "(?i:bearer\\s+|sk-[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9]{8,}|github_pat_[a-z0-9_]{8,}|xox[abprs]-[a-z0-9-]{8,})|(?:AKIA|ASIA)[A-Z0-9]{16}|eyJ[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+|(?:^|[^A-Za-z0-9/+])(?:[A-Za-z0-9/+]{40}|[A-Za-z0-9/+]{39}=|[A-Za-z0-9/+]{38}==)(?:$|[^A-Za-z0-9/+=])") and not IsMatch(scope.name, "^[0-9a-f]{40}$")))'
+          - 'set(scope.version, "") where scope.version != "" and (not IsMatch(scope.version, "^[a-zA-Z0-9_.-]{1,64}$") or (IsMatch(scope.version, "(?i:bearer\\s+|sk-[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9]{8,}|github_pat_[a-z0-9_]{8,}|xox[abprs]-[a-z0-9-]{8,})|(?:AKIA|ASIA)[A-Z0-9]{16}|eyJ[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+|(?:^|[^A-Za-z0-9/+])(?:[A-Za-z0-9/+]{40}|[A-Za-z0-9/+]{39}=|[A-Za-z0-9/+]{38}==)(?:$|[^A-Za-z0-9/+=])") and not IsMatch(scope.version, "^[0-9a-f]{40}$")))'
       - context: metric
         statements:
-          - 'set(metric.name, "redacted.metric") where not IsMatch(metric.name, "^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$") or IsMatch(metric.name, "(?i:bearer\\s+|sk-[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9]{8,}|github_pat_[a-z0-9_]{8,}|xox[abprs]-[a-z0-9-]{8,})|(?:AKIA|ASIA)[A-Z0-9]{16}|eyJ[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+|(?:^|[^A-Za-z0-9/+])(?:[A-Za-z0-9/+]{40}|[A-Za-z0-9/+]{39}=|[A-Za-z0-9/+]{38}==)(?:$|[^A-Za-z0-9/+=])")'
+          - 'set(metric.name, "redacted.metric") where not IsMatch(metric.name, "^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$") or (IsMatch(metric.name, "(?i:bearer\\s+|sk-[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9]{8,}|github_pat_[a-z0-9_]{8,}|xox[abprs]-[a-z0-9-]{8,})|(?:AKIA|ASIA)[A-Z0-9]{16}|eyJ[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+|(?:^|[^A-Za-z0-9/+])(?:[A-Za-z0-9/+]{40}|[A-Za-z0-9/+]{39}=|[A-Za-z0-9/+]{38}==)(?:$|[^A-Za-z0-9/+=])") and not IsMatch(metric.name, "^[0-9a-f]{40}$"))'
           - set(metric.description, "")
           - set(metric.metadata, nil)
       - context: datapoint
@@ -113,6 +113,9 @@ processors:
       - speech_to_dispatch_ms
       - speech_to_first_audio_ms
       - speech_to_spoken_ms
+    # Preserve complete git SHAs while retaining the broader AWS-secret filter.
+    allowed_values:
+      - '^[0-9a-f]{40}$'
     blocked_values:
       - '(?i)bearer\s+\S+'
       - '(?i)sk-[a-z0-9_-]{8,}'

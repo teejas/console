@@ -1,4 +1,6 @@
-import { closeSync, constants, lstatSync, openSync, unlinkSync } from 'node:fs';
+import { lstatSync, mkdtempSync, readdirSync, renameSync, rmdirSync, unlinkSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { createTelemetry } from './telemetry.mjs';
 import path from 'node:path';
 import { z } from 'zod';
 import { RETENTION_MS } from './inbox.mjs';
@@ -21,23 +23,73 @@ export function readEscalations(stateDir) {
   return stateSchema.parse(JSON.parse(loadPrivateFile(file, { exactMode: 0o600, requireOwner: true })));
 }
 
-// Sent provenance remains available for the full configurable update window;
-// its send-dedupe validity is still four hours.
-// The synchronous read/modify/rename is protected across hook processes. A
-// leftover operation lock fails closed and requires explicit operator recovery.
-function change(stateDir, now, update) {
+export const STALE_LOCK_MS = 30_000;
+const lockOwnerSchema = z.object({ pid: z.number().int().positive(), acquiredAtMs: z.number().finite().nonnegative() }).strict();
+
+// Publish a directory which already contains its unique owner file. A release
+// or recovery removes only that owner's file; rmdir cannot remove a replacement
+// owner's nonempty directory. This also serializes competing stale recoveries.
+export function acquireEscalationLock(stateDir, now = Date.now(), { killImpl = process.kill,
+  telemetry = createTelemetry(), log = (_event) => {} } = {}) {
   ensureStateDirectory(stateDir);
   const lock = path.join(stateDir, 'front-escalations.lock');
-  const fd = openSync(lock, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+  const staging = mkdtempSync(path.join(stateDir, '.front-escalations-'));
+  const owner = `owner-${randomUUID()}.json`;
+  let published = false;
+  try {
+    writePrivateJson(path.join(staging, owner), { pid: process.pid, acquiredAtMs: now });
+    try { renameSync(staging, lock); published = true; }
+    catch (error) {
+      if (!['EEXIST', 'ENOTEMPTY'].includes(error.code)) throw error;
+      const stat = lstatSync(lock);
+      if (!stat.isDirectory() || stat.uid !== process.getuid() || (stat.mode & 0o777) !== 0o700
+          || now - stat.mtimeMs <= STALE_LOCK_MS) throw new Error('escalation_lock_busy');
+      const files = readdirSync(lock);
+      if (files.length !== 1 || !/^owner-[a-f0-9-]+\.json$/.test(files[0])) throw new Error('escalation_lock_unsafe');
+      const prior = lockOwnerSchema.parse(JSON.parse(loadPrivateFile(path.join(lock, files[0]), { exactMode: 0o600, requireOwner: true })));
+      if (now - prior.acquiredAtMs <= STALE_LOCK_MS) throw new Error('escalation_lock_busy');
+      try { killImpl(prior.pid, 0); throw new Error('escalation_lock_busy'); }
+      catch (liveness) { if (liveness.code !== 'ESRCH') throw liveness; }
+      // Only the contender which removes this unique stale owner may recover.
+      unlinkSync(path.join(lock, files[0]));
+      try { rmdirSync(lock); } catch (replaced) {
+        if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(replaced.code)) throw replaced;
+      }
+      const event = { event: 'front.escalation_lock_recovered' };
+      telemetry.counter('voice_front_escalation_lock_recovered', 1);
+      telemetry.log(event.event); log(event);
+      renameSync(staging, lock); published = true;
+    }
+  } finally {
+    if (!published) {
+      try { unlinkSync(path.join(staging, owner)); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+      rmdirSync(staging);
+    }
+  }
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    try { unlinkSync(path.join(lock, owner)); } catch (error) { if (error.code === 'ENOENT') return; throw error; }
+    try { rmdirSync(lock); } catch (error) {
+      if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error;
+    }
+  };
+}
+
+// Sent provenance remains available for the full configurable update window;
+// its send-dedupe validity is still four hours.
+function change(stateDir, now, update, options) {
+  const release = acquireEscalationLock(stateDir, now, options);
   try {
     const state = readEscalations(stateDir);
     state.records = state.records.filter(record => now - record.atMs < (record.status === 'reserved' ? RESERVATION_TTL_MS : RETENTION_MS));
     const changed = update(state.records);
     if (changed) writePrivateJson(path.join(stateDir, 'front-escalations.json'), stateSchema.parse(state));
     return changed;
-  } finally { closeSync(fd); unlinkSync(lock); }
+  } finally { release(); }
 }
-export function reserveEscalation(stateDir, id, owner, now = Date.now()) {
+export function reserveEscalation(stateDir, id, owner, now = Date.now(), options = {}) {
   recordSchema.parse({ id, owner, status: 'reserved', atMs: now });
   return change(stateDir, now, records => {
     const previous = records.findIndex(record => record.id === id);
@@ -47,16 +99,16 @@ export function reserveEscalation(stateDir, id, owner, now = Date.now()) {
       records.splice(previous, 1);
     }
     records.push({ id, owner, status: 'reserved', atMs: now }); return true;
-  });
+  }, options);
 }
-export function finishEscalation(stateDir, id, owner, sent, now = Date.now()) {
+export function finishEscalation(stateDir, id, owner, sent, now = Date.now(), options = {}) {
   return change(stateDir, now, records => {
     const index = records.findIndex(record => record.id === id && record.owner === owner && record.status === 'reserved');
     if (index < 0) return false;
     if (sent) records[index] = { ...records[index], status: 'sent', atMs: now };
     else records.splice(index, 1);
     return true;
-  });
+  }, options);
 }
 export function wasEscalationSent(stateDir, id, now = Date.now(), ttlMs = SENT_TTL_MS) {
   try {

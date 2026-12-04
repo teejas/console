@@ -28,7 +28,12 @@
       "Read(~/.claude/sessions/**)",
       "Read(**/.env*)",
       "Read(~/.config/gh/**)",
-      "Read(~/.aws/**)"
+      "Read(~/.aws/**)",
+      "Bash(gh *)",
+      "Bash(git *)",
+      "Bash(curl *)",
+      "Bash(ssh *)",
+      "Bash(hc *)"
     ],
     "blockReadsOutsideWorkingDirectories": true
   },
