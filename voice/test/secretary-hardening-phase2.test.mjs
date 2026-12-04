@@ -5,7 +5,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { VoiceInbox } from '../src/inbox.mjs';
+import { VoiceInbox, readInbox } from '../src/inbox.mjs';
 import { loadConfig } from '../src/config.mjs';
 import { acquireEscalationLock, readEscalations, reserveEscalation, finishEscalation, wasEscalationSent } from '../src/secretary-escalations.mjs';
 import { gateSecretarySendMessage, recordSecretarySendMessage, clearSecretarySendMessage } from '../hooks/gate-secretary-send-message.mjs';
@@ -290,4 +290,26 @@ test('orch-tail retains lowercase full git SHAs while redacting adjacent secret-
   const file = path.join(f.dir, 'transcript'); writeFileSync(file, JSON.stringify({ type: 'assistant', message: { content: `Commit ${sha}; credential ${secret}` } }));
   const result = await secretaryTool(['orch-tail'], { env: { VOICE_ORCH_TRANSCRIPT: file } });
   assert.ok(result.includes(sha)); assert.ok(!result.includes(secret)); assert.match(result, /\[redacted\]/);
+});
+
+test('repeated answered transitions retain authority; redundant native fields normalize without alternate routing', async t => {
+  const f = fixture(t); f.create();
+  f.inbox.transition('v-1', 'acked');
+  f.inbox.answer('v-1', {});
+  const answeredAtMs = f.now;
+  for (let i = 0; i < 3; i++) { f.advance(1); f.inbox.transition('v-1', 'answered'); }
+  const restored = readInbox(f.dir).get('v-1');
+  assert.equal(restored.answeredAtMs, answeredAtMs); assert.equal(restored.targetName, 'secretary');
+  const input = f.input();
+  input.tool_input = { ...input.tool_input, summary: 'Fixture', type: 'message', recipient_kind: 'name', recipient: 'orch', content: 'Redundant legacy content must never override the message.' };
+  for (const extra of [{ recipient: 'worker' }, { recipient_kind: 'session' }, { type: 'broadcast' }, { session_name: 'orch' }, { options: { session_name: 'orch' } }]) {
+    assert.equal(await decision({ ...f.options, input: { ...input, tool_input: { ...input.tool_input, ...extra } } }), 'deny');
+  }
+  const output = await gateSecretarySendMessage({ ...f.options, input });
+  assert.equal(output.hookSpecificOutput.permissionDecision, 'allow');
+  assert.deepEqual(output.hookSpecificOutput.updatedInput, { to: 'orch', message: '[voice-escalation:v-1] Fixture request.', summary: 'Fixture' });
+  assert.equal(await recordSecretarySendMessage({ ...f.options, input: { ...input, hook_event_name: 'PostToolUse', tool_input: output.hookSpecificOutput.updatedInput } }), true);
+  assert.equal(new VoiceInbox({ stateDir: f.dir, now: () => f.now }).entries.get('v-1').answeredAtMs, answeredAtMs);
+  assert.equal(await decision({ ...f.options, input }), 'deny');
+  f.advance(300000); assert.equal(await decision({ ...f.options, input }), 'deny');
 });

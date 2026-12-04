@@ -436,32 +436,30 @@ tail. There is no socket or session directory scan.
 
 ### Reinstall the secretary project files
 
-The operator reinstalls both files after reviewing a template update. Back up
-both installed files and record their operator-configured `VOICE_*` values first.
-From the reviewed Console checkout, copy the templates (these commands are documentation,
-not an automatic deploy step):
+The operator runs this installer from the reviewed Console checkout after
+approval (these commands are documentation, not an automatic deploy step):
 
 ```sh
-mkdir -p "$HOME/secretary/.claude" "$HOME/handoff/secretary"
-cp voice/templates/secretary/CLAUDE.md "$HOME/secretary/CLAUDE.md"
-cp voice/templates/secretary/.claude/settings.json "$HOME/secretary/.claude/settings.json"
+node voice/scripts/install-secretary.mjs --project "$HOME/secretary" --state-dir /absolute/voice-state
+mkdir -p "$HOME/handoff/secretary"
+"$HOME/secretary/bin/secretary-tool" --help
 ```
 
-Restore those operator-configured `VOICE_*` values when filling in the new
-settings. Replace every `/path/to/console` in BOTH installed files with the
-same absolute path to that reviewed checkout, including Bash allow rules and
-hook commands. Fill the absolute `VOICE_STATE_DIR` placeholder and any queue,
-notes or transcript configuration. The model instructions contain complete tool
-invocations; the executable lives in the Console checkout, outside the secretary
-project. Verify the installed invocation directly with:
+The installer renders the project and Console paths in both templates and writes
+private executable `bin/secretary-tool` and `bin/inbox-check` wrappers inside the
+secretary project. Those wrappers use `exec node <checkout-script> "$@"`; the Bash
+allow rules name only their absolute project paths. Keep the project path free of
+spaces and shell punctuation. Hook commands still point at the reviewed checkout.
+Existing operator-configured `VOICE_*` environment values are preserved; an
+explicit `--state-dir` replaces that value. Existing files are backed up as
+`.previous`. On first install, an absolute state directory is required.
 
-```sh
-node /path/to/console/voice/bin/secretary-tool.mjs --help
-```
-
-Use the real checkout path in that command. It prints usage without querying
-sources. After separate approval, reload the secretary session so it reads the
-new project instructions/settings and repeat the Gate #1 permission probes.
+Review queue, notes and transcript configuration before reloading. In particular,
+`VOICE_ORCH_TRANSCRIPT` must identify the operator-selected transcript JSONL;
+`orch_transcript_unconfigured` means it has not been set. The installer does not
+infer it from a messaging socket. Review any `.claude/settings.local.json` override
+as well. After separate approval, reload the session and repeat the Gate #1
+permission probes, including the unquoted `--ref ... --summary-words ...` add.
 This repository change does not reinstall the live project or restart a server.
 
 Both settings and launch flags pin **claude-sonnet-5-5 / medium**, using the local
@@ -479,13 +477,24 @@ Claude sessions, GitHub configuration and AWS credentials. The repository is
 outside that read boundary; `secretary-tool.mjs notes` provides the fixed notes read.
 
 `secretary-tool.mjs` uses strict argument validation and shell-free `execFile` calls
-for todoit, hc status and fixed reads. todoit-add checks existing open rows for
+for todoit, hc status and fixed reads. todoit-add uses the todoit `kind`/`due` API
+and checks existing open rows for
 `[ref:<id>]` before creating one. orch-tail replaces collector token shapes with
 `[redacted]` before its 50-turn / 32-KiB limit and wraps the result as untrusted data.
 
+Source failures return bounded reason codes such as `todoit_exit_1`,
+`todoit_timeout`, `hc_unavailable` and `orch_transcript_missing`; errors never
+include source stderr, paths, arguments or task/transcript content. List calls
+use the API without a `limit` argument and cap their result locally. Status changes
+use `complete` with `done: true/false`, separately from title/due/priority updates.
+
 SendMessage requires exact orch/@orch, no alternate session routing, and a
 `[voice-escalation:<v-id>]` prefix matching an acked or recently answered secretary
-request. PreToolUse creates an exclusive 60-second reservation; PostToolUse marks
+request. The todoit row is tracking workflow, not an authorization condition;
+source outages cannot create or revoke inbox authority. Redundant native legacy
+fields are route-checked and removed with `updatedInput`, so `content` cannot
+override the validated `message`. Unknown fields and alternate routing fail closed.
+PreToolUse creates an exclusive 60-second reservation; PostToolUse marks
 it sent, and PostToolUseFailure releases it. Reservations belong to their native
 tool-use IDs so a late failure cannot clear another call. Send dedupe lasts four hours; minimal sent provenance is retained through the
 24-hour maximum update window. State lives privately in `secretary-escalations.json`; a lock older than 30 seconds is recovered only after its owner PID is confirmed

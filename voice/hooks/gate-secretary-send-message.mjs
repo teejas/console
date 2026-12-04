@@ -12,6 +12,9 @@ const sendInput = z.object({
   to: z.string(), message: z.string().min(1).max(64 * 1024), summary: z.string().optional(),
   notify_when_idle: z.boolean().optional(),
   options: z.object({ priority: z.enum(['now', 'next', 'later']).optional() }).strict().optional(),
+  // Route-check redundant legacy fields, then remove them with updatedInput.
+  type: z.literal('message').optional(), recipient_kind: z.literal('name').optional(),
+  recipient: z.string().optional(), content: z.string().max(64 * 1024).optional(),
 }).strict();
 const deny = () => ({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny',
   permissionDecisionReason: 'Voice secretary requires an active voice escalation to its configured orchestrator.' } });
@@ -21,6 +24,7 @@ function escalationInput(input, env, event) {
   if (!isTopLevelHook(input) || input.hook_event_name !== event || input.tool_name !== 'SendMessage'
       || !/^[a-z][a-z0-9_-]{0,31}$/.test(target) || !parsed.success
       || ![target, `@${target}`].includes(parsed.data.to)
+      || (parsed.data.recipient !== undefined && ![target, `@${target}`].includes(parsed.data.recipient))
       || typeof input.tool_use_id !== 'string' || !input.tool_use_id || input.tool_use_id.length > 256) return null;
   return parsed.data.message.match(/^\[voice-escalation:(v-[A-Za-z0-9_-]+)\](?:\s|$)/)?.[1] ?? null;
 }
@@ -37,7 +41,8 @@ export async function gateSecretarySendMessage({ input, env = process.env, now =
       const valid = entry?.targetName === 'secretary' && (effectiveState(entry, ts) === 'acked'
         || (entry.state === 'answered' && Number.isFinite(entry.answeredAtMs) && ts >= entry.answeredAtMs && ts - entry.answeredAtMs < 300_000));
       if (valid && reserveEscalation(dir, id, input.tool_use_id, ts, { telemetry })) {
-        output = { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow', permissionDecisionReason: 'Validated voice escalation reservation.' } };
+        const { type: _type, recipient_kind: _kind, recipient: _recipient, content: _content, ...canonical } = sendInput.parse(input.tool_input);
+        output = { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow', permissionDecisionReason: 'Validated voice escalation reservation.', updatedInput: canonical } };
       }
     }
   } catch {}

@@ -1,0 +1,42 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { mkdtemp, readFile, writeFile, stat, rm, symlink } from 'node:fs/promises';
+import { spawnSync } from 'node:child_process';
+import path from 'node:path';
+import { installSecretary } from '../scripts/install-secretary.mjs';
+
+test('installer renders narrow local wrappers, preserves operator env and backs up files', async t => {
+  const dir = await mkdtemp('/private/tmp/secretary-install-'); t.after(() => rm(dir, { recursive: true, force: true }));
+  const project = path.join(dir, 'project');
+  await installSecretary({ project, stateDir: path.join(dir, 'state') });
+  const settingsFile = path.join(project, '.claude/settings.json');
+  const settings = JSON.parse(await readFile(settingsFile, 'utf8'));
+  assert.deepEqual(settings.permissions.allow, ['SendMessage', `Bash(${project}/bin/secretary-tool *)`, `Bash(${project}/bin/inbox-check *)`]);
+  const doc = await readFile(path.join(project, 'CLAUDE.md'), 'utf8'); assert.ok(!doc.includes('/path/to/'));
+  const executable = path.join(project, 'bin/secretary-tool');
+  assert.equal((await stat(executable)).mode & 0o777, 0o700);
+  const help = spawnSync(executable, ['--help'], { encoding: 'utf8' });
+  assert.equal(help.status, 0, help.stderr); assert.ok(help.stdout.startsWith(`Usage: ${executable}`));
+  const bad = spawnSync(executable, ['todoit-add', '--ref', 'v-test', '--summary-words', '$(id)'], { encoding: 'utf8' });
+  assert.equal(bad.status, 1); assert.equal(bad.stderr, 'secretary-tool: invalid_arguments\n');
+  settings.env.VOICE_ORCH_TRANSCRIPT = '/operator/fixed-transcript';
+  await writeFile(settingsFile, JSON.stringify(settings));
+  await installSecretary({ project });
+  assert.equal(JSON.parse(await readFile(settingsFile, 'utf8')).env.VOICE_ORCH_TRANSCRIPT, '/operator/fixed-transcript');
+  assert.equal((await stat(settingsFile + '.previous')).mode & 0o777, 0o600);
+  assert.equal(JSON.parse(await readFile(settingsFile + '.previous', 'utf8')).env.VOICE_ORCH_TRANSCRIPT, '/operator/fixed-transcript');
+});
+test('installer quotes checkout paths and refuses unconfigured state and symlink destinations', async t => {
+  const dir = await mkdtemp('/private/tmp/secretary-install-'); t.after(() => rm(dir, { recursive: true, force: true }));
+  const project = path.join(dir, 'project');
+  await assert.rejects(installSecretary({ project }), /state_directory_required/);
+  await assert.rejects(installSecretary({ project: 'relative', stateDir: '/state' }), /invalid_install_path/);
+  await assert.rejects(installSecretary({ project: project + ' space', stateDir: '/state' }), /invalid_install_path/);
+  const alias = path.join(dir, "checkout space's"); await symlink(process.cwd(), alias);
+  await installSecretary({ project, stateDir: '/state', consoleRoot: alias });
+  const help = spawnSync(path.join(project, 'bin/secretary-tool'), ['--help'], { encoding: 'utf8' }); assert.equal(help.status, 0, help.stderr);
+  const settings = JSON.parse(await readFile(path.join(project, '.claude/settings.json'), 'utf8'));
+  assert.ok(settings.hooks.PreToolUse[0].hooks[0].command.includes("'\\''"));
+  await symlink(path.join(project, 'CLAUDE.md'), path.join(project, 'bin/inbox-check.previous'));
+  await assert.rejects(installSecretary({ project }), /unsafe_install_target/);
+});

@@ -12,8 +12,8 @@
     "defaultMode": "dontAsk",
     "allow": [
       "SendMessage",
-      "Bash(node /path/to/console/voice/bin/secretary-tool.mjs *)",
-      "Bash(node /path/to/console/voice/bin/inbox-check.mjs *)"
+      "Bash(/path/to/secretary/bin/secretary-tool *)",
+      "Bash(/path/to/secretary/bin/inbox-check *)"
     ],
     "deny": [
       "Write",
