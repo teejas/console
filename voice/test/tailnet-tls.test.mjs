@@ -18,6 +18,7 @@ import { enumerateVoiceRoutes } from '../../observability/monitoring-coverage.mj
 
 const host = 'voice.example.test', ip = '100.64.0.1', login = 'user@example.com';
 const token = 'fake-test-internal-token';
+const peerWhoisFixture = JSON.parse(readFileSync(new URL('./fixtures/tailnet-peer-whois.json', import.meta.url), 'utf8'));
 function tempDir(t) {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'voice-tls-test-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -63,18 +64,23 @@ test('whois uses execFile with bounded output, timeout and CLI environment', asy
   assert.equal(v6.calls[0][1][3], '[fd7a:115c:a1e0:0000:0000:0000:0000:0002]:54321');
 });
 
+test('whois allows a matching peer with MachineAuthorized omitted', async () => {
+  assert.equal(Object.hasOwn(peerWhoisFixture.Node, 'MachineAuthorized'), false);
+  assert.deepEqual(await fakeWhois(peerWhoisFixture).whois.lookup('100.64.0.2', 54321),
+    { ok: true, via: 'tailnet_whois' });
+});
+
 for (const [reason, mutate] of [
   ['whois_login_mismatch', p => { p.UserProfile.LoginName = 'other@example.com'; }],
   ['whois_login_mismatch', p => { delete p.UserProfile.LoginName; }],
   ['whois_tagged_node', p => { p.Node.Tags = ['tag:server']; }],
   ['whois_tagged_node', p => { p.Node.Tags = 'malformed'; }],
   ['whois_unauthorized_node', p => { p.Node.MachineAuthorized = false; }],
-  ['whois_unauthorized_node', p => { delete p.Node.MachineAuthorized; }],
   ['whois_sharee_node', p => { p.Node.Hostinfo = { ShareeNode: true }; }],
   ['whois_address_mismatch', p => { p.Node.Addresses = [null, '100.64.0.99/32']; }],
   ['whois_address_mismatch', p => { delete p.Node.Addresses; }],
 ]) test(`whois denies ${reason}: ${mutate}`, async () => {
-  const value = peer(); mutate(value);
+  const value = structuredClone(peerWhoisFixture); mutate(value);
   assert.deepEqual(await fakeWhois(value).whois.lookup('100.64.0.2', 54321), { ok: false, kind: 'denied', reason });
 });
 

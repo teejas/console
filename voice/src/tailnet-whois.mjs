@@ -78,7 +78,8 @@ export function createTailnetWhois({ tailscaleBin, allowedLogin, timeoutMs, posi
                   || !value.UserProfile || typeof value.UserProfile !== 'object' || Array.isArray(value.UserProfile)) throw new Error();
             } catch { resolve(failed('whois_parse_error')); return; }
             const node = value.Node, user = value.UserProfile;
-            if (node.MachineAuthorized !== true) resolve(denied('whois_unauthorized_node'));
+            // Peer whois nodes can omit this field; only an explicit denial is authoritative.
+            if (node.MachineAuthorized === false) resolve(denied('whois_unauthorized_node'));
             // Malformed tags must not accidentally grant access.
             else if (node.Tags != null && (!Array.isArray(node.Tags) || node.Tags.length > 0)) resolve(denied('whois_tagged_node'));
             else if (node.Hostinfo?.ShareeNode === true) resolve(denied('whois_sharee_node'));
