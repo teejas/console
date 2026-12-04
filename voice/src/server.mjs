@@ -343,7 +343,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
         }
         session.bridge?.onSidebandEvent(event);
         if (event.type === 'session.closed') {
-          session.reason ||= ['close_requested', 'connection_lost', 'session_limit'].includes(event.reason) ? event.reason : 'closed';
+          session.reason ||= ['close_requested', 'connection_lost', 'session_limit', 'expired', 'content', 'remote_hangup'].includes(event.reason) ? event.reason : 'closed';
           session.resolveClosed(true); finishSession(session, true);
         }
       },

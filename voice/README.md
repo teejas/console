@@ -7,6 +7,21 @@ history. Install the lean OpenTelemetry SDK dependencies with
 Tests use temporary state, fake credentials, mocked hc calls, and loopback ports;
 they never send requests to a live terminal.
 
+## Session lifetime
+
+`VOICE_MAX_SESSION_MS` is the application-side session cap. Its default is three
+hours (10,800,000 ms); an explicit environment override still takes precedence.
+The dashboard displays the server's configured cap after health loads. Upstream
+may close earlier. Server-initiated closure stops local microphone input and
+shows Disconnected in the desktop; reconnecting always requires Connect.
+
+The [GPT-Live session guide](https://developers.openai.com/api/docs/guides/live-conversations)
+describes upstream expiration without publishing a numeric WebRTC maximum. The
+[Live create reference](https://developers.openai.com/api/reference/resources/live/methods/create/)
+mentions a two-hour connected-call limit in its SIP calling description; that is
+not confirmation of the WebRTC ceiling. The local cap does not guarantee a
+three-hour upstream session.
+
 ## Inbox and delivery
 
 `VOICE_STATE_DIR` defaults to `~/.config/console-voice` and must be an owner-only

@@ -103,7 +103,7 @@
     <div class="heading"><h1>Console</h1><span class="connection-status" role="status" aria-live="polite"><span id="status" class="status-pill idle">Disconnected</span><span class="delegation-status">· <span id="delegation">Ready</span></span></span></div>
     <div class="actions"><button id="connect" disabled>Connect</button><button id="mute" disabled hidden>Mute Mic</button><button id="disconnect" disabled hidden>Disconnect</button></div>
   </header>
-  <div class="session-summary numeric" aria-label="Session time and estimated cost"><span id="sessionTime">00:00</span> / <span id="sessionLimit">30:00</span> · <span id="estimatedCost">$0.00</span> est.</div>
+  <div class="session-summary numeric" aria-label="Session time and estimated cost"><span id="sessionTime">00:00</span> / <span id="sessionLimit">—</span> · <span id="estimatedCost">$0.00</span> est.</div>
   <div hidden aria-hidden="true"><span id="mode">Loading mode…</span><span id="usage">0</span><span id="rateLabel">Loading rate…</span></div>
   <div id="blockedBanner" role="alert" hidden></div>
   <div id="desktopNotice" role="status" aria-live="polite" hidden></div>
@@ -614,10 +614,15 @@ async function pollServerStatus(current) {
     if (!response.ok && ![404, 409].includes(response.status)) return;
     const status = response.ok ? await response.json() : { state: 'ended', closed: false };
     if (call === current && status.orchestrator) renderBlockedBanner(status.orchestrator);
-    if (call === current && status.state === 'closing' && status.reason === 'sideband_lost' && phase !== 'closing') {
+    if (call === current && status.state === 'closing' && phase !== 'closing') {
       current.cancelled = true;
-      setPhase('closing', 'Server connection lost · closing…');
-      $('notice').textContent = 'The server connection was lost. Closing this voice session…';
+      current.muted = true; current.pttActive = false; current.latched = false;
+      for (const track of current.mic?.getAudioTracks?.() || []) track.enabled = false;
+      setPhase('closing', status.reason === 'session_limit' || status.reason === 'expired'
+        ? 'Disconnected · session limit reached' : 'Disconnected · server closing…');
+      $('notice').textContent = status.reason === 'sideband_lost'
+        ? 'The server connection was lost. Closing this voice session…'
+        : 'The server is closing this voice session. Waiting for closure confirmation.';
       sendEvent(current, 'session.close');
     }
     if (call !== current || status.state !== 'ended') return;

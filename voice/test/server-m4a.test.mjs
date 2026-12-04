@@ -53,7 +53,7 @@ test('health and session routes return only public fields; logs omit all sensiti
   const { url, post, logs, calls } = await fixture(t);
   const health = await fetch(`${url}/api/health`);
   assert.equal(health.status, 200);
-  assert.deepEqual(await health.json(), { ok: true, mode: 'responses', voice: 'meridian', liveUsdPerMinute: 0.05, maxSessionMs: 1_800_000 });
+  assert.deepEqual(await health.json(), { ok: true, mode: 'responses', voice: 'meridian', liveUsdPerMinute: 0.05, maxSessionMs: 10_800_000 });
   const session = await post(JSON.stringify({ sdp: offer }));
   assert.equal(session.status, 201);
   assert.equal(session.headers.get('cache-control'), 'no-store');
@@ -579,7 +579,8 @@ test('server sideband loss displays closing state before final cleanup', async (
     json: async () => ({ state: 'closing', closed: false, reason: 'sideband_lost' }) });`);
   await browser.run('pollServerStatus(active)');
   assert.equal(browser.run('phase'), 'closing');
-  assert.match(browser.get('status').textContent, /Server connection lost/);
+  assert.match(browser.get('status').textContent, /Disconnected/);
+  assert.match(browser.get('notice').textContent, /server connection was lost/);
   assert.ok(browser.run('operations.includes("session.close")'));
   browser.run('cleanup(active)');
 });
@@ -829,4 +830,45 @@ test('session input mode accepts only safe enums before creating an upstream ses
   for (const inputMode of ['other', true, null, {}]) assert.equal((await f.post(JSON.stringify({ sdp: offer, inputMode }))).status, 400);
   assert.equal(f.calls.length, 0);
   assert.equal((await f.post(JSON.stringify({ sdp: offer, inputMode: 'ptt' }))).status, 201);
+});
+
+
+for (const reason of ['session_limit', 'expired', 'shutdown']) test(`desktop disconnects on server close without reconnecting (${reason})`, async () => {
+  const states = [];
+  let command;
+  const browser = browserFixture({ onCommand(callback) { command = callback; }, reportState(value) { states.push(value); },
+    getCapabilities: async () => ({ pushToTalk: true, warning: '' }) });
+  installWebRtcMocks(browser);
+  browser.run("serverMode = 'client'");
+  await browser.run('connect()');
+  command('set-mic', { muted: false, pttActive: true, latched: false });
+  browser.run(`var endedCall = call; fetch = async () => ({ ok: true,
+    json: async () => ({ state: 'closing', closed: false, reason: '${reason}' }) });`);
+  await browser.run('pollServerStatus(endedCall)');
+  assert.match(browser.get('status').textContent, /Disconnected/);
+  assert.equal(states.at(-1).phase, 'closing');
+  assert.equal(states.at(-1).muted, true); assert.equal(states.at(-1).pttActive, false);
+  assert.equal(browser.run('micTrack.enabled'), false);
+  command('set-mic', { muted: false, pttActive: true, latched: false });
+  assert.equal(browser.run('micTrack.enabled'), false);
+  browser.run(`fetch = async () => ({ ok: true,
+    json: async () => ({ state: 'ended', closed: true, reason: '${reason}' }) });`);
+  await browser.run('pollServerStatus(endedCall)');
+  assert.equal(states.at(-1).phase, 'idle'); assert.equal(states.at(-1).muted, true);
+  assert.equal(browser.run('call'), null); assert.equal(browser.get('connect').disabled, false);
+  browser.run("onEvent(endedCall, { type: 'session.started' })");
+  assert.equal(browser.run('call'), null);
+  assert.equal(browser.run("flow.filter(x => x === 'broker:/api/session').length"), 1);
+});
+
+test('upstream closure immediately reports desktop disconnected without a status poll', async () => {
+  const states = [];
+  const browser = browserFixture({ onCommand() {}, reportState(value) { states.push(value); },
+    getCapabilities: async () => ({ pushToTalk: true, warning: '' }) });
+  installWebRtcMocks(browser); await browser.run('connect()');
+  browser.run("onEvent(call, { type: 'session.closed', reason: 'expired', usage: { seconds: 5 } })");
+  assert.match(browser.get('status').textContent, /Disconnected/);
+  assert.equal(states.at(-1).phase, 'idle'); assert.equal(states.at(-1).muted, true);
+  assert.equal(browser.run('call'), null);
+  assert.equal(browser.run("flow.filter(x => x === 'broker:/api/session').length"), 1);
 });

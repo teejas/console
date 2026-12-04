@@ -245,6 +245,10 @@ test('hard session cap sends session.close without a browser request', async t =
   assert.equal((await f.create()).status, 201); const client = f.upstream.clients[0];
   await until(f.bus, () => client.received.some(event => event.type === 'session.close'));
   assert.equal(client.received.filter(event => event.type === 'session.close').length, 1);
+  await until(f.bus, () => f.logs.some(row => row.event === 'session.closed'));
+  const status = await (await fetch(`${f.url}/api/session/live_test1/status`)).json();
+  assert.equal(status.state, 'ended'); assert.equal(status.closed, true);
+  assert.equal(status.reason, 'session_limit');
 });
 
 test('server shutdown closes the sideband and cancels a pending Orchestrator request', async t => {
@@ -1365,4 +1369,13 @@ test('successful orch handback reaches safe OTLP timing on the first accepted up
   assert.equal(attrs.orch_work_ms, 6000); assert.equal(attrs.secretary_return_ms, 2500);
   assert.ok(!JSON.stringify(log).includes('Synthetic'));
   assert.equal(f.logs.find(row => row.event === 'reply_draining').input_mode, 'ptt');
+});
+
+
+test('upstream expiration keeps its safe close reason for desktop status polling', async t => {
+  const f = await fixture(t); await f.create();
+  f.upstream.clients[0].send({ type: 'session.closed', reason: 'expired', usage: { seconds: 5 } });
+  await until(f.bus, () => f.logs.some(row => row.event === 'session.usage'));
+  const status = await (await fetch(`${f.url}/api/session/live_test1/status`)).json();
+  assert.equal(status.state, 'ended'); assert.equal(status.closed, true); assert.equal(status.reason, 'expired');
 });

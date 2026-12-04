@@ -16,7 +16,7 @@ test('configuration defaults and explicit overrides', () => {
   assert.equal(config.voice, 'meridian');
   assert.equal(config.responsesModel, 'gpt-6-luna');
   assert.equal(config.allowTailscale, false);
-  assert.equal(config.maxSessionMs, 1_800_000);
+  assert.equal(config.maxSessionMs, 10_800_000);
   assert.equal(config.settingsPath, path.join(os.homedir(), '.config/console-voice/settings.json'));
   assert.equal(loadConfig({ VOICE_SETTINGS_PATH: '/fake/settings.json' }).settingsPath, '/fake/settings.json');
   assert.deepEqual(loadConfig({ PORT: '0', VOICE_MODE: 'client', VOICE_NAME: 'test-voice',

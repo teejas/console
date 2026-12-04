@@ -46,7 +46,7 @@ export function loadConfig(env = process.env) {
   if (tailscaleHost && !/^[a-z0-9]+(?:[.-][a-z0-9]+)*$/i.test(tailscaleHost)) {
     throw new Error('TAILSCALE_HOST must be a hostname');
   }
-  const maxSessionMs = Number(env.VOICE_MAX_SESSION_MS || 30 * 60 * 1000);
+  const maxSessionMs = Number(env.VOICE_MAX_SESSION_MS || 3 * 60 * 60 * 1000);
   if (!Number.isInteger(maxSessionMs) || maxSessionMs < 1 || maxSessionMs > 2_147_483_647) {
     throw new Error('VOICE_MAX_SESSION_MS must be a positive timer duration');
   }
