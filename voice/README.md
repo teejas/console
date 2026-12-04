@@ -434,6 +434,36 @@ remote host. `VOICE_ORCH_NOTES_PATH` optionally overrides the fixed
 `$HOME/orchestrator/NOTES.md`; `VOICE_ORCH_TRANSCRIPT` explicitly selects the JSONL
 tail. There is no socket or session directory scan.
 
+### Reinstall the secretary project files
+
+The operator reinstalls both files after reviewing a template update. Back up
+both installed files and record their operator-configured `VOICE_*` values first.
+From the reviewed Console checkout, copy the templates (these commands are documentation,
+not an automatic deploy step):
+
+```sh
+mkdir -p "$HOME/secretary/.claude" "$HOME/handoff/secretary"
+cp voice/templates/secretary/CLAUDE.md "$HOME/secretary/CLAUDE.md"
+cp voice/templates/secretary/.claude/settings.json "$HOME/secretary/.claude/settings.json"
+```
+
+Restore those operator-configured `VOICE_*` values when filling in the new
+settings. Replace every `/path/to/console` in BOTH installed files with the
+same absolute path to that reviewed checkout, including Bash allow rules and
+hook commands. Fill the absolute `VOICE_STATE_DIR` placeholder and any queue,
+notes or transcript configuration. The model instructions contain complete tool
+invocations; the executable lives in the Console checkout, outside the secretary
+project. Verify the installed invocation directly with:
+
+```sh
+node /path/to/console/voice/bin/secretary-tool.mjs --help
+```
+
+Use the real checkout path in that command. It prints usage without querying
+sources. After separate approval, reload the secretary session so it reads the
+new project instructions/settings and repeat the Gate #1 permission probes.
+This repository change does not reinstall the live project or restart a server.
+
 Both settings and launch flags pin **claude-sonnet-5-5 / medium**, using the local
 Claude Code 2.1.336 `--effort` flag. `--setting-sources project,local` excludes inherited user allow rules, and
 `--strict-mcp-config` restricts MCP loading to explicit launch configuration. Explicit

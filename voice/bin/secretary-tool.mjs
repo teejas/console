@@ -5,7 +5,7 @@ import { redactSecrets } from '../src/secret-redaction.mjs';
 import { execFile } from 'node:child_process';
 import { promisify, parseArgs } from 'node:util';
 import { open } from 'node:fs/promises';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { z } from 'zod';
 const exec = promisify(execFile);
 const text = z.string().min(1).max(2000);
@@ -20,6 +20,28 @@ const schemas = {
   'hc-list': z.object({}).strict(), 'hc-get': z.object({}).strict(),
   'orch-tail': z.object({ turns: z.coerce.number().int().min(1).max(50).default(20) }).strict(),
 };
+
+const usage = `Usage: node ${fileURLToPath(import.meta.url)} <subcommand> [args]
+
+Subcommands:
+  todoit-queue
+  todoit-list
+  todoit-add --title <text> [--priority <1..99>] [--when <text>]
+  todoit-update --id <id> [--title <text>] [--status <status>]
+                [--priority <1..99>] [--when <text>]
+  hc-list
+  hc-get <name>
+  notes
+  orch-tail [--turns <1..50>]
+  --help
+
+Update requires at least one changed field. Status: todo, in_progress, done, cancelled.
+Names and IDs: 1..64 letters, digits, underscores or hyphens. Text: 1..2000 characters.
+orch-tail defaults to 20 turns and reads only the operator-configured transcript.
+Todoit adds reuse an open row with the same [ref:v-...] marker.
+The gate authorizes SendMessage from a verified inbox request, not from a task row.
+Use the same absolute command prefix configured in the secretary project's settings.
+`;
 
 // Bound reads before parsing; tool results and transcripts are untrusted data.
 export async function transcriptTail(file, turns) {
@@ -51,6 +73,7 @@ export async function readNotes(file) {
   } finally { await fd.close(); }
 }
 export async function secretaryTool(argv, { env = process.env, execImpl = exec, tailImpl = transcriptTail, readNotesImpl = readNotes } = {}) {
+  if (!argv.length || (argv.length === 1 && argv[0] === '--help')) return usage;
   const [command, ...args] = argv;
   if (!Object.hasOwn(schemas, command)) throw new Error('invalid_arguments');
   const parsed = parseArgs({ args, strict: true, allowPositionals: command === 'hc-get', options:
