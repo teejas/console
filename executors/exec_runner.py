@@ -1,4 +1,4 @@
-"""Self-contained Python 3.11+ runner; copied unchanged to an executor host."""
+"""Python 3.11+ runner; deploy with the schemas and pinned requirements."""
 from __future__ import annotations
 
 import argparse
@@ -21,6 +21,8 @@ import time
 from urllib.parse import urlparse
 import uuid
 
+from jsonschema import Draft202012Validator, FormatChecker, ValidationError
+
 if sys.version_info < (3, 11):
     raise SystemExit('Python 3.11+ is required')
 
@@ -39,6 +41,27 @@ class ExecutorError(Exception):
     def __init__(self, code: str, message: str = ''):
         super().__init__(message or code)
         self.code = code
+
+
+FORMAT_CHECKER = FormatChecker(formats=['uuid', 'date-time'])
+TASK_VALIDATOR = Draft202012Validator(
+    json.loads(Path(__file__).with_name('task.schema.json').read_text()), format_checker=FORMAT_CHECKER)
+RESULT_VALIDATOR = Draft202012Validator(
+    json.loads(Path(__file__).with_name('result.schema.json').read_text()), format_checker=FORMAT_CHECKER)
+TASK_ERROR_CODES = {
+    'run_id': 'INVALID_RUN_ID', 'base_sha': 'INVALID_BASE_SHA', 'repo': 'INVALID_REPO',
+    'branch': 'INVALID_BRANCH', 'harness': 'HARNESS_NOT_SUPPORTED', 'creds': 'CREDS_NOT_ALLOWED',
+    'model': 'INVALID_MODEL', 'brief': 'BRIEF_TOO_LARGE', 'timeout_s': 'INVALID_TIMEOUT',
+    'traceparent': 'INVALID_TRACEPARENT', 'correlation_id': 'INVALID_CORRELATION_ID',
+}
+
+
+def validate_contract(value, validator, code, field_codes):
+    try:
+        validator.validate(value)
+    except ValidationError as error:
+        field = next(iter(error.path), None)
+        raise ExecutorError(field_codes.get(field, code)) from None
 
 
 def load_executor_settings(path=None, *, environ=None):
@@ -135,51 +158,29 @@ class TaskSpec:
     correlation_id: str | None = None
 
     def __post_init__(self):
-        try:
-            if str(uuid.UUID(self.run_id)) != self.run_id:
-                raise ValueError()
-        except (ValueError, TypeError, AttributeError):
-            raise ExecutorError('INVALID_RUN_ID') from None
-        if not hex_value(self.base_sha, 40):
-            raise ExecutorError('INVALID_BASE_SHA', 'A pinned 40-hex commit is required; refs are not accepted')
-        if not isinstance(self.repo, str) or not re.fullmatch(r'[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?', self.repo):
-            raise ExecutorError('INVALID_REPO')
+        validate_contract(self.to_dict(), TASK_VALIDATOR, 'INVALID_TASK', TASK_ERROR_CODES)
+        if str(uuid.UUID(self.run_id)) != self.run_id:
+            raise ExecutorError('INVALID_RUN_ID')
         if self.branch != f'exec/{self.run_id}':
             raise ExecutorError('INVALID_BRANCH', 'Use exec/<run_id>')
-        if self.harness not in ('claude', 'codex'):
-            raise ExecutorError('HARNESS_NOT_SUPPORTED', 'Supported harnesses are claude and codex; opencode is disabled')
-        if self.creds:
-            raise ExecutorError('CREDS_NOT_ALLOWED', 'Non-empty creds are rejected')
-        if not isinstance(self.creds, (tuple, list)):
-            raise ExecutorError('INVALID_CREDS')
         object.__setattr__(self, 'creds', tuple(self.creds))
         model_re = CLAUDE_MODEL_RE if self.harness == 'claude' else CODEX_MODEL_RE
-        if not isinstance(self.model, str) or not model_re.fullmatch(self.model):
+        if not model_re.fullmatch(self.model):
             raise ExecutorError('INVALID_MODEL')
-        if not isinstance(self.brief, str) or len(self.brief.encode('utf-8')) > MAX_BRIEF:
+        if len(self.brief.encode('utf-8')) > MAX_BRIEF:
             raise ExecutorError('BRIEF_TOO_LARGE')
-        if type(self.timeout_s) is not int or not 1 <= self.timeout_s <= 86400:
-            raise ExecutorError('INVALID_TIMEOUT')
-        if self.traceparent is not None and not valid_traceparent(self.traceparent):
-            raise ExecutorError('INVALID_TRACEPARENT')
-        if self.correlation_id is not None and (not isinstance(self.correlation_id, str)
-                or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}', self.correlation_id)):
-            raise ExecutorError('INVALID_CORRELATION_ID')
 
     @classmethod
     def from_dict(cls, value):
-        if not isinstance(value, dict) or set(value) - {field.name for field in dataclasses.fields(cls)}:
-            raise ExecutorError('INVALID_TASK', 'Unknown task fields (including caller trust) are rejected')
-        if any(key in value and value[key] is None for key in ('traceparent', 'correlation_id')):
-            raise ExecutorError('INVALID_TASK')
-        try:
-            return cls(**value)
-        except TypeError:
-            raise ExecutorError('INVALID_TASK') from None
+        validate_contract(value, TASK_VALIDATOR, 'INVALID_TASK', TASK_ERROR_CODES)
+        return cls(**value)
 
     def to_dict(self):
-        value = {**dataclasses.asdict(self), 'creds': list(self.creds)}
-        return {key: item for key, item in value.items() if item is not None}
+        value = dataclasses.asdict(self)
+        if isinstance(self.creds, tuple):
+            value['creds'] = list(self.creds)
+        return {key: item for key, item in value.items()
+                if key not in ('traceparent', 'correlation_id') or item is not None}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -202,45 +203,24 @@ class RunResult:
     diff_stat: str | None = None
 
     def __post_init__(self):
-        try:
-            uuid.UUID(self.run_id)
-        except (ValueError, TypeError, AttributeError):
-            raise ExecutorError('INVALID_RESULT') from None
-        no_patch = self.patch_sha256 is None and self.patch_bytes is None and self.patch_path is None
-        valid_patch = (hex_value(self.patch_sha256, 64) and type(self.patch_bytes) is int
-                       and 0 <= self.patch_bytes <= MAX_PATCH and self.patch_path == 'changes.patch')
-        if (self.status not in TERMINAL
-                or (self.exit_code is not None and type(self.exit_code) is not int)
-                or not hex_value(self.base_sha, 40) or not hex_value(self.head_sha, 40)
-                or not (no_patch or valid_patch)
-                or self.report_path != 'report.md'):
+        validate_contract(self.to_dict(), RESULT_VALIDATOR, 'INVALID_RESULT', {'usage': 'INVALID_USAGE'})
+        patch_fields = (self.patch_sha256, self.patch_bytes, self.patch_path)
+        if any(value is None for value in patch_fields) and not all(value is None for value in patch_fields):
             raise ExecutorError('INVALID_RESULT')
-        if self.usage is not None:
-            if not isinstance(self.usage, dict) or set(self.usage) != {'input_tokens', 'output_tokens', 'cache_read_tokens', 'cost_usd'}:
-                raise ExecutorError('INVALID_USAGE')
-            for key, value in self.usage.items():
-                if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
-                    raise ExecutorError('INVALID_USAGE')
-                if key != 'cost_usd' and type(value) is not int:
-                    raise ExecutorError('INVALID_USAGE')
-        if self.error_code is not None and (not isinstance(self.error_code, str) or not re.fullmatch(r'[A-Z0-9_]{1,64}', self.error_code)):
+        # JSON Schema numbers do not exclude Python's non-JSON NaN/infinity values.
+        if self.usage is not None and any(isinstance(value, float) and not math.isfinite(value)
+                                          for value in self.usage.values()):
+            raise ExecutorError('INVALID_USAGE')
+        if isinstance(self.retry_after_s, float) and not math.isfinite(self.retry_after_s):
             raise ExecutorError('INVALID_RESULT')
-        if self.retry_after_s is not None and (type(self.retry_after_s) not in (int, float) or not math.isfinite(self.retry_after_s) or self.retry_after_s < 0):
+        if self.diff_stat is not None and len(self.diff_stat.encode('utf-8')) > MAX_REPORT:
             raise ExecutorError('INVALID_RESULT')
-        if self.diff_stat is not None and (not isinstance(self.diff_stat, str) or len(self.diff_stat.encode('utf-8')) > MAX_REPORT):
-            raise ExecutorError('INVALID_RESULT')
-        for value in (self.started_at, self.finished_at):
-            try:
-                datetime.datetime.fromisoformat(value)
-            except (ValueError, TypeError):
-                raise ExecutorError('INVALID_RESULT') from None
 
     @classmethod
     def from_dict(cls, value):
-        try:
-            return cls(**value)
-        except (TypeError, AttributeError):
-            raise ExecutorError('INVALID_RESULT') from None
+        # Validate before dataclass defaults can hide omitted wire fields.
+        validate_contract(value, RESULT_VALIDATOR, 'INVALID_RESULT', {'usage': 'INVALID_USAGE'})
+        return cls(**value)
 
     def to_dict(self):
         return dataclasses.asdict(self)

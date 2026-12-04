@@ -1,19 +1,15 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { test } from 'node:test';
+import { parse } from 'yaml';
 import { SAFE_ATTRIBUTE_KEYS } from '../voice/src/telemetry.mjs';
 
 const dir = path.dirname(fileURLToPath(import.meta.url));
 
 function loadYaml(name) {
-  const out = execFileSync(
-    'ruby',
-    ['-ryaml', '-rjson', '-e', 'puts JSON.generate(YAML.safe_load(File.read(ARGV[0])))', path.join(dir, name)],
-    { encoding: 'utf8' },
-  );
-  return JSON.parse(out);
+  return parse(readFileSync(path.join(dir, name), 'utf8'), { version: '1.2' });
 }
 
 // Convert Go RE2 patterns (with optional (?i) / (?i:...)) into JS matchers for offline checks.

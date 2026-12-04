@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises';
+import { createParser } from 'eventsource-parser';
 import { computePanelLayout, createCanvasWindowLayout, DEFAULT_PANEL_WIDTH, normalizePanelWidth } from './canvas-layout.mjs';
 import {
   CANVAS_FRAME_CSP,
@@ -20,53 +21,13 @@ export function computeCanvasBounds({ width, height, openCount, collapsed }) {
 }
 
 export function createSseParser(onEvent) {
-  let buffer = '';
-  let eventName = 'message';
-  let dataLines = [];
-
-  const flushEvent = () => {
-    if (dataLines.length > 0) {
-      onEvent({ event: eventName || 'message', data: dataLines.join('\n') });
-    }
-    eventName = 'message';
-    dataLines = [];
-  };
-
-  const processLine = line => {
-    if (line === '') {
-      flushEvent();
-      return;
-    }
-    if (line.startsWith(':')) return;
-    const colon = line.indexOf(':');
-    const field = colon === -1 ? line : line.slice(0, colon);
-    let value = colon === -1 ? '' : line.slice(colon + 1);
-    if (value.startsWith(' ')) value = value.slice(1);
-    if (field === 'event') eventName = value || 'message';
-    else if (field === 'data') dataLines.push(value);
-  };
-
+  const parser = createParser({
+    onEvent: ({ event, data }) => onEvent({ event: event || 'message', data }),
+  });
   return {
-    push(chunk) {
-      buffer += chunk;
-      let start = 0;
-      for (let i = 0; i < buffer.length; i++) {
-        const ch = buffer[i];
-        if (ch === '\n' || ch === '\r') {
-          processLine(buffer.slice(start, i));
-          if (ch === '\r' && buffer[i + 1] === '\n') i++;
-          start = i + 1;
-        }
-      }
-      buffer = buffer.slice(start);
-    },
-    end() {
-      if (buffer.length > 0) {
-        processLine(buffer);
-        buffer = '';
-      }
-      flushEvent();
-    },
+    push(chunk) { parser.feed(chunk); },
+    // EOF discards an incomplete event; only a blank line dispatches it.
+    end() { parser.reset(); },
   };
 }
 

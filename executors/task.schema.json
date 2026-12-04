@@ -18,15 +18,16 @@
       "format": "uuid"
     },
     "repo": {
-      "type": "string"
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?(?![\\s\\S])"
     },
     "base_sha": {
       "type": "string",
-      "pattern": "^[0-9a-f]{40}$"
+      "pattern": "^[0-9a-f]{40}(?![\\s\\S])"
     },
     "branch": {
       "type": "string",
-      "pattern": "^exec/[0-9a-f-]{36}$"
+      "pattern": "^exec/[0-9a-f-]{36}(?![\\s\\S])"
     },
     "harness": {
       "enum": [
@@ -36,7 +37,7 @@
     },
     "model": {
       "type": "string",
-      "pattern": "^(?:claude-[a-z0-9]+(?:-[a-z0-9]+)*-[0-9]+|(?!.*-latest$)(?:gpt-[0-9]+(?:\\.[0-9]+)*(?:-[a-z0-9]+)*|o[0-9]+(?:-[a-z0-9]+)*-[0-9]{4}-[0-9]{2}-[0-9]{2}))$"
+      "pattern": "^(?:claude-[a-z0-9]+(?:-[a-z0-9]+)*-[0-9]+|(?!.*-latest$)(?:gpt-[0-9]+(?:\\.[0-9]+)*(?:-[a-z0-9]+)*|o[0-9]+(?:-[a-z0-9]+)*-[0-9]{4}-[0-9]{2}-[0-9]{2}))(?![\\s\\S])"
     },
     "creds": {
       "type": "array",

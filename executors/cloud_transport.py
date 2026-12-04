@@ -45,6 +45,7 @@ class CloudTransport(ExecutorTransport):
 
     def uv_argv(self, out):
         return ['uv', 'run', '--no-project', '--no-config', '--with', 'boto3==' + BOTO3_PIN,
+                '--with-requirements', str(self.script.with_name('requirements.txt')),
                 str(self.script), '--config', str(out / 'cloud.json'), '--out', str(out)]
 
     def start(self, task):

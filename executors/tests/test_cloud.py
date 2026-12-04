@@ -258,6 +258,7 @@ class TransportTests(unittest.TestCase):
         argv = next(argv for argv, _ in self.command.calls if argv[:2] == ['hc', 'run'])
         out = (self.root / 'runs' / self.task.run_id).resolve()
         self.assertEqual(argv[argv.index('--') + 1:], ['uv', 'run', '--no-project', '--no-config', '--with', f'boto3=={BOTO3_PIN}',
+            '--with-requirements', str(ROOT / 'executors/requirements.txt'),
             str(ROOT / 'executors/cloud_invoke.py'), '--config', str(out / 'cloud.json'), '--out', str(out), '--task', str(out / 'task.json')])
         self.assertEqual(argv[argv.index('--cwd') + 1], str(out)); self.assertNotIn('--on', argv)
         self.assertIn('executor=cloud', argv); self.assertIn('task=' + self.task.run_id, argv)
