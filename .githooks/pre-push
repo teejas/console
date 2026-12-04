@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd -- "$(git rev-parse --show-toplevel)"
+# Git exports repository variables to hooks. CI creates temporary repositories,
+# so let every nested Git command discover its own repository from its cwd.
+while IFS= read -r git_env; do
+  unset "$git_env"
+done < <(git rev-parse --local-env-vars)
+printf 'Pre-push Node: '
+"${NODE:-node}" -v
+if ! make ci; then
+  echo 'Push blocked: make ci failed. Fix the failures and push again.' >&2
+  exit 1
+fi

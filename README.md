@@ -51,6 +51,11 @@ examples. IAM is provisioned separately through your own reviewed IaC; the
 
 ## Checks
 
+Run `make setup` once per clone after creating the pinned Python environment.
+It installs dependencies and configures `.githooks` as the Git hooks directory.
+Pre-commit checks staged whitespace, syntax/lint and secrets; pre-push runs the
+full `make ci` gate. For individual suites:
+
 ```sh
 npm --prefix voice test
 make -C executors test
@@ -59,6 +64,12 @@ make -C executors test
 Tests use mocks and local fixtures. The offline quarantine integration test also
 requires Git and trufflehog with verification disabled. No live model, target
 machine, cloud deployment or container build is needed to run these checks.
+
+Work goes directly to `main` with `git push origin HEAD:main`. Never use
+`--no-verify` or force-push main. If a push is refused, fetch and rebase onto
+`origin/main` (`git pull --rebase origin main`), then push again. GitHub Actions
+run after each push for information; fix a red run forward right away. There
+are no required PR checks. See [the CI guide](docs/ci.md) for setup and details.
 
 ## Runtime data
 

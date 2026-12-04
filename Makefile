@@ -9,6 +9,7 @@ setup:
 	npm ci --ignore-scripts
 	$(PYTHON) -m pip install -r requirements-ci.txt
 	$(NODE) scripts/desktop.mjs setup
+	git config core.hooksPath .githooks
 
 ci: test typecheck coverage secrets monitoring-coverage actionlint-local
 

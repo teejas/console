@@ -2,7 +2,6 @@ name: Coverage
 on:
   push:
     branches: [main]
-  pull_request:
   workflow_dispatch:
 permissions:
   contents: read
@@ -10,11 +9,7 @@ concurrency:
   group: coverage-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  changes:
-    uses: ./.github/workflows/changes.yml
   coverage:
-    needs: changes
-    if: ${{ always() }}
     name: Coverage ${{ matrix.component }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -23,62 +18,39 @@ jobs:
       matrix:
         component: [voice, python]
     steps:
-      - name: Check change detection
-        if: needs.changes.result != 'success'
-        run: echo 'Change detection failed' >&2; exit 1
-      - name: No relevant changes
-        if: needs.changes.outputs[matrix.component] == 'false'
-        run: 'echo "skipped: no relevant changes"'
-      - if: needs.changes.outputs[matrix.component] == 'true'
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-      - if: needs.changes.outputs[matrix.component] == 'true'
-        uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
         with:
           node-version: '22.22.2'
-      - if: needs.changes.outputs[matrix.component] == 'true'
-        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
         with:
           python-version-file: '.python-version'
-      - if: needs.changes.outputs[matrix.component] == 'true' && (matrix.component == 'voice')
+      - if: matrix.component == 'voice'
         run: npm ci --ignore-scripts
-      - if: needs.changes.outputs[matrix.component] == 'true' && (matrix.component == 'python')
+      - if: matrix.component == 'python'
         run: python -m pip install -r requirements-ci.txt
-      - if: needs.changes.outputs[matrix.component] == 'true' && (matrix.component == 'python')
+      - if: matrix.component == 'python'
         name: Install pinned TruffleHog
         run: |
           sh scripts/install-trufflehog.sh "$RUNNER_TEMP/trufflehog-bin"
           echo "$RUNNER_TEMP/trufflehog-bin" >> "$GITHUB_PATH"
-      - if: needs.changes.outputs[matrix.component] == 'true'
-        run: make "coverage-${COMPONENT}"
+      - run: make "coverage-${COMPONENT}"
         env:
           COMPONENT: ${{ matrix.component }}
           PYTHON: python
   desktop:
-    needs: changes
-    if: ${{ always() }}
     name: Coverage desktop
-    runs-on: ${{ needs.changes.outputs.desktop == 'true' && 'macos-15' || 'ubuntu-latest' }}
+    runs-on: macos-15
     timeout-minutes: 15
     steps:
-      - name: Check change detection
-        if: needs.changes.result != 'success'
-        run: echo 'Change detection failed' >&2; exit 1
-      - name: No relevant changes
-        if: needs.changes.outputs.desktop == 'false'
-        run: 'echo "skipped: no relevant changes"'
-      - if: needs.changes.outputs.desktop == 'true'
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-      - if: needs.changes.outputs.desktop == 'true'
-        uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
         with:
           node-version: '22.22.2'
-      - if: needs.changes.outputs.desktop == 'true'
-        run: npm ci --ignore-scripts
-      - if: needs.changes.outputs.desktop == 'true'
-        run: node scripts/desktop.mjs setup
-      - if: needs.changes.outputs.desktop == 'true'
-        run: make coverage-desktop
+      - run: npm ci --ignore-scripts
+      - run: node scripts/desktop.mjs setup
+      - run: make coverage-desktop

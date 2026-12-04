@@ -2,7 +2,6 @@ name: Quality
 on:
   push:
     branches: [main]
-  pull_request:
   workflow_dispatch:
 permissions:
   contents: read
@@ -10,103 +9,58 @@ concurrency:
   group: quality-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  changes:
-    uses: ./.github/workflows/changes.yml
   typecheck:
-    needs: changes
-    if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - name: Check change detection
-        if: needs.changes.result != 'success'
-        run: echo 'Change detection failed' >&2; exit 1
-      - name: No relevant changes
-        if: needs.changes.outputs.typecheck == 'false'
-        run: 'echo "skipped: no relevant changes"'
-      - if: needs.changes.outputs.typecheck == 'true'
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
           fetch-depth: 0
-      - if: needs.changes.outputs.typecheck == 'true'
-        uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
         with:
           node-version: '22.22.2'
-      - if: needs.changes.outputs.typecheck == 'true'
-        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
         with:
           python-version-file: '.python-version'
-      - if: needs.changes.outputs.typecheck == 'true'
-        run: python -m venv .venv
-      - if: needs.changes.outputs.typecheck == 'true'
-        run: .venv/bin/python -m pip install -r requirements-ci.txt
-      - if: needs.changes.outputs.typecheck == 'true'
-        run: npm ci --ignore-scripts
+      - run: python -m venv .venv
+      - run: .venv/bin/python -m pip install -r requirements-ci.txt
+      - run: npm ci --ignore-scripts
       # Desktop packages supply the electron types; no Electron binary is downloaded.
-      - if: needs.changes.outputs.typecheck == 'true'
-        run: node scripts/desktop.mjs setup
-      - if: needs.changes.outputs.typecheck == 'true'
-        id: range
+      - run: node scripts/desktop.mjs setup
+      - id: range
         run: node scripts/ci-range.mjs >> "$GITHUB_OUTPUT"
-      - if: needs.changes.outputs.typecheck == 'true'
-        run: node scripts/check-ci-baselines.mjs
+      - run: node scripts/check-ci-baselines.mjs
         env:
           CI_BASE_REF: ${{ steps.range.outputs.base }}
-      - if: needs.changes.outputs.typecheck == 'true'
-        run: make typecheck
+      - run: make typecheck
   monitoring-coverage:
-    needs: changes
-    if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - name: Check change detection
-        if: needs.changes.result != 'success'
-        run: echo 'Change detection failed' >&2; exit 1
-      - name: No relevant changes
-        if: needs.changes.outputs.monitoring == 'false'
-        run: 'echo "skipped: no relevant changes"'
-      - if: needs.changes.outputs.monitoring == 'true'
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           fetch-depth: 0
           persist-credentials: false
-      - if: needs.changes.outputs.monitoring == 'true'
-        uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
         with:
           node-version: '22.22.2'
-      - if: needs.changes.outputs.monitoring == 'true'
-        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
         with:
           python-version-file: '.python-version'
-      - if: needs.changes.outputs.monitoring == 'true'
-        run: python -m pip install -r executors/requirements.txt
-      - if: needs.changes.outputs.monitoring == 'true'
-        id: range
+      - run: python -m pip install -r executors/requirements.txt
+      - id: range
         run: node scripts/ci-range.mjs >> "$GITHUB_OUTPUT"
-      - if: needs.changes.outputs.monitoring == 'true'
-        run: make monitoring-coverage
+      - run: make monitoring-coverage
         env:
           PYTHON: python
           MONITORING_BASE_REF: ${{ steps.range.outputs.base }}
   actionlint:
-    needs: changes
-    if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - name: Check change detection
-        if: needs.changes.result != 'success'
-        run: echo 'Change detection failed' >&2; exit 1
-      - name: No relevant changes
-        if: needs.changes.outputs.actionlint == 'false'
-        run: 'echo "skipped: no relevant changes"'
-      - if: needs.changes.outputs.actionlint == 'true'
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-      - if: needs.changes.outputs.actionlint == 'true'
-        run: go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.11
-      - if: needs.changes.outputs.actionlint == 'true'
-        run: PATH="$(go env GOPATH)/bin:$PATH" make actionlint
+      - run: go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.11
+      - run: PATH="$(go env GOPATH)/bin:$PATH" make actionlint

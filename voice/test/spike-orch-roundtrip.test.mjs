@@ -13,6 +13,9 @@ import { OrchestratorTransport } from '../src/orchestrator-transport.mjs';
 const fakeToken = 'obviously-fake-spike-token-not-a-credential';
 const hookPath = new URL('../hooks/stop-voice-reply.mjs', import.meta.url).pathname;
 const spikePath = new URL('../scripts/spike-orch-roundtrip.mjs', import.meta.url).pathname;
+// A round trip starts two real Node hooks and their identity helpers. Allow
+// scheduler contention in the parallel suite; deadline failures have separate tests.
+const hookTimeoutMs = 10_000;
 
 function state(t) {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'voice-spike-'));
@@ -55,7 +58,7 @@ printf '1 claude\\n'
 
 test('spike completes through a real child Stop hook with only mocked outbound delivery', async t => {
   const dir = state(t); let port, closed = false;
-  const result = await runSpike({ stateDir: dir, port: 0, timeoutMs: 3000, transportMode: 'hc', onListening: address => { port = address.port; },
+  const result = await runSpike({ stateDir: dir, port: 0, timeoutMs: hookTimeoutMs, transportMode: 'hc', onListening: address => { port = address.port; },
     transport: { send: async request => {
       request.onProgress({ phase: 'sending' });
       assert.equal(request.requestId, 'spike-1');
@@ -75,7 +78,7 @@ test('spike completes through a real child Stop hook with only mocked outbound d
 
 test('spike rejects bad bearer/proxy requests and ignores mismatched IDs before matching pong', async t => {
   const dir = state(t); let port;
-  const result = await runSpike({ stateDir: dir, port: 0, timeoutMs: 3000, transportMode: 'hc', onListening: address => { port = address.port; },
+  const result = await runSpike({ stateDir: dir, port: 0, timeoutMs: hookTimeoutMs, transportMode: 'hc', onListening: address => { port = address.port; },
     transport: { send: async request => {
       request.onProgress({ phase: 'sending' });
       const url = `http://127.0.0.1:${port}/internal/hook/stop`;
@@ -92,7 +95,7 @@ test('spike rejects bad bearer/proxy requests and ignores mismatched IDs before 
 
 test('spike waits for busy completion and still requires the matching hook reply', async t => {
   const dir = state(t); let port;
-  const result = await runSpike({ stateDir: dir, port: 0, timeoutMs: 3000, transportMode: 'hc', onListening: address => { port = address.port; },
+  const result = await runSpike({ stateDir: dir, port: 0, timeoutMs: hookTimeoutMs, transportMode: 'hc', onListening: address => { port = address.port; },
     transport: { send: async request => ({ status: 'busy', completion: (async () => {
       request.onProgress({ phase: 'sending' });
       await postHook(dir, port); return { status: 'sent', transport: 'mock-busy-hc' };
@@ -194,7 +197,7 @@ test('failure formatting never copies arbitrary error messages, paths or categor
 
 for (const settledState of ['idle', 'done']) test(`real transport waits through working, delivers when ${settledState}, then accepts the local hook`, async t => {
   const dir = state(t); let port, gets = 0, sends = 0, hookPosted, sendArgs;
-  const transport = new OrchestratorTransport({ terminal: 'mock-only-target', retryMs: 5, requestTimeoutMs: 1000,
+  const transport = new OrchestratorTransport({ terminal: 'mock-only-target', retryMs: 5, requestTimeoutMs: hookTimeoutMs,
     execFileImpl(file, args, options, callback) {
       if (args[0] === 'get') {
         callback(null, JSON.stringify({ state: 'live', status: { app: 'claude-code', state: ++gets <= 3 ? 'working' : settledState } }), '');
@@ -203,7 +206,7 @@ for (const settledState of ['idle', 'done']) test(`real transport waits through 
         hookPosted = postHook(dir, port);
       }
     } });
-  const result = await runSpike({ stateDir: dir, port: 0, timeoutMs: 1000, transportMode: 'hc', transport,
+  const result = await runSpike({ stateDir: dir, port: 0, timeoutMs: hookTimeoutMs, transportMode: 'hc', transport,
     onListening: address => { port = address.port; } });
   await hookPosted;
   assert.equal(result.payload.message, 'pong'); assert.equal(gets, 4); assert.equal(sends, 1);
@@ -244,7 +247,7 @@ test('CLI reports hc send exit code and stderr immediately using only a stub exe
 
 test('diagnostic UserPromptSubmit hook acknowledges before the Stop reply and stores the answer', async t => {
   const dir = state(t); let port;
-  const result = await runSpike({ stateDir: dir, port: 0, timeoutMs: 3000,
+  const result = await runSpike({ stateDir: dir, port: 0, timeoutMs: hookTimeoutMs,
     onListening: address => { port = address.port; }, transport: { send: async request => {
       request.onProgress({ phase: 'sending' });
       const entry = readInbox(dir).get(request.requestId);

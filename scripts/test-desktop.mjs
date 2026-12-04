@@ -56,7 +56,8 @@ test('canvas runs the desktop suite alone and reports the skipped voice suite', 
   const result = fixture(t)('test-canvas');
   assert.equal(result.status, 0);
   assert.match(result.stdout, /SKIP voice\/test\/canvas\.test\.mjs: file absent/);
-  assert.match(result.stdout, /# pass 1/);
+  // Node 22 defaults to TAP; Node 26 defaults to the spec reporter.
+  assert.match(result.stdout, /^(?:#|ℹ) pass 1$/m);
   assert.doesNotMatch(result.stdout, /MAKE-TEST-CANVAS/);
 });
 

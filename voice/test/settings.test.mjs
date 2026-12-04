@@ -25,6 +25,26 @@ async function until(predicate, timeoutMs = 10_000) {
   }
   assert.ok(predicate(), 'Settings did not reload before the deadline');
 }
+async function watcherReady({ dir, settings }) {
+  // Confirm the native watcher has delivered an event before testing a save.
+  // Only this unrelated probe repeats; every settings write below happens once.
+  const watcher = settings.watcher;
+  let ready = false;
+  const changed = () => { ready = true; };
+  watcher.once('change', changed);
+  const probe = path.join(dir, '.watcher-ready');
+  const deadline = performance.now() + 10_000;
+  try {
+    while (!ready && performance.now() < deadline) {
+      writeFileSync(probe, String(performance.now()), { mode: 0o600 });
+      await pause(20);
+    }
+    assert.ok(ready, 'Settings watcher did not become ready before the deadline');
+  } finally {
+    watcher.off('change', changed);
+    rmSync(probe, { force: true });
+  }
+}
 function replace(file, values) {
   const next = `${file}.next`;
   writeFileSync(next, JSON.stringify(values), { mode: 0o600 }); renameSync(next, file);
@@ -87,6 +107,7 @@ test('partial updates write atomically as 0600 and log old and new values once',
 
 test('debounced live reload survives repeated atomic saves and resets missing keys to defaults', async t => {
   const f = fixture(t);
+  await watcherReady(f);
   const first = f.settings.snapshot();
   replace(f.file, { settleMs: 3000 });
   await until(() => f.settings.snapshot().settleMs === 3000);
@@ -102,6 +123,7 @@ test('debounced live reload survives repeated atomic saves and resets missing ke
 
 test('bad JSON, unsafe mode, symlinks and invalid settings retain defaults or the last valid snapshot', async t => {
   const f = fixture(t, '{bad json');
+  await watcherReady(f);
   assert.deepEqual(f.settings.snapshot(), DEFAULT_SETTINGS);
   replace(f.file, { settleMs: 3000 });
   await until(() => f.settings.snapshot().settleMs === 3000);
@@ -146,6 +168,7 @@ test('answer timeout is independent of the transport sum rule', () => {
 
 test('settings subscribers receive accepted reloads and API changes, never rejected files', async t => {
   const f = fixture(t), updates = [];
+  await watcherReady(f);
   const unsubscribe = f.settings.subscribe(values => updates.push(values));
   replace(f.file, { transcriptWindowMs: 900000 });
   await until(() => updates.length === 1);
