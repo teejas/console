@@ -1358,9 +1358,21 @@ class InteractiveTransportTests(HcTransportFixture, unittest.TestCase):
                     address = self.terminal(transport, fake, spec, status=status)
                     before = len(fake.calls); self.assertIsNone(transport.send(handle, 'next task'))
                     commands = [argv for argv, _ in fake.calls[before:]]
-                    self.assertEqual(commands[-1], ['hc', 'send', *(['--if', 'idle'] if status == 'idle' else []), address, 'next task'])
+                    self.assertEqual(commands[-1], ['hc', 'send', *(['--if', 'idle'] if status == 'idle' else []), '--', address, 'next task'])
                     self.assertEqual([argv[1] for argv in commands], ['get', 'read', 'send'])
                     self.assertFalse(any('--force' in argv or argv[1] == 'keys' for argv in commands))
+
+    def test_option_shaped_messages_are_literal_payloads_after_the_separator(self):
+        transport, fake = self.transport(); spec = task(); handle = transport.start(spec)
+        for status in ('idle', 'done'):
+            self.terminal(transport, fake, spec, status=status)
+            for message in ('-h', '--help', '--force', '--json'):
+                transport.send(handle, message)
+                argv = fake.calls[-1][0]
+                separator = argv.index('--')
+                self.assertEqual(argv[separator + 1:], ['t42', message])
+                self.assertNotIn('--force', argv[1:separator])
+                self.assertEqual(argv[1:separator], ['send', *(['--if', 'idle'] if status == 'idle' else [])])
 
     def test_trust_and_permission_prompts_block_steering_for_each_harness(self):
         for harness, model in (('claude', 'claude-sonnet-5-5'), ('codex', 'gpt-5.4')):
@@ -1470,7 +1482,7 @@ class InteractiveTransportTests(HcTransportFixture, unittest.TestCase):
         transport.store.update(handle.run_id, 'succeeded', collected=True)
         transport.send(handle, 'next milestone')
         self.assertEqual(transport.store.read(handle.run_id)['state'], 'succeeded')
-        self.assertEqual(fake.calls[-1][0], ['hc', 'send', 't42', 'next milestone'])
+        self.assertEqual(fake.calls[-1][0], ['hc', 'send', '--', 't42', 'next milestone'])
 
     def test_router_builds_cached_targets_with_the_existing_transport_backend_and_roots(self):
         template, fake = self.transport(SETTINGS['laptop_machine'])

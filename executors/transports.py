@@ -547,7 +547,7 @@ class HcTransport(InteractiveTransport):
             raise ExecutorError('RUN_BLOCKED')
         if status_state is None:
             raise ExecutorError('SESSION_NOT_IDLE')
-        args = ['send', *(['--if', 'idle'] if status_state == 'idle' else []), terminal, text]
+        args = ['send', *(['--if', 'idle'] if status_state == 'idle' else []), '--', terminal, text]
         response = self.hc(*args, check=False)
         if response.returncode == 9:
             self.record_blocked(handle, terminal, info)
