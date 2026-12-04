@@ -88,8 +88,8 @@ latest push could hide earlier untested code.
 
 ## Local use
 
-Requirements: Node 22 (CI pins 22.22.2), Python 3.12.15 (pinned in `.python-version`), Ruby for the existing YAML
-policy tests, and TruffleHog 3.99.9. Local `make ci` runs actionlint when it is
+Requirements: Node 22 (CI pins 22.22.2), Python 3.12.15 (pinned in `.python-version`),
+and TruffleHog 3.99.9. Policy tests use the pinned `yaml` npm package with YAML 1.2 semantics. Local `make ci` runs actionlint when it is
 already on `PATH`; otherwise it prints one warning and skips that check. No
 local actionlint installation is needed. CI installs actionlint 1.7.11 and
 runs the strict `make actionlint` target. Install TruffleHog from its
@@ -103,7 +103,9 @@ make ci
 
 `make setup` runs `npm ci --ignore-scripts` and installs `requirements-ci.txt`
 with the selected Python. JavaScript tools are development dependencies in the
-root lockfile. Python tools and SDK dependencies are locked in `requirements-ci.txt` from
+root lockfile; it also pins `yaml` for policy validation. Desktop runtime
+dependencies, including `eventsource-parser`, use the desktop lockfile.
+Python tools, executor schema validation, and SDK dependencies are locked in `requirements-ci.txt` from
 `requirements-ci.in`; use `uv pip compile requirements-ci.in --python-version
 3.12 --universal --no-header --no-annotate --output-file requirements-ci.txt`
 to regenerate the lock. Coverage tooling

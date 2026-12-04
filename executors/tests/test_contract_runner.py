@@ -15,7 +15,7 @@ import time
 from executors.contract import CloudTransport, RunHandle, RunState, StateStore
 from executors.exec_runner import (ExecutorError, Git, MAX_BRIEF, MAX_EVENTS, MAX_PATCH, MAX_REPORT,
                                   RunResult, Runner, TaskSpec, clean_report, harness_argv, iso_now, scrub_environment, verify_trust)
-from helpers import BASE, HEAD, FakeGit, FakeProcess, SETTINGS, task
+from helpers import BASE, HEAD, FakeGit, FakeProcess, SETTINGS, result, task
 
 TRACEPARENT = '00-' + 'a' * 32 + '-' + 'b' * 16 + '-01'
 
@@ -89,7 +89,7 @@ class ContractTests(unittest.TestCase):
 
     def test_schema_rejects_caller_trust_refs_creds_and_unsupported_harnesses(self):
         data = task().to_dict()
-        with self.assertRaisesRegex(ExecutorError, 'Unknown task'):
+        with self.assertRaisesRegex(ExecutorError, 'INVALID_TASK'):
             TaskSpec.from_dict({**data, 'trust': 'trusted'})
         for override in [{'base_sha': 'refs/pull/9/head'}, {'creds': ['GH_TOKEN']},
                          {'harness': 'opencode'}, {'brief': 'x' * (MAX_BRIEF + 1)}]:
@@ -97,6 +97,14 @@ class ContractTests(unittest.TestCase):
                 TaskSpec.from_dict({**data, **override})
         with self.assertRaises(ExecutorError):
             RunHandle('../../escape')
+
+    def test_task_schema_and_semantic_guards_apply_to_direct_construction(self):
+        for override in ({'creds': None}, {'timeout_s': None}, {'repo': '../../escape'},
+                         {'base_sha': BASE + '\n'}, {'run_id': 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA'},
+                         {'branch': 'exec/00000000-0000-4000-8000-000000000000'},
+                         {'brief': 'é' * MAX_BRIEF}):
+            with self.subTest(field=list(override)), self.assertRaises(ExecutorError):
+                task(**override)
 
     def test_full_model_ids_with_or_without_date_suffix_are_accepted(self):
         schema = json.loads(Path(__file__).parents[1].joinpath('task.schema.json').read_text())
@@ -132,6 +140,40 @@ class ContractTests(unittest.TestCase):
             RunResult(spec.run_id, 'succeeded', 0, BASE, HEAD,
                       patch_sha256='0' * 64, patch_bytes=None, patch_path=None, usage=None,
                       started_at=iso_now(), finished_at=iso_now())
+
+    def test_result_wire_requires_usage_and_all_other_required_fields(self):
+        data = result(task()).to_dict()
+        schema = json.loads(Path(__file__).parents[1].joinpath('result.schema.json').read_text())
+        for field in schema['required']:
+            with self.subTest(field=field), self.assertRaises(ExecutorError):
+                RunResult.from_dict({key: value for key, value in data.items() if key != field})
+        self.assertIsNone(RunResult.from_dict({**data, 'usage': None}).usage)
+
+    def test_result_timestamps_require_rfc3339_date_time_with_timezone(self):
+        data = result(task()).to_dict()
+        for field in ('started_at', 'finished_at'):
+            for timestamp in ('2026-12-03', '2026-12-03T12:34:56', '2026-12-03T12:34:56+25:00'):
+                invalid = {**data, field: timestamp}
+                with self.subTest(field=field, timestamp=timestamp):
+                    with self.assertRaisesRegex(ExecutorError, 'INVALID_RESULT'):
+                        RunResult.from_dict(invalid)
+                    with self.assertRaisesRegex(ExecutorError, 'INVALID_RESULT'):
+                        RunResult(**invalid)
+            for timestamp in ('2026-12-03T12:34:56Z', '2026-12-03T12:34:56-08:00'):
+                self.assertEqual(getattr(RunResult.from_dict({**data, field: timestamp}), field), timestamp)
+
+    def test_schema_rejects_invalid_result_fields_and_non_json_numbers(self):
+        data = result(task()).to_dict()
+        for override in ({'status': 'running'}, {'exit_code': True}, {'base_sha': BASE + '\n'},
+                         {'patch_bytes': MAX_PATCH + 1}, {'report_path': '../report.md'},
+                         {'patch_path': '../changes.patch'}, {'error_code': 'invalid code'},
+                         {'usage': {}}, {'usage': {**data['usage'], 'input_tokens': True}},
+                         {'usage': {**data['usage'], 'cost_usd': float('nan')}},
+                         {'usage': {**data['usage'], 'cost_usd': float('inf')}},
+                         {'retry_after_s': float('nan')}, {'retry_after_s': -1},
+                         {'diff_stat': 'é' * MAX_REPORT}, {'unexpected': True}):
+            with self.subTest(override=override), self.assertRaises(ExecutorError):
+                RunResult.from_dict({**data, **override})
 
     def test_starting_unknown_reconcile_running_blocked_terminal_is_final_and_start_is_cas(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -346,11 +388,13 @@ class RunnerTests(unittest.TestCase):
         self.assertLessEqual((self.out / 'events.jsonl').stat().st_size, 128)
         self.assertIn('done', (self.out / 'events.jsonl').read_text())
 
-    def test_copied_runner_is_self_contained_and_hash_matches_without_a_harness_run(self):
+    def test_copied_runner_with_schemas_hash_matches_without_a_harness_run(self):
         import hashlib
         import executors.exec_runner as module
         source = Path(module.__file__).read_bytes(); standalone = self.root / 'exec-runner'
         standalone.write_bytes(source)
+        for name in ('task.schema.json', 'result.schema.json'):
+            self.root.joinpath(name).write_bytes(Path(module.__file__).with_name(name).read_bytes())
         checked = subprocess.run([sys.executable, str(standalone), '--sha256'], capture_output=True, timeout=5, check=True)
         self.assertEqual(checked.stdout.decode().strip(), hashlib.sha256(source).hexdigest())
 

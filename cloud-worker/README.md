@@ -55,7 +55,7 @@ cloud invocation config. This is a sync POC: use `timeout_s <= 3300` (55 minutes
 
    ```sh
    cd /absolute/private/run-dir
-   uv run --no-project --no-config --with boto3==1.44.18 /absolute/console/executors/cloud_invoke.py --config /absolute/private/cloud.json --out /absolute/private/run-dir --verify-identity
+   uv run --no-project --no-config --with boto3==1.44.18 --with-requirements /absolute/console/executors/requirements.txt /absolute/console/executors/cloud_invoke.py --config /absolute/private/cloud.json --out /absolute/private/run-dir --verify-identity
    ```
 
    This checks STS caller `AWSReservedSSO_<INVOKE_PERMISSION_SET>_*/<AUTOMATION_USER>`,

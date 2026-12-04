@@ -2,6 +2,9 @@
 !executors/
 !executors/__init__.py
 !executors/exec_runner.py
+!executors/task.schema.json
+!executors/result.schema.json
+!executors/requirements.txt
 !executors/cloud_protocol.py
 !cloud-worker/
 !cloud-worker/server.py
