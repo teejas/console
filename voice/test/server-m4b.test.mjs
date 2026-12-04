@@ -878,7 +878,8 @@ test('file reload in a live session applies to the next request and preserves th
   await until(f.bus, () => f.requests.length === 2);
   const second = f.requests[1];
   assert.deepEqual(second.settings, changed);
-  assert.ok(second.text.length < 1100); assert.match(second.text, /truncated/);
+  assert.ok(second.text.length < 400); assert.match(second.text, /truncated/);
+  assert.ok(readInbox(f.stateDir).get(second.requestId).transcript.length > second.text.length);
   assert.deepEqual(readInbox(f.stateDir).get(second.requestId).settings, changed);
 });
 

@@ -11,7 +11,9 @@ export async function injectVoiceInbox({ input, env = process.env, identityImpl 
     const identity = await withinDeadline(() => identityImpl({ input, env, ...options, signal }), signal);
     if (!identity) return null;
     if (hookEvent === 'UserPromptSubmit') {
-      const match = typeof input.prompt === 'string' && input.prompt.match(/^\[voice:([A-Za-z0-9_-]+)\](?:\s|$)/);
+      const prompt = typeof input.prompt === 'string'
+        ? input.prompt.replace(/^\s*(?:<pasted_content\b[^>]*>\s*)?/, '') : '';
+      const match = prompt.match(/^\[voice:([A-Za-z0-9_-]+)\](?:\s|$)/);
       if (!match) {
         await hookPost('state', { ...identity, hookEvent, ...(env.CLAUDE_CODE_MESSAGING_SOCKET ? { socketPath: env.CLAUDE_CODE_MESSAGING_SOCKET } : {}) }, { env, ...options, signal });
         return null;

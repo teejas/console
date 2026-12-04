@@ -223,8 +223,11 @@ export class InboxDelivery {
     /** @type {any} */
     let lastProgress;
     try {
+      const relation = entry.followUpTo ? `(Follow-up to ${entry.followUpTo}) `
+        : entry.supersedesId ? `(Supersedes ${entry.supersedesId}) ` : '';
+      const preview = `${relation}${entry.transcript}`.slice(0, 300);
       const request = { requestId: entry.id,
-        text: `[voice:${entry.id}]${entry.followUpTo ? ` (Follow-up to ${entry.followUpTo})` : entry.supersedesId ? ` (Supersedes ${entry.supersedesId})` : ''} ${entry.transcript}`, retry: false,
+        text: `[voice:${entry.id}] ${preview}`, retry: false,
         signal: controller.signal, preSendTimeoutMs: settings.presendMs, settings,
         deadlineMs: this.waiters.get(entry.id)?.request.deadlineMs,
         onProgress: event => {

@@ -577,3 +577,23 @@ test('reply outbox states survive compaction and restart while staying compatibl
   const status = await checkInbox(['v-normal'], { env: f.env, now: () => f.time });
   assert.match(status.output, /^STATUS answered /);
 });
+
+
+test('delivery sends a short typed preview and preserves the complete authoritative transcript', async t => {
+  const f = fixture(t), requests = [];
+  const transcript = 'User: original request ' + 'context '.repeat(180) + 'FULL TRANSCRIPT END';
+  const queue = new InboxDelivery({ inbox: f.inbox, now: () => f.time,
+    transport: { send: async request => { requests.push(request); return { status: 'sent' }; } } });
+  t.after(() => queue.close());
+  for (const [id, fields] of [['v-long', {}], ['v-followup', { followUpTo: 'v-parent' }], ['v-supersedes', { supersedesId: 'v-old' }]]) {
+    f.create(id, { transcript, ...fields }); await queue.poll();
+    const request = requests.at(-1), prefix = `[voice:${id}] `;
+    assert.ok(request.text.startsWith(prefix)); assert.ok(request.text.length <= prefix.length + 300);
+    assert.ok(request.text.length < 413); assert.ok(request.text.includes('User: original request'));
+    assert.ok(!request.text.includes('FULL TRANSCRIPT END'));
+    if (fields.followUpTo) assert.ok(request.text.includes('Follow-up to v-parent'));
+    if (fields.supersedesId) assert.ok(request.text.includes('Supersedes v-old'));
+    assert.equal(readInbox(f.dir).get(id).transcript, transcript);
+    f.inbox.answer(id, {});
+  }
+});

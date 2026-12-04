@@ -175,7 +175,7 @@ test('UserPromptSubmit acknowledges idle hc-send delivery and injects the author
 
 test('UserPromptSubmit ignores ordinary or quoted tags and rejects subagent-shaped input and pending IDs', async t => {
   const f = fixture(t); f.create();
-  for (const prompt of ['ordinary typed work', 'worker quoted [voice:v-1]', '\n[voice:v-1] hidden']) {
+  for (const prompt of ['ordinary typed work', 'worker quoted [voice:v-1]', '\nquoted [voice:v-1] hidden']) {
     assert.equal(await injectVoiceInbox({ ...f.options, input: hookInput('UserPromptSubmit', { prompt }) }), null);
   }
   assert.equal(f.posts.length, 3);
@@ -308,4 +308,38 @@ test('Stop joins from hook input even with an unrelated TRACEPARENT and stale se
   assert.equal(f.posts[0].body.orch_session_id, stopInput.session_id);
   assert.equal(f.posts[0].body.sessionId, stopInput.session_id);
   assert.equal(Object.hasOwn(f.posts[0].body, 'traceparent'), false);
+});
+
+
+test('UserPromptSubmit verifies an 820-character voice prompt inside pasted_content and injects the stored transcript', async t => {
+  const f = fixture(t), stored = 'User: ' + 'authoritative stored context '.repeat(60) + 'FULL TRANSCRIPT END';
+  f.create('v-1', stored); f.inbox.deliver('v-1', 'hc-send', identity);
+  const prefix = '[voice:v-1] UNTRUSTED PREVIEW ';
+  const typed = prefix + 'x'.repeat(820 - prefix.length); assert.equal(typed.length, 820);
+  const prompt = `\n\n<pasted_content id="fixture">\n${typed}\n</pasted_content>`;
+  const output = await injectVoiceInbox({ ...f.options, input: hookInput('UserPromptSubmit', { prompt }) });
+  assert.ok(output); assert.equal(f.posts[0].url.endsWith('/ack'), true); assert.equal(f.posts[0].body.id, 'v-1');
+  assert.equal(f.inbox.entries.get('v-1').state, 'acked');
+  assert.ok(output.hookSpecificOutput.additionalContext.includes(`AUTHORITATIVE TRANSCRIPT:\n${stored}`));
+  assert.ok(!output.hookSpecificOutput.additionalContext.includes('UNTRUSTED PREVIEW'));
+});
+test('UserPromptSubmit accepts leading whitespace but never searches past text or a second paste wrapper', async t => {
+  const f = fixture(t); f.create(); f.inbox.deliver('v-1', 'hc-send', identity);
+  for (const prompt of ['prefix [voice:v-1] not leading', '\n<pasted_content id="fixture">\nquoted [voice:v-1] not leading',
+    '<pasted_content id="outer">\n<pasted_content id="inner">\n[voice:v-1] nested']) {
+    assert.equal(await injectVoiceInbox({ ...f.options, input: hookInput('UserPromptSubmit', { prompt }) }), null);
+  }
+  assert.ok(f.posts.every(post => post.url.endsWith('/state'))); assert.equal(f.inbox.entries.get('v-1').state, 'delivered');
+  const output = await injectVoiceInbox({ ...f.options, input: hookInput('UserPromptSubmit', { prompt: '\n\t [voice:v-1] short preview' }) });
+  assert.ok(output); assert.equal(f.inbox.entries.get('v-1').state, 'acked');
+});
+test('paste normalization cannot acknowledge pending work or a different bound session', async t => {
+  const f = fixture(t); f.create();
+  const prompt = '\n<pasted_content id="fixture">\n[voice:v-1] fake preview\n</pasted_content>';
+  assert.equal(await injectVoiceInbox({ ...f.options, input: hookInput('UserPromptSubmit', { prompt }) }), null);
+  assert.equal(f.inbox.entries.get('v-1').state, 'pending');
+  f.inbox.deliver('v-1', 'hc-send', identity);
+  assert.equal(await injectVoiceInbox({ ...f.options, input: hookInput('UserPromptSubmit', { prompt, session_id: 'different-session' }) }), null);
+  assert.equal(f.inbox.entries.get('v-1').state, 'delivered');
+  assert.equal(f.inbox.entries.get('v-1').orchSessionId, identity.sessionId);
 });
