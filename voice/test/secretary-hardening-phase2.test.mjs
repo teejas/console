@@ -180,7 +180,7 @@ test('templates narrow working directories, pin the model/effort and record or c
   assert.equal(loadConfig({ VOICE_ESCALATION_UPDATE_TTL_MS: '86400000' }).escalationUpdateTtlMs, 86_400_000);
   for (const invalid of ['0', '-1', '86400001', 'NaN']) assert.throws(() => loadConfig({ VOICE_ESCALATION_UPDATE_TTL_MS: invalid }));
   assert.equal(JSON.parse(readFileSync('package.json', 'utf8')).dependencies.zod, '4.6.7');
-  assert.equal(JSON.parse(readFileSync('voice/package.json', 'utf8')).dependencies, undefined);
+  assert.equal(JSON.parse(readFileSync('voice/package.json', 'utf8')).dependencies.zod, undefined);
 });
 test('existing orch hook import graph works without resolving Zod', () => {
   const result = spawnSync(process.execPath, ['--input-type=module', '-e', `

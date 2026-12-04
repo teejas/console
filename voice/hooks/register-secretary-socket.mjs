@@ -2,13 +2,19 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
+import { closeHookTelemetry } from '../src/hook-telemetry.mjs';
 import { createTelemetry } from '../src/telemetry.mjs';
 import { voiceEnv } from '../src/config.mjs';
 import { hookIdentity, hookPost, isTopLevelHook, readHookInput, withinDeadline } from './hook-client.mjs';
 const exec = promisify(execFile);
 /** @param {any} options */
 export async function registerSecretarySocket({ input, env = process.env, identityImpl = hookIdentity,
-  execImpl = exec, sleep = delay, now = Date.now, signal = AbortSignal.timeout(8500), log = entry => createTelemetry({ env }).log(entry.event), ...options }) {
+  execImpl = exec, sleep = delay, now = Date.now, signal = AbortSignal.timeout(8500), log, telemetry, ...options }) {
+  const ownsTelemetry = !telemetry;
+  const logEvent = entry => {
+    if (log) log(entry);
+    else { telemetry ??= createTelemetry({ env }); telemetry.log(entry.event); }
+  };
   try {
     env = voiceEnv(env);
     if (!isTopLevelHook(input) || (env.VOICE_ORCH_TERMINAL || 'orch') !== 'secretary' || !env.CLAUDE_CODE_MESSAGING_SOCKET) return null;
@@ -19,7 +25,7 @@ export async function registerSecretarySocket({ input, env = process.env, identi
       if (identity) break;
       await sleep(Math.min(250 * 2 ** Math.min(attempt++, 2), Math.max(0, deadline - now())), undefined, { signal });
     }
-    if (!identity) { log({ event: 'secretary.socket_register_skipped' }); return null; }
+    if (!identity) { logEvent({ event: 'secretary.socket_register_skipped' }); return null; }
     let claudeVersion;
     try {
       const result = await withinDeadline(() => execImpl('claude', ['--version'], { timeout: 300, maxBuffer: 1024, signal }), signal);
@@ -30,6 +36,7 @@ export async function registerSecretarySocket({ input, env = process.env, identi
     return input.source === 'compact' ? { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext:
       'Post-compaction: query fresh state via secretary-tool.mjs on demand; use inbox-check.mjs --recent 5 for recent voice turns.' } } : null;
   } catch { return null; }
+  finally { if (ownsTelemetry && telemetry) await closeHookTelemetry(telemetry); }
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {

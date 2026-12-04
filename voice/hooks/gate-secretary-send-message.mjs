@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { voiceEnv, voiceStateDir } from '../src/config.mjs';
 import { readInbox, effectiveState } from '../src/inbox.mjs';
 import { reserveEscalation, finishEscalation } from '../src/secretary-escalations.mjs';
+import { closeHookTelemetry } from '../src/hook-telemetry.mjs';
 import { createTelemetry } from '../src/telemetry.mjs';
 import { isTopLevelHook, readHookInput } from './hook-client.mjs';
 
@@ -25,6 +26,7 @@ function escalationInput(input, env, event) {
 }
 /** @param {HookOptions} options */
 export async function gateSecretarySendMessage({ input, env = process.env, now = Date.now, telemetry }) {
+  const ownsTelemetry = !telemetry;
   let output = deny();
   try {
     env = voiceEnv(env);
@@ -39,11 +41,14 @@ export async function gateSecretarySendMessage({ input, env = process.env, now =
       }
     }
   } catch {}
-  (telemetry ?? createTelemetry({ env })).log('secretary.message_policy', { 'error_class': output.hookSpecificOutput.permissionDecision === 'deny' ? 'denied' : 'allowed' });
+  telemetry ??= createTelemetry({ env });
+  telemetry.log('secretary.message_policy', { 'error_class': output.hookSpecificOutput.permissionDecision === 'deny' ? 'denied' : 'allowed' });
+  if (ownsTelemetry) await closeHookTelemetry(telemetry);
   return output;
 }
 /** @param {HookOptions} options @param {boolean} sent */
 async function complete({ input, env = process.env, now = Date.now, telemetry }, sent) {
+  const ownsTelemetry = !telemetry;
   try {
     env = voiceEnv(env);
     telemetry ??= createTelemetry({ env });
@@ -52,6 +57,7 @@ async function complete({ input, env = process.env, now = Date.now, telemetry },
     telemetry.log(sent ? 'secretary.message_recorded' : 'secretary.message_cleared');
     return true;
   } catch { return false; }
+  finally { if (ownsTelemetry && telemetry) await closeHookTelemetry(telemetry); }
 }
 export async function recordSecretarySendMessage(options) { return complete(options, true); }
 export async function clearSecretarySendMessage(options) { return complete(options, false); }

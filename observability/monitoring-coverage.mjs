@@ -451,7 +451,7 @@ async function hookScenario(env, mode) {
     send(text) { if (JSON.parse(text).type === 'session.close') queueMicrotask(() => this.emit({ type: 'session.closed' })); }
     close() { this.readyState = 3; }
   }
-  const telemetry = createTelemetry({ env, maxInFlight: 32 });
+  const telemetry = createTelemetry({ env });
   const server = createAppServer({
     config: { ...loadConfig({ PORT: '0', VOICE_MODE: 'client', VOICE_STATE_DIR: stateDir,
       VOICE_SETTINGS_PATH: path.join(stateDir, 'settings.json'), VOICE_ORCH_TERMINAL: 'secretary', VOICE_ORCH_TRANSPORT: isSocket ? 'auto' : 'hc' }), transcriptGraceMs: 0, transcriptMaxGraceMs: 0 },
@@ -490,6 +490,7 @@ async function hookScenario(env, mode) {
       socket.emit({ type: 'session.input_transcript.delta', start_ms: 3000, end_ms: 3000, delta: 'Second fake request.' });
       socket.emit({ type: 'session.delegation.created', offset_ms: 3000, delegation: { id: 'fake-second', target: 'client' } });
       await waitFor(() => logs.some(row => row.event === 'inbox.socket_circuit_open'));
+      await telemetry.flush();
       return cleanup;
     }
     if (mode === 'socket' || mode === 'socket-version') {
@@ -531,7 +532,7 @@ async function hookScenario(env, mode) {
 
 /** @param {NodeJS.ProcessEnv} env @param {'queued' | 'draining' | 'requeued' | 'spoken' | 'dropped'} mode */
 async function replyOutboxScenario(env, mode) {
-  const telemetry = createTelemetry({ env, maxInFlight: 32 });
+  const telemetry = createTelemetry({ env });
   let now = 0, seq = 0;
   /** @type {Map<number, { at: number, fn: () => void }>} */
   const timers = new Map();
@@ -618,7 +619,7 @@ async function tailnetScenario(env, mode) {
 /** @param {NodeJS.ProcessEnv} env */
 async function socketRecoveryScenario(env) {
   const stateDir = mkdtempSync(path.join(os.tmpdir(), 'monitoring-socket-recovery-'));
-  const telemetry = createTelemetry({ env, maxInFlight: 32 });
+  const telemetry = createTelemetry({ env });
   let now = 1000;
   /** @type {() => void} */
   let timer = () => { throw new Error('mock ack timer was not armed'); };
@@ -638,14 +639,15 @@ async function socketRecoveryScenario(env) {
     queue.breaker.recordUnacked();
     queue.ack('recovery', identity); // Production late-ack path closes the open breaker.
     now++; queue.onTargetStop(identity.terminalId, now); now += 5000; timer();
-    return () => { queue.close(); telemetry.close(); rmSync(stateDir, { recursive: true, force: true }); };
-  } catch (error) { queue.close(); telemetry.close(); rmSync(stateDir, { recursive: true, force: true }); throw error; }
+    await telemetry.flush();
+    return async () => { queue.close(); await telemetry.close(); rmSync(stateDir, { recursive: true, force: true }); };
+  } catch (error) { queue.close(); await telemetry.close(); rmSync(stateDir, { recursive: true, force: true }); throw error; }
 }
 
 /** @param {NodeJS.ProcessEnv} env */
 async function secretaryMessageLifecycle(env) {
   const stateDir = mkdtempSync(path.join(os.tmpdir(), 'monitoring-secretary-policy-'));
-  const telemetry = createTelemetry({ env, maxInFlight: 32 });
+  const telemetry = createTelemetry({ env });
   const inbox = new VoiceInbox({ stateDir });
   const identity = { sessionId: 'secretary-session', terminalId: 'secretary-terminal', interactivePid: 42 };
   const input = { session_id: identity.sessionId, hook_event_name: 'PreToolUse', tool_name: 'SendMessage', tool_use_id: 'monitoring',
@@ -658,22 +660,24 @@ async function secretaryMessageLifecycle(env) {
     assert.equal(await clearSecretarySendMessage({ ...options, input: { ...input, hook_event_name: 'PostToolUseFailure' } }), true);
     await gateSecretarySendMessage({ ...options, input });
     assert.equal(await recordSecretarySendMessage({ ...options, input: { ...input, hook_event_name: 'PostToolUse' } }), true);
-    return () => { telemetry.close(); rmSync(stateDir, { recursive: true, force: true }); };
-  } catch (error) { telemetry.close(); rmSync(stateDir, { recursive: true, force: true }); throw error; }
+    await telemetry.flush();
+    return async () => { await telemetry.close(); rmSync(stateDir, { recursive: true, force: true }); };
+  } catch (error) { await telemetry.close(); rmSync(stateDir, { recursive: true, force: true }); throw error; }
 }
 
 /** @param {NodeJS.ProcessEnv} env */
-function secretaryStaleLockScenario(env) {
+async function secretaryStaleLockScenario(env) {
   const stateDir = mkdtempSync(path.join(os.tmpdir(), 'monitoring-secretary-lock-'));
-  const telemetry = createTelemetry({ env, maxInFlight: 32 });
+  const telemetry = createTelemetry({ env });
   const now = Date.now();
   try {
     const oldRelease = acquireEscalationLock(stateDir, now);
     const release = acquireEscalationLock(stateDir, now + 31_000, { telemetry,
       killImpl: () => { throw Object.assign(new Error('mock dead PID'), { code: 'ESRCH' }); } });
     oldRelease(); release();
-    return () => { telemetry.close(); rmSync(stateDir, { recursive: true, force: true }); };
-  } catch (error) { telemetry.close(); rmSync(stateDir, { recursive: true, force: true }); throw error; }
+    await telemetry.flush();
+    return async () => { await telemetry.close(); rmSync(stateDir, { recursive: true, force: true }); };
+  } catch (error) { await telemetry.close(); rmSync(stateDir, { recursive: true, force: true }); throw error; }
 }
 
 // Each scenario drives real code with the given environment.
