@@ -419,6 +419,6 @@ test('internal listener guard does not add a spurious route to monitoring enumer
     'GET /api/health', 'GET /api/history', 'GET /api/inbox', 'GET /api/session/:id/status', 'GET /api/settings',
     'GET /api/todoit', 'GET /internal/canvas', 'POST /api/session', 'POST /api/session/:id/close', 'POST /api/settings',
     'POST /internal/canvas/close', 'POST /internal/canvas/render', 'POST /internal/canvas/set-data',
-    'POST /internal/hook/ack', 'POST /internal/hook/claim', 'POST /internal/hook/state', 'POST /internal/hook/stop',
+    'POST /internal/hook/ack', 'POST /internal/hook/claim', 'POST /internal/hook/register', 'POST /internal/hook/state', 'POST /internal/hook/stop',
   ]);
 });
