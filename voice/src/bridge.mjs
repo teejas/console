@@ -819,6 +819,10 @@ export class VoiceBridge {
     return true;
   }
 
+  dropNotice(key) {
+    this.replyOutbox = this.replyOutbox.filter(item => item.kind !== 'notice' || item.key !== key);
+  }
+
   dropNoticesForRequest(requestId) {
     if (!requestId) return;
     for (let i = this.replyOutbox.length - 1; i >= 0; i--) {

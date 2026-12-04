@@ -340,7 +340,7 @@ test('CLI voice/bin/canvas.mjs supports render, set-data, list and close and rej
 test('createAppServer wires canvas routes in client mode, persists across restart, and disables them in responses mode', async t => {
   const stateDir = makeTempStateDir(t);
   const config = loadConfig({ PORT: '0', VOICE_MODE: 'client', VOICE_SETTINGS_PATH: path.join(stateDir, 'settings.json'), VOICE_STATE_DIR: stateDir });
-  const server = createAppServer({ config, apiKey: 'obviously-fake-api-key', stateDir, log: () => {} });
+  const server = createAppServer({ readManagedTerminalsImpl: async () => [], config, apiKey: 'obviously-fake-api-key', stateDir, log: () => {} });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const port = server.address().port;
@@ -385,7 +385,7 @@ test('createAppServer wires canvas routes in client mode, persists across restar
   await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
 
   // Restarting server on the same stateDir restores persisted pinned canvas
-  const server2 = createAppServer({ config, apiKey: 'obviously-fake-api-key', stateDir, log: () => {} });
+  const server2 = createAppServer({ readManagedTerminalsImpl: async () => [], config, apiKey: 'obviously-fake-api-key', stateDir, log: () => {} });
   server2.listen(0, '127.0.0.1');
   await once(server2, 'listening');
   t.after(async () => {
@@ -400,7 +400,7 @@ test('createAppServer wires canvas routes in client mode, persists across restar
 
   // Responses mode rejects /internal/canvas/* (403) and returns 404 on /api/canvas
   const respConfig = loadConfig({ PORT: '0', VOICE_MODE: 'responses', VOICE_SETTINGS_PATH: path.join(stateDir, 'settings.json'), VOICE_STATE_DIR: stateDir });
-  const respServer = createAppServer({ config: respConfig, apiKey: 'obviously-fake-api-key', stateDir, log: () => {} });
+  const respServer = createAppServer({ readManagedTerminalsImpl: async () => [], config: respConfig, apiKey: 'obviously-fake-api-key', stateDir, log: () => {} });
   respServer.listen(0, '127.0.0.1');
   await once(respServer, 'listening');
   t.after(async () => {

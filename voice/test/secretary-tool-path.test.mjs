@@ -27,7 +27,7 @@ async function fixture(t, { delivered = true } = {}) {
   const telemetry = createTelemetry({ env: {} });
   const config = loadConfig({ PORT: '0', VOICE_MODE: 'client', VOICE_ORCH_TERMINAL: 'secretary', VOICE_STATE_DIR: dir,
     VOICE_SETTINGS_PATH: path.join(dir, 'settings.json') });
-  const server = createAppServer({ config, stateDir: dir, apiKey: 'fixture-tool-path-api-key', hookToken: token,
+  const server = createAppServer({ readManagedTerminalsImpl: async () => [], config, stateDir: dir, apiKey: 'fixture-tool-path-api-key', hookToken: token,
     telemetry, log: () => {}, transport: { send: () => assert.fail('no external transport may run') },
     readTargetImpl: async () => ({ address: identity.terminalId, state: 'live', status: { app: 'claude-code', state: 'idle' } }) });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');

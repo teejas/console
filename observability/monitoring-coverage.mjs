@@ -421,7 +421,7 @@ async function waitFor(predicate) {
   }
 }
 
-/** @param {NodeJS.ProcessEnv} env @param {'join' | 'invalid' | 'late' | 'socket' | 'socket-version' | 'fallback' | 'unacked' | 'update'} mode */
+/** @param {NodeJS.ProcessEnv} env @param {'join' | 'invalid' | 'late' | 'socket' | 'socket-version' | 'fallback' | 'unacked' | 'update' | 'notice'} mode */
 async function hookScenario(env, mode) {
   const stateDir = mkdtempSync(path.join(os.tmpdir(), 'console-monitoring-'));
   const token = 'fake-monitoring-hook-token';
@@ -452,7 +452,7 @@ async function hookScenario(env, mode) {
     close() { this.readyState = 3; }
   }
   const telemetry = createTelemetry({ env });
-  const server = createAppServer({
+  const server = createAppServer({ readManagedTerminalsImpl: async () => [],
     config: { ...loadConfig({ PORT: '0', VOICE_MODE: 'client', VOICE_STATE_DIR: stateDir,
       VOICE_SETTINGS_PATH: path.join(stateDir, 'settings.json'), VOICE_ORCH_TERMINAL: 'secretary', VOICE_ORCH_TRANSPORT: isSocket ? 'auto' : 'hc' }), transcriptGraceMs: 0, transcriptMaxGraceMs: 0 },
     apiKey: 'fake-monitoring-api-key', hookToken: token, telemetry, now: () => now,
@@ -482,6 +482,12 @@ async function hookScenario(env, mode) {
     const created = await fetch(`${origin}/api/session`, { method: 'POST', headers: { Origin: origin },
       body: JSON.stringify({ sdp: 'v=0\r\ns=fake-offer\r\n' }) });
     assert.equal(created.status, 201); await created.arrayBuffer();
+    if (mode === 'notice') {
+      const response = await fetch(`${origin}/internal/notice`, { method: 'POST', headers: { Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ key: 'worker-review', text: 'A task needs a decision.', priority: 'urgent' }) });
+      assert.equal(response.status, 200); await response.arrayBuffer();
+      await telemetry.flush(); return cleanup;
+    }
     socket.emit({ type: 'session.input_transcript.delta', start_ms: 1000, end_ms: 1000, delta: 'Fake request.' });
     socket.emit({ type: 'session.delegation.created', offset_ms: 1000, delegation: { id: 'fake-delegation', target: 'client' } });
     if (mode === 'unacked') {
@@ -594,7 +600,7 @@ async function tailnetScenario(env, mode) {
       VOICE_TAILNET_TLS_KEY: path.join(dir, 'leaf.key'), VOICE_TAILNET_TLS_CERT: path.join(dir, 'leaf.pem') });
     config.tailnetTls.bindHost = '127.0.0.1';
     const telemetry = createTelemetry({ env });
-    server = createAppServer({ config, apiKey: 'fake-monitoring-api-key', log: () => {},
+    server = createAppServer({ readManagedTerminalsImpl: async () => [], config, apiKey: 'fake-monitoring-api-key', log: () => {},
       telemetry, allowLoopbackTlsForTest: true,
       tailnetWhois: { lookup: async () => mode === 'denied'
         ? { ok: false, kind: 'denied', reason: 'whois_login_mismatch' }
@@ -714,6 +720,7 @@ export const scenarios = {
   'voice-reply-requeued': env => replyOutboxScenario(env, 'requeued'),
   'voice-reply-spoken': env => replyOutboxScenario(env, 'spoken'),
   'voice-reply-dropped': env => replyOutboxScenario(env, 'dropped'),
+  'voice-notice': env => hookScenario(env, 'notice'),
   'voice-hook-join': env => hookScenario(env, 'join'),
   'voice-hook-invalid-session': env => hookScenario(env, 'invalid'),
   'voice-hook-late-reply': env => hookScenario(env, 'late'),

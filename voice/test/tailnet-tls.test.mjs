@@ -318,7 +318,7 @@ test('TLS prechecks reject spoofed headers, Host, Origin and every internal rout
   const f = await fixture(t);
   for (const headers of [{ 'tailscale-user-login': login }, { 'x-forwarded-for': ip }, { Forwarded: 'for=example' }, { Host: 'evil.example:4792' }]) assert.equal((await f.request('/api/health', { headers })).status, 403);
   for (const headers of [{}, { Origin: 'https://evil.example' }]) assert.equal((await f.request('/api/session', { method: 'POST', headers, body: '{}' })).status, 403);
-  for (const url of ['/internal', '/internal/', '/internal/hook/state', '/internal/hook/stop', '/internal/canvas', '/internal/canvas/render', '/internal/canvas/close', '/internal%2fcanvas']) {
+  for (const url of ['/internal', '/internal/', '/internal/notice', '/internal/hook/state', '/internal/hook/stop', '/internal/canvas', '/internal/canvas/render', '/internal/canvas/close', '/internal%2fcanvas']) {
     assert.equal((await f.request(url, { method: 'POST', headers: { Authorization: `Bearer ${token}` }, body: '{}' })).status, 403);
   }
   assert.equal(f.calls(), 0);
@@ -380,8 +380,8 @@ test('expiry warning runs at startup and daily, including expired certificates w
 
 test('factory refuses non-overlay binds, even with the narrow loopback test override', t => {
   const config = loadConfig({});
-  for (const bindHost of ['0.0.0.0', '::', '192.168.1.1', '127.0.0.1']) assert.throws(() => createAppServer({ config: { ...config, tailnetTls: { enabled: true, bindHost } }, apiKey: 'fake', log: () => {} }), /must bind/);
-  assert.throws(() => createAppServer({ config: { ...config, tailnetTls: { enabled: true, bindHost: '0.0.0.0' } }, apiKey: 'fake', log: () => {}, allowLoopbackTlsForTest: true }), /must bind/);
+  for (const bindHost of ['0.0.0.0', '::', '192.168.1.1', '127.0.0.1']) assert.throws(() => createAppServer({ readManagedTerminalsImpl: async () => [], config: { ...config, tailnetTls: { enabled: true, bindHost } }, apiKey: 'fake', log: () => {} }), /must bind/);
+  assert.throws(() => createAppServer({ readManagedTerminalsImpl: async () => [], config: { ...config, tailnetTls: { enabled: true, bindHost: '0.0.0.0' } }, apiKey: 'fake', log: () => {}, allowLoopbackTlsForTest: true }), /must bind/);
 });
 
 for (const listener of ['loopback', 'tailnet']) test(`fatal ${listener} listener errors tear down both listeners`, async t => {
@@ -398,7 +398,7 @@ test('startup never binds TLS after inbox initialization fails', async t => {
   let server;
   const previous = process.exitCode;
   t.after(() => { process.exitCode = previous; });
-  server = main({ config, apiKey: 'fake', log: () => {}, createServer: options => createAppServer({ ...options, hookToken: token, canvasToken: token, allowLoopbackTlsForTest: true, tailnetWhois: { lookup: async () => ({ ok: true }), clearCache() {} }, transport: {} }) });
+  server = main({ config, apiKey: 'fake', log: () => {}, createServer: options => createAppServer({ readManagedTerminalsImpl: async () => [], ...options, hookToken: token, canvasToken: token, allowLoopbackTlsForTest: true, tailnetWhois: { lookup: async () => ({ ok: true }), clearCache() {} }, transport: {} }) });
   await new Promise(resolve => server.once('error', resolve));
   assert.equal(server.listening, false); assert.equal(server.tlsServer.listening, false); assert.equal(process.exitCode, 1);
   await server.shutdown();
@@ -419,6 +419,6 @@ test('internal listener guard does not add a spurious route to monitoring enumer
     'GET /api/health', 'GET /api/history', 'GET /api/inbox', 'GET /api/session/:id/status', 'GET /api/settings',
     'GET /api/todoit', 'GET /internal/canvas', 'POST /api/session', 'POST /api/session/:id/close', 'POST /api/settings',
     'POST /internal/canvas/close', 'POST /internal/canvas/render', 'POST /internal/canvas/set-data',
-    'POST /internal/hook/ack', 'POST /internal/hook/claim', 'POST /internal/hook/register', 'POST /internal/hook/state', 'POST /internal/hook/stop',
+    'POST /internal/hook/ack', 'POST /internal/hook/claim', 'POST /internal/hook/register', 'POST /internal/hook/state', 'POST /internal/hook/stop', 'POST /internal/notice',
   ]);
 });

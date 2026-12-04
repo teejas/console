@@ -99,7 +99,7 @@ async function fixture(t, options = {}) {
     constructor(...args) { if (failures-- > 0) throw new Error('fake transient failure'); super(...args); }
   }
   let transportClosed = false;
-  const server = createAppServer({ config, apiKey, stateDir, now: options.now,
+  const server = createAppServer({ readManagedTerminalsImpl: options.readManagedTerminalsImpl ?? (async () => []), config, apiKey, stateDir, now: options.now,
     closeTimeoutMs: 50, WebSocketImpl: options.WebSocketImpl || RecoveringWebSocket,
     closeRetryMs: options.closeRetryMs, statusRetentionMs: options.statusRetentionMs,
     hookIdleSettleMs: options.hookIdleSettleMs, screenStabilityMs: options.screenStabilityMs,
@@ -556,7 +556,7 @@ test('inbox expiry rejects answers after thirty minutes and server startup purge
 test('a second server cannot mutate the inbox before the loopback bind succeeds', async t => {
   const f = await fixture(t); await f.create(); await f.delegate();
   const before = readFileSync(path.join(f.stateDir, 'inbox.jsonl'), 'utf8');
-  const other = createAppServer({ config: loadConfig({ VOICE_MODE: 'client', VOICE_SETTINGS_PATH: path.join(f.stateDir, 'settings.json'), VOICE_STATE_DIR: f.stateDir }),
+  const other = createAppServer({ readManagedTerminalsImpl: async () => [], config: loadConfig({ VOICE_MODE: 'client', VOICE_SETTINGS_PATH: path.join(f.stateDir, 'settings.json'), VOICE_STATE_DIR: f.stateDir }),
     apiKey, hookToken, log: () => {}, transport: { send: () => assert.fail('must not deliver') } });
   const error = once(other, 'error'); other.listen(f.server.address().port, '127.0.0.1');
   assert.equal((await error)[0].code, 'EADDRINUSE'); await other.shutdown();
@@ -1300,4 +1300,37 @@ test('phase27 foreign hook mismatch re-resolution is shared and throttled for th
   time += 2999; await post('foreign-terminal'); assert.equal(reads, 1);
   time += 1; await post('foreign-terminal'); assert.equal(reads, 2);
   assert.equal((await (await post('secretary-terminal')).json()).ignored, undefined); assert.equal(reads, 2);
+});
+
+test('internal notices authenticate, reject malformed data, rate-limit and return no_session for text fallback', async t => {
+  const f = await fixture(t);
+  const body = { key: 'review-ready', text: 'A task needs a decision.', priority: 'normal' };
+  const post = (value = body, authorization = `Bearer ${hookToken}`) => fetch(`${f.url}/internal/notice`, {
+    method: 'POST', headers: { Authorization: authorization }, body: JSON.stringify(value) });
+  assert.equal((await post(body, '')).status, 401); assert.equal((await post(body, 'Bearer wrong')).status, 401);
+  const absent = await post(); assert.equal(absent.status, 409); assert.equal((await absent.json()).error, 'no_session');
+  assert.equal((await fetch(`${f.url}/internal/notice`)).status, 405);
+  await f.create();
+  for (const patch of [{ text: 'x'.repeat(301) }, { priority: 'bad' }, { key: 'orch_blocked:episode' }, { extra: true }]) assert.equal((await post({ ...body, ...patch })).status, 400);
+  const before = readFileSync(path.join(f.stateDir, 'inbox.jsonl'), 'utf8');
+  assert.equal((await post()).status, 200); assert.equal((await (await post()).json()).outcome, 'duplicate');
+  for (let i = 1; i < 6; i++) assert.equal((await post({ ...body, key: `review-${i}` })).status, 200);
+  const limited = await post({ ...body, key: 'seventh' }); assert.equal(limited.status, 429); assert.equal(limited.headers.get('retry-after'), '60');
+  const client = f.upstream.clients[0];
+  await until(f.bus, () => client.received.some(event => event.content === body.text));
+  assert.equal(client.received.find(event => event.content === body.text).type, 'session.commentary.append');
+  assert.equal(client.received.find(event => event.content === body.text).delegation_id, null);
+  assert.equal(f.requests.length, 0); assert.equal(readFileSync(path.join(f.stateDir, 'inbox.jsonl'), 'utf8'), before);
+  assert.ok(!JSON.stringify(f.logs).includes(body.text));
+  const closed = await fetch(`${f.url}/api/session/live_test1/close`, { method: 'POST', headers: { Origin: f.url } });
+  assert.equal(closed.status, 200);
+  assert.equal((await post()).status, 409);
+});
+test('managed worker blocks are wired to spoken commentary without changing target status', async t => {
+  const f = await fixture(t, { readManagedTerminalsImpl: async () => [{ address: 'worker', name: 'Review task', state: 'live', labels: { role: 'pr-review' }, status: { state: 'blocked', command: 'private' } }] });
+  await f.create(); const client = f.upstream.clients[0];
+  await until(f.bus, () => client.received.some(event => event.content === 'Review task is waiting on a permission prompt'));
+  assert.equal(client.received.find(event => event.content?.startsWith('Review task')).type, 'session.commentary.append');
+  const state = await (await fetch(`${f.url}/api/session/live_test1/status`)).json(); assert.equal(state.orchestrator.state, 'idle');
+  assert.equal(f.requests.length, 0); assert.ok(!JSON.stringify([client.received, f.logs]).includes('private'));
 });

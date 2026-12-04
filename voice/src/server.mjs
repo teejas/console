@@ -12,7 +12,8 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { authorizeClientRequest, authorizeInternalHook, authorizeTailnetRequest } from './auth.mjs';
 import { ensureHookToken, loadApiKey, loadConfig, loadPrivateFile } from './config.mjs';
-import { BlockedAlerts } from './blocked-alerts.mjs';
+import { BlockedAlerts, readManagedTerminals } from './blocked-alerts.mjs';
+import { noticeSchema, VoiceNotices } from './notices.mjs';
 import { createJsonlLogger } from './log.mjs';
 import { createTelemetry, parseTraceparent, safeAttributes } from './telemetry.mjs';
 import { VoiceInbox, sameSession } from './inbox.mjs';
@@ -93,13 +94,13 @@ export function loadTailnetTlsCredentials(config, { now = Date.now } = {}) {
  *   transport?: any, hcExecFileImpl?: any, deliverySetTimer?: any, deliveryClearTimer?: any, readTargetImpl?: any, socketTransport?: any, hookToken?: string, canvasToken?: string, canvasStore?: CanvasStore,
  *   todoitExecFileImpl?: any, dashboardAssets?: DashboardAssets, stateDir?: string, now?: () => number,
  *   closeTimeoutMs?: number, closeRetryMs?: number, statusRetentionMs?: number, hookIdleSettleMs?: any,
- *   screenStabilityMs?: any, readOrchestratorStatus?: any, log?: (entry: any) => void,
+ *   screenStabilityMs?: any, readOrchestratorStatus?: any, readManagedTerminalsImpl?: any, log?: (entry: any) => void,
  *   telemetry?: ReturnType<typeof createTelemetry>, tailnetWhois?: import('./tailnet-whois.mjs').TailnetWhois,
  *   allowLoopbackTlsForTest?: boolean }} options
  */
 export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketImpl = WebSocket,
   transport, hcExecFileImpl, deliverySetTimer, deliveryClearTimer, readTargetImpl, socketTransport, hookToken, canvasToken, canvasStore, todoitExecFileImpl, dashboardAssets = new DashboardAssets({ file: indexUrl }), stateDir = config.stateDir, now = Date.now, closeTimeoutMs = 10_000,
-  closeRetryMs = 10_000, statusRetentionMs = 30_000, hookIdleSettleMs, screenStabilityMs, readOrchestratorStatus,
+  closeRetryMs = 10_000, statusRetentionMs = 30_000, hookIdleSettleMs, screenStabilityMs, readOrchestratorStatus, readManagedTerminalsImpl,
   log = createJsonlLogger(config), telemetry = createTelemetry(), tailnetWhois, allowLoopbackTlsForTest = false }) {
   if (config.host !== '127.0.0.1') throw new Error('Server must bind to 127.0.0.1');
   if (config.tailnetTls?.enabled && !isTailscaleIpv4(config.tailnetTls.bindHost)
@@ -133,6 +134,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
   const orchIdleFlag = clientMode ? path.join(stateDir, 'orch-idle.flag') : null;
   let active = null, creating = null, stopping = false, inboxReady = false;
   let shutdownPromise = null;
+  const notices = new VoiceNotices({ getSession: () => active, now, telemetry });
   const turnStateByTerminal = new Map();
   let activeTargetAddress = null, targetState = 'unavailable', idleSettleTimer = null;
   let lastMismatchResolveMs = -Infinity, mismatchResolution = null;
@@ -425,6 +427,11 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
         const target = await resolveTarget(options);
         return readOrchestratorStatus ? readOrchestratorStatus(options) : summarizeOrchestratorStatus(target);
       },
+      readWorkers: options => (readManagedTerminalsImpl ?? readManagedTerminals)({ ...options, hcBin: config.hcBin,
+        ...(hcExecFileImpl ? { execFileImpl: hcExecFileImpl } : {}) }),
+      excludeWorkers: () => [config.orchestratorTerminal, activeTargetAddress],
+      speakWorker: (content, address) => session.bridge?.enqueueNotice({ key: `worker:${address}`, content, priority: 'urgent' }),
+      cancelWorker: address => session.bridge?.dropNotice(`worker:${address}`),
       log: entry => log({ ts: new Date().toISOString(), sessionId: session.id, ...entry }),
       speak: (message, state, delegationId) => session.bridge?.enqueueNotice({
         key: state === 'reminder' ? 'blocked_reminder' : 'blocked_status',
@@ -511,6 +518,17 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
           recordTailnetAuthFailure(authResult);
           req.resume(); json(res, 403, { error: 'forbidden' }); return;
         }
+      }
+      if (pathname === '/internal/notice') {
+        if (req.method !== 'POST') { req.resume(); json(res, 405, { error: 'Method not allowed' }, { Allow: 'POST' }); return; }
+        if (!clientMode || !authorizeInternalHook(req, token).ok) {
+          req.resume(); json(res, 401, { error: 'unauthorized' }); return;
+        }
+        const parsed = noticeSchema.safeParse(await readJson(req));
+        if (!parsed.success) { json(res, 400, { error: 'invalid_notice' }); return; }
+        const result = notices.route(parsed.data);
+        if (result.status === 429) res.setHeader('Retry-After', '60');
+        json(res, result.status, result.body); return;
       }
       if (pathname.startsWith('/internal/hook/')) {
         if (!clientMode || !authorizeInternalHook(req, token).ok) {

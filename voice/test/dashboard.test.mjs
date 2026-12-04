@@ -23,7 +23,7 @@ async function apiFixture(t, { entries = [], now = Date.now, env = {}, execImpl,
   const config = loadConfig({ VOICE_MODE: 'client', VOICE_SETTINGS_PATH: path.join(stateDir, 'settings.json'), VOICE_STATE_DIR: stateDir, PORT: '0',
     TAILSCALE_HOST: 'voice.example.test', ALLOWED_TAILSCALE_LOGIN: 'owner@example.com',
     VOICE_TODOIT_BIN: secretPath + '/todoit with spaces', ...env });
-  const server = createAppServer({ config, apiKey: fakeKey, now, log: entry => logs.push(entry),
+  const server = createAppServer({ readManagedTerminalsImpl: async () => [], config, apiKey: fakeKey, now, log: entry => logs.push(entry),
     dashboardAssets,
     transport: { send: async () => ({ status: 'busy' }), close: () => {} },
     todoitExecFileImpl: (bin, args, options, callback) => {

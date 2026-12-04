@@ -1,0 +1,61 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { test } from 'node:test';
+import { VoiceNotices, noticeSchema } from '../src/notices.mjs';
+import { notify } from '../bin/notify.mjs';
+import { createTelemetry } from '../src/telemetry.mjs';
+import { startReceiver } from '../../observability/monitoring-coverage.mjs';
+
+const notice = { key: 'task-review', text: 'A task needs a decision.', priority: 'normal' };
+test('notice admission dedupes for two minutes, limits six per rolling minute, and never charges failed sessions', () => {
+  let ts = 0, current = null; const calls = [];
+  const n = new VoiceNotices({ getSession: () => current, now: () => ts });
+  assert.equal(n.route(notice).status, 409);
+  current = { started: true, bridge: { enqueueNotice: value => { calls.push(value); return true; } } };
+  assert.equal(n.route(notice).body.outcome, 'queued'); assert.equal(n.route(notice).body.outcome, 'duplicate');
+  for (let i = 1; i < 6; i++) assert.equal(n.route({ ...notice, key: `other-${i}` }).status, 200);
+  assert.equal(n.route({ ...notice, key: 'seventh' }).status, 429); assert.equal(calls.length, 6);
+  ts = 60000; assert.equal(n.route(notice).body.outcome, 'duplicate'); assert.equal(n.route({ ...notice, key: 'seventh' }).status, 200);
+  ts = 120000; assert.equal(n.route(notice).body.outcome, 'queued');
+  for (const state of [{ closing: true }, { ended: true }, { started: false }, { bridge: { closed: true } }, { bridge: { enqueueNotice: () => false } }]) {
+    const previous = current; current = { ...current, ...state };
+    assert.equal(n.route({ ...notice, key: 'failed' }).status, 409); current = previous;
+  }
+  assert.equal(n.route({ ...notice, key: 'failed' }).status, 200);
+});
+test('notice schema rejects unknown fields, unsafe keys, orch-dialog nagging, controls and oversized text', () => {
+  assert.ok(noticeSchema.safeParse(notice).success);
+  for (const patch of [{ extra: 'x' }, { text: '' }, { text: 'x'.repeat(301) }, { text: 'line\nbreak' }, { key: '../path' },
+    { key: 'orch_blocked:incident' }, { key: 'orch_blocked_pending:task' }, { key: 'orchestrator.blocked' }, { key: 'ghp_' + 'a'.repeat(30) }, { priority: 'now' }]) {
+    assert.equal(noticeSchema.safeParse({ ...notice, ...patch }).success, false);
+  }
+});
+test('notify uses only loopback, private hook token, bounded fetch and fixed exit outcomes', async () => {
+  for (const [status, code] of [[200, 0], [409, 3], [429, 1], [401, 1], [500, 1]]) {
+    const result = await notify(['--key', notice.key, '--urgent', notice.text], { env: { PORT: '12345', VOICE_STATE_DIR: '/fixture/state' },
+      loadToken: file => { assert.equal(file, '/fixture/state/hook-token'); return 'fixture-token'; },
+      fetchImpl: async (url, init) => {
+        assert.equal(url, 'http://127.0.0.1:12345/internal/notice'); assert.equal(init.redirect, 'error'); assert.ok(init.signal);
+        assert.equal(init.headers.Authorization, 'Bearer fixture-token');
+        assert.deepEqual(JSON.parse(init.body), { ...notice, priority: 'urgent' }); return new Response('private upstream body', { status });
+      } });
+    assert.equal(result.code, code); assert.doesNotMatch(result.output, /private|fixture-token/);
+  }
+  for (const args of [[], ['--key', 'k', 'one', 'two'], ['--unknown'], ['--key', 'k', 'x'.repeat(301)]]) {
+    assert.equal((await notify(args, { fetchImpl: () => assert.fail('invalid input fetched') })).code, 1);
+  }
+  assert.equal((await notify(['--key', 'k', 'text'], { env: { PORT: '0' }, loadToken: () => assert.fail('invalid port read token') })).code, 1);
+  assert.equal((await notify(['--key', 'k', 'text'], { loadToken: () => { throw new Error('secret'); } })).code, 1);
+  const cli = spawnSync(process.execPath, ['voice/bin/notify.mjs', '--unknown'], { encoding: 'utf8' }); assert.equal(cli.status, 1); assert.equal(cli.stderr, 'notice_failed\n');
+});
+test('notice telemetry exports only allowed metadata and never notice text', async () => {
+  const receiver = await startReceiver(), telemetry = createTelemetry({ env: { OTEL_EXPORTER_OTLP_ENDPOINT: receiver.endpoint } });
+  try {
+    const n = new VoiceNotices({ getSession: () => ({ started: true, bridge: { enqueueNotice: () => true } }), telemetry });
+    n.route({ ...notice, text: 'private commentary words never exported' }); await telemetry.flush();
+    const record = receiver.received.find(item => item.name === 'voice.notice'); assert.ok(record);
+    const keys = record.record.attributes.map(item => item.key);
+    assert.deepEqual(keys.sort(), ['event.name', 'notice.key', 'notice.outcome', 'notice.priority']);
+    assert.ok(!JSON.stringify(receiver.received).includes('private commentary words'));
+  } finally { await telemetry.close(); await receiver.close(); }
+});

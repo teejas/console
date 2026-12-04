@@ -64,3 +64,31 @@ test('status projection accepts only Claude Code states and permission/question 
     assert.deepEqual(summarizeOrchestratorStatus(value), { state: 'unavailable' });
   }
 });
+
+test('managed workers announce once per blocked episode without prompt contents or target duplicates', () => {
+  const spoken = [], cancelled = [];
+  const a = new BlockedAlerts({ readStatus: async () => null, speak: () => {},
+    speakWorker: (text, id) => { spoken.push({ text, id }); return true; }, cancelWorker: id => cancelled.push(id), excludeWorkers: () => ['target'] });
+  a.running = true;
+  const worker = (address, patch = {}) => ({ address, name: 'Review task', state: 'live', labels: { role: 'implementation' }, status: { state: 'blocked', command: 'private shell command' }, ...patch });
+  const snapshot = [worker('worker'), worker('orch'), worker('secretary'), worker('target'), worker('other', { labels: { role: 'orchestrator' } })];
+  a.observeWorkers(snapshot); a.observeWorkers(snapshot); a.onTurn('d1'); a.observeWorkers(null);
+  assert.deepEqual(spoken, [{ text: 'Review task is waiting on a permission prompt', id: 'worker' }]);
+  a.observeWorkers([worker('worker', { status: { state: 'working' } })]); assert.deepEqual(cancelled, ['worker']);
+  a.observeWorkers(snapshot); assert.equal(spoken.length, 2);
+  a.observeWorkers([]); a.observeWorkers([worker('worker', { name: 'ghp_' + 'a'.repeat(30) })]);
+  assert.equal(spoken.at(-1).text, 'A managed task is waiting on a permission prompt');
+  a.stop(); a.observeWorkers([worker('new')]); assert.equal(spoken.length, 3);
+});
+test('managed status reader uses role filters because ls omits labels, and projects no dialog contents', async () => {
+  const { readManagedTerminals } = await import('../src/blocked-alerts.mjs');
+  const calls = [], execFileImpl = (_bin, args, options, done) => {
+    calls.push(args); assert.equal(options.shell, false); assert.equal(options.timeout, 1000);
+    done(null, JSON.stringify({ terminals: [{ address: 'worker', name: 'Task', state: 'live', status: { state: 'blocked', command: 'private prompt contents' } }] }));
+  };
+  const rows = await readManagedTerminals({ execFileImpl }); assert.equal(rows.length, 4);
+  assert.deepEqual(calls.map(args => args[3]), ['role=implementation', 'role=pr-review', 'role=pr-watch', 'role=planning']);
+  assert.ok(!JSON.stringify(rows).includes('private prompt contents'));
+  await assert.rejects(readManagedTerminals({ execFileImpl: (_bin, _args, _opts, done) => done(new Error('private')) }), /managed_status_unavailable/);
+  await assert.rejects(readManagedTerminals({ execFileImpl: (_bin, _args, _opts, done) => done(null, '{}') }), /managed_status_unavailable/);
+});

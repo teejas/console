@@ -16,7 +16,7 @@ async function fixture(t, { tailscale = false, content, mode = 0o600, env = {} }
   if (content !== undefined) { writeFileSync(file, content, { mode }); chmodSync(file, mode); }
   const config = loadConfig({ ...env, PORT: '0', VOICE_STATE_DIR: dir, VOICE_SETTINGS_PATH: file,
     ALLOW_TAILSCALE: tailscale ? '1' : '0', TAILSCALE_HOST: 'voice.example.test', ALLOWED_TAILSCALE_LOGIN: 'owner@example.test' });
-  const server = createAppServer({ config, apiKey: 'fake-settings-test-key', log: entry => logs.push(entry) });
+  const server = createAppServer({ readManagedTerminalsImpl: async () => [], config, apiKey: 'fake-settings-test-key', log: entry => logs.push(entry) });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   t.after(async () => { await server.shutdown(); await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }); });
   const origin = `http://127.0.0.1:${server.address().port}`;

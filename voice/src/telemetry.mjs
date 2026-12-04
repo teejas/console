@@ -16,6 +16,7 @@ export const SAFE_ATTRIBUTE_KEYS = Object.freeze([
   'input_bytes', 'output_bytes', 'duration_ms', 'usage_seconds', 'cost_usd', 'queue.depth',
   'failure.count', 'spool.oldest_age_s', 'session.close_confirmed',
   'http.route', 'http.request.method',
+  'notice.key', 'notice.priority', 'notice.outcome',
   'speech_to_dispatch_ms', 'speech_to_first_audio_ms', 'speech_to_spoken_ms',
 ]);
 const allowed = new Set(SAFE_ATTRIBUTE_KEYS);

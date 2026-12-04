@@ -1,3 +1,6 @@
+import { execFile } from 'node:child_process';
+import { containsSecret } from './secret-redaction.mjs';
+
 export function blockedNotice(kind) {
   const prompt = kind === 'question' ? 'a question' : 'a permission prompt';
   return `Heads up: your orchestrator is waiting on ${prompt} in its terminal. Please clear it.`;
@@ -12,9 +15,13 @@ export function summarizeOrchestratorStatus(terminal) {
 }
 
 export class BlockedAlerts {
-  constructor({ readStatus, speak, log = () => {}, pollMs = 3000,
+  constructor({ readStatus, speak, readWorkers = null, speakWorker = (_text, _address) => false, cancelWorker = (_address) => {},
+    excludeWorkers = () => [], log = () => {}, pollMs = 3000,
     setTimer = setTimeout, clearTimer = clearTimeout }) {
     Object.assign(this, { readStatus, speak, log, pollMs, setTimer, clearTimer });
+    this.readWorkers = readWorkers; this.speakWorker = speakWorker; this.cancelWorker = cancelWorker; this.excludeWorkers = excludeWorkers;
+    this.readingWorkers = false;
+    this.workers = new Map();
     this.state = { state: 'unavailable' }; this.running = false; this.seenTurns = new Set();
   }
   snapshot() { return { ...this.state }; }
@@ -26,6 +33,7 @@ export class BlockedAlerts {
     this.running = false; this.controller?.abort(); this.clearTimer(this.pollTimer);
   }
   async poll() {
+    if (this.readWorkers && !this.readingWorkers) { this.readingWorkers = true; void this.pollWorkers(); }
     try {
       const state = await this.readStatus({ signal: this.controller.signal });
       if (this.running) this.observe(state);
@@ -52,6 +60,31 @@ export class BlockedAlerts {
       }
     }
   }
+  async pollWorkers() {
+    try {
+      const rows = await this.readWorkers({ signal: this.controller.signal });
+      if (this.running) this.observeWorkers(rows);
+    } catch { /* An unavailable snapshot cannot re-arm existing episodes. */ }
+    finally { this.readingWorkers = false; }
+  }
+  observeWorkers(rows) {
+    if (!this.running || !Array.isArray(rows)) return;
+    const blocked = new Map(), excluded = new Set(['orch', 'secretary', ...this.excludeWorkers()]);
+    for (const row of rows) {
+      if (!managedRoles.includes(row?.labels?.role) || row.state !== 'live' || row.status?.state !== 'blocked'
+          || typeof row.address !== 'string' || excluded.has(row.address) || excluded.has(row.name)) continue;
+      blocked.set(row.address, row);
+    }
+    for (const address of this.workers.keys()) {
+      if (!blocked.has(address)) { this.cancelWorker(address); this.workers.delete(address); }
+    }
+    for (const [address, row] of blocked) {
+      if (this.workers.has(address)) continue;
+      const raw = row.name || row.address;
+      const label = typeof raw === 'string' && !containsSecret(raw) ? raw.replace(/[^A-Za-z0-9 ._-]/g, ' ').trim().slice(0, 80) : '';
+      if (this.speakWorker(`${label || 'A managed task'} is waiting on a permission prompt`, address) !== false) this.workers.set(address, true);
+    }
+  }
   onTurn(delegationId) {
     if (!this.running || typeof delegationId !== 'string' || !delegationId || this.seenTurns.has(delegationId)) return;
     this.seenTurns.add(delegationId);
@@ -60,4 +93,26 @@ export class BlockedAlerts {
     this.log({ event: 'orchestrator.blocked_turn', kind: this.state.kind });
     this.speak('Your orchestrator is still waiting on a prompt in its terminal', 'reminder', delegationId);
   }
+}
+
+const managedRoles = ['implementation', 'pr-review', 'pr-watch', 'planning'];
+
+// ls omits labels in its JSON output, so use the documented server-side filter.
+/** @param {any} [options] */
+export async function readManagedTerminals({ hcBin = 'hc', execFileImpl = execFile, signal } = {}) {
+  const groups = await Promise.all(managedRoles.map(role => new Promise((resolve, reject) => {
+    try {
+      execFileImpl(hcBin, ['ls', '--json', '--label', `role=${role}`], { encoding: 'utf8', shell: false,
+        timeout: 1000, maxBuffer: 256 * 1024, signal }, (error, stdout) => {
+        if (error) { reject(new Error('managed_status_unavailable')); return; }
+        try {
+          const data = JSON.parse(stdout);
+          if (!Array.isArray(data.terminals)) throw new Error();
+          resolve(data.terminals.map(row => ({ address: row.address, name: row.name, state: row.state,
+            status: { state: row.status?.state }, labels: { role } })));
+        } catch { reject(new Error('managed_status_unavailable')); }
+      });
+    } catch { reject(new Error('managed_status_unavailable')); }
+  })));
+  return groups.flat();
 }

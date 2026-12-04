@@ -558,3 +558,48 @@ separate approval after the soak. Socket rollback is one live `orchTransport: hc
 change. Full target rollback to orch requires an approved restart while its hooks
 still exist. In-flight secretary update messages then receive 409; their outcomes
 remain in the referenced todoit rows.
+
+## Spoken notices from the orchestrator
+
+During an active client voice session, orch can send short status updates through
+an authenticated loopback endpoint:
+
+```sh
+node voice/bin/notify.mjs --key worker-review --urgent "The review task needs a decision."
+```
+
+The CLI uses `PORT` (default 4791), `VOICE_STATE_DIR`, and the same private
+`hook-token` as hook requests. Exit 0 means accepted into the floor-gated queue
+(or an already accepted duplicate), exit 3 means no live session and the caller
+should send a text update, and exit 1 means validation, authentication, rate-limit
+or transport failure. It never echoes response bodies, tokens or notice text.
+
+`POST /internal/notice` accepts only `{ "text": "...", "priority": "urgent" |
+"normal", "key": "..." }`. Text must be nonempty plain text of at most 300
+characters, without control characters. Keys are 1–96 letters/digits or `_.:-`,
+starting with a letter/digit; use an opaque incident key, never a prompt, path or
+credential. Reuse the key throughout an incident. The server suppresses repeats
+for two minutes and admits at most six notices per rolling minute; rejected or
+no-session attempts do not consume quota. State is in memory and resets on server
+restart. Responses are 200 (`queued`/`duplicate`), 409 (`no_session`), 429
+(`rate_limited`, Retry-After: 60), 400 for invalid input, or 401 for failed hook
+authentication. Tailnet access to this internal route remains forbidden.
+
+Notices use spoken commentary only, with urgent items first after the floor is
+idle. They never become user turns, inbox requests or tool authority. Use this
+channel for worker/delivery alerts and actionable decisions, without automated
+nagging about orch dialogs; `orch_blocked*` and `orchestrator.blocked*` key
+families are rejected. Existing target alerts retain their current behavior.
+
+While on a call, the blocked-alert poller also reads managed hc terminals through
+role filters for `implementation`, `pr-review`, `pr-watch` and `planning`. A worker
+entering `blocked` gets one fixed announcement using its display name (or terminal
+address), without reading prompt/command contents. Unblocking or disappearance
+re-arms a later episode and cancels its queued notice. Failed reads preserve the
+existing episode; worker reads are bounded and do not delay target polling.
+Secretary, orch and the configured target are excluded from worker alerts.
+
+Notice telemetry contains only the namespaced allowlisted attributes `notice.key`,
+`notice.priority` and `notice.outcome`; text and worker display names are never
+exported. The collector allowlist and monitoring coverage include the new route.
+This code change does not restart the live server; the operator deploys it.

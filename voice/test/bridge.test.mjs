@@ -1586,3 +1586,15 @@ test('slow try1 speech arriving at t + 2000 ms suppresses try2 while silence pas
   assert.equal(g.events.length, 2);
   assert.equal(g.events[1].event_id, 'ans_silent-1_try2');
 });
+
+test('external notices wait for the floor, urgent goes first and cancelled worker notices never speak', () => {
+  const f = fixture(); transcript(f, 'user', 'Still talking.', 1000, 2000, 'talking');
+  f.bridge.enqueueNotice({ key: 'normal', content: 'Normal notice.' });
+  f.bridge.enqueueNotice({ key: 'urgent', content: 'Urgent notice.', priority: 'urgent' });
+  f.bridge.enqueueNotice({ key: 'worker', content: 'A resolved prompt.', priority: 'urgent' });
+  f.bridge.dropNotice('worker'); assert.equal(f.events.length, 0);
+  f.time.advance(1500); assert.equal(f.events[0].content, 'Urgent notice.');
+  f.time.advance(800); assert.equal(f.events[1].content, 'Normal notice.');
+  assert.ok(f.events.every(event => event.type === 'session.commentary.append' && event.delegation_id === null));
+  assert.equal(f.requests.length, 0);
+});

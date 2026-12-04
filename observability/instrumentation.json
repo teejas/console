@@ -1254,6 +1254,23 @@
         "type": "counter",
         "name": "voice_secretary_escalation_lock_recovered"
       }
+    },
+    {
+      "id": "voice.http.POST /internal/notice",
+      "component": "voice.http",
+      "kind": "route",
+      "source": "voice/src/server.mjs",
+      "status": "covered",
+      "scenario": "voice-notice",
+      "signal": {
+        "type": "log",
+        "name": "voice.notice",
+        "attributes": {
+          "notice.key": "worker-review",
+          "notice.priority": "urgent",
+          "notice.outcome": "queued"
+        }
+      }
     }
   ]
 }
