@@ -309,9 +309,14 @@ snaps to full width. The single full-screen button and a double-click on the
 grip toggle back to the last non-full width. A light scrim dims the dashboard
 above 900 px, except at full width. Collapse leaves a 32 px tab at the right.
 
-The default width is 531 px. Width and the previous non-full width are saved
-under `canvas` in the existing desktop config for the app's single window.
-Window resizes clamp the panel, and full-width mode follows the window.
+The default width is 531 px. The chosen non-full width and explicit full-screen
+mode are saved under `canvas` in the existing desktop config for the app's
+single window.
+Window resizes clamp only the displayed width; growing restores the chosen width.
+Resizing never changes or saves the preference or full-screen mode. Drag-end and
+toggle actions save settings. The visual scrim passes clicks through to the dashboard.
+Drag capture also clears on blur, renderer failure or unresponsiveness, and
+10 seconds without movement.
 The tab strip is one 38 px row with reload, full-screen and collapse controls;
 pin and close appear on the active tab. The sandbox and CSP are unchanged.
 

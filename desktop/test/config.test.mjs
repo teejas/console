@@ -176,3 +176,14 @@ test('legacy canvas widths migrate to the new minimum, and restore widths are va
     assert.throws(() => parseConfig({ allowedOrigin: 'https://voice.example', canvas: { restoreWidth } }));
   }
 });
+
+test('canvas full-screen mode is explicit, boolean and independent of width', () => {
+  for (const fullScreen of [true, false]) {
+    const config = parseConfig({ allowedOrigin: 'https://voice.example', canvas: { panelWidth: 531, fullScreen } });
+    assert.equal(config.canvas.fullScreen, fullScreen);
+    assert.equal(config.canvas.panelWidth, 531);
+  }
+  for (const fullScreen of [null, 1, 'true']) {
+    assert.throws(() => parseConfig({ allowedOrigin: 'https://voice.example', canvas: { fullScreen } }));
+  }
+});

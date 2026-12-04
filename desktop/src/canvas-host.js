@@ -27,6 +27,7 @@
   let panelWidth = window.innerWidth;
   let fullScreen = false;
   let drag = null;
+  let nextDragId = 0;
   let mountedFrame = null;
   let pingTimer = null;
   let pingSeq = 0;
@@ -218,11 +219,14 @@
     resizeHandle.setAttribute('aria-valuemin', String(Math.min(360, update.windowWidth)));
     resizeHandle.setAttribute('aria-valuemax', String(update.windowWidth));
     resizeHandle.setAttribute('aria-valuenow', String(panelWidth));
-    if (!update.dragging && drag) stopDrag();
   }
 
   function applyUpdate(update) {
     if (!update) return;
+    if (update.type === 'drag-ended') {
+      if (drag?.id === update.dragId) stopDrag(undefined, false);
+      return;
+    }
     if (update.type === 'layout') {
       applyLayout(update);
       return;
@@ -282,26 +286,26 @@
   resizeHandle.addEventListener('pointerdown', event => {
     if (drag || event.button !== 0 || collapsed) return;
     event.preventDefault();
-    drag = { pointerId: event.pointerId, x: event.screenX, width: panelWidth, requestedWidth: panelWidth };
+    drag = { id: ++nextDragId, pointerId: event.pointerId, x: event.screenX, width: panelWidth, requestedWidth: panelWidth };
     captureEl = document.createElement('div');
     captureEl.className = 'drag-capture';
     document.body.append(captureEl);
     resizeHandle.setPointerCapture(event.pointerId);
-    api.setPanelWidth(panelWidth, { dragging: true });
+    api.setPanelWidth(panelWidth, { dragging: true, dragId: drag.id });
   });
   window.addEventListener('pointermove', event => {
     if (!drag || event.pointerId !== drag.pointerId) return;
     drag.requestedWidth = drag.width + drag.x - event.screenX;
-    api.setPanelWidth(drag.requestedWidth, { dragging: true });
+    api.setPanelWidth(drag.requestedWidth, { dragging: true, dragId: drag.id });
   });
-  function stopDrag(event = undefined) {
+  function stopDrag(event = undefined, notify = true) {
     if (!drag || (event?.pointerId !== undefined && event.pointerId !== drag.pointerId)) return;
     const previous = drag;
     drag = null;
     captureEl.remove();
     captureEl = null;
     if (resizeHandle.hasPointerCapture?.(previous.pointerId)) resizeHandle.releasePointerCapture(previous.pointerId);
-    api.setPanelWidth(previous.requestedWidth, { dragging: false });
+    if (notify) api.setPanelWidth(previous.requestedWidth, { dragging: false, dragId: previous.id });
   }
   window.addEventListener('pointerup', stopDrag);
   window.addEventListener('pointercancel', stopDrag);
@@ -313,7 +317,7 @@
   resizeHandle.addEventListener('keydown', event => {
     if (!['ArrowLeft', 'ArrowRight'].includes(event.key)) return;
     event.preventDefault();
-    api.setPanelWidth(panelWidth + (event.key === 'ArrowLeft' ? 20 : -20));
+    api.setPanelWidth(panelWidth + (event.key === 'ArrowLeft' ? 20 : fullScreen ? -60 : -20), { dragging: false });
   });
 
   api.onCanvasUpdate(applyUpdate);

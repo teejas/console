@@ -25,6 +25,7 @@ import {
 } from '../src/canvas-security.mjs';
 import {
   COLLAPSED_WIDTH,
+  CANVAS_DRAG_TIMEOUT_MS,
   computeCanvasBounds,
   computePanelLayout,
   createCanvasClient,
@@ -89,6 +90,8 @@ function makeMockContents(id = 77) {
   let destroyed = false;
   let webrtcPolicy = null;
   const sent = [];
+  const insertedCss = new Map();
+  let nextCssKey = 0;
   const mainFrame = { origin: CANVAS_HOST_ORIGIN, url: CANVAS_HOST_URL };
   const contents = Object.assign(new EventEmitter(), {
     id,
@@ -103,6 +106,9 @@ function makeMockContents(id = 77) {
     getWebrtcPolicy: () => webrtcPolicy,
     send: (...args) => sent.push(args),
     sent,
+    insertedCss,
+    async insertCSS(css) { const key = `css-${++nextCssKey}`; insertedCss.set(key, css); return key; },
+    async removeInsertedCSS(key) { insertedCss.delete(key); },
     reloaded: 0,
     reloadIgnoringCache() { this.reloaded++; },
     async loadURL(url) {
@@ -146,6 +152,7 @@ function makeMockWindow(width = 1100, height = 800) {
   const voiceView = new FakeView();
   const voiceContents = makeMockContents(10);
   voiceContents.setURL('https://voice.example/');
+  voiceView.webContents = voiceContents;
   const win = Object.assign(new EventEmitter(), {
     webContents: voiceContents,
     voiceView,
@@ -190,7 +197,7 @@ async function layoutFixture(options = {}) {
   }
   const controller = createCanvasViewController({
     parentWindow: win, voiceView: win.voiceView, screen: makeMockScreen(),
-    canvasSession: makeMockSession(), WebContentsViewClass: CanvasView, ViewClass: FakeView,
+    canvasSession: makeMockSession(), WebContentsViewClass: CanvasView,
     preloadPath: '/fake/preload-canvas.cjs', ipcMain, subframePollMs: 0,
     ...options,
   });
@@ -468,6 +475,10 @@ test('preload-canvas exposes frozen M3a host bridge without actions/patch and st
   ipc.emit('canvas:update', {}, { type: 'layout', panelWidth: '700', windowWidth: 1100, fullScreen: false, dragging: true });
   assert.equal(received.length, 2);
   assert.deepEqual(JSON.parse(JSON.stringify(received[1])), [{ type: 'layout', panelWidth: 700, windowWidth: 1100, fullScreen: false, dragging: true }]);
+  ipc.emit('canvas:update', {}, { type: 'drag-ended', dragId: 1 });
+  for (const dragId of [0, '1', -1, 1.5]) ipc.emit('canvas:update', {}, { type: 'drag-ended', dragId });
+  assert.equal(received.length, 3);
+  assert.deepEqual(JSON.parse(JSON.stringify(received[2])), [{ type: 'drag-ended', dragId: 1 }]);
   stop();
   assert.equal(ipc.listenerCount('canvas:update'), 0);
 
@@ -476,7 +487,9 @@ test('preload-canvas exposes frozen M3a host bridge without actions/patch and st
   bridge.setPanelWidth(600);
   bridge.setPanelWidth(Number.NaN);
   bridge.setPanelWidth('600');
+  bridge.setPanelWidth(650, { dragging: true, dragId: 1 });
   bridge.setPanelWidth(650, { dragging: true });
+  for (const dragId of [0, -1, '1', Infinity, 1.5]) bridge.setPanelWidth(650, { dragging: true, dragId });
   bridge.setPanelWidth(650, { toggleFullScreen: true });
   bridge.setPanelWidth(650, { dragging: 'true' });
   bridge.setPanelWidth(650, { toggleFullScreen: 1 });
@@ -487,7 +500,7 @@ test('preload-canvas exposes frozen M3a host bridge without actions/patch and st
   assert.deepEqual(JSON.parse(JSON.stringify(sent)), [
     ['canvas:collapse', { collapsed: true }],
     ['canvas:resize', { width: 600 }],
-    ['canvas:resize', { width: 650, dragging: true }],
+    ['canvas:resize', { width: 650, dragging: true, dragId: 1 }],
     ['canvas:resize', { width: 650, toggleFullScreen: true }],
     ['canvas:pin', { id: 'todos' }],
     ['canvas:close', { id: 'todos' }],
@@ -585,7 +598,6 @@ test('render-process-gone recreates only canvasView and keeps Voice window alive
     parentWindow: win,
     canvasSession: session,
     WebContentsViewClass: FakeWebContentsView,
-    ViewClass: FakeView,
     voiceView: win.voiceView,
     screen: makeMockScreen(),
     preloadPath: '/fake/preload-canvas.cjs',
@@ -623,7 +635,7 @@ test('render-process-gone recreates only canvasView and keeps Voice window alive
   assert.deepEqual(firstView.webContents.sent.at(-1), ['canvas:update', { type: 'recover-frame', id: 'todos' }]);
 
   const firstWc = firstView.webContents;
-  ipcMain.emit('canvas:resize', { sender: firstWc, senderFrame: firstWc.mainFrame }, { width: 640, dragging: true });
+  ipcMain.emit('canvas:resize', { sender: firstWc, senderFrame: firstWc.mainFrame }, { width: 640, dragging: true, dragId: 1 });
   assert.equal(firstView.bounds.width, 1100);
   // Crash canvas host renderer
   const voiceUrlBefore = win.webContents.getURL();
@@ -633,16 +645,17 @@ test('render-process-gone recreates only canvasView and keeps Voice window alive
   assert.equal(win.webContents.isDestroyed(), false, 'Voice webContents stays alive');
   assert.equal(win.webContents.getURL(), voiceUrlBefore, 'Voice view is untouched');
   assert.equal(firstView.webContents.isDestroyed(), true, 'detached canvas contents must be closed');
-  assert.equal(timers.length, 1);
-  assert.equal(timers[0].ms, 0, 'first crash recovers immediately');
+  assert.equal(timers[0].cleared, true, 'crash clears the capture timeout');
+  const recovery = timers.find(timer => !timer.cleared && timer.ms === 0);
+  assert.ok(recovery, 'first crash recovers immediately');
 
   // Execute recovery timer
-  timers[0].fn();
+  recovery.fn();
   assert.equal(createdViews.length, 2);
   const secondView = createdViews[1];
   assert.equal(win.contentView.children.includes(secondView), true);
   assert.equal(secondView.visible, true);
-  assert.equal(secondView.bounds.width, 640);
+  assert.equal(secondView.bounds.width, DEFAULT_PANEL_WIDTH);
   assert.equal(controller.getSnapshot().dragging, false);
 
   // Old crashed view IPC is rejected; new view IPC succeeds and restores snapshot
@@ -747,17 +760,19 @@ test('trusted resize IPC clamps and persists while rejecting malformed payloads 
   ipcMain.emit('canvas:resize', { sender: wc, senderFrame: { ...wc.mainFrame } }, { width: 800 });
   for (const width of [null, '800', NaN, Infinity]) send('canvas:resize', { width });
   send('canvas:resize', { width: 800, dragging: 'true' });
-  send('canvas:resize', { width: 800, toggleFullScreen: 1 });
+  send('canvas:resize', { width: 800, toggleFullScreen: 1, dragging: false });
+  for (const dragId of [0, -1, '1', Infinity, 1.5]) send('canvas:resize', { width: 800, dragging: true, dragId });
+  assert.equal(controller.getSnapshot().dragging, false);
   assert.deepEqual(saved, []);
-  send('canvas:resize', { width: 680 });
-  send('canvas:resize', { width: -100 });
+  send('canvas:resize', { width: 680, dragging: false });
+  send('canvas:resize', { width: -100, dragging: false });
   assert.equal(controller.getView().bounds.width, MIN_PANEL_WIDTH);
-  send('canvas:resize', { width: 1e9 });
+  send('canvas:resize', { width: 1e9, dragging: false });
   assert.equal(controller.getView().bounds.width, 1100);
-  assert.deepEqual(saved, [680, MIN_PANEL_WIDTH, 1100]);
+  assert.deepEqual(saved, [680, MIN_PANEL_WIDTH, MIN_PANEL_WIDTH]);
   assert.equal(win.voiceView.bounds.width, 1100);
   send('canvas:collapse', { collapsed: true });
-  send('canvas:resize', { width: 600, dragging: true });
+  send('canvas:resize', { width: 600, dragging: true, dragId: 1 });
   assert.equal(controller.getView().bounds.width, COLLAPSED_WIDTH);
   controller.destroy();
   assert.equal(ipcMain.listenerCount('canvas:resize'), 0);
@@ -766,94 +781,197 @@ test('trusted resize IPC clamps and persists while rejecting malformed payloads 
 test('full-screen toggle and snapped widths restore the previous non-full width', async () => {
   const { controller, render, send } = await layoutFixture({ panelWidth: 640 });
   render('one');
-  const toggle = () => send('canvas:resize', { width: controller.getSnapshot().panelWidth, toggleFullScreen: true });
+  const toggle = () => send('canvas:resize', { width: controller.getSnapshot().panelWidth, toggleFullScreen: true, dragging: false });
   toggle();
   assert.equal(controller.getView().bounds.width, 1100);
   assert.equal(controller.getSnapshot().fullScreen, true);
   toggle();
   assert.equal(controller.getView().bounds.width, 640);
-  send('canvas:resize', { width: 800 });
-  send('canvas:resize', { width: 1060 });
+  send('canvas:resize', { width: 800, dragging: false });
+  send('canvas:resize', { width: 1060, dragging: false });
   toggle();
   assert.equal(controller.getView().bounds.width, 800);
   controller.destroy();
 });
 
-test('wide overlays dim the dashboard except at full width, and scrim stays below canvas', async () => {
+test('scrim draws inside the dashboard, passes through clicks, and removes stale CSS after collapse or navigation', async () => {
   const { win, controller, render, send } = await layoutFixture();
   render('one');
-  const scrim = win.contentView.children[1];
-  assert.equal(win.contentView.children[2], controller.getView());
-  assert.equal(scrim.backgroundColor, 'rgba(0, 0, 0, 0.12)');
   for (const [width, expected] of [[900, false], [901, true], [1000, true], [1100, false], [700, false]]) {
-    send('canvas:resize', { width });
-    assert.equal(scrim.visible, expected);
+    send('canvas:resize', { width, dragging: false });
+    await Promise.resolve();
+    assert.equal(win.webContents.insertedCss.size, Number(expected));
+    for (const css of win.webContents.insertedCss.values()) assert.match(css, /pointer-events: none/);
+    assert.deepEqual(win.contentView.children, [win.voiceView, controller.getView()], 'no native scrim can intercept dashboard clicks');
   }
-  send('canvas:resize', { width: 1000 });
+  send('canvas:resize', { width: 1000, dragging: false });
   send('canvas:collapse', { collapsed: true });
-  assert.equal(scrim.visible, false);
+  await Promise.resolve();
+  assert.equal(win.webContents.insertedCss.size, 0, 'an insertion resolving after collapse is removed');
+  send('canvas:collapse', { collapsed: false });
+  await Promise.resolve();
+  win.webContents.emit('did-finish-load');
+  await Promise.resolve();
+  assert.equal(win.webContents.insertedCss.size, 1, 'navigation reapplies only one scrim');
   controller.destroy();
-  assert.deepEqual(win.contentView.children, [win.voiceView]);
+  assert.equal(win.webContents.insertedCss.size, 0);
+  assert.equal(win.webContents.listenerCount('did-finish-load'), 0);
 });
 
 test('drag capture expands the trusted host across the window and ends on stop and collapse', async () => {
   const { win, controller, render, send } = await layoutFixture();
   render('one');
-  send('canvas:resize', { width: 640, dragging: true });
+  send('canvas:resize', { width: 640, dragging: true, dragId: 1 });
   assert.deepEqual(controller.getView().bounds, win.voiceView.bounds);
   assert.equal(controller.getSnapshot().panelWidth, 640);
-  send('canvas:resize', { width: 700, dragging: false });
+  send('canvas:resize', { width: 700, dragging: false, dragId: 1 });
   assert.equal(controller.getView().bounds.width, 700);
-  send('canvas:resize', { width: 700, dragging: true });
+  send('canvas:resize', { width: 700, dragging: true, dragId: 2 });
   send('canvas:collapse', { collapsed: true });
   assert.equal(controller.getSnapshot().dragging, false);
   assert.equal(controller.getView().bounds.width, COLLAPSED_WIDTH);
   controller.destroy();
 });
 
-test('chosen width and full-screen restore width survive settings saves and controller restarts', async t => {
+test('chosen width and explicit full-screen mode survive settings saves and controller restarts', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'console-canvas-width-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const filename = join(dir, 'config.json');
   saveConfig(filename, { allowedOrigin: 'https://voice.example' });
-  const persist = (panelWidth, restoreWidth) => saveConfig(filename, { ...loadConfig(filename), canvas: { panelWidth, restoreWidth } });
+  const persist = (panelWidth, fullScreen) => saveConfig(filename, { ...loadConfig(filename), canvas: { panelWidth, fullScreen } });
   const first = await layoutFixture({ panelWidth: loadConfig(filename).canvas.panelWidth, onPanelWidthChange: persist });
   first.render('one');
-  first.send('canvas:resize', { width: 720 });
+  first.send('canvas:resize', { width: 720, dragging: false });
   first.controller.destroy();
   saveConfig(filename, mergeSettings(loadConfig(filename), { appearance: { translucency: 0.5 } }));
   const second = await layoutFixture({ ...loadConfig(filename).canvas, onPanelWidthChange: persist });
   second.render('one');
   assert.equal(second.controller.getView().bounds.width, 720);
-  second.send('canvas:resize', { width: 720, toggleFullScreen: true });
+  second.send('canvas:resize', { width: 720, toggleFullScreen: true, dragging: false });
   second.controller.destroy();
   const third = await layoutFixture(loadConfig(filename).canvas);
   third.render('one');
   assert.equal(third.controller.getView().bounds.width, 1100);
-  third.send('canvas:resize', { width: 1100, toggleFullScreen: true });
+  third.send('canvas:resize', { width: 1100, toggleFullScreen: true, dragging: false });
   assert.equal(third.controller.getView().bounds.width, 720);
   third.controller.destroy();
 });
 
-test('window resize clamps widths and full-width mode follows subsequent window resizes', async () => {
-  const { win, controller, render, send } = await layoutFixture({ panelWidth: 1000 });
+test('window resize clamps only the display, preserves the chosen width and mode, and never writes config', async () => {
+  const saved = [];
+  const { win, controller, render, send } = await layoutFixture({ onPanelWidthChange: (...value) => saved.push(value) });
   render('one');
-  win.bounds.width = 800;
-  win.bounds.height = 880;
-  win.emit('resize');
-  assert.equal(controller.getView().bounds.width, 800);
-  assert.deepEqual(win.voiceView.bounds, { x: 0, y: 0, width: 800, height: 880 });
-  win.bounds.width = 1400;
-  win.emit('resize');
-  assert.equal(controller.getView().bounds.width, 1400);
-  send('canvas:resize', { width: 700 });
-  win.bounds.width = 730;
-  win.emit('resize');
-  assert.equal(controller.getView().bounds.width, 700, 'window resize clamps without applying drag snapping');
-  controller.applyMissing();
-  assert.equal(win.getBounds().width, 730);
+  for (const width of [500, 400, 1400, 550]) {
+    win.bounds.width = width;
+    win.emit('resize');
+    assert.equal(controller.getView().bounds.width, Math.min(width, 531));
+    assert.equal(controller.getSnapshot().preferredWidth, 531);
+    assert.equal(controller.getSnapshot().fullScreen, false);
+    assert.deepEqual(saved, []);
+  }
+  send('canvas:resize', { width: 531, toggleFullScreen: true });
+  assert.deepEqual(saved, [[531, true]]);
+  for (const width of [500, 1400]) {
+    win.bounds.width = width;
+    win.emit('resize');
+    assert.equal(controller.getView().bounds.width, width);
+    assert.equal(controller.getSnapshot().preferredWidth, 531);
+    assert.equal(controller.getSnapshot().fullScreen, true);
+    assert.equal(saved.length, 1);
+  }
+  send('canvas:resize', { width: 1400, toggleFullScreen: true });
+  assert.equal(controller.getView().bounds.width, 531);
   controller.destroy();
 });
+
+test('drag previews never change the preference or full-screen mode; only the final drag end persists and snaps', async () => {
+  const saved = [];
+  const { controller, render, send } = await layoutFixture({ panelWidth: 640, onPanelWidthChange: (...value) => saved.push(value) });
+  render('one');
+  send('canvas:resize', { width: 800, dragging: true, dragId: 1 });
+  send('canvas:resize', { width: 1070, dragging: true, dragId: 1 });
+  assert.equal(controller.getSnapshot().fullScreen, false);
+  assert.equal(controller.getSnapshot().preferredWidth, 640);
+  assert.equal(controller.getSnapshot().panelWidth, 1070);
+  assert.deepEqual(saved, []);
+  send('canvas:resize', { width: 1070, dragging: false, dragId: 1 });
+  assert.equal(controller.getSnapshot().fullScreen, true);
+  assert.deepEqual(saved, [[640, true]]);
+  send('canvas:resize', { width: 1100, toggleFullScreen: true });
+  assert.equal(controller.getView().bounds.width, 640);
+  controller.destroy();
+});
+
+test('host reload cancels capture and allows a fresh renderer to restart gesture numbering', async () => {
+  const { controller, render, send } = await layoutFixture();
+  render('one');
+  send('canvas:resize', { width: 800, dragging: true, dragId: 1 });
+  await controller.reloadAssets();
+  assert.equal(controller.getSnapshot().dragging, false);
+  assert.equal(controller.getView().bounds.width, 531);
+  controller.getView().webContents.emit('did-finish-load');
+  send('canvas:resize', { width: 700, dragging: true, dragId: 1 });
+  assert.equal(controller.getSnapshot().dragging, true);
+  controller.destroy();
+});
+
+function fakeTimers() {
+  let time = 0;
+  const timers = new Map();
+  let sequence = 0;
+  return {
+    setTimer(fn, delay) { const id = ++sequence; timers.set(id, { fn, due: time + delay }); return id; },
+    clearTimer(id) { timers.delete(id); },
+    advance(delay) {
+      time += delay;
+      for (const [id, timer] of [...timers]) {
+        if (timer.due <= time && timers.delete(id)) timer.fn();
+      }
+    },
+    get size() { return timers.size; },
+  };
+}
+
+for (const ending of ['blur', 'unresponsive', 'timeout', 'render-process-gone']) {
+  test(`native drag capture clears on ${ending}, even when renderer cleanup cannot run`, async () => {
+    const clock = fakeTimers();
+    const saved = [];
+    const { win, controller, render, send } = await layoutFixture({
+      setTimer: clock.setTimer, clearTimer: clock.clearTimer, onPanelWidthChange: (...value) => saved.push(value),
+    });
+    render('one');
+    const view = controller.getView();
+    send('canvas:resize', { width: 800, dragging: true, dragId: 1 });
+    assert.deepEqual(view.bounds, win.voiceView.bounds);
+    if (ending === 'blur') win.emit('blur');
+    else if (ending === 'timeout') {
+      clock.advance(CANVAS_DRAG_TIMEOUT_MS - 1);
+      assert.equal(controller.getSnapshot().dragging, true);
+      send('canvas:resize', { width: 810, dragging: true, dragId: 1 });
+      clock.advance(CANVAS_DRAG_TIMEOUT_MS - 1);
+      assert.equal(controller.getSnapshot().dragging, true, 'movement renews the inactivity deadline');
+      clock.advance(1);
+    } else view.webContents.emit(ending, {}, { reason: 'crashed' });
+    assert.equal(controller.getSnapshot().dragging, false);
+    assert.equal(controller.getSnapshot().preferredWidth, 531);
+    assert.deepEqual(saved, [], 'an aborted preview must not persist');
+    if (ending === 'render-process-gone') {
+      assert.equal(win.contentView.children.includes(view), false);
+      assert.equal(view.webContents.isDestroyed(), true);
+    } else {
+      assert.equal(view.bounds.width, 531);
+      assert.ok(view.webContents.sent.some(([, update]) => update.type === 'drag-ended' && update.dragId === 1));
+      send('canvas:resize', { width: 900, dragging: true, dragId: 1 });
+      send('canvas:resize', { width: 900, dragging: false, dragId: 1 });
+      assert.equal(controller.getSnapshot().dragging, false, 'queued events cannot revive an aborted drag');
+      send('canvas:resize', { width: 700, dragging: true, dragId: 2 });
+      assert.equal(controller.getSnapshot().dragging, true, 'a new gesture can start');
+    }
+    controller.destroy();
+    assert.equal(clock.size, 0);
+    assert.equal(win.listenerCount('blur'), 0);
+  });
+}
 
 test('canvas-host keeps user selected tab across snapshots and recovers a dead iframe without waiting for next render', async () => {
   class FakeElement {
@@ -885,6 +1003,8 @@ test('canvas-host keeps user selected tab across snapshots and recovers a dead i
     remove() { this.parentElement.children = this.parentElement.children.filter(node => node !== this); this.parentElement = null; }
     replaceChildren(...nodes) { this.children = [...nodes]; }
     setPointerCapture(id) { this.capturedPointer = id; }
+    hasPointerCapture(id) { return this.capturedPointer === id; }
+    releasePointerCapture(id) { if (this.capturedPointer === id) this.capturedPointer = null; }
   }
 
   const body = new FakeElement('body');
@@ -953,18 +1073,30 @@ test('canvas-host keeps user selected tab across snapshots and recovers a dead i
   emitWindow('pointermove', { pointerId: 1, screenX: 50 });
   emitWindow('pointerup');
   assert.equal(body.children.length, 0);
+  assert.equal(handle.capturedPointer, null);
   emitWindow('pointermove', { pointerId: 1, screenX: 0 });
   handle.emit('keydown', { key: 'ArrowRight', preventDefault() {} });
-  assert.deepEqual(resized, [{ width: 531, dragging: true }, { width: 581, dragging: true },
-    { width: 581, dragging: false }, { width: 511 }]);
-  for (const ending of ['pointerleave', 'pointercancel', 'blur', 'pagehide', 'pointerout']) {
+  assert.deepEqual(resized, [{ width: 531, dragging: true, dragId: 1 }, { width: 581, dragging: true, dragId: 1 },
+    { width: 581, dragging: false, dragId: 1 }, { width: 511, dragging: false }]);
+  for (const ending of ['pointerleave', 'pointercancel', 'blur', 'pagehide', 'pointerout', 'lostpointercapture']) {
     handle.emit('pointerdown', { button: 0, pointerId: 1, screenX: 100, preventDefault() {} });
     assert.equal(body.children.length, 1);
     assert.equal(body.children[0].className, 'drag-capture');
-    emitWindow(ending, { relatedTarget: null });
+    if (ending === 'lostpointercapture') handle.emit(ending, { pointerId: 1 });
+    else emitWindow(ending, { relatedTarget: null });
     assert.equal(body.children.length, 0);
     assert.equal(resized.at(-1).dragging, false);
   }
+  handle.emit('pointerdown', { button: 0, pointerId: 1, screenX: 100, preventDefault() {} });
+  const activeDragId = resized.at(-1).dragId;
+  updateCb({ type: 'layout', panelWidth: 531, windowWidth: 1100, fullScreen: false, dragging: false });
+  assert.equal(body.children.length, 1, 'an earlier layout message cannot cancel a newly started drag');
+  updateCb({ type: 'drag-ended', dragId: activeDragId - 1 });
+  assert.equal(body.children.length, 1, 'an earlier cancellation cannot end the current drag');
+  const beforeCancel = resized.length;
+  updateCb({ type: 'drag-ended', dragId: activeDragId });
+  assert.equal(body.children.length, 0);
+  assert.equal(resized.length, beforeCancel, 'forced cleanup must not commit a stale preview');
   const fullScreenButton = byId.get('fullScreenButton');
   fullScreenButton.emit('click');
   assert.equal(resized.at(-1).toggleFullScreen, true);

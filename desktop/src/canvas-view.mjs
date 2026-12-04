@@ -13,6 +13,9 @@ import {
   wrapCanvasFrameHtml,
 } from './canvas-security.mjs';
 
+export const CANVAS_DRAG_TIMEOUT_MS = 10_000;
+const SCRIM_CSS = 'html::after { content: ""; position: fixed; inset: 0; z-index: 2147483647; background: rgba(0, 0, 0, 0.12); pointer-events: none; }';
+
 export { COLLAPSED_WIDTH, MIN_PANEL_WIDTH, MAX_PANEL_WIDTH, computePanelLayout } from './canvas-layout.mjs';
 
 export function computeCanvasBounds({ width, height, openCount, collapsed }) {
@@ -274,12 +277,11 @@ export function createCanvasViewController({
   parentWindow,
   canvasSession,
   WebContentsViewClass,
-  ViewClass,
   voiceView,
   screen,
   panelWidth: initialPanelWidth = DEFAULT_PANEL_WIDTH,
-  restoreWidth: initialRestoreWidth = DEFAULT_PANEL_WIDTH,
-  onPanelWidthChange = (_width, _restoreWidth) => {},
+  fullScreen: initialFullScreen = false,
+  onPanelWidthChange = (_width, _fullScreen) => {},
   preloadPath,
   ipcMain,
   loadHostAssets = loadCanvasHostAssets,
@@ -299,11 +301,14 @@ export function createCanvasViewController({
   let hostAssets = new Map();
   let containerView = null;
   let view = null;
-  let scrim = null;
   let panelWidth = normalizePanelWidth(initialPanelWidth);
-  let restoreWidth = normalizePanelWidth(initialRestoreWidth);
-  let fullScreen = false;
-  let dragging = false;
+  let fullScreen = initialFullScreen === true;
+  let drag = null;
+  let lastDragId = 0;
+  let dragTimer;
+  let scrimVisible = false;
+  let scrimKey = null;
+  let scrimGeneration = 0;
   let collapsed = false;
   let activeId = null;
   let destroyed = false;
@@ -346,20 +351,71 @@ export function createCanvasViewController({
     return { width: contentBounds.width, height: contentBounds.height };
   }
 
+  function displayedWidth() {
+    const { width } = getContentDimensions();
+    return normalizePanelWidth(drag?.width ?? (fullScreen ? width : panelWidth), width, { snap: false });
+  }
+
   function layoutPayload() {
-    return { panelWidth, fullScreen, windowWidth: getContentDimensions().width, dragging };
+    return { panelWidth: displayedWidth(), preferredWidth: panelWidth, fullScreen,
+      windowWidth: getContentDimensions().width, dragging: drag !== null };
+  }
+
+  function removeScrim(key) {
+    const wc = voiceView.webContents;
+    if (key && !wc.isDestroyed()) void wc.removeInsertedCSS(key).catch(() => {});
+  }
+
+  function setScrim(visible) {
+    if (scrimVisible === visible) return;
+    scrimVisible = visible;
+    const generation = ++scrimGeneration;
+    removeScrim(scrimKey);
+    scrimKey = null;
+    const wc = voiceView.webContents;
+    if (!visible || wc.isDestroyed()) return;
+    // Draw in the dashboard renderer so no native layer can intercept clicks.
+    void wc.insertCSS(SCRIM_CSS).then(key => {
+      if (destroyed || generation !== scrimGeneration) removeScrim(key);
+      else scrimKey = key;
+    }).catch(() => {});
+  }
+
+  const onVoiceLoad = () => {
+    const visible = scrimVisible;
+    setScrim(false);
+    setScrim(visible);
+  };
+
+  function clearDrag(notify = false) {
+    if (!drag) return;
+    const id = drag.id;
+    drag = null;
+    clearTimer(dragTimer);
+    dragTimer = undefined;
+    if (notify) sendToHost({ type: 'drag-ended', dragId: id });
+  }
+
+  function cancelDrag() {
+    if (!drag) return;
+    clearDrag(true);
+    updateLayout();
+  }
+
+  function armDragTimeout() {
+    clearTimer(dragTimer);
+    dragTimer = setTimer(cancelDrag, CANVAS_DRAG_TIMEOUT_MS);
+    dragTimer?.unref?.();
   }
 
   const windowLayout = createCanvasWindowLayout({
     parentWindow,
     applyLayout({ canvasVisible, voiceBounds, canvasBounds, dimmed }) {
       voiceView.setBounds(voiceBounds);
-      scrim?.setBounds(voiceBounds);
-      scrim?.setVisible(canvasVisible && dimmed);
+      setScrim(canvasVisible && dimmed && !fullScreen);
       if (view) {
-        // Let the temporary host capture layer cover the whole native window.
-        // The panel itself stays at its chosen width, anchored to the right.
-        view.setBounds(dragging && canvasVisible ? voiceBounds : canvasBounds);
+        // Only the temporary drag capture layer needs a full-window native view.
+        view.setBounds(drag && canvasVisible ? voiceBounds : canvasBounds);
         view.setVisible(canvasVisible);
       }
     },
@@ -368,17 +424,9 @@ export function createCanvasViewController({
   function updateLayout({ closing = false } = {}) {
     if ((destroyed && !closing) || !parentWindow || parentWindow.isDestroyed?.()) return;
     const openCount = closing ? 0 : visibleCanvases().length;
-    if (!openCount || collapsed) dragging = false;
-    const width = getContentDimensions().width;
-    if (width > 0) {
-      const nextWidth = fullScreen ? width : normalizePanelWidth(panelWidth, width, { snap: false });
-      if (nextWidth !== panelWidth) {
-        panelWidth = nextWidth;
-        onPanelWidthChange(panelWidth, restoreWidth);
-      }
-      fullScreen = panelWidth === width;
-    }
-    windowLayout.update({ openCount, collapsed, panelWidth });
+    if (!openCount || collapsed) clearDrag(true);
+    // Resizing changes display bounds only, never the preference or mode.
+    windowLayout.update({ openCount, collapsed, panelWidth: displayedWidth() });
     sendToHost({ type: 'layout', ...layoutPayload() });
     reconcileSubframeMonitor(openCount);
   }
@@ -461,8 +509,8 @@ export function createCanvasViewController({
 
   function detachView() {
     stopSubframeMonitor();
-    dragging = false;
-    scrim?.setVisible(false);
+    clearDrag();
+    setScrim(false);
     if (!view) return;
     const oldView = view;
     view = null;
@@ -494,6 +542,8 @@ export function createCanvasViewController({
     installCanvasViewGuards(wc, { hasCanvasId: id => canvases.has(id) });
     wc.on('did-finish-load', () => {
       if (view !== nextView || destroyed) return;
+      clearDrag(true);
+      lastDragId = 0;
       publishSnapshot();
     });
     wc.on('did-fail-load', (_event, code, _description, validatedURL, isMainFrame) => {
@@ -518,6 +568,8 @@ export function createCanvasViewController({
       }, delayMs);
       recoveryTimer?.unref?.();
     });
+    wc.on('unresponsive', () => { if (view === nextView && !destroyed) cancelDrag(); });
+    lastDragId = 0;
     view = nextView;
     (containerView || parentWindow.contentView)?.addChildView?.(nextView);
     updateLayout();
@@ -543,18 +595,32 @@ export function createCanvasViewController({
     if (!Number.isFinite(payload?.width)) return;
     if (payload.dragging !== undefined && typeof payload.dragging !== 'boolean') return;
     if (payload.toggleFullScreen !== undefined && typeof payload.toggleFullScreen !== 'boolean') return;
+    if (payload.dragId !== undefined && (!Number.isSafeInteger(payload.dragId) || payload.dragId < 1)) return;
     const windowWidth = getContentDimensions().width;
-    const nextWidth = payload.toggleFullScreen
-      ? (fullScreen ? normalizePanelWidth(restoreWidth < windowWidth ? restoreWidth : DEFAULT_PANEL_WIDTH, windowWidth, { snap: false }) : windowWidth)
-      : normalizePanelWidth(payload.width, windowWidth);
-    if (!fullScreen && nextWidth === windowWidth) restoreWidth = panelWidth;
-    if (nextWidth < windowWidth) restoreWidth = nextWidth;
-    const changed = panelWidth !== nextWidth;
-    fullScreen = nextWidth === windowWidth;
-    panelWidth = nextWidth;
-    if (payload.dragging !== undefined) dragging = payload.dragging;
+    if (payload.toggleFullScreen) {
+      clearDrag(true);
+      fullScreen = !fullScreen;
+    } else if (payload.dragging === true) {
+      if (drag ? drag.id !== payload.dragId : !payload.dragId || payload.dragId <= lastDragId) return;
+      if (!drag) {
+        drag = { id: payload.dragId, width: displayedWidth() };
+        lastDragId = payload.dragId;
+      }
+      drag.width = normalizePanelWidth(payload.width, windowWidth, { snap: false });
+      armDragTimeout();
+      updateLayout();
+      return;
+    } else if (payload.dragging === false) {
+      // A drag ID prevents queued events from restarting a cancelled gesture.
+      if (payload.dragId !== undefined ? drag?.id !== payload.dragId : drag !== null) return;
+      const width = normalizePanelWidth(payload.width, windowWidth);
+      const snapToFull = width === windowWidth;
+      clearDrag();
+      if (!snapToFull) panelWidth = width;
+      fullScreen = snapToFull;
+    } else return;
     updateLayout();
-    if (!dragging && (changed || payload.dragging === false)) onPanelWidthChange(panelWidth, restoreWidth);
+    onPanelWidthChange(panelWidth, fullScreen);
   };
   const handlePinIpc = (event, payload) => {
     if (!isTrustedCanvasIpc(event, view?.webContents)) return;
@@ -583,15 +649,13 @@ export function createCanvasViewController({
         getCanvasHtml: id => canvases.get(id)?.html ?? null,
       }));
       containerView = parentWindow.contentView;
-      scrim = new ViewClass();
-      scrim.setBackgroundColor('rgba(0, 0, 0, 0.12)');
-      scrim.setVisible(false);
-      containerView.addChildView(scrim);
       ipcMain.handle('canvas:snapshot', handleSnapshotIpc);
       ipcMain.on('canvas:collapse', handleCollapseIpc);
       ipcMain.on('canvas:resize', handleResizeIpc);
       ipcMain.on('canvas:pin', handlePinIpc);
       ipcMain.on('canvas:close', handleCloseIpc);
+      parentWindow.on('blur', cancelDrag);
+      voiceView.webContents.on('did-finish-load', onVoiceLoad);
       for (const name of windowEvents) parentWindow.on(name, onResize);
       for (const name of displayEvents) screen.on(name, onResize);
       mountView();
@@ -681,7 +745,7 @@ export function createCanvasViewController({
       if (destroyed) return;
       hostAssets = await loadHostAssets();
       const wc = view?.webContents;
-      if (wc && !wc.isDestroyed?.()) wc.reloadIgnoringCache?.();
+      if (wc && !wc.isDestroyed?.()) { cancelDrag(); wc.reloadIgnoringCache?.(); }
     },
     checkSubframeHealth,
     getView() { return view; },
@@ -700,12 +764,12 @@ export function createCanvasViewController({
         ipcMain.removeListener?.('canvas:resize', handleResizeIpc);
         ipcMain.removeListener?.('canvas:pin', handlePinIpc);
         ipcMain.removeListener?.('canvas:close', handleCloseIpc);
+        parentWindow.removeListener('blur', cancelDrag);
+        voiceView.webContents.removeListener('did-finish-load', onVoiceLoad);
         for (const name of windowEvents) parentWindow.removeListener(name, onResize);
         for (const name of displayEvents) screen.removeListener(name, onResize);
       }
       detachView();
-      if (scrim && !parentWindow.isDestroyed?.()) containerView.removeChildView(scrim);
-      scrim = null;
       if (voiceView && parentWindow && !parentWindow.isDestroyed?.()) {
         const { width, height } = getContentDimensions();
         voiceView.setBounds?.({ x: 0, y: 0, width, height });

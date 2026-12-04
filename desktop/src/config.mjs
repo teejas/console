@@ -102,7 +102,7 @@ export function parseConfig(value) {
   const appearance = Object.freeze({ translucency: Math.round(rawTranslucency * 100) / 100 });
   const canvasInput = value.canvas === undefined ? {} : value.canvas;
   if (!canvasInput || typeof canvasInput !== 'object' || Array.isArray(canvasInput)
-      || Object.keys(canvasInput).some(key => !['panelWidth', 'restoreWidth'].includes(key))) throw new Error('Invalid canvas settings.');
+      || Object.keys(canvasInput).some(key => !['panelWidth', 'restoreWidth', 'fullScreen'].includes(key))) throw new Error('Invalid canvas settings.');
   const requestedWidth = canvasInput.panelWidth === undefined ? DEFAULT_PANEL_WIDTH : canvasInput.panelWidth;
   // Accept widths written by the previous 280 px minimum, then migrate them.
   const panelWidth = Number.isInteger(requestedWidth) && requestedWidth >= 280 ? Math.max(MIN_PANEL_WIDTH, requestedWidth) : requestedWidth;
@@ -113,7 +113,9 @@ export function parseConfig(value) {
   if (restoreWidth !== undefined && (!Number.isSafeInteger(restoreWidth) || restoreWidth < MIN_PANEL_WIDTH || restoreWidth > MAX_PANEL_WIDTH)) {
     throw new Error('Invalid canvas restore width.');
   }
-  const canvas = Object.freeze({ panelWidth, ...(restoreWidth === undefined ? {} : { restoreWidth }) });
+  const fullScreen = canvasInput.fullScreen;
+  if (fullScreen !== undefined && typeof fullScreen !== 'boolean') throw new Error('Invalid canvas full-screen mode.');
+  const canvas = Object.freeze({ panelWidth, ...(fullScreen === undefined ? {} : { fullScreen }), ...(restoreWidth === undefined ? {} : { restoreWidth }) });
   return Object.freeze({ allowedOrigin: url.origin, muteShortcut, ptt: Object.freeze(ptt), appearance, devReload, canvas });
 }
 

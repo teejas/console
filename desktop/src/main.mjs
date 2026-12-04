@@ -1,4 +1,4 @@
-import { app, BaseWindow, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, nativeTheme, protocol, screen, session, systemPreferences, Tray, View, WebContentsView } from 'electron';
+import { app, BaseWindow, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, nativeTheme, protocol, screen, session, systemPreferences, Tray, WebContentsView } from 'electron';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -496,14 +496,13 @@ if (!app.requestSingleInstanceLock()) {
       parentWindow: window,
       canvasSession,
       WebContentsViewClass: WebContentsView,
-      ViewClass: View,
       voiceView,
       screen,
-      panelWidth: config.canvas.panelWidth,
-      restoreWidth: config.canvas.restoreWidth,
-      onPanelWidthChange: (panelWidth, restoreWidth) => {
+      panelWidth: config.canvas.restoreWidth ?? config.canvas.panelWidth,
+      fullScreen: config.canvas.fullScreen,
+      onPanelWidthChange: (panelWidth, fullScreen) => {
         const job = saveQueue.then(() => {
-          config = saveConfig(configPath, { ...config, canvas: { panelWidth: Math.max(MIN_PANEL_WIDTH, panelWidth), restoreWidth } });
+          config = saveConfig(configPath, { ...config, canvas: { panelWidth: Math.max(MIN_PANEL_WIDTH, panelWidth), fullScreen } });
         });
         saveQueue = job.catch(() => console.warn('[canvas] Could not save panel width.'));
       },

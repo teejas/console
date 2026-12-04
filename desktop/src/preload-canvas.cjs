@@ -56,6 +56,10 @@ function cleanUpdate(payload) {
     const layout = cleanLayout(payload);
     return layout ? Object.freeze({ type: 'layout', ...layout }) : null;
   }
+  if (payload.type === 'drag-ended') {
+    return Number.isSafeInteger(payload.dragId) && payload.dragId > 0
+      ? Object.freeze({ type: 'drag-ended', dragId: payload.dragId }) : null;
+  }
   if (payload.type === 'set-data') {
     if (typeof payload.id !== 'string' || !CANVAS_ID_RE.test(payload.id)) return null;
     if (!Number.isInteger(payload.dataRevision) || payload.dataRevision < 0) return null;
@@ -96,9 +100,12 @@ contextBridge.exposeInMainWorld('consoleCanvasHost', Object.freeze({
   },
   setPanelWidth(width, options = {}) {
     if (!Number.isFinite(width)) return;
+    if (options.dragId !== undefined && (!Number.isSafeInteger(options.dragId) || options.dragId < 1)) return;
     if (options.dragging !== undefined && typeof options.dragging !== 'boolean') return;
+    if (options.dragging === true && options.dragId === undefined) return;
     if (options.toggleFullScreen !== undefined && typeof options.toggleFullScreen !== 'boolean') return;
     ipcRenderer.send('canvas:resize', { width,
+      ...(options.dragId === undefined ? {} : { dragId: options.dragId }),
       ...(options.dragging === undefined ? {} : { dragging: options.dragging }),
       ...(options.toggleFullScreen === undefined ? {} : { toggleFullScreen: options.toggleFullScreen }),
     });
