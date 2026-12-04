@@ -1,4 +1,4 @@
-import { wasEscalationSent } from './front-escalations.mjs';
+import { wasEscalationSent } from './secretary-escalations.mjs';
 import { randomUUID } from 'node:crypto';
 import { SessionSocketTransport, readTarget, registerSocket, loadSocketRegistration, TESTED_CLAUDE_SOCKET_VERSIONS } from './session-socket-transport.mjs';
 import { summarizeOrchestratorStatus } from './blocked-alerts.mjs';
@@ -215,7 +215,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
       'orch.session_id': entry?.orch_session_id ?? entry?.orchSessionId });
   };
   const requestLog = value => {
-    if (/^front\.socket_/.test(value.event ?? '')) {
+    if (/^secretary\.socket_/.test(value.event ?? '')) {
       telemetry.log(value.event, requestAttributes(value.requestId), { traceparent: inbox?.entries.get(value.requestId)?.traceparent });
     }
     const context = parseTraceparent(inbox?.entries.get(value.requestId)?.traceparent);
@@ -228,7 +228,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
   const record = (event, sessionId, status = 200) => log({ ts: new Date().toISOString(), event, sessionId, status, ms: 0 });
 
   const delivery = clientMode ? new InboxDelivery({ inbox, transport: orchestrator, now, getSettings, telemetry,
-    ...(deliverySetTimer ? { setTimer: deliverySetTimer } : {}), ...(deliveryClearTimer ? { clearTimer: deliveryClearTimer } : {}), readTarget: resolveTarget, queueWhenTargetDown: config.orchestratorTerminal === 'front',
+    ...(deliverySetTimer ? { setTimer: deliverySetTimer } : {}), ...(deliveryClearTimer ? { clearTimer: deliveryClearTimer } : {}), readTarget: resolveTarget, queueWhenTargetDown: config.orchestratorTerminal === 'secretary',
     socketTransport: socketTransport ?? new SessionSocketTransport({ stateDir, timeoutMs: config.socketTimeoutMs, readTargetImpl: resolveTarget }),
     onNotice: (kind, entry) => {
       const bridge = active?.bridge;
@@ -238,9 +238,9 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
       if (kind === 'unanswered' && bridge.inFlight?.requestId === entry.id) { bridge.deliveryFailed(bridge.inFlight, 'unanswered_stop'); return; }
       if (kind === 'working') {
         if (bridge.inFlight?.requestId === entry.id) bridge.markSent(bridge.inFlight, 'working');
-      } else bridge.enqueueNotice({ key: kind === 'offline' ? 'front_offline' : `socket_unacked_${entry.id}`,
-        content: kind === 'unanswered' ? 'Voice front stopped without an answer. Please ask again.' : kind === 'offline' ? "Voice front is offline — your request is queued and will run once it's back."
-          : "I couldn't confirm that reached voice front — check the terminal.", priority: 'urgent' });
+      } else bridge.enqueueNotice({ key: kind === 'offline' ? 'secretary_offline' : `socket_unacked_${entry.id}`,
+        content: kind === 'unanswered' ? 'Voice secretary stopped without an answer. Please ask again.' : kind === 'offline' ? "Voice secretary is offline — your request is queued and will run once it's back."
+          : "I couldn't confirm that reached voice secretary — check the terminal.", priority: 'urgent' });
     },
     log: entry => requestLog({ sessionId: active?.id ?? null,
       hookState: turnStateByTerminal.get(activeTargetAddress)?.state ?? null, ...entry }),
@@ -275,11 +275,11 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
   }
 
   function acceptRegistration(body) {
-    if (config.orchestratorTerminal !== 'front') throw new Error('Socket registration requires the front target');
+    if (config.orchestratorTerminal !== 'secretary') throw new Error('Socket registration requires the secretary target');
     const reg = registerSocket(stateDir, body);
-    requestLog({ event: 'front.socket_registered', claudeVersion: reg.claudeVersion });
+    requestLog({ event: 'secretary.socket_registered', claudeVersion: reg.claudeVersion });
     if (reg.claudeVersion && !TESTED_CLAUDE_SOCKET_VERSIONS.includes(reg.claudeVersion)) {
-      requestLog({ event: 'front.socket_version_changed', claudeVersion: reg.claudeVersion });
+      requestLog({ event: 'secretary.socket_version_changed', claudeVersion: reg.claudeVersion });
     }
     delivery.onSocketRegistered(reg);
   }
@@ -547,7 +547,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
           if (!allowedEvents.includes(body.hookEvent)) throw new RequestError(400, 'Invalid hook event');
           if (pathname.endsWith('/state')) {
             quietStatusPoll = true;
-            if (config.orchestratorTerminal === 'front' && body.socketPath) {
+            if (config.orchestratorTerminal === 'secretary' && body.socketPath) {
               let current;
               try { current = loadSocketRegistration(stateDir); } catch {}
               if (!current || current.sessionId !== body.sessionId || current.terminalId !== body.terminalId || current.socketPath !== body.socketPath) {

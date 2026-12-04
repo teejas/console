@@ -7,11 +7,11 @@ import { voiceEnv } from '../src/config.mjs';
 import { hookIdentity, hookPost, isTopLevelHook, readHookInput, withinDeadline } from './hook-client.mjs';
 const exec = promisify(execFile);
 /** @param {any} options */
-export async function registerFrontSocket({ input, env = process.env, identityImpl = hookIdentity,
+export async function registerSecretarySocket({ input, env = process.env, identityImpl = hookIdentity,
   execImpl = exec, sleep = delay, now = Date.now, signal = AbortSignal.timeout(8500), log = entry => createTelemetry({ env }).log(entry.event), ...options }) {
   try {
     env = voiceEnv(env);
-    if (!isTopLevelHook(input) || (env.VOICE_ORCH_TERMINAL || 'orch') !== 'front' || !env.CLAUDE_CODE_MESSAGING_SOCKET) return null;
+    if (!isTopLevelHook(input) || (env.VOICE_ORCH_TERMINAL || 'orch') !== 'secretary' || !env.CLAUDE_CODE_MESSAGING_SOCKET) return null;
     const deadline = now() + 6000;
     let identity, attempt = 0;
     while (!signal.aborted && now() < deadline) {
@@ -19,7 +19,7 @@ export async function registerFrontSocket({ input, env = process.env, identityIm
       if (identity) break;
       await sleep(Math.min(250 * 2 ** Math.min(attempt++, 2), Math.max(0, deadline - now())), undefined, { signal });
     }
-    if (!identity) { log({ event: 'front.socket_register_skipped' }); return null; }
+    if (!identity) { log({ event: 'secretary.socket_register_skipped' }); return null; }
     let claudeVersion;
     try {
       const result = await withinDeadline(() => execImpl('claude', ['--version'], { timeout: 300, maxBuffer: 1024, signal }), signal);
@@ -28,13 +28,13 @@ export async function registerFrontSocket({ input, env = process.env, identityIm
     await hookPost('register', { ...identity, socketPath: env.CLAUDE_CODE_MESSAGING_SOCKET,
       ...(claudeVersion ? { claudeVersion } : {}) }, { env, signal, ...options });
     return input.source === 'compact' ? { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext:
-      'Post-compaction: query fresh state via front-tool.mjs on demand; use inbox-check.mjs --recent 5 for recent voice turns.' } } : null;
+      'Post-compaction: query fresh state via secretary-tool.mjs on demand; use inbox-check.mjs --recent 5 for recent voice turns.' } } : null;
   } catch { return null; }
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
     const signal = AbortSignal.timeout(8500);
-    const output = await registerFrontSocket({ input: await readHookInput({ signal }), signal });
+    const output = await registerSecretarySocket({ input: await readHookInput({ signal }), signal });
     if (output) process.stdout.write(`${JSON.stringify(output)}\n`);
   } catch {}
 }

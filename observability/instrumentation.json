@@ -1052,7 +1052,7 @@
       }
     },
     {
-      "id": "voice.session.front.socket_registered",
+      "id": "voice.session.secretary.socket_registered",
       "component": "voice.session",
       "kind": "session_transition",
       "source": "voice/src/server.mjs",
@@ -1067,7 +1067,7 @@
       }
     },
     {
-      "id": "voice.session.front.socket_version_changed",
+      "id": "voice.session.secretary.socket_version_changed",
       "component": "voice.session",
       "kind": "session_transition",
       "source": "voice/src/server.mjs",
@@ -1075,14 +1075,14 @@
       "scenario": "voice-socket-version",
       "signal": {
         "type": "log",
-        "name": "front.socket_version_changed"
+        "name": "secretary.socket_version_changed"
       }
     },
     {
-      "id": "voice.hook.registerFrontSocket",
+      "id": "voice.hook.registerSecretarySocket",
       "component": "voice.hook",
       "kind": "hook",
-      "source": "voice/hooks/register-front-socket.mjs",
+      "source": "voice/hooks/register-secretary-socket.mjs",
       "status": "covered",
       "scenario": "voice-socket-delivered",
       "signal": {
@@ -1094,27 +1094,27 @@
       }
     },
     {
-      "id": "voice.hook.gateFrontSendMessage",
+      "id": "voice.hook.gateSecretarySendMessage",
       "component": "voice.hook",
       "kind": "hook",
-      "source": "voice/hooks/gate-front-send-message.mjs",
+      "source": "voice/hooks/gate-secretary-send-message.mjs",
       "status": "covered",
-      "scenario": "front-message-policy",
+      "scenario": "secretary-message-policy",
       "signal": {
         "type": "log",
-        "name": "front.message_policy"
+        "name": "secretary.message_policy"
       }
     },
     {
-      "id": "voice.session.front.socket_register_skipped",
+      "id": "voice.session.secretary.socket_register_skipped",
       "component": "voice.session",
       "kind": "session_transition",
-      "source": "voice/hooks/register-front-socket.mjs",
+      "source": "voice/hooks/register-secretary-socket.mjs",
       "status": "covered",
-      "scenario": "front-register-skipped",
+      "scenario": "secretary-register-skipped",
       "signal": {
         "type": "log",
-        "name": "front.socket_register_skipped"
+        "name": "secretary.socket_register_skipped"
       }
     },
     {
@@ -1208,27 +1208,27 @@
       }
     },
     {
-      "id": "voice.hook.recordFrontSendMessage",
+      "id": "voice.hook.recordSecretarySendMessage",
       "component": "voice.hook",
       "kind": "hook",
-      "source": "voice/hooks/gate-front-send-message.mjs",
+      "source": "voice/hooks/gate-secretary-send-message.mjs",
       "status": "covered",
-      "scenario": "front-message-lifecycle",
+      "scenario": "secretary-message-lifecycle",
       "signal": {
         "type": "log",
-        "name": "front.message_recorded"
+        "name": "secretary.message_recorded"
       }
     },
     {
-      "id": "voice.hook.clearFrontSendMessage",
+      "id": "voice.hook.clearSecretarySendMessage",
       "component": "voice.hook",
       "kind": "hook",
-      "source": "voice/hooks/gate-front-send-message.mjs",
+      "source": "voice/hooks/gate-secretary-send-message.mjs",
       "status": "covered",
-      "scenario": "front-message-lifecycle",
+      "scenario": "secretary-message-lifecycle",
       "signal": {
         "type": "log",
-        "name": "front.message_cleared"
+        "name": "secretary.message_cleared"
       }
     },
     {
@@ -1244,15 +1244,15 @@
       }
     },
     {
-      "id": "voice.front.front.escalation_lock_recovered",
-      "component": "voice.front",
+      "id": "voice.secretary.secretary.escalation_lock_recovered",
+      "component": "voice.secretary",
       "kind": "lock_recovery",
-      "source": "voice/src/front-escalations.mjs",
+      "source": "voice/src/secretary-escalations.mjs",
       "status": "covered",
-      "scenario": "front-stale-lock-recovery",
+      "scenario": "secretary-stale-lock-recovery",
       "signal": {
         "type": "counter",
-        "name": "voice_front_escalation_lock_recovered"
+        "name": "voice_secretary_escalation_lock_recovered"
       }
     }
   ]

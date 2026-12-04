@@ -5,9 +5,9 @@ import net from 'node:net';
 import { chmodSync } from 'node:fs';
 import { InboxDelivery } from '../voice/src/inbox-delivery.mjs';
 import { SessionSocketTransport } from '../voice/src/session-socket-transport.mjs';
-import { registerFrontSocket } from '../voice/hooks/register-front-socket.mjs';
-import { acquireEscalationLock, reserveEscalation, finishEscalation } from '../voice/src/front-escalations.mjs';
-import { gateFrontSendMessage, recordFrontSendMessage, clearFrontSendMessage } from '../voice/hooks/gate-front-send-message.mjs';
+import { registerSecretarySocket } from '../voice/hooks/register-secretary-socket.mjs';
+import { acquireEscalationLock, reserveEscalation, finishEscalation } from '../voice/src/secretary-escalations.mjs';
+import { gateSecretarySendMessage, recordSecretarySendMessage, clearSecretarySendMessage } from '../voice/hooks/gate-secretary-send-message.mjs';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
@@ -205,13 +205,13 @@ export function enumerateAll({ executor = enumerateExecutor(), sources = {} } = 
   for (const e of group(enumerateEvents(src('voice/src/blocked-alerts.mjs')), 'blocked-alert events')) {
     add(`voice.alerts.${e}`, 'voice.alerts', 'alert_transition', 'voice/src/blocked-alerts.mjs');
   }
-  for (const e of enumerateEvents(src('voice/src/front-escalations.mjs'))) {
-    add(`voice.front.${e}`, 'voice.front', 'lock_recovery', 'voice/src/front-escalations.mjs');
+  for (const e of enumerateEvents(src('voice/src/secretary-escalations.mjs'))) {
+    add(`voice.secretary.${e}`, 'voice.secretary', 'lock_recovery', 'voice/src/secretary-escalations.mjs');
   }
-  for (const file of ['voice/hooks/stop-voice-reply.mjs', 'voice/hooks/inject-voice-inbox.mjs', 'voice/hooks/register-front-socket.mjs', 'voice/hooks/gate-front-send-message.mjs']) {
+  for (const file of ['voice/hooks/stop-voice-reply.mjs', 'voice/hooks/inject-voice-inbox.mjs', 'voice/hooks/register-secretary-socket.mjs', 'voice/hooks/gate-secretary-send-message.mjs']) {
     for (const name of group(enumerateExports(src(file)), 'hook exports')) add(`voice.hook.${name}`, 'voice.hook', 'hook', file);
   }
-  for (const e of enumerateEvents(src('voice/hooks/register-front-socket.mjs'))) add(`voice.session.${e}`, 'voice.session', 'session_transition', 'voice/hooks/register-front-socket.mjs');
+  for (const e of enumerateEvents(src('voice/hooks/register-secretary-socket.mjs'))) add(`voice.session.${e}`, 'voice.session', 'session_transition', 'voice/hooks/register-secretary-socket.mjs');
   for (const name of group(enumerateInboxStates(src('voice/src/inbox.mjs')), 'inbox states')) {
     add(`voice.inbox.state.${name}`, 'voice.inbox.state', 'state_entered', 'voice/src/inbox.mjs');
   }
@@ -429,7 +429,7 @@ async function hookScenario(env, mode) {
   const identity = { sessionId: 'fake-orch-session', terminalId: 'fake-terminal', interactivePid: process.pid };
   const isSocket = ['socket', 'socket-version', 'fallback', 'unacked'].includes(mode);
   const socketFrames = [];
-  const udsPath = path.join(stateDir, 'front.sock');
+  const udsPath = path.join(stateDir, 'secretary.sock');
   const uds = net.createServer(connection => { let text = ''; connection.on('data', data => text += data); connection.on('end', () => socketFrames.push(JSON.parse(text))); });
   if (['socket', 'socket-version', 'unacked'].includes(mode)) {
     uds.listen(udsPath); await once(uds, 'listening'); chmodSync(udsPath, 0o600);
@@ -454,7 +454,7 @@ async function hookScenario(env, mode) {
   const telemetry = createTelemetry({ env, maxInFlight: 32 });
   const server = createAppServer({
     config: { ...loadConfig({ PORT: '0', VOICE_MODE: 'client', VOICE_STATE_DIR: stateDir,
-      VOICE_SETTINGS_PATH: path.join(stateDir, 'settings.json'), VOICE_ORCH_TERMINAL: 'front', VOICE_ORCH_TRANSPORT: isSocket ? 'auto' : 'hc' }), transcriptGraceMs: 0, transcriptMaxGraceMs: 0 },
+      VOICE_SETTINGS_PATH: path.join(stateDir, 'settings.json'), VOICE_ORCH_TERMINAL: 'secretary', VOICE_ORCH_TRANSPORT: isSocket ? 'auto' : 'hc' }), transcriptGraceMs: 0, transcriptMaxGraceMs: 0 },
     apiKey: 'fake-monitoring-api-key', hookToken: token, telemetry, now: () => now,
     WebSocketImpl: /** @type {typeof WebSocket} */ (/** @type {unknown} */ (FakeSideband)),
     readTargetImpl: async () => ({ state: 'live', address: identity.terminalId, status: { app: 'claude-code', state: 'idle' } }),
@@ -475,8 +475,8 @@ async function hookScenario(env, mode) {
     const port = /** @type {import('node:net').AddressInfo} */ (server.address()).port;
     const origin = `http://127.0.0.1:${port}`;
     if (['socket', 'socket-version', 'unacked'].includes(mode)) {
-      await registerFrontSocket({ input: { session_id: identity.sessionId, source: 'startup' },
-        env: { VOICE_ORCH_TERMINAL: 'front', VOICE_STATE_DIR: stateDir, PORT: String(port), CLAUDE_CODE_MESSAGING_SOCKET: udsPath },
+      await registerSecretarySocket({ input: { session_id: identity.sessionId, source: 'startup' },
+        env: { VOICE_ORCH_TERMINAL: 'secretary', VOICE_STATE_DIR: stateDir, PORT: String(port), CLAUDE_CODE_MESSAGING_SOCKET: udsPath },
         identityImpl: async () => identity, execImpl: async () => ({ stdout: mode === 'socket-version' ? '99.0.0' : '2.1.336' }) });
     }
     const created = await fetch(`${origin}/api/session`, { method: 'POST', headers: { Origin: origin },
@@ -622,7 +622,7 @@ async function socketRecoveryScenario(env) {
   let now = 1000;
   /** @type {() => void} */
   let timer = () => { throw new Error('mock ack timer was not armed'); };
-  const identity = { terminalId: 'front', sessionId: 'session', interactivePid: 42 };
+  const identity = { terminalId: 'secretary', sessionId: 'session', interactivePid: 42 };
   const inbox = new VoiceInbox({ stateDir, now: () => now });
   const queue = new InboxDelivery({ inbox, telemetry, now: () => now,
     getSettings: () => ({ ...DEFAULT_SETTINGS, orchTransport: 'auto' }),
@@ -632,7 +632,7 @@ async function socketRecoveryScenario(env) {
     transport: { send: () => { throw new Error('must not fall back'); } },
   });
   try {
-    inbox.create({ id: 'recovery', sessionId: 'call', targetName: 'front', transcript: 'Fake request' });
+    inbox.create({ id: 'recovery', sessionId: 'call', targetName: 'secretary', transcript: 'Fake request' });
     const pending = queue.poll(); await new Promise(resolve => setImmediate(resolve));
     now += DEFAULT_SETTINGS.requestTimeoutMs; assert.ok(timer); timer(); await pending;
     queue.breaker.recordUnacked();
@@ -643,28 +643,28 @@ async function socketRecoveryScenario(env) {
 }
 
 /** @param {NodeJS.ProcessEnv} env */
-async function frontMessageLifecycle(env) {
-  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'monitoring-front-policy-'));
+async function secretaryMessageLifecycle(env) {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'monitoring-secretary-policy-'));
   const telemetry = createTelemetry({ env, maxInFlight: 32 });
   const inbox = new VoiceInbox({ stateDir });
-  const identity = { sessionId: 'front-session', terminalId: 'front-terminal', interactivePid: 42 };
+  const identity = { sessionId: 'secretary-session', terminalId: 'secretary-terminal', interactivePid: 42 };
   const input = { session_id: identity.sessionId, hook_event_name: 'PreToolUse', tool_name: 'SendMessage', tool_use_id: 'monitoring',
     tool_input: { to: 'orch', message: '[voice-escalation:v-monitoring] Fake request.' } };
   const options = { env: { ...env, VOICE_STATE_DIR: stateDir }, telemetry };
   try {
-    inbox.create({ id: 'v-monitoring', targetName: 'front', sessionId: 'call', transcript: 'Fake request' });
+    inbox.create({ id: 'v-monitoring', targetName: 'secretary', sessionId: 'call', transcript: 'Fake request' });
     inbox.deliver('v-monitoring', 'session-socket', identity); inbox.ack('v-monitoring', identity);
-    assert.equal((await gateFrontSendMessage({ ...options, input })).hookSpecificOutput.permissionDecision, 'allow');
-    assert.equal(await clearFrontSendMessage({ ...options, input: { ...input, hook_event_name: 'PostToolUseFailure' } }), true);
-    await gateFrontSendMessage({ ...options, input });
-    assert.equal(await recordFrontSendMessage({ ...options, input: { ...input, hook_event_name: 'PostToolUse' } }), true);
+    assert.equal((await gateSecretarySendMessage({ ...options, input })).hookSpecificOutput.permissionDecision, 'allow');
+    assert.equal(await clearSecretarySendMessage({ ...options, input: { ...input, hook_event_name: 'PostToolUseFailure' } }), true);
+    await gateSecretarySendMessage({ ...options, input });
+    assert.equal(await recordSecretarySendMessage({ ...options, input: { ...input, hook_event_name: 'PostToolUse' } }), true);
     return () => { telemetry.close(); rmSync(stateDir, { recursive: true, force: true }); };
   } catch (error) { telemetry.close(); rmSync(stateDir, { recursive: true, force: true }); throw error; }
 }
 
 /** @param {NodeJS.ProcessEnv} env */
-function frontStaleLockScenario(env) {
-  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'monitoring-front-lock-'));
+function secretaryStaleLockScenario(env) {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'monitoring-secretary-lock-'));
   const telemetry = createTelemetry({ env, maxInFlight: 32 });
   const now = Date.now();
   try {
@@ -685,18 +685,18 @@ export const scenarios = {
   'telemetry-span': async env => { const t = createTelemetry({ env }); t.startSpan('monitoring.coverage.probe').end(); await t.flush(); return () => t.close(); },
   'telemetry-counter': async env => { const t = createTelemetry({ env }); t.counter('monitoring.coverage.probe'); await t.flush(); return () => t.close(); },
   'telemetry-log': async env => { const t = createTelemetry({ env }); t.log('monitoring.coverage.probe'); await t.flush(); return () => t.close(); },
-  'front-stale-lock-recovery': env => frontStaleLockScenario(env),
-  'front-message-lifecycle': env => frontMessageLifecycle(env),
+  'secretary-stale-lock-recovery': env => secretaryStaleLockScenario(env),
+  'secretary-message-lifecycle': env => secretaryMessageLifecycle(env),
   'voice-socket-recovery': env => socketRecoveryScenario(env),
   'voice-socket-version': env => hookScenario(env, 'socket-version'),
   'voice-socket-delivered': env => hookScenario(env, 'socket'),
   'voice-socket-fallback': env => hookScenario(env, 'fallback'),
   'voice-socket-unacked': env => hookScenario(env, 'unacked'),
   'voice-escalation-update': env => hookScenario(env, 'update'),
-  'front-message-policy': async env => { await gateFrontSendMessage({ input: {}, env }); },
-  'front-register-skipped': async env => {
+  'secretary-message-policy': async env => { await gateSecretarySendMessage({ input: {}, env }); },
+  'secretary-register-skipped': async env => {
     let now = 0;
-    await registerFrontSocket({ input: { session_id: 'fake' }, env: { ...env, VOICE_ORCH_TERMINAL: 'front', CLAUDE_CODE_MESSAGING_SOCKET: '/fake/socket' },
+    await registerSecretarySocket({ input: { session_id: 'fake' }, env: { ...env, VOICE_ORCH_TERMINAL: 'secretary', CLAUDE_CODE_MESSAGING_SOCKET: '/fake/socket' },
       now: () => now, sleep: async ms => { now += ms; }, identityImpl: async () => null });
   },
   'voice-request-answered': env => bridgeScenario(env, 'answered'),

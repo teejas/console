@@ -33,7 +33,7 @@ test('operator canary runs every phase with mocked hc/socket and always cleans i
     },
   });
   assert.equal(result.ok, true); assert.equal(result.probes.length, 5); assert.deepEqual(calls.at(-1), ['kill', name]);
-  assert.ok(calls.every(args => !args.includes('front') && !args.includes('orch')));
+  assert.ok(calls.every(args => !args.includes('secretary') && !args.includes('orch')));
 });
 test('canary times out safely and kills only the disposable session; startup failures clean without kill', async () => {
   for (const startupFails of [false, true]) {

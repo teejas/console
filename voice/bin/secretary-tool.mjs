@@ -50,7 +50,7 @@ export async function readNotes(file) {
     return (await fd.readFile('utf8'));
   } finally { await fd.close(); }
 }
-export async function frontTool(argv, { env = process.env, execImpl = exec, tailImpl = transcriptTail, readNotesImpl = readNotes } = {}) {
+export async function secretaryTool(argv, { env = process.env, execImpl = exec, tailImpl = transcriptTail, readNotesImpl = readNotes } = {}) {
   const [command, ...args] = argv;
   if (!Object.hasOwn(schemas, command)) throw new Error('invalid_arguments');
   const parsed = parseArgs({ args, strict: true, allowPositionals: command === 'hc-get', options:
@@ -91,6 +91,6 @@ export async function frontTool(argv, { env = process.env, execImpl = exec, tail
   return todoit(api, ['queue', 'list'].includes(api) ? { limit: 10 } : values);
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  try { process.stdout.write(await frontTool(process.argv.slice(2))); }
-  catch { process.stderr.write('front-tool: request rejected or source unavailable\n'); process.exitCode = 1; }
+  try { process.stdout.write(await secretaryTool(process.argv.slice(2))); }
+  catch { process.stderr.write('secretary-tool: request rejected or source unavailable\n'); process.exitCode = 1; }
 }

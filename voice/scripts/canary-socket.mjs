@@ -12,7 +12,7 @@ import { sendToSession } from '../bin/send-to-session.mjs';
 const exec = promisify(execFile);
 
 // The probe records hook input locally and always denies SendMessage. No real
-// peer receives canary traffic; front and orch are never addressed by hc.
+// peer receives canary traffic; secretary and orch are never addressed by hc.
 export const probeSource = `
 import { appendFileSync, writeFileSync } from 'node:fs';
 let text='';for await(const chunk of process.stdin)text+=chunk;

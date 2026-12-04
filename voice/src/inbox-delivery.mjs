@@ -112,7 +112,7 @@ export class InboxDelivery {
 
   onTargetStop(terminalId, ts = this.now()) {
     for (const entry of this.inbox.entries.values()) {
-      if (entry.targetName !== 'front' || this.inbox.state(entry) !== 'acked' || entry.terminalId !== terminalId
+      if (entry.targetName !== 'secretary' || this.inbox.state(entry) !== 'acked' || entry.terminalId !== terminalId
           || !Number.isFinite(entry.ackedAtMs) || entry.ackedAtMs >= ts || this.unansweredStops.has(entry.id)) continue;
       const ackedAtMs = entry.ackedAtMs;
       const timer = this.setTimer(() => {

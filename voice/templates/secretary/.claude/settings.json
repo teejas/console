@@ -2,7 +2,7 @@
   "model": "claude-sonnet-5-5",
   "effortLevel": "medium",
   "env": {
-    "VOICE_ORCH_TERMINAL": "front",
+    "VOICE_ORCH_TERMINAL": "secretary",
     "VOICE_ESCALATION_TARGET": "orch",
     "VOICE_TODOIT_HOST": "",
     "VOICE_TODOIT_BIN": "todoit",
@@ -12,7 +12,7 @@
     "defaultMode": "dontAsk",
     "allow": [
       "SendMessage",
-      "Bash(node /path/to/console/voice/bin/front-tool.mjs *)",
+      "Bash(node /path/to/console/voice/bin/secretary-tool.mjs *)",
       "Bash(node /path/to/console/voice/bin/inbox-check.mjs *)"
     ],
     "deny": [
@@ -43,7 +43,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node /path/to/console/voice/hooks/register-front-socket.mjs",
+            "command": "node /path/to/console/voice/hooks/register-secretary-socket.mjs",
             "timeout": 10
           }
         ]
@@ -55,7 +55,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node /path/to/console/voice/hooks/gate-front-send-message.mjs || exit 2",
+            "command": "node /path/to/console/voice/hooks/gate-secretary-send-message.mjs || exit 2",
             "onFailure": "block",
             "timeout": 10
           }
@@ -79,7 +79,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node /path/to/console/voice/hooks/gate-front-send-message.mjs --record-sent",
+            "command": "node /path/to/console/voice/hooks/gate-secretary-send-message.mjs --record-sent",
             "timeout": 10
           }
         ]
@@ -100,7 +100,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node /path/to/console/voice/hooks/gate-front-send-message.mjs --clear-reserved",
+            "command": "node /path/to/console/voice/hooks/gate-secretary-send-message.mjs --clear-reserved",
             "timeout": 10
           }
         ]

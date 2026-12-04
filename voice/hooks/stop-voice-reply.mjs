@@ -42,7 +42,7 @@ export async function stopVoiceReply({ input, env = process.env, fetchImpl = fet
     if (reply || updates.length) {
       const replyBody = reply ? { ...reply, spokenText: spokenReply(reply.message) } : null;
       // Existing orch hooks must still speak to a pre-Phase-2 server during pull.
-      const payload = env.VOICE_ORCH_TERMINAL !== 'front' && replyBody && !updates.length
+      const payload = env.VOICE_ORCH_TERMINAL !== 'secretary' && replyBody && !updates.length
         ? { ...replyBody, ...identity, hookEvent, orch_session_id: input.session_id }
         : { ...identity, hookEvent, orch_session_id: input.session_id, ...(replyBody ? { reply: replyBody } : {}), updates };
       const result = await hookPost('stop', payload, { env, fetchImpl, signal });
@@ -52,8 +52,8 @@ export async function stopVoiceReply({ input, env = process.env, fetchImpl = fet
       const result = await hookPost('claim', { ...identity, hookEvent: 'Stop' }, { env, fetchImpl, signal });
       if (result.ok && result.entry) return reminder(result.entry, 'Stop');
       // A successful claim with no entry already recorded Stop idle state on the server.
-      if (result.ok && env.VOICE_ORCH_TERMINAL !== 'front') return answered;
-      // With no continuation, front state is the last POST in the hook.
+      if (result.ok && env.VOICE_ORCH_TERMINAL !== 'secretary') return answered;
+      // With no continuation, secretary state is the last POST in the hook.
     }
     try { await hookPost('state', { ...identity, hookEvent }, { env, fetchImpl, signal }); } catch {}
     return answered;

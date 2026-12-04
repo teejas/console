@@ -1,4 +1,4 @@
-import { reserveEscalation, finishEscalation } from '../src/front-escalations.mjs';
+import { reserveEscalation, finishEscalation } from '../src/secretary-escalations.mjs';
 import net from 'node:net';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -1146,45 +1146,45 @@ test('SIGTERM exits within ~2.5 s when the OTLP sink hangs', async t => {
 });
 
 
-test('phase2 terminal authority ignores foreign hooks and re-resolves a restarted front', async t => {
+test('phase2 terminal authority ignores foreign hooks and re-resolves a restarted secretary', async t => {
   let time = Date.now();
-  let address = 'term-front';
-  const f = await fixture(t, { now: () => time, env: { VOICE_ORCH_TERMINAL: 'front' }, sendResult: { status: 'busy' },
+  let address = 'term-secretary';
+  const f = await fixture(t, { now: () => time, env: { VOICE_ORCH_TERMINAL: 'secretary' }, sendResult: { status: 'busy' },
     readTargetImpl: async () => ({ state: 'live', address, status: { app: 'claude-code', state: 'idle' } }) });
   await f.create(); const request = await f.delegate();
   const post = (route, body) => fetch(`${f.url}/internal/hook/${route}`, { method: 'POST',
     headers: { Authorization: `Bearer ${hookToken}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-  const identity = { sessionId: 'front-1', terminalId: 'term-orch', interactivePid: 42 };
+  const identity = { sessionId: 'secretary-1', terminalId: 'term-orch', interactivePid: 42 };
   for (const route of ['state', 'claim']) {
     const result = await post(route, { ...identity, hookEvent: 'PostToolUse' }); assert.equal((await result.json()).ignored, true);
   }
   for (const route of ['ack', 'stop', 'register']) assert.equal((await post(route, { ...identity, id: request.requestId, message: 'forged' })).status, 409);
   assert.equal(readInbox(f.stateDir).get(request.requestId).state, 'pending');
-  time += 3001; address = 'term-front-2';
+  time += 3001; address = 'term-secretary-2';
   const good = { ...identity, terminalId: address, hookEvent: 'PostToolUse' };
   const claimed = await (await post('claim', good)).json(); assert.equal(claimed.entry.id, request.requestId);
-  const status = await (await fetch(`${f.url}/api/session/live_test1/status`)).json(); assert.equal(status.target.terminal, 'front');
+  const status = await (await fetch(`${f.url}/api/session/live_test1/status`)).json(); assert.equal(status.target.terminal, 'secretary');
 });
 
 test('phase2 registration, real socket delivery and restart/post-call updates preserve floor-gated replies', async t => {
   let offset = 0;
   const clock = () => Date.now() + offset;
-  let address = 'front-terminal';
-  const f = await fixture(t, { now: clock, env: { VOICE_ORCH_TERMINAL: 'front', VOICE_ORCH_TRANSPORT: 'auto' },
+  let address = 'secretary-terminal';
+  const f = await fixture(t, { now: clock, env: { VOICE_ORCH_TERMINAL: 'secretary', VOICE_ORCH_TRANSPORT: 'auto' },
     readTargetImpl: async () => ({ state: 'live', address, status: { app: 'claude-code', state: 'idle' } }) });
-  const sock = path.join(f.stateDir, 'front.sock'), frames = [];
+  const sock = path.join(f.stateDir, 'secretary.sock'), frames = [];
   const uds = net.createServer(socket => { let text = ''; socket.on('data', data => text += data); socket.on('end', () => { frames.push(JSON.parse(text)); f.bus.emit('change'); }); });
   uds.listen(sock); await once(uds, 'listening'); chmodSync(sock, 0o600);
   t.after(() => new Promise(resolve => uds.close(resolve)));
   const post = (route, body, extra = {}) => fetch(`${f.url}/internal/hook/${route}`, { method: 'POST',
     headers: { Authorization: `Bearer ${hookToken}`, 'Content-Type': 'application/json', ...extra }, body: JSON.stringify(body) });
-  let identity = { sessionId: 'front-session', terminalId: address, interactivePid: process.pid };
+  let identity = { sessionId: 'secretary-session', terminalId: address, interactivePid: process.pid };
   const registration = { ...identity, socketPath: sock, claudeVersion: '2.1.336' };
   assert.equal((await post('register', registration, { Authorization: 'Bearer wrong' })).status, 403);
   assert.equal((await post('register', registration, { 'X-Forwarded-For': '192.0.2.1' })).status, 403);
   assert.equal((await post('register', { ...registration, socketPath: 'relative' })).status, 400);
   assert.equal((await post('register', registration)).status, 200);
-  assert.equal(statSync(path.join(f.stateDir, 'front-socket.json')).mode & 0o777, 0o600);
+  assert.equal(statSync(path.join(f.stateDir, 'secretary-socket.json')).mode & 0o777, 0o600);
   await f.create();
   const client = f.upstream.clients[0];
   client.send({ type: 'session.input_transcript.delta', start_ms: 1000, end_ms: 1100, delta: 'A socket request.' });
@@ -1197,9 +1197,9 @@ test('phase2 registration, real socket delivery and restart/post-call updates pr
   assert.equal(f.requests.length, 0);
   client.send({ type: 'session.input_transcript.delta', start_ms: 1400, end_ms: 1500, delta: 'Still speaking.' });
   reserveEscalation(f.stateDir, entry.id, 'test', clock()); finishEscalation(f.stateDir, entry.id, 'test', true, clock());
-  offset += 3001; address = 'front-restarted'; identity = { ...identity, terminalId: address, sessionId: 'front-session-2' };
+  offset += 3001; address = 'secretary-restarted'; identity = { ...identity, terminalId: address, sessionId: 'secretary-session-2' };
   assert.equal((await post('register', { ...identity, socketPath: sock, claudeVersion: '99.0.0' })).status, 200);
-  assert.ok(f.logs.some(row => row.event === 'front.socket_version_changed'));
+  assert.ok(f.logs.some(row => row.event === 'secretary.socket_version_changed'));
   assert.equal((await post('stop', { ...identity, id: entry.id, message: 'Work completed.', update: true })).status, 200);
   assert.equal(readInbox(f.stateDir).get(entry.id).updates[0].replyState, 'queued');
   const close = await fetch(`${f.url}/api/session/live_test1/close`, { method: 'POST', headers: { Origin: f.url } }); assert.equal(close.status, 200);
@@ -1215,25 +1215,25 @@ test('phase2 registration, real socket delivery and restart/post-call updates pr
 });
 
 test('phase2 state lazily registers a socket after startup classification races', async t => {
-  const f = await fixture(t, { env: { VOICE_ORCH_TERMINAL: 'front' } });
+  const f = await fixture(t, { env: { VOICE_ORCH_TERMINAL: 'secretary' } });
   const sock = path.join(f.stateDir, 'lazy.sock');
   const uds = net.createServer(socket => socket.end()); uds.listen(sock); await once(uds, 'listening'); chmodSync(sock, 0o600);
   t.after(() => new Promise(resolve => uds.close(resolve)));
   const response = await fetch(`${f.url}/internal/hook/state`, { method: 'POST',
     headers: { Authorization: `Bearer ${hookToken}`, 'Content-Type': 'application/json' }, body: JSON.stringify({
       sessionId: 'lazy-session', terminalId: 'fake-orch', interactivePid: process.pid, hookEvent: 'PostToolUse', socketPath: sock }) });
-  assert.equal(response.status, 200); assert.equal(JSON.parse(readFileSync(path.join(f.stateDir, 'front-socket.json'), 'utf8')).sessionId, 'lazy-session');
+  assert.equal(response.status, 200); assert.equal(JSON.parse(readFileSync(path.join(f.stateDir, 'secretary-socket.json'), 'utf8')).sessionId, 'lazy-session');
 });
 
 
 test('phase27 one batched Stop answers the active turn and records only sent escalation updates', async t => {
   let time = Date.now();
-  const identity = { sessionId: 'front-session', terminalId: 'fake-orch', interactivePid: process.pid };
-  const f = await fixture(t, { now: () => time, env: { VOICE_ORCH_TERMINAL: 'front' }, sendResult: { status: 'busy' },
+  const identity = { sessionId: 'secretary-session', terminalId: 'fake-orch', interactivePid: process.pid };
+  const f = await fixture(t, { now: () => time, env: { VOICE_ORCH_TERMINAL: 'secretary' }, sendResult: { status: 'busy' },
     prepareStateDir: dir => {
       const seed = new VoiceInbox({ stateDir: dir, now: () => time - 7_200_000 });
       for (const id of ['v-escalated', 'v-not-escalated']) {
-        seed.create({ id, sessionId: 'live_test1', transcript: 'Fixture escalation', targetName: 'front' });
+        seed.create({ id, sessionId: 'live_test1', transcript: 'Fixture escalation', targetName: 'secretary' });
         seed.deliver(id, 'hc-send', identity); seed.ack(id, identity); seed.answer(id, { spokenText: 'Receipt.', replySpoken: true });
       }
       reserveEscalation(dir, 'v-escalated', 'seed', time - 7_200_000); finishEscalation(dir, 'v-escalated', 'seed', true, time - 7_200_000);
@@ -1244,7 +1244,7 @@ test('phase27 one batched Stop answers the active turn and records only sent esc
   assert.equal((await post('claim', { hookEvent: 'PostToolUse' })).status, 200);
   time += 1;
   const posts = [];
-  const output = await stopVoiceReply({ env: { VOICE_ORCH_TERMINAL: 'front', VOICE_STATE_DIR: f.stateDir, PORT: new URL(f.url).port },
+  const output = await stopVoiceReply({ env: { VOICE_ORCH_TERMINAL: 'secretary', VOICE_STATE_DIR: f.stateDir, PORT: new URL(f.url).port },
     identityImpl: async () => identity, input: { session_id: identity.sessionId, hook_event_name: 'Stop', last_assistant_message:
       `[voice-update:v-escalated] Work completed.\n[voice-reply:${request.requestId}] Answer B.\n[voice-update:v-not-escalated] Forged update.` },
     fetchImpl: (url, init) => { posts.push(url); return fetch(url, init); } });
@@ -1264,14 +1264,14 @@ test('phase27 one batched Stop answers the active turn and records only sent esc
 for (const tagged of [true, false]) test(`phase27 Stop-claim continuation beyond five seconds ${tagged ? 'answers safely' : 'releases an unanswered queue'}`, async t => {
   let time = Date.now(), seq = 0;
   const timers = new Map();
-  const f = await fixture(t, { now: () => time, env: { VOICE_ORCH_TERMINAL: 'front' }, sendResult: { status: 'busy' },
+  const f = await fixture(t, { now: () => time, env: { VOICE_ORCH_TERMINAL: 'secretary' }, sendResult: { status: 'busy' },
     deliverySetTimer: (fn, ms) => { timers.set(++seq, { fn, at: time + ms }); return seq; }, deliveryClearTimer: id => timers.delete(id),
     prepareStateDir: dir => {
       const seed = new VoiceInbox({ stateDir: dir, now: () => time });
-      for (const id of ['v-claimed', 'v-next']) seed.create({ id, sessionId: 'live_test1', transcript: 'Fixture pending', targetName: 'front' });
+      for (const id of ['v-claimed', 'v-next']) seed.create({ id, sessionId: 'live_test1', transcript: 'Fixture pending', targetName: 'secretary' });
     } });
   await f.create(); await until(f.bus, () => f.requests.length >= 1); await new Promise(resolve => setImmediate(resolve));
-  const identity = { sessionId: 'front-session', terminalId: 'fake-orch', interactivePid: process.pid };
+  const identity = { sessionId: 'secretary-session', terminalId: 'fake-orch', interactivePid: process.pid };
   const post = (route, body) => fetch(`${f.url}/internal/hook/${route}`, { method: 'POST', headers: { Authorization: `Bearer ${hookToken}` }, body: JSON.stringify({ ...identity, ...body }) });
   const claim = await (await post('claim', { hookEvent: 'Stop' })).json(); assert.equal(claim.entry.id, 'v-claimed');
   assert.ok(f.logs.some(row => row.event === 'orch.hook_state' && row.hookEvent === 'Stop-claim' && row.state === 'working'));
@@ -1289,8 +1289,8 @@ for (const tagged of [true, false]) test(`phase27 Stop-claim continuation beyond
 
 test('phase27 foreign hook mismatch re-resolution is shared and throttled for three seconds', async t => {
   let time = Date.now(), reads = 0;
-  const f = await fixture(t, { now: () => time, env: { VOICE_ORCH_TERMINAL: 'front' }, readTargetImpl: async () => {
-    reads++; return { state: 'live', address: 'front-terminal', status: { app: 'claude-code', state: 'idle' } };
+  const f = await fixture(t, { now: () => time, env: { VOICE_ORCH_TERMINAL: 'secretary' }, readTargetImpl: async () => {
+    reads++; return { state: 'live', address: 'secretary-terminal', status: { app: 'claude-code', state: 'idle' } };
   } });
   const post = terminalId => fetch(`${f.url}/internal/hook/state`, { method: 'POST', headers: { Authorization: `Bearer ${hookToken}` },
     body: JSON.stringify({ sessionId: 'fixture', terminalId, interactivePid: 42, hookEvent: 'PostToolUse' }) });
@@ -1298,5 +1298,5 @@ test('phase27 foreign hook mismatch re-resolution is shared and throttled for th
   assert.equal(reads, 1); for (const response of responses) assert.equal((await response.json()).ignored, true);
   time += 2999; await post('foreign-terminal'); assert.equal(reads, 1);
   time += 1; await post('foreign-terminal'); assert.equal(reads, 2);
-  assert.equal((await (await post('front-terminal')).json()).ignored, undefined); assert.equal(reads, 2);
+  assert.equal((await (await post('secretary-terminal')).json()).ignored, undefined); assert.equal(reads, 2);
 });

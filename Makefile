@@ -62,4 +62,4 @@ voice-tls-rogue-test:
 
 .PHONY: test-phase2
 test-phase2:
-	$(NODE) --test voice/test/*phase2*.test.mjs voice/test/session-socket-transport.test.mjs voice/test/front-tool.test.mjs
+	$(NODE) --test voice/test/*phase2*.test.mjs voice/test/session-socket-transport.test.mjs voice/test/secretary-tool.test.mjs

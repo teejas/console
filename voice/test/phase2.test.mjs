@@ -8,12 +8,12 @@ import { VoiceInbox, readInbox } from '../src/inbox.mjs';
 import { InboxDelivery, SocketCircuitBreaker } from '../src/inbox-delivery.mjs';
 import { DEFAULT_SETTINGS, validateSettings } from '../src/settings-schema.mjs';
 import { loadConfig } from '../src/config.mjs';
-import { reserveEscalation, finishEscalation } from '../src/front-escalations.mjs';
-import { gateFrontSendMessage } from '../hooks/gate-front-send-message.mjs';
-import { registerFrontSocket } from '../hooks/register-front-socket.mjs';
+import { reserveEscalation, finishEscalation } from '../src/secretary-escalations.mjs';
+import { gateSecretarySendMessage } from '../hooks/gate-secretary-send-message.mjs';
+import { registerSecretarySocket } from '../hooks/register-secretary-socket.mjs';
 import { injectVoiceInbox } from '../hooks/inject-voice-inbox.mjs';
 import { stopVoiceReply } from '../hooks/stop-voice-reply.mjs';
-const identity = { terminalId: 'term-front', sessionId: 'session-front', interactivePid: 42 };
+const identity = { terminalId: 'term-secretary', sessionId: 'session-secretary', interactivePid: 42 };
 const target = { state: 'live', address: identity.terminalId, status: { app: 'claude-code', state: 'idle' } };
 const turn = () => new Promise(resolve => setImmediate(resolve));
 function fixture(t, options = {}) {
@@ -33,7 +33,7 @@ function fixture(t, options = {}) {
     await turn();
   };
   return { dir, inbox, queue, timers, logs, notices, metrics, advance,
-    create: (id = 'v-1') => inbox.create({ id, transcript: 'private utterance', sessionId: 'call', targetName: 'front' }),
+    create: (id = 'v-1') => inbox.create({ id, transcript: 'private utterance', sessionId: 'call', targetName: 'secretary' }),
     get now() { return now; }, set mode(value) { mode = value; }, get hcCalls() { return hcCalls; } };
 }
 test('socket ack persists delivery before write, excludes hook claims, and resets the breaker', async t => {
@@ -111,7 +111,7 @@ test('post-call updates persist, cap, expire and surface silently independently 
   assert.equal(recovered.unspokenUpdates('next-call').length, 3);
   recovered.markUpdateState('v-1', 'u0', 'spoken'); recovered.markUpdateState('v-1', 'u1', 'surfaced_silent');
   assert.equal(recovered.unspokenUpdates('next-call').length, 1); assert.equal(recovered.markUpdateState('v-1', 'missing', 'spoken'), null);
-  assert.equal(readInbox(f.dir).get('v-1').targetName, 'front');
+  assert.equal(readInbox(f.dir).get('v-1').targetName, 'secretary');
 });
 test('transport config and live settings enum validate without coercion', () => {
   assert.equal(loadConfig({}).orchTransport, 'hc'); assert.equal(loadConfig({ VOICE_ORCH_TRANSPORT: 'auto' }).orchTransport, 'auto');
@@ -125,56 +125,56 @@ test('SendMessage gate permits only exact orchestrator addresses and rejects alt
   const env = { VOICE_STATE_DIR: f.dir };
   const input = { session_id: identity.sessionId, tool_use_id: 'tool', hook_event_name: 'PreToolUse', tool_name: 'SendMessage', tool_input: { to: 'orch', message: '[voice-escalation:v-1] hello' } };
   for (const to of ['orch', '@orch']) {
-    assert.equal((await gateFrontSendMessage({ env, now: () => f.now, input: { ...input, tool_input: { ...input.tool_input, to } } })).hookSpecificOutput.permissionDecision, 'allow');
+    assert.equal((await gateSecretarySendMessage({ env, now: () => f.now, input: { ...input, tool_input: { ...input.tool_input, to } } })).hookSpecificOutput.permissionDecision, 'allow');
     finishEscalation(f.dir, 'v-1', 'tool', false, f.now);
   }
-  for (const to of ['worker', '@find', '@parent', 'uds:/tmp/private', '*', '']) assert.equal((await gateFrontSendMessage({ input: { ...input, tool_input: { ...input.tool_input, to } } })).hookSpecificOutput.permissionDecision, 'deny');
-  for (const bad of [null, {}, { ...input, agent_id: 'child' }, { ...input, tool_input: { ...input.tool_input, options: { session_name: 'orch' } } }]) assert.equal((await gateFrontSendMessage({ input: bad })).hookSpecificOutput.permissionDecision, 'deny');
-  const bomb = { get tool_input() { throw new Error(); } }; assert.equal((await gateFrontSendMessage({ input: bomb })).hookSpecificOutput.permissionDecision, 'deny');
+  for (const to of ['worker', '@find', '@parent', 'uds:/tmp/private', '*', '']) assert.equal((await gateSecretarySendMessage({ input: { ...input, tool_input: { ...input.tool_input, to } } })).hookSpecificOutput.permissionDecision, 'deny');
+  for (const bad of [null, {}, { ...input, agent_id: 'child' }, { ...input, tool_input: { ...input.tool_input, options: { session_name: 'orch' } } }]) assert.equal((await gateSecretarySendMessage({ input: bad })).hookSpecificOutput.permissionDecision, 'deny');
+  const bomb = { get tool_input() { throw new Error(); } }; assert.equal((await gateSecretarySendMessage({ input: bomb })).hookSpecificOutput.permissionDecision, 'deny');
 });
 test('gate process blocks malformed input, missing paths and thrown errors; template pins model and effort', t => {
   for (const stdin of ['bad json', '{}', JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'SendMessage', tool_input: { to: 'worker', message: 'x' } })]) {
-    assert.equal(spawnSync(process.execPath, ['voice/hooks/gate-front-send-message.mjs'], { input: stdin }).status, 2);
+    assert.equal(spawnSync(process.execPath, ['voice/hooks/gate-secretary-send-message.mjs'], { input: stdin }).status, 2);
   }
   assert.equal(spawnSync('/bin/sh', ['-c', 'node /nonexistent/gate.mjs || exit 2']).status, 2);
   const f = fixture(t), live = new VoiceInbox({ stateDir: f.dir });
-  live.create({ id: 'v-process', transcript: 'fixture', sessionId: 'call', targetName: 'front' }); live.deliver('v-process', 'hc-send', identity); live.ack('v-process', identity);
-  const valid = spawnSync(process.execPath, ['voice/hooks/gate-front-send-message.mjs'], { env: { ...process.env, VOICE_STATE_DIR: f.dir }, input: JSON.stringify({ session_id: identity.sessionId, tool_use_id: 'process', hook_event_name: 'PreToolUse', tool_name: 'SendMessage', tool_input: { to: 'orch', message: '[voice-escalation:v-process] x' } }) });
+  live.create({ id: 'v-process', transcript: 'fixture', sessionId: 'call', targetName: 'secretary' }); live.deliver('v-process', 'hc-send', identity); live.ack('v-process', identity);
+  const valid = spawnSync(process.execPath, ['voice/hooks/gate-secretary-send-message.mjs'], { env: { ...process.env, VOICE_STATE_DIR: f.dir }, input: JSON.stringify({ session_id: identity.sessionId, tool_use_id: 'process', hook_event_name: 'PreToolUse', tool_name: 'SendMessage', tool_input: { to: 'orch', message: '[voice-escalation:v-process] x' } }) });
   assert.equal(valid.status, 0);
-  const settings = JSON.parse(readFileSync('voice/templates/front/.claude/settings.json', 'utf8'));
+  const settings = JSON.parse(readFileSync('voice/templates/secretary/.claude/settings.json', 'utf8'));
   assert.equal(settings.model, 'claude-sonnet-5-5'); assert.equal(settings.effortLevel, 'medium'); assert.equal(settings.permissions.defaultMode, 'dontAsk');
   const gate = settings.hooks.PreToolUse[0].hooks[0]; assert.equal(gate.onFailure, 'block'); assert.match(gate.command, /\|\| exit 2$/);
-  const launch = readFileSync('voice/templates/start-front.sh', 'utf8'); assert.match(launch, /--model claude-sonnet-5-5 --effort medium/); assert.match(launch, /crossSessionInbound.*accept/);
+  const launch = readFileSync('voice/templates/start-secretary.sh', 'utf8'); assert.match(launch, /--model claude-sonnet-5-5 --effort medium/); assert.match(launch, /crossSessionInbound.*accept/);
 });
 test('startup registration retries classification, skips children and failures, and reminds after compaction', async t => {
   const f = fixture(t); writeFileSync(path.join(f.dir, 'hook-token'), 'fake-token', { mode: 0o600 });
-  const env = { VOICE_STATE_DIR: f.dir, VOICE_ORCH_TERMINAL: 'front', CLAUDE_CODE_MESSAGING_SOCKET: '/fake/socket' };
+  const env = { VOICE_STATE_DIR: f.dir, VOICE_ORCH_TERMINAL: 'secretary', CLAUDE_CODE_MESSAGING_SOCKET: '/fake/socket' };
   Object.defineProperty(env, 'CLAUDE_CODE_MESSAGING_TOKEN', { get: () => assert.fail('must not read child token') });
   let attempts = 0, now = 0; const posts = [], logs = [];
-  const options = { env, input: { session_id: 'front', source: 'compact' }, identityImpl: async () => ++attempts > 1 ? identity : null,
+  const options = { env, input: { session_id: 'secretary', source: 'compact' }, identityImpl: async () => ++attempts > 1 ? identity : null,
     now: () => now, sleep: async ms => { now += ms; }, execImpl: async () => ({ stdout: '2.1.336 (Claude Code)' }),
     fetchImpl: async (_url, init) => { posts.push(JSON.parse(init.body)); return Response.json({ ok: true }); }, log: row => logs.push(row) };
-  assert.match((await registerFrontSocket(options)).hookSpecificOutput.additionalContext, /Post-compaction/); assert.equal(attempts, 2); assert.equal(posts[0].claudeVersion, '2.1.336');
-  for (const source of ['startup', 'resume', 'clear', 'fork']) assert.equal(await registerFrontSocket({ ...options, input: { session_id: 'front', source } }), null);
-  await registerFrontSocket({ ...options, identityImpl: async () => null }); assert.equal(logs[0].event, 'front.socket_register_skipped');
-  assert.equal(await registerFrontSocket({ ...options, input: { session_id: 'front', agent_id: 'child' } }), null);
-  assert.equal(await registerFrontSocket({ ...options, env: {} }), null);
-  assert.equal(await registerFrontSocket({ ...options, fetchImpl: async () => { throw new Error(); } }), null);
-  await registerFrontSocket({ ...options, execImpl: async () => { throw new Error(); } });
+  assert.match((await registerSecretarySocket(options)).hookSpecificOutput.additionalContext, /Post-compaction/); assert.equal(attempts, 2); assert.equal(posts[0].claudeVersion, '2.1.336');
+  for (const source of ['startup', 'resume', 'clear', 'fork']) assert.equal(await registerSecretarySocket({ ...options, input: { session_id: 'secretary', source } }), null);
+  await registerSecretarySocket({ ...options, identityImpl: async () => null }); assert.equal(logs[0].event, 'secretary.socket_register_skipped');
+  assert.equal(await registerSecretarySocket({ ...options, input: { session_id: 'secretary', agent_id: 'child' } }), null);
+  assert.equal(await registerSecretarySocket({ ...options, env: {} }), null);
+  assert.equal(await registerSecretarySocket({ ...options, fetchImpl: async () => { throw new Error(); } }), null);
+  await registerSecretarySocket({ ...options, execImpl: async () => { throw new Error(); } });
 });
 test('stale socket ack blocks UserPromptSubmit and update Stop posts its original ID', async t => {
   const f = fixture(t); writeFileSync(path.join(f.dir, 'hook-token'), 'fake-token', { mode: 0o600 });
   const env = { VOICE_STATE_DIR: f.dir }, options = { env, identityImpl: async () => identity };
-  const result = await injectVoiceInbox({ ...options, input: { session_id: 'front', hook_event_name: 'UserPromptSubmit', prompt: '[voice:v-1] stale' },
+  const result = await injectVoiceInbox({ ...options, input: { session_id: 'secretary', hook_event_name: 'UserPromptSubmit', prompt: '[voice:v-1] stale' },
     fetchImpl: async () => Response.json({ valid: false, state: 'withdrawn', reason: 'socket_unacked' }, { status: 409 }) });
   assert.equal(result.decision, 'block');
   const posts = [];
-  assert.equal(await stopVoiceReply({ ...options, input: { session_id: 'front', hook_event_name: 'Stop', last_assistant_message: '[voice-update:v-1] Done.' },
+  assert.equal(await stopVoiceReply({ ...options, input: { session_id: 'secretary', hook_event_name: 'Stop', last_assistant_message: '[voice-update:v-1] Done.' },
     fetchImpl: async (_url, init) => { posts.push(JSON.parse(init.body)); return Response.json({ ok: true }); } }), true);
   assert.deepEqual(posts[0].updates, [{ id: 'v-1', message: 'Done.' }]);
 });
 
-test('front stays queued while offline even with the hc rollback transport selected', async t => {
+test('secretary stays queued while offline even with the hc rollback transport selected', async t => {
   const f = fixture(t, { queueWhenTargetDown: true, readTarget: async () => null }); f.mode = 'hc'; f.create();
   await f.queue.poll(); assert.equal(f.hcCalls, 0); assert.equal(f.inbox.entries.get('v-1').state, 'pending');
   assert.deepEqual(f.notices, ['offline']);
@@ -185,11 +185,11 @@ test('gate executable blocks uncaught exceptions and rejections after loading; r
   const input = JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'SendMessage', tool_input: { to: 'orch', message: 'x' } });
   for (const crash of ["throw new Error('fake crash')", "Promise.reject(new Error('fake rejection'))"]) {
     const preloader = path.join(dir, 'crash.mjs');
-    writeFileSync(preloader, `await import(${JSON.stringify(new URL('../hooks/gate-front-send-message.mjs', import.meta.url).href)});setImmediate(()=>{${crash}});`);
-    assert.equal(spawnSync(process.execPath, ['--import', preloader, 'voice/hooks/gate-front-send-message.mjs'], { input }).status, 2);
+    writeFileSync(preloader, `await import(${JSON.stringify(new URL('../hooks/gate-secretary-send-message.mjs', import.meta.url).href)});setImmediate(()=>{${crash}});`);
+    assert.equal(spawnSync(process.execPath, ['--import', preloader, 'voice/hooks/gate-secretary-send-message.mjs'], { input }).status, 2);
   }
-  assert.equal(spawnSync(process.execPath, ['voice/hooks/register-front-socket.mjs'], { input: '{}', env: { PATH: process.env.PATH } }).status, 0);
-  assert.equal(spawnSync(process.execPath, ['voice/hooks/register-front-socket.mjs'], { input: 'malformed', env: { PATH: process.env.PATH } }).status, 0);
+  assert.equal(spawnSync(process.execPath, ['voice/hooks/register-secretary-socket.mjs'], { input: '{}', env: { PATH: process.env.PATH } }).status, 0);
+  assert.equal(spawnSync(process.execPath, ['voice/hooks/register-secretary-socket.mjs'], { input: 'malformed', env: { PATH: process.env.PATH } }).status, 0);
 });
 
 test('working acknowledgement cap includes time already spent connecting and writing', async t => {

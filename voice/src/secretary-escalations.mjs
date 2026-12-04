@@ -15,7 +15,7 @@ const stateSchema = z.object({ version: z.literal(1), records: z.array(recordSch
 
 export function readEscalations(stateDir) {
   ensureStateDirectory(stateDir, { create: false });
-  const file = path.join(stateDir, 'front-escalations.json');
+  const file = path.join(stateDir, 'secretary-escalations.json');
   try { lstatSync(file); } catch (error) {
     if (error.code === 'ENOENT') return { version: 1, records: [] };
     throw error;
@@ -32,8 +32,8 @@ const lockOwnerSchema = z.object({ pid: z.number().int().positive(), acquiredAtM
 export function acquireEscalationLock(stateDir, now = Date.now(), { killImpl = process.kill,
   telemetry = createTelemetry(), log = (_event) => {} } = {}) {
   ensureStateDirectory(stateDir);
-  const lock = path.join(stateDir, 'front-escalations.lock');
-  const staging = mkdtempSync(path.join(stateDir, '.front-escalations-'));
+  const lock = path.join(stateDir, 'secretary-escalations.lock');
+  const staging = mkdtempSync(path.join(stateDir, '.secretary-escalations-'));
   const owner = `owner-${randomUUID()}.json`;
   let published = false;
   try {
@@ -55,8 +55,8 @@ export function acquireEscalationLock(stateDir, now = Date.now(), { killImpl = p
       try { rmdirSync(lock); } catch (replaced) {
         if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(replaced.code)) throw replaced;
       }
-      const event = { event: 'front.escalation_lock_recovered' };
-      telemetry.counter('voice_front_escalation_lock_recovered', 1);
+      const event = { event: 'secretary.escalation_lock_recovered' };
+      telemetry.counter('voice_secretary_escalation_lock_recovered', 1);
       telemetry.log(event.event); log(event);
       renameSync(staging, lock); published = true;
     }
@@ -85,7 +85,7 @@ function change(stateDir, now, update, options) {
     const state = readEscalations(stateDir);
     state.records = state.records.filter(record => now - record.atMs < (record.status === 'reserved' ? RESERVATION_TTL_MS : RETENTION_MS));
     const changed = update(state.records);
-    if (changed) writePrivateJson(path.join(stateDir, 'front-escalations.json'), stateSchema.parse(state));
+    if (changed) writePrivateJson(path.join(stateDir, 'secretary-escalations.json'), stateSchema.parse(state));
     return changed;
   } finally { release(); }
 }

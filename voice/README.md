@@ -411,20 +411,20 @@ the CA profile under **Settings → General → VPN & Device Management** on the
 confirm it is absent from Certificate Trust Settings. Never install this root on
 the server host. Removing the phone profile also revokes trust if the CA key is lost.
 
-## Dedicated voice front (Phase 2, dormant; plan v2.7)
+## Dedicated voice secretary (Phase 2, dormant; plan v2.7)
 
 Defaults remain `VOICE_ORCH_TRANSPORT=hc` and `VOICE_ORCH_TERMINAL=orch`. The
 project, settings and launch files under `voice/templates/` are operator templates;
-this change does not install them, start front, restart the server or alter orch.
+this change does not install them, start secretary, restart the server or alter orch.
 
 Before deploying the reviewed checkout, run `npm ci --ignore-scripts` at the
 repository root. Zod 4.6.7 is pinned exactly in the root lockfile. Existing orch
 hooks and their config/settings/inbox imports require no new dependency, so they
 keep working between pull and install. Ordinary orch replies retain the legacy
-hook wire format during this transition; front uses batched replies and updates.
+hook wire format during this transition; secretary uses batched replies and updates.
 
-After approval, copy `templates/front/CLAUDE.md` and its `.claude/settings.json`
-into the dedicated front project. Replace `/path/to/console` and the absolute
+After approval, copy `templates/secretary/CLAUDE.md` and its `.claude/settings.json`
+into the dedicated secretary project. Replace `/path/to/console` and the absolute
 `VOICE_STATE_DIR` placeholder; the shell fast path requires an already expanded
 absolute state directory. Configure `VOICE_TODOIT_HOST` (empty for local execution)
 and `VOICE_TODOIT_BIN`. When a host is specified, the binary path is on that
@@ -434,28 +434,28 @@ tail. There is no socket or session directory scan.
 
 Both settings and launch flags pin **claude-sonnet-5-5 / medium**, using the local
 Claude Code 2.1.336 `--effort` flag. `--setting-sources project,local` excludes inherited user allow rules. Explicit
-Bash denies cover gh, git, curl, ssh and hc; front needs no direct hc exception,
+Bash denies cover gh, git, curl, ssh and hc; secretary needs no direct hc exception,
 because status and queue calls run inside the vetted Node wrapper.
 `crossSessionInbound: accept` is passed with
 `--settings`; project settings alone cannot relax stricter inbound policy. The
 launcher exposes `Read,Glob,Grep,SendMessage,Bash` through `--tools` and adds only
-`$HOME/handoff` to the front working directory. `blockReadsOutsideWorkingDirectories`
+`$HOME/handoff` to the secretary working directory. `blockReadsOutsideWorkingDirectories`
 and `dontAsk`, without bare Read/Glob/Grep allow rules, confine native file reads
 to those two directories. Secret denials include `.env*`, voice state, SSH,
 Claude sessions, GitHub configuration and AWS credentials. The repository is
-outside that read boundary; `front-tool.mjs notes` provides the fixed notes read.
+outside that read boundary; `secretary-tool.mjs notes` provides the fixed notes read.
 
-`front-tool.mjs` uses strict argument validation and shell-free `execFile` calls
+`secretary-tool.mjs` uses strict argument validation and shell-free `execFile` calls
 for todoit, hc status and fixed reads. todoit-add checks existing open rows for
 `[ref:<id>]` before creating one. orch-tail replaces collector token shapes with
 `[redacted]` before its 50-turn / 32-KiB limit and wraps the result as untrusted data.
 
 SendMessage requires exact orch/@orch, no alternate session routing, and a
-`[voice-escalation:<v-id>]` prefix matching an acked or recently answered front
+`[voice-escalation:<v-id>]` prefix matching an acked or recently answered secretary
 request. PreToolUse creates an exclusive 60-second reservation; PostToolUse marks
 it sent, and PostToolUseFailure releases it. Reservations belong to their native
 tool-use IDs so a late failure cannot clear another call. Send dedupe lasts four hours; minimal sent provenance is retained through the
-24-hour maximum update window. State lives privately in `front-escalations.json`; a lock older than 30 seconds is recovered only after its owner PID is confirmed
+24-hour maximum update window. State lives privately in `secretary-escalations.json`; a lock older than 30 seconds is recovered only after its owner PID is confirmed
 dead. Recovery emits a fixed diagnostic and a telemetry counter. Live owners,
 young locks and unreadable ownership metadata fail closed. The gate blocks on policy denial, malformed
 input, missing script, spawn failure, timeout and uncaught errors (`onFailure:
@@ -466,17 +466,17 @@ It registers the exported socket through the authenticated hook endpoint. The
 server checks the current target, private registration (0600), live PID and
 socket (0600 inside an owner-only 0700 directory). Foreign hooks are refused;
 mismatch lookups are shared and limited to one per three seconds. `/state` can
-repair missed front registration. Tokens are never included in frames or saved
+repair missed secretary registration. Tokens are never included in frames or saved
 in registration. Same-user local processes remain inside the socket trust boundary.
 
-After an approved hc smoke test targeting front, live Settings can select `auto`.
-It falls back to hc against the same front only before connection. Once connected,
+After an approved hc smoke test targeting secretary, live Settings can select `auto`.
+It falls back to hc against the same secretary only before connection. Once connected,
 a request is never resent. Idle acknowledgement waits default to 15 seconds;
 working waits have an absolute `requestTimeoutMs` cap, including write time, and
 a five-second settle after Stop. Two unacknowledged writes open the breaker for
 ten minutes. Fresh registration, a successful acknowledgement or hc-to-auto
 switch resets it. Strict `socket` mode bypasses the breaker and disables fallback.
-A dead front leaves requests pending and emits one floor-gated offline notice.
+A dead secretary leaves requests pending and emits one floor-gated offline notice.
 A socket-unacked request may revive within sixty seconds only if no other request
 is delivered/acked; otherwise its queued frame is blocked before execution.
 
@@ -502,7 +502,7 @@ instruction excerpt is also shipped as a template.
 actual hook subprocesses. The operator-only live canary is explicitly opt-in:
 `node voice/scripts/canary-socket.mjs --run`. It probes idle, mid-turn, post-last-tool,
 queued-frame blocking and native SendMessage input shape in one disposable Sonnet
-session, then removes it. It never addresses front or orch. Do not run it in CI.
+session, then removes it. It never addresses secretary or orch. Do not run it in CI.
 
 Gate #1 must explicitly refuse `gh pr create` and `git push`, even when the user
 settings allow them. Before activation, verify the other permission refusals,
@@ -513,5 +513,5 @@ measure the explicit-state-directory hook fast path, run the hc smoke request,
 and perform the 48-hour / 20-request soak. Removing orch's voice wiring requires
 separate approval after the soak. Socket rollback is one live `orchTransport: hc`
 change. Full target rollback to orch requires an approved restart while its hooks
-still exist. In-flight front update messages then receive 409; their outcomes
+still exist. In-flight secretary update messages then receive 409; their outcomes
 remain in the referenced todoit rows.

@@ -6,13 +6,13 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { SessionSocketTransport, loadSocketRegistration, registerSocket, readTarget, validateSocketEndpoint } from '../src/session-socket-transport.mjs';
-const target = { state: 'live', address: 'term-front', status: { app: 'claude-code', state: 'idle' } };
+const target = { state: 'live', address: 'term-secretary', status: { app: 'claude-code', state: 'idle' } };
 async function fixture(t) {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'phase2-sock-')); chmodSync(dir, 0o700);
   const socketPath = path.join(dir, 'f.sock'), frames = [];
   const server = net.createServer(socket => { let frame = ''; socket.on('data', data => frame += data); socket.on('end', () => frames.push(frame)); });
   server.listen(socketPath); await once(server, 'listening'); chmodSync(socketPath, 0o600);
-  const reg = { sessionId: 'session-front', terminalId: target.address, interactivePid: process.pid, socketPath };
+  const reg = { sessionId: 'session-secretary', terminalId: target.address, interactivePid: process.pid, socketPath };
   registerSocket(dir, reg);
   t.after(async () => { await new Promise(resolve => server.close(resolve)); rmSync(dir, { recursive: true, force: true }); });
   return { dir, reg, frames, server, transport: options => new SessionSocketTransport({ stateDir: dir, readTargetImpl: async () => target, ...options }) };
@@ -37,11 +37,11 @@ test('socket rejects missing/invalid/private registration, dead/blocked/mismatch
   assert.equal((await send({ readTargetImpl: async () => ({ ...target, status: { ...target.status, state: 'unknown' } }) })).reason, 'target_unavailable');
   assert.equal((await send({ killImpl: () => { throw new Error('private PID'); } })).reason, 'stale_pid');
   for (const content of ['{}', 'not json']) {
-    writeFileSync(path.join(f.dir, 'front-socket.json'), content); assert.equal((await send()).reason, 'unregistered');
+    writeFileSync(path.join(f.dir, 'secretary-socket.json'), content); assert.equal((await send()).reason, 'unregistered');
   }
-  registerSocket(f.dir, f.reg); chmodSync(path.join(f.dir, 'front-socket.json'), 0o644);
+  registerSocket(f.dir, f.reg); chmodSync(path.join(f.dir, 'secretary-socket.json'), 0o644);
   assert.equal((await send()).reason, 'unregistered');
-  rmSync(path.join(f.dir, 'front-socket.json')); assert.equal((await send()).reason, 'unregistered');
+  rmSync(path.join(f.dir, 'secretary-socket.json')); assert.equal((await send()).reason, 'unregistered');
   assert.equal(f.frames.length, 0);
 });
 test('endpoint checks reject symlinks and permission drift; no sensitive details in errors', async t => {
@@ -73,8 +73,8 @@ test('explicit connection state classifies error, timeout, close and abort witho
 });
 test('readTarget uses bounded shell-free hc argv and fails closed for invalid IO', async () => {
   for (const mode of ['ok', 'invalid', 'error', 'throw']) {
-    const value = await readTarget({ terminal: 'front', execFileImpl: (bin, args, options, cb) => {
-      assert.equal(bin, 'hc'); assert.deepEqual(args, ['get', 'front', '--json']); assert.equal(options.shell, false);
+    const value = await readTarget({ terminal: 'secretary', execFileImpl: (bin, args, options, cb) => {
+      assert.equal(bin, 'hc'); assert.deepEqual(args, ['get', 'secretary', '--json']); assert.equal(options.shell, false);
       if (mode === 'throw') throw new Error();
       cb(mode === 'error' ? new Error() : null, mode === 'invalid' ? 'bad' : JSON.stringify(target));
     } });

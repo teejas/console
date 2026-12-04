@@ -24,13 +24,13 @@ export function validateSocketEndpoint(socketPath) {
       || (endpoint.mode & 0o777) !== 0o600 || (parent.mode & 0o777) !== 0o700) throw new Error('unsafe_endpoint');
 }
 export function loadSocketRegistration(stateDir) {
-  return socketRegistrationSchema.parse(JSON.parse(loadPrivateFile(path.join(stateDir, 'front-socket.json'),
+  return socketRegistrationSchema.parse(JSON.parse(loadPrivateFile(path.join(stateDir, 'secretary-socket.json'),
     { exactMode: 0o600, requireOwner: true })));
 }
 export function registerSocket(stateDir, body) {
   const reg = socketRegistrationSchema.parse(body);
   validateSocketEndpoint(reg.socketPath);
-  writePrivateJson(path.join(stateDir, 'front-socket.json'), reg);
+  writePrivateJson(path.join(stateDir, 'secretary-socket.json'), reg);
   return reg;
 }
 
