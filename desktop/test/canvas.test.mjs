@@ -402,6 +402,27 @@ test('canvas protocol serves app://canvas-host with script-src self and app://ca
   assert.equal(handler({ url: 'app://other/' }).status, 404);
 });
 
+test('strip actions share fixed button and SVG sizes, centring, and transparent backgrounds in every state', async () => {
+  const assets = await loadCanvasHostAssets();
+  const html = assets.get(CANVAS_HOST_URL).body;
+  const css = assets.get(`${CANVAS_HOST_URL}canvas-host.css`).body;
+  for (const id of ['reloadButton', 'fullScreenButton', 'collapseButton']) {
+    const button = html.match(new RegExp(`<button id="${id}"([^>]+)>([\\s\\S]*?)</button>`));
+    assert.ok(button, `${id} exists`);
+    assert.match(button[1], /class="icon-button"/);
+    assert.match(button[2], /<svg class="strip-icon" viewBox="0 0 24 24"/);
+  }
+  const buttonRule = css.match(/\.icon-button\s*\{([^}]+)\}/)[1];
+  for (const declaration of ['width: 26px', 'height: 26px', 'display: inline-flex',
+    'align-items: center', 'justify-content: center', 'appearance: none', 'background: transparent']) assert.ok(buttonRule.includes(declaration));
+  const iconRule = css.match(/\.strip-icon\s*\{([^}]+)\}/)[1];
+  for (const declaration of ['width: 17px', 'height: 17px', 'display: block', 'fill: none']) assert.ok(iconRule.includes(declaration));
+  for (const [, selector, declarations] of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    if (!selector.includes('.icon-button')) continue;
+    for (const [, background] of declarations.matchAll(/background(?:-color)?:\s*([^;]+)/g)) assert.equal(background.trim(), 'transparent');
+  }
+});
+
 test('canvas IPC trust check requires exact canvas webContents, id, mainFrame and app://canvas-host origin', () => {
   const contents = makeMockContents(88);
   const validEvent = { sender: contents, senderFrame: contents.mainFrame };
@@ -1102,11 +1123,13 @@ test('canvas-host keeps user selected tab across snapshots and recovers a dead i
   assert.equal(resized.at(-1).toggleFullScreen, true);
   updateCb({ type: 'layout', panelWidth: 1100, windowWidth: 1100, fullScreen: true, dragging: false });
   assert.equal(fullScreenButton.getAttribute('aria-label'), 'Exit full screen');
+  assert.equal(fullScreenButton.getAttribute('aria-pressed'), 'true');
   assert.equal(byId.get('fullScreenIcon').getAttribute('d'), 'M3 8h5V3m8 0v5h5M8 21v-5H3m13 5v-5h5');
   handle.emit('dblclick');
   assert.equal(resized.at(-1).toggleFullScreen, true);
   updateCb({ type: 'layout', panelWidth: 531, windowWidth: 1100, fullScreen: false, dragging: false });
   assert.equal(fullScreenButton.getAttribute('aria-label'), 'Full screen');
+  assert.equal(fullScreenButton.getAttribute('aria-pressed'), 'false');
   assert.equal(byId.get('tabBar').children[0].children.length, 3, 'active tab has pin and close');
   assert.equal(byId.get('tabBar').children[1].children.length, 1, 'inactive tab is plain text');
   const stage = byId.get('stage');
