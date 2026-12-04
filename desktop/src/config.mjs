@@ -102,12 +102,18 @@ export function parseConfig(value) {
   const appearance = Object.freeze({ translucency: Math.round(rawTranslucency * 100) / 100 });
   const canvasInput = value.canvas === undefined ? {} : value.canvas;
   if (!canvasInput || typeof canvasInput !== 'object' || Array.isArray(canvasInput)
-      || Object.keys(canvasInput).some(key => key !== 'panelWidth')) throw new Error('Invalid canvas settings.');
-  const panelWidth = canvasInput.panelWidth === undefined ? DEFAULT_PANEL_WIDTH : canvasInput.panelWidth;
-  if (!Number.isInteger(panelWidth) || panelWidth < MIN_PANEL_WIDTH || panelWidth > MAX_PANEL_WIDTH) {
+      || Object.keys(canvasInput).some(key => !['panelWidth', 'restoreWidth'].includes(key))) throw new Error('Invalid canvas settings.');
+  const requestedWidth = canvasInput.panelWidth === undefined ? DEFAULT_PANEL_WIDTH : canvasInput.panelWidth;
+  // Accept widths written by the previous 280 px minimum, then migrate them.
+  const panelWidth = Number.isInteger(requestedWidth) && requestedWidth >= 280 ? Math.max(MIN_PANEL_WIDTH, requestedWidth) : requestedWidth;
+  if (!Number.isSafeInteger(panelWidth) || panelWidth < MIN_PANEL_WIDTH || panelWidth > MAX_PANEL_WIDTH) {
     throw new Error(`canvas.panelWidth must be an integer from ${MIN_PANEL_WIDTH} to ${MAX_PANEL_WIDTH}.`);
   }
-  const canvas = Object.freeze({ panelWidth });
+  const restoreWidth = canvasInput.restoreWidth;
+  if (restoreWidth !== undefined && (!Number.isSafeInteger(restoreWidth) || restoreWidth < MIN_PANEL_WIDTH || restoreWidth > MAX_PANEL_WIDTH)) {
+    throw new Error('Invalid canvas restore width.');
+  }
+  const canvas = Object.freeze({ panelWidth, ...(restoreWidth === undefined ? {} : { restoreWidth }) });
   return Object.freeze({ allowedOrigin: url.origin, muteShortcut, ptt: Object.freeze(ptt), appearance, devReload, canvas });
 }
 

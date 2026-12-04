@@ -302,34 +302,26 @@ npx --no-install @electron/fuses read --app "$HOME/Applications/Console Desktop.
 
 ### Canvas window layout
 
-Opening a canvas extends the normal window to the right while keeping the
-dashboard's previous content bounds. Closing the last canvas restores the
-original window width and position. Collapse also restores that width, with a
-32 px expansion rail reserved inside it. Drag the panel's left edge to resize
-(or focus the edge and use Left/Right). The preferred width defaults to 480 DIP,
-with a 280 DIP minimum and 1200 DIP maximum, and is saved as
-`canvas.panelWidth` in the existing desktop config across restarts. Display
-caps do not replace the saved preference. Settings saves preserve it.
+The canvas overlays the full window height without resizing the native window
+or changing the dashboard's bounds. Drag the 12 px grip at the left edge (or
+focus it and use Left/Right) from 360 px to the window width; within 40 px it
+snaps to full width. The single full-screen button and a double-click on the
+grip toggle back to the last non-full width. A light scrim dims the dashboard
+above 900 px, except at full width. Collapse leaves a 32 px tab at the right.
 
-The window uses the work area of its current display: it shifts left only as
-needed, then caps panel width. If there is insufficient room beside the original
-dashboard for the minimum panel, the dashboard narrows in a side-by-side split.
-Overlay is the last resort when the combined minimums cannot fit (normally
-360 DIP dashboard plus 280 DIP panel; an already smaller dashboard keeps its
-width). **Maximized and full-screen
-windows always split inside their existing bounds**, narrowing the dashboard;
-they cannot extend. Native resize and both view layouts run synchronously with
-animation disabled. The main window uses `BaseWindow` with two explicit
-`WebContentsView`s because Electron's `BrowserWindow.contentView` is a separate
-layer above its full-window primary renderer.
+The default width is 531 px. Width and the previous non-full width are saved
+under `canvas` in the existing desktop config for the app's single window.
+Window resizes clamp the panel, and full-width mode follows the window.
+The tab strip is one 38 px row with reload, full-screen and collapse controls;
+pin and close appear on the active tab. The sandbox and CSP are unchanged.
 
 ### Sandboxed Canvas (M3a)
 
 - [ ] Render a "Top 5 Todos" view via `voice/bin/canvas.mjs render` and update
   its bound fields via `voice/bin/canvas.mjs set-data`; verify `[data-bind]`
   nodes update via `textContent` without reloading the iframe and the trusted
-  host chrome displays the **Generated view (untrusted)** badge, tabs, Pin,
-  Close, and collapse controls.
+  host chrome displays the single tab strip with active-tab Pin/Close, reload,
+  full-screen and collapse controls.
 - [ ] Render hostile HTML testing `fetch()`, `new RTCPeerConnection()`,
   `top.location`, `window.parent`, `eval()`, `require()`, `getUserMedia()`,
   `<meta http-equiv="refresh">` self-navigation (both external URLs and
@@ -341,10 +333,11 @@ layer above its full-window primary renderer.
   renderer process while a Voice call is active: the canvas recovers
   automatically without waiting for the next render and the Voice call stays up
   without dropping audio.
-- [ ] Verify opening the canvas extends the normal window while preserving the
-  dashboard bounds; collapse and last close restore its previous width. Check
-  left shifts at the screen edge, width caps on small/secondary displays,
-  maximized/full-screen splits, drag resizing, and the saved width after restart.
+- [ ] Verify opening the canvas overlays the dashboard without reflow. Drag
+  across the generated iframe, snap within 40 px of full width, toggle full
+  screen twice (also double-click the grip), and collapse/expand the edge tab.
+  Resize the window, check the scrim above 900 px, and relaunch to confirm the
+  chosen width is restored.
   Verify the panel keeps the user's selected tab across snapshots,
   and restores pinned canvases on reload from `GET /api/canvas` and SSE
   `/api/canvas/events`. If the server does not yet expose `/api/canvas` (404),

@@ -33,7 +33,7 @@ import {
   createSseParser,
   loadCanvasHostAssets,
 } from '../src/canvas-view.mjs';
-import { DEFAULT_PANEL_WIDTH, MIN_PANEL_WIDTH, MAX_PANEL_WIDTH } from '../src/canvas-layout.mjs';
+import { DEFAULT_PANEL_WIDTH, MIN_PANEL_WIDTH, normalizePanelWidth } from '../src/canvas-layout.mjs';
 import { loadConfig, mergeSettings, saveConfig } from '../src/config.mjs';
 
 test('SSE parser treats CRLF split across chunks as one line ending', () => {
@@ -138,6 +138,8 @@ class FakeView {
     if (idx >= 0) this.children.splice(idx, 1);
   }
   setBounds(b) { this.bounds = b; }
+  setVisible(visible) { this.visible = visible; }
+  setBackgroundColor(color) { this.backgroundColor = color; }
 }
 
 function makeMockWindow(width = 1100, height = 800) {
@@ -188,7 +190,7 @@ async function layoutFixture(options = {}) {
   }
   const controller = createCanvasViewController({
     parentWindow: win, voiceView: win.voiceView, screen: makeMockScreen(),
-    canvasSession: makeMockSession(), WebContentsViewClass: CanvasView,
+    canvasSession: makeMockSession(), WebContentsViewClass: CanvasView, ViewClass: FakeView,
     preloadPath: '/fake/preload-canvas.cjs', ipcMain, subframePollMs: 0,
     ...options,
   });
@@ -371,7 +373,7 @@ test('canvas protocol serves app://canvas-host with script-src self and app://ca
   assert.match(hostCsp, /script-src 'self'(?:;|$)/);
   assert.doesNotMatch(hostCsp, /unsafe-inline/);
   const hostHtml = await hostRes.text();
-  assert.match(hostHtml, /Generated view \(untrusted\)/);
+  assert.doesNotMatch(hostHtml, /Generated view \(untrusted\)/);
   assert.doesNotMatch(hostHtml, /<style\b|\bstyle=|\bon\w+=/i);
   assert.doesNotMatch(hostHtml, /<script(?![^>]*\bsrc="canvas-host\.js")[^>]*>/i);
 
@@ -425,6 +427,7 @@ test('preload-canvas exposes frozen M3a host bridge without actions/patch and st
         canvases: [{ id: 'todos', title: 'Todos', pinned: true, htmlRevision: 1, dataRevision: 2, data: { n: 1 }, html: '<should-be-dropped>' }],
         activeId: 'todos',
         collapsed: false,
+        panelWidth: 531, windowWidth: 1100, fullScreen: false, dragging: false,
       };
     },
   });
@@ -451,6 +454,8 @@ test('preload-canvas exposes frozen M3a host bridge without actions/patch and st
   assert.equal(snap.canvases.length, 1);
   assert.equal(snap.canvases[0].id, 'todos');
   assert.equal('html' in snap.canvases[0], false, 'raw HTML must not cross IPC');
+  assert.equal(snap.panelWidth, 531);
+  assert.equal(snap.fullScreen, false);
 
   const received = [];
   const stop = bridge.onCanvasUpdate((...args) => received.push(args));
@@ -459,6 +464,10 @@ test('preload-canvas exposes frozen M3a host bridge without actions/patch and st
   ipc.emit('canvas:update', { sender: 'secret' }, { type: 'set-data', id: 'BAD ID', data: {}, dataRevision: 4 });
   assert.equal(received.length, 1);
   assert.deepEqual(JSON.parse(JSON.stringify(received[0])), [{ type: 'set-data', id: 'todos', data: { count: 5 }, dataRevision: 3 }]);
+  ipc.emit('canvas:update', {}, { type: 'layout', panelWidth: 700, windowWidth: 1100, fullScreen: false, dragging: true });
+  ipc.emit('canvas:update', {}, { type: 'layout', panelWidth: '700', windowWidth: 1100, fullScreen: false, dragging: true });
+  assert.equal(received.length, 2);
+  assert.deepEqual(JSON.parse(JSON.stringify(received[1])), [{ type: 'layout', panelWidth: 700, windowWidth: 1100, fullScreen: false, dragging: true }]);
   stop();
   assert.equal(ipc.listenerCount('canvas:update'), 0);
 
@@ -467,6 +476,10 @@ test('preload-canvas exposes frozen M3a host bridge without actions/patch and st
   bridge.setPanelWidth(600);
   bridge.setPanelWidth(Number.NaN);
   bridge.setPanelWidth('600');
+  bridge.setPanelWidth(650, { dragging: true });
+  bridge.setPanelWidth(650, { toggleFullScreen: true });
+  bridge.setPanelWidth(650, { dragging: 'true' });
+  bridge.setPanelWidth(650, { toggleFullScreen: 1 });
   bridge.togglePin('todos');
   bridge.togglePin('../bad');
   bridge.closeCanvas('todos');
@@ -474,6 +487,8 @@ test('preload-canvas exposes frozen M3a host bridge without actions/patch and st
   assert.deepEqual(JSON.parse(JSON.stringify(sent)), [
     ['canvas:collapse', { collapsed: true }],
     ['canvas:resize', { width: 600 }],
+    ['canvas:resize', { width: 650, dragging: true }],
+    ['canvas:resize', { width: 650, toggleFullScreen: true }],
     ['canvas:pin', { id: 'todos' }],
     ['canvas:close', { id: 'todos' }],
   ]);
@@ -570,6 +585,7 @@ test('render-process-gone recreates only canvasView and keeps Voice window alive
     parentWindow: win,
     canvasSession: session,
     WebContentsViewClass: FakeWebContentsView,
+    ViewClass: FakeView,
     voiceView: win.voiceView,
     screen: makeMockScreen(),
     preloadPath: '/fake/preload-canvas.cjs',
@@ -592,20 +608,23 @@ test('render-process-gone recreates only canvasView and keeps Voice window alive
   assert.equal(firstView.bounds.width, 0, 'panel is 0px when empty');
   assert.deepEqual(win.voiceView.bounds, { x: 0, y: 0, width: 1100, height: 800 }, 'voice view occupies full width when empty');
 
-  // Render a canvas -> extend the native window without changing Voice bounds.
+  // Render a canvas over the dashboard without changing either window or Voice bounds.
   controller.applyRender({ id: 'todos', title: 'Top 5 Todos', html: '<p data-bind="n"></p>', data: { n: 5 }, pinned: true, htmlRevision: 1, dataRevision: 1 });
   assert.equal(firstView.visible, true);
-  assert.ok(firstView.bounds.width >= 280);
+  assert.equal(firstView.bounds.width, DEFAULT_PANEL_WIDTH);
   assert.equal(win.voiceView.bounds.x, 0);
-  assert.equal(win.voiceView.bounds.width, firstView.bounds.x);
+  assert.equal(firstView.bounds.x, 1100 - DEFAULT_PANEL_WIDTH);
   assert.equal(win.voiceView.bounds.width, 1100);
-  assert.equal(win.getBounds().width, 1100 + DEFAULT_PANEL_WIDTH);
+  assert.equal(win.getBounds().width, 1100);
 
   // Crashed OOPIF iframe process triggers immediate recover-frame without waiting for next render
   firstView.webContents.mainFrame.frames = [{ url: 'app://canvas-frame/todos?rev=1', osProcessId: 9999, isDestroyed: () => false }];
   assert.equal(controller.checkSubframeHealth(), true);
   assert.deepEqual(firstView.webContents.sent.at(-1), ['canvas:update', { type: 'recover-frame', id: 'todos' }]);
 
+  const firstWc = firstView.webContents;
+  ipcMain.emit('canvas:resize', { sender: firstWc, senderFrame: firstWc.mainFrame }, { width: 640, dragging: true });
+  assert.equal(firstView.bounds.width, 1100);
   // Crash canvas host renderer
   const voiceUrlBefore = win.webContents.getURL();
   firstView.webContents.emit('render-process-gone', {}, { reason: 'crashed' });
@@ -623,6 +642,8 @@ test('render-process-gone recreates only canvasView and keeps Voice window alive
   const secondView = createdViews[1];
   assert.equal(win.contentView.children.includes(secondView), true);
   assert.equal(secondView.visible, true);
+  assert.equal(secondView.bounds.width, 640);
+  assert.equal(controller.getSnapshot().dragging, false);
 
   // Old crashed view IPC is rejected; new view IPC succeeds and restores snapshot
   assert.throws(() => ipcMain.invoke('canvas:snapshot', { sender: firstView.webContents, senderFrame: firstView.webContents.mainFrame }), /Untrusted/);
@@ -634,209 +655,203 @@ test('render-process-gone recreates only canvasView and keeps Voice window alive
   // Collapse, pin, and close via trusted IPC -> voice view expands back cleanly
   ipcMain.emit('canvas:collapse', { sender: secondView.webContents, senderFrame: secondView.webContents.mainFrame }, { collapsed: true });
   assert.equal(secondView.bounds.width, COLLAPSED_WIDTH);
-  assert.equal(win.voiceView.bounds.width, 1100 - COLLAPSED_WIDTH);
+  assert.equal(win.voiceView.bounds.width, 1100);
   ipcMain.emit('canvas:close', { sender: secondView.webContents, senderFrame: secondView.webContents.mainFrame }, { id: 'todos' });
   assert.equal(secondView.visible, false, 'closing last canvas hides panel to 0px');
   assert.equal(secondView.bounds.width, 0);
   assert.deepEqual(win.voiceView.bounds, { x: 0, y: 0, width: 1100, height: 800 }, 'voice view restores full width');
   assert.ok(logs.some(line => line.includes('crashed')));
 
-  // Non-overlapping layout invariant
+  // Overlay layout invariant
   const layout = computePanelLayout({ width: 1100, height: 800, openCount: 1, collapsed: false });
   assert.equal(layout.voiceBounds.x, 0);
-  assert.equal(layout.canvasBounds.x, layout.voiceBounds.width);
-  assert.equal(layout.voiceBounds.width + layout.canvasBounds.width, 1100);
+  assert.equal(layout.canvasBounds.x + layout.canvasBounds.width, 1100);
+  assert.equal(layout.voiceBounds.width, 1100);
 
   controller.destroy();
 });
 
-test('opening grows once, collapse restores bounds, and closing the last canvas shrinks the window', async () => {
+test('opening, tab updates, collapse and last close keep window and dashboard bounds unchanged', async () => {
   const { win, controller, render, send } = await layoutFixture();
   const original = win.getBounds();
   const dashboard = { ...win.voiceView.bounds };
   render('one');
-  assert.equal(win.getBounds().width, original.width + DEFAULT_PANEL_WIDTH);
-  assert.deepEqual(win.voiceView.bounds, dashboard);
-  assert.equal(win.changes.length, 1, 'synchronous native resize callbacks must not trigger another extension');
-  assert.equal(win.changes[0].animate, false);
   render('two');
   controller.applySnapshot([{ id: 'one', html: 'One' }, { id: 'two', html: 'Two' }]);
-  assert.equal(win.changes.length, 1);
+  assert.equal(controller.getView().bounds.width, 531);
   send('canvas:collapse', { collapsed: true });
-  assert.deepEqual(win.getBounds(), original);
   assert.equal(controller.getView().bounds.width, COLLAPSED_WIDTH);
   send('canvas:collapse', { collapsed: false });
-  assert.deepEqual(win.voiceView.bounds, dashboard);
   controller.applyClose('one');
-  assert.equal(win.getBounds().width, original.width + DEFAULT_PANEL_WIDTH);
   controller.applyClose('two');
+  assert.equal(controller.getView().visible, false);
   assert.deepEqual(win.getBounds(), original);
   assert.deepEqual(win.voiceView.bounds, dashboard);
+  assert.deepEqual(win.changes, []);
   controller.destroy();
 });
 
-test('screen edge shifts left only as needed, and close restores the original position', async () => {
-  const win = makeMockWindow();
-  win.bounds.x = 900;
-  const { controller, render } = await layoutFixture({ win });
-  const original = win.getBounds();
-  render('one');
-  assert.equal(win.getBounds().x, 2400 - 1100 - DEFAULT_PANEL_WIDTH);
-  assert.equal(win.voiceView.bounds.width, 1100);
-  controller.applyClose('one');
-  assert.deepEqual(win.getBounds(), original);
-  controller.destroy();
-});
-
-test('a dashboard already below the preferred minimum also keeps its original bounds', async () => {
-  const { win, controller, render } = await layoutFixture({ win: makeMockWindow(320, 800) });
-  render('one');
-  render('two');
-  assert.equal(win.voiceView.bounds.width, 320);
-  assert.equal(controller.getView().bounds.width, DEFAULT_PANEL_WIDTH);
-  controller.applyMissing();
-  assert.equal(win.getBounds().width, 320);
-  controller.destroy();
-});
-
-test('narrow displays cap width without overwriting the preference, split before overlay, and account for the window frame', async () => {
-  for (const [displayWidth, expectedPanel, expectedVoice] of [[1500, 380, 1100], [1200, 280, 900], [500, 280, 480]]) {
-    const win = makeMockWindow(1120, 830);
+test('overlay stays within the content area at screen edges and below the panel minimum', async () => {
+  for (const width of [320, 360, 500, 1100]) {
+    const win = makeMockWindow(width + 20, 830);
+    win.bounds.x = -1800;
     win.frameWidth = 20;
     win.frameHeight = 30;
-    const saved = [];
-    const screen = makeMockScreen({ x: 0, y: 0, width: displayWidth, height: 1400 });
-    const { controller, render } = await layoutFixture({ win, screen, onPanelWidthChange: width => saved.push(width) });
+    const original = win.getBounds();
+    const { controller, render } = await layoutFixture({ win });
     render('one');
-    assert.equal(win.getBounds().width, displayWidth);
-    assert.equal(controller.getView().bounds.width, expectedPanel);
-    assert.equal(win.voiceView.bounds.width, expectedVoice);
-    assert.equal(win.voiceView.bounds.height, 800);
-    assert.deepEqual(saved, [], 'display caps must not persist a smaller preference');
+    const panel = controller.getView().bounds;
+    assert.equal(panel.width, Math.min(width, DEFAULT_PANEL_WIDTH));
+    assert.equal(panel.x + panel.width, width);
+    assert.equal(panel.y, 0);
+    assert.equal(panel.height, 800);
+    assert.deepEqual(win.voiceView.bounds, { x: 0, y: 0, width, height: 800 });
+    controller.applyMissing();
+    assert.deepEqual(win.getBounds(), original);
     controller.destroy();
   }
 });
 
-test('maximized and full-screen windows split inside existing bounds and restore normal geometry on exit', async () => {
-  for (const [mode, enter, leave] of [['maximized', 'maximize', 'unmaximize'], ['fullscreen', 'enter-full-screen', 'leave-full-screen'], ['simple-fullscreen', 'enter-full-screen', 'leave-full-screen']]) {
+test('maximized and native full-screen windows also overlay and never resize the dashboard', async () => {
+  for (const mode of ['maximized', 'fullscreen', 'simple-fullscreen']) {
     const { win, controller, render, send } = await layoutFixture();
-    const original = win.getBounds();
     render('one');
-    win.normalBounds = win.getBounds();
     win.fixed = mode;
     win.bounds = { x: 0, y: 0, width: 2400, height: 1400 };
-    const count = win.changes.length;
-    win.emit(enter);
-    assert.equal(win.changes.length, count, 'fixed windows must never be resized');
-    assert.equal(win.voiceView.bounds.width, 2400 - DEFAULT_PANEL_WIDTH);
-    assert.equal(controller.getView().bounds.x, win.voiceView.bounds.width);
+    win.emit('enter-full-screen');
+    assert.equal(win.voiceView.bounds.width, 2400);
+    assert.equal(controller.getView().bounds.x, 2400 - DEFAULT_PANEL_WIDTH);
     send('canvas:collapse', { collapsed: true });
-    assert.equal(win.changes.length, count);
     win.fixed = null;
-    win.bounds = win.normalBounds;
-    win.emit(leave);
-    assert.deepEqual(win.getBounds(), original, 'collapse during full screen must shrink on returning to normal');
+    win.bounds = { x: 100, y: 50, width: 1100, height: 800 };
+    win.emit('leave-full-screen');
+    assert.equal(win.voiceView.bounds.width, 1100);
+    assert.deepEqual(win.changes, []);
     controller.destroy();
   }
 });
 
-test('opening while already maximized uses normal bounds as the baseline and never overlays even in a tiny fixed window', async () => {
-  const win = makeMockWindow(500, 800);
-  win.fixed = 'maximized';
-  win.normalBounds = { x: 100, y: 50, width: 900, height: 800 };
-  const { controller, render } = await layoutFixture({ win });
-  render('one');
-  assert.equal(win.changes.length, 0);
-  assert.equal(win.voiceView.bounds.width + controller.getView().bounds.width, 500);
-  win.fixed = null;
-  win.bounds = win.normalBounds;
-  win.emit('unmaximize');
-  assert.equal(win.getBounds().width, 900 + DEFAULT_PANEL_WIDTH);
-  controller.applyClose('one');
-  assert.deepEqual(win.getBounds(), win.normalBounds);
-  controller.destroy();
+test('widths clamp to the window and snap only within 40 px of full width', () => {
+  for (const [requested, expected] of [[-1, 360], [360, 360], [531.4, 531], [1059, 1059], [1060, 1100], [1099, 1100], [1e9, 1100], [NaN, 531]]) {
+    assert.equal(normalizePanelWidth(requested, 1100), expected);
+  }
+  assert.equal(normalizePanelWidth(531, 300), 300);
+  assert.equal(normalizePanelWidth(531, 0), 0);
 });
 
-test('trusted drag widths resize and clamp, while foreign frame and malformed IPC cannot resize or persist', async () => {
+test('trusted resize IPC clamps and persists while rejecting malformed payloads and foreign frames', async () => {
   const saved = [];
   const { win, controller, render, send, ipcMain } = await layoutFixture({ panelWidth: 620, onPanelWidthChange: width => saved.push(width) });
   render('one');
-  assert.equal(win.getBounds().width, 1720);
   const wc = controller.getView().webContents;
   ipcMain.emit('canvas:resize', { sender: wc, senderFrame: { ...wc.mainFrame } }, { width: 800 });
   for (const width of [null, '800', NaN, Infinity]) send('canvas:resize', { width });
+  send('canvas:resize', { width: 800, dragging: 'true' });
+  send('canvas:resize', { width: 800, toggleFullScreen: 1 });
   assert.deepEqual(saved, []);
   send('canvas:resize', { width: 680 });
-  assert.equal(win.getBounds().width, 1780);
-  assert.equal(win.voiceView.bounds.width, 1100);
   send('canvas:resize', { width: -100 });
   assert.equal(controller.getView().bounds.width, MIN_PANEL_WIDTH);
   send('canvas:resize', { width: 1e9 });
-  assert.equal(controller.getView().bounds.width, MAX_PANEL_WIDTH);
-  assert.deepEqual(saved, [680, MIN_PANEL_WIDTH, MAX_PANEL_WIDTH]);
+  assert.equal(controller.getView().bounds.width, 1100);
+  assert.deepEqual(saved, [680, MIN_PANEL_WIDTH, 1100]);
+  assert.equal(win.voiceView.bounds.width, 1100);
+  send('canvas:collapse', { collapsed: true });
+  send('canvas:resize', { width: 600, dragging: true });
+  assert.equal(controller.getView().bounds.width, COLLAPSED_WIDTH);
   controller.destroy();
-  assert.equal(win.getBounds().width, 1100);
   assert.equal(ipcMain.listenerCount('canvas:resize'), 0);
 });
 
-test('the chosen width survives a settings save and a controller restart', async t => {
+test('full-screen toggle and snapped widths restore the previous non-full width', async () => {
+  const { controller, render, send } = await layoutFixture({ panelWidth: 640 });
+  render('one');
+  const toggle = () => send('canvas:resize', { width: controller.getSnapshot().panelWidth, toggleFullScreen: true });
+  toggle();
+  assert.equal(controller.getView().bounds.width, 1100);
+  assert.equal(controller.getSnapshot().fullScreen, true);
+  toggle();
+  assert.equal(controller.getView().bounds.width, 640);
+  send('canvas:resize', { width: 800 });
+  send('canvas:resize', { width: 1060 });
+  toggle();
+  assert.equal(controller.getView().bounds.width, 800);
+  controller.destroy();
+});
+
+test('wide overlays dim the dashboard except at full width, and scrim stays below canvas', async () => {
+  const { win, controller, render, send } = await layoutFixture();
+  render('one');
+  const scrim = win.contentView.children[1];
+  assert.equal(win.contentView.children[2], controller.getView());
+  assert.equal(scrim.backgroundColor, 'rgba(0, 0, 0, 0.12)');
+  for (const [width, expected] of [[900, false], [901, true], [1000, true], [1100, false], [700, false]]) {
+    send('canvas:resize', { width });
+    assert.equal(scrim.visible, expected);
+  }
+  send('canvas:resize', { width: 1000 });
+  send('canvas:collapse', { collapsed: true });
+  assert.equal(scrim.visible, false);
+  controller.destroy();
+  assert.deepEqual(win.contentView.children, [win.voiceView]);
+});
+
+test('drag capture expands the trusted host across the window and ends on stop and collapse', async () => {
+  const { win, controller, render, send } = await layoutFixture();
+  render('one');
+  send('canvas:resize', { width: 640, dragging: true });
+  assert.deepEqual(controller.getView().bounds, win.voiceView.bounds);
+  assert.equal(controller.getSnapshot().panelWidth, 640);
+  send('canvas:resize', { width: 700, dragging: false });
+  assert.equal(controller.getView().bounds.width, 700);
+  send('canvas:resize', { width: 700, dragging: true });
+  send('canvas:collapse', { collapsed: true });
+  assert.equal(controller.getSnapshot().dragging, false);
+  assert.equal(controller.getView().bounds.width, COLLAPSED_WIDTH);
+  controller.destroy();
+});
+
+test('chosen width and full-screen restore width survive settings saves and controller restarts', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'console-canvas-width-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const path = join(dir, 'config.json');
-  saveConfig(path, { allowedOrigin: 'https://voice.example' });
-  const first = await layoutFixture({
-    panelWidth: loadConfig(path).canvas.panelWidth,
-    onPanelWidthChange: panelWidth => saveConfig(path, { ...loadConfig(path), canvas: { panelWidth } }),
-  });
+  const filename = join(dir, 'config.json');
+  saveConfig(filename, { allowedOrigin: 'https://voice.example' });
+  const persist = (panelWidth, restoreWidth) => saveConfig(filename, { ...loadConfig(filename), canvas: { panelWidth, restoreWidth } });
+  const first = await layoutFixture({ panelWidth: loadConfig(filename).canvas.panelWidth, onPanelWidthChange: persist });
   first.render('one');
   first.send('canvas:resize', { width: 720 });
   first.controller.destroy();
-  saveConfig(path, mergeSettings(loadConfig(path), { appearance: { translucency: 0.5 } }));
-  const restarted = await layoutFixture({ panelWidth: loadConfig(path).canvas.panelWidth });
-  restarted.render('one');
-  assert.equal(restarted.controller.getView().bounds.width, 720);
-  assert.equal(restarted.win.voiceView.bounds.width, 1100);
-  assert.equal(restarted.win.getBounds().width, 1820);
-  restarted.controller.destroy();
+  saveConfig(filename, mergeSettings(loadConfig(filename), { appearance: { translucency: 0.5 } }));
+  const second = await layoutFixture({ ...loadConfig(filename).canvas, onPanelWidthChange: persist });
+  second.render('one');
+  assert.equal(second.controller.getView().bounds.width, 720);
+  second.send('canvas:resize', { width: 720, toggleFullScreen: true });
+  second.controller.destroy();
+  const third = await layoutFixture(loadConfig(filename).canvas);
+  third.render('one');
+  assert.equal(third.controller.getView().bounds.width, 1100);
+  third.send('canvas:resize', { width: 1100, toggleFullScreen: true });
+  assert.equal(third.controller.getView().bounds.width, 720);
+  third.controller.destroy();
 });
 
-test('multiple displays use the window display, including negative origins, and reflow after moving or changing work area', async () => {
-  const win = makeMockWindow();
-  win.bounds.x = -1800;
-  const secondary = { x: -1920, y: 0, width: 1920, height: 1200 };
-  const primary = { x: 0, y: 0, width: 1400, height: 1000 };
-  const queries = [];
-  const screen = Object.assign(new EventEmitter(), {
-    getDisplayMatching(bounds) { queries.push(bounds); return { workArea: bounds.x < 0 ? secondary : primary }; },
-  });
-  const { controller, render } = await layoutFixture({ win, screen });
+test('window resize clamps widths and full-width mode follows subsequent window resizes', async () => {
+  const { win, controller, render, send } = await layoutFixture({ panelWidth: 1000 });
   render('one');
-  assert.equal(queries[0].x, -1800);
-  assert.equal(win.getBounds().x, -1800);
-  assert.equal(win.getBounds().width, 1580);
-  win.bounds.x = 50;
-  win.emit('move');
-  assert.equal(win.getBounds().x, 0);
-  assert.equal(win.getBounds().width, 1400);
-  assert.equal(win.voiceView.bounds.width, 1100);
-  assert.equal(controller.getView().bounds.width, 300);
-  primary.width = 1700;
-  screen.emit('display-metrics-changed');
-  assert.equal(controller.getView().bounds.width, DEFAULT_PANEL_WIDTH);
-  controller.destroy();
-  assert.equal(screen.listenerCount('display-metrics-changed'), 0);
-});
-
-test('manual outer resizing is preserved after close, and missing canvases restore the dashboard', async () => {
-  const { win, controller, render } = await layoutFixture();
-  render('one');
-  win.bounds.width += 100;
-  win.bounds.height += 80;
+  win.bounds.width = 800;
+  win.bounds.height = 880;
   win.emit('resize');
-  assert.equal(win.voiceView.bounds.width, 1200);
+  assert.equal(controller.getView().bounds.width, 800);
+  assert.deepEqual(win.voiceView.bounds, { x: 0, y: 0, width: 800, height: 880 });
+  win.bounds.width = 1400;
+  win.emit('resize');
+  assert.equal(controller.getView().bounds.width, 1400);
+  send('canvas:resize', { width: 700 });
+  win.bounds.width = 730;
+  win.emit('resize');
+  assert.equal(controller.getView().bounds.width, 700, 'window resize clamps without applying drag snapping');
   controller.applyMissing();
-  assert.equal(win.getBounds().width, 1200);
-  assert.equal(win.getBounds().height, 880);
+  assert.equal(win.getBounds().width, 730);
   controller.destroy();
 });
 
@@ -850,6 +865,8 @@ test('canvas-host keeps user selected tab across snapshots and recovers a dead i
       this.textContent = '';
       this.title = '';
       this.src = '';
+      this.style = {};
+      this.firstElementChild = { textContent: '' };
       this.attrs = new Map();
       this.children = [];
       this.listeners = new Map();
@@ -864,11 +881,13 @@ test('canvas-host keeps user selected tab across snapshots and recovers a dead i
     emit(type, ev = {}) {
       for (const fn of this.listeners.get(type) || []) fn(ev);
     }
-    append(...nodes) { this.children.push(...nodes); }
+    append(...nodes) { this.children.push(...nodes); for (const node of nodes) node.parentElement = this; }
+    remove() { this.parentElement.children = this.parentElement.children.filter(node => node !== this); this.parentElement = null; }
     replaceChildren(...nodes) { this.children = [...nodes]; }
     setPointerCapture(id) { this.capturedPointer = id; }
   }
 
+  const body = new FakeElement('body');
   const byId = new Map([
     ['panel', new FakeElement('section', 'panel')],
     ['collapsedRail', new FakeElement('div', 'collapsedRail')],
@@ -879,6 +898,8 @@ test('canvas-host keeps user selected tab across snapshots and recovers a dead i
     ['tabBar', new FakeElement('nav', 'tabBar')],
     ['stage', new FakeElement('main', 'stage')],
     ['resizeHandle', new FakeElement('div', 'resizeHandle')],
+    ['fullScreenButton', new FakeElement('button', 'fullScreenButton')],
+    ['fullScreenIcon', new FakeElement('path', 'fullScreenIcon')],
   ]);
   const windowListeners = new Map();
   let updateCb;
@@ -894,10 +915,12 @@ test('canvas-host keeps user selected tab across snapshots and recovers a dead i
     ],
     activeId: 'alpha',
     collapsed: false,
+    panelWidth: 531, windowWidth: 1100, fullScreen: false, dragging: false,
   };
 
   vm.runInNewContext(readFileSync(new URL('../src/canvas-host.js', import.meta.url), 'utf8'), {
     document: {
+      body,
       getElementById: id => byId.get(id) || null,
       createElement: tag => new FakeElement(tag),
     },
@@ -908,9 +931,9 @@ test('canvas-host keeps user selected tab across snapshots and recovers a dead i
         setCollapsed() {},
         togglePin() {},
         closeCanvas() {},
-        setPanelWidth: width => resized.push(width),
+        setPanelWidth: (width, options) => resized.push({ width, ...options }),
       },
-      innerWidth: 480,
+      innerWidth: 531,
       addEventListener(type, fn) {
         if (!windowListeners.has(type)) windowListeners.set(type, []);
         windowListeners.get(type).push(fn);
@@ -922,13 +945,38 @@ test('canvas-host keeps user selected tab across snapshots and recovers a dead i
 
   await Promise.resolve();
   const handle = byId.get('resizeHandle');
+  const emitWindow = (type, event = {}) => { for (const listener of windowListeners.get(type) || []) listener(event); };
   handle.emit('pointerdown', { button: 0, pointerId: 1, screenX: 100, preventDefault() {} });
-  handle.emit('pointermove', { pointerId: 2, screenX: 50 });
-  handle.emit('pointermove', { pointerId: 1, screenX: 50 });
-  handle.emit('pointerup');
-  handle.emit('pointermove', { pointerId: 1, screenX: 0 });
+  assert.equal(body.children.length, 1);
+  assert.equal(body.children[0].className, 'drag-capture');
+  emitWindow('pointermove', { pointerId: 2, screenX: 50 });
+  emitWindow('pointermove', { pointerId: 1, screenX: 50 });
+  emitWindow('pointerup');
+  assert.equal(body.children.length, 0);
+  emitWindow('pointermove', { pointerId: 1, screenX: 0 });
   handle.emit('keydown', { key: 'ArrowRight', preventDefault() {} });
-  assert.deepEqual(resized, [530, 460]);
+  assert.deepEqual(resized, [{ width: 531, dragging: true }, { width: 581, dragging: true },
+    { width: 581, dragging: false }, { width: 511 }]);
+  for (const ending of ['pointerleave', 'pointercancel', 'blur', 'pagehide', 'pointerout']) {
+    handle.emit('pointerdown', { button: 0, pointerId: 1, screenX: 100, preventDefault() {} });
+    assert.equal(body.children.length, 1);
+    assert.equal(body.children[0].className, 'drag-capture');
+    emitWindow(ending, { relatedTarget: null });
+    assert.equal(body.children.length, 0);
+    assert.equal(resized.at(-1).dragging, false);
+  }
+  const fullScreenButton = byId.get('fullScreenButton');
+  fullScreenButton.emit('click');
+  assert.equal(resized.at(-1).toggleFullScreen, true);
+  updateCb({ type: 'layout', panelWidth: 1100, windowWidth: 1100, fullScreen: true, dragging: false });
+  assert.equal(fullScreenButton.getAttribute('aria-label'), 'Exit full screen');
+  assert.equal(byId.get('fullScreenIcon').getAttribute('d'), 'M3 8h5V3m8 0v5h5M8 21v-5H3m13 5v-5h5');
+  handle.emit('dblclick');
+  assert.equal(resized.at(-1).toggleFullScreen, true);
+  updateCb({ type: 'layout', panelWidth: 531, windowWidth: 1100, fullScreen: false, dragging: false });
+  assert.equal(fullScreenButton.getAttribute('aria-label'), 'Full screen');
+  assert.equal(byId.get('tabBar').children[0].children.length, 3, 'active tab has pin and close');
+  assert.equal(byId.get('tabBar').children[1].children.length, 1, 'inactive tab is plain text');
   const stage = byId.get('stage');
   const tabBar = byId.get('tabBar');
   assert.equal(stage.children[0].src, 'app://canvas-frame/alpha?rev=1');

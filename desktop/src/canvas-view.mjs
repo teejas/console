@@ -13,7 +13,7 @@ import {
   wrapCanvasFrameHtml,
 } from './canvas-security.mjs';
 
-export { COLLAPSED_WIDTH, MIN_PANEL_WIDTH, MAX_PANEL_WIDTH, MIN_VOICE_WIDTH, computePanelLayout } from './canvas-layout.mjs';
+export { COLLAPSED_WIDTH, MIN_PANEL_WIDTH, MAX_PANEL_WIDTH, computePanelLayout } from './canvas-layout.mjs';
 
 export function computeCanvasBounds({ width, height, openCount, collapsed }) {
   const { canvasVisible, canvasBounds } = computePanelLayout({ width, height, openCount, collapsed });
@@ -274,10 +274,12 @@ export function createCanvasViewController({
   parentWindow,
   canvasSession,
   WebContentsViewClass,
+  ViewClass,
   voiceView,
   screen,
   panelWidth: initialPanelWidth = DEFAULT_PANEL_WIDTH,
-  onPanelWidthChange = (_width) => {},
+  restoreWidth: initialRestoreWidth = DEFAULT_PANEL_WIDTH,
+  onPanelWidthChange = (_width, _restoreWidth) => {},
   preloadPath,
   ipcMain,
   loadHostAssets = loadCanvasHostAssets,
@@ -297,7 +299,11 @@ export function createCanvasViewController({
   let hostAssets = new Map();
   let containerView = null;
   let view = null;
+  let scrim = null;
   let panelWidth = normalizePanelWidth(initialPanelWidth);
+  let restoreWidth = normalizePanelWidth(initialRestoreWidth);
+  let fullScreen = false;
+  let dragging = false;
   let collapsed = false;
   let activeId = null;
   let destroyed = false;
@@ -332,7 +338,7 @@ export function createCanvasViewController({
     if (!list.some(item => item.id === activeId)) {
       activeId = list.length > 0 ? list[0].id : null;
     }
-    return { type: 'snapshot', canvases: list, activeId, collapsed };
+    return { type: 'snapshot', canvases: list, activeId, collapsed, ...layoutPayload() };
   }
 
   function getContentDimensions() {
@@ -340,13 +346,20 @@ export function createCanvasViewController({
     return { width: contentBounds.width, height: contentBounds.height };
   }
 
+  function layoutPayload() {
+    return { panelWidth, fullScreen, windowWidth: getContentDimensions().width, dragging };
+  }
+
   const windowLayout = createCanvasWindowLayout({
     parentWindow,
-    screen,
-    applyLayout({ canvasVisible, voiceBounds, canvasBounds }) {
+    applyLayout({ canvasVisible, voiceBounds, canvasBounds, dimmed }) {
       voiceView.setBounds(voiceBounds);
+      scrim?.setBounds(voiceBounds);
+      scrim?.setVisible(canvasVisible && dimmed);
       if (view) {
-        view.setBounds(canvasBounds);
+        // Let the temporary host capture layer cover the whole native window.
+        // The panel itself stays at its chosen width, anchored to the right.
+        view.setBounds(dragging && canvasVisible ? voiceBounds : canvasBounds);
         view.setVisible(canvasVisible);
       }
     },
@@ -355,7 +368,18 @@ export function createCanvasViewController({
   function updateLayout({ closing = false } = {}) {
     if ((destroyed && !closing) || !parentWindow || parentWindow.isDestroyed?.()) return;
     const openCount = closing ? 0 : visibleCanvases().length;
+    if (!openCount || collapsed) dragging = false;
+    const width = getContentDimensions().width;
+    if (width > 0) {
+      const nextWidth = fullScreen ? width : normalizePanelWidth(panelWidth, width, { snap: false });
+      if (nextWidth !== panelWidth) {
+        panelWidth = nextWidth;
+        onPanelWidthChange(panelWidth, restoreWidth);
+      }
+      fullScreen = panelWidth === width;
+    }
     windowLayout.update({ openCount, collapsed, panelWidth });
+    sendToHost({ type: 'layout', ...layoutPayload() });
     reconcileSubframeMonitor(openCount);
   }
 
@@ -437,6 +461,8 @@ export function createCanvasViewController({
 
   function detachView() {
     stopSubframeMonitor();
+    dragging = false;
+    scrim?.setVisible(false);
     if (!view) return;
     const oldView = view;
     view = null;
@@ -464,6 +490,7 @@ export function createCanvasViewController({
       },
     });
     const wc = nextView.webContents;
+    nextView.setBackgroundColor?.('#00000000');
     installCanvasViewGuards(wc, { hasCanvasId: id => canvases.has(id) });
     wc.on('did-finish-load', () => {
       if (view !== nextView || destroyed) return;
@@ -514,11 +541,20 @@ export function createCanvasViewController({
   const handleResizeIpc = (event, payload) => {
     if (!isTrustedCanvasIpc(event, view?.webContents) || collapsed || visibleCanvases().length === 0) return;
     if (!Number.isFinite(payload?.width)) return;
-    const nextWidth = normalizePanelWidth(payload.width);
-    if (panelWidth === nextWidth) return;
+    if (payload.dragging !== undefined && typeof payload.dragging !== 'boolean') return;
+    if (payload.toggleFullScreen !== undefined && typeof payload.toggleFullScreen !== 'boolean') return;
+    const windowWidth = getContentDimensions().width;
+    const nextWidth = payload.toggleFullScreen
+      ? (fullScreen ? normalizePanelWidth(restoreWidth < windowWidth ? restoreWidth : DEFAULT_PANEL_WIDTH, windowWidth, { snap: false }) : windowWidth)
+      : normalizePanelWidth(payload.width, windowWidth);
+    if (!fullScreen && nextWidth === windowWidth) restoreWidth = panelWidth;
+    if (nextWidth < windowWidth) restoreWidth = nextWidth;
+    const changed = panelWidth !== nextWidth;
+    fullScreen = nextWidth === windowWidth;
     panelWidth = nextWidth;
+    if (payload.dragging !== undefined) dragging = payload.dragging;
     updateLayout();
-    onPanelWidthChange(panelWidth);
+    if (!dragging && (changed || payload.dragging === false)) onPanelWidthChange(panelWidth, restoreWidth);
   };
   const handlePinIpc = (event, payload) => {
     if (!isTrustedCanvasIpc(event, view?.webContents)) return;
@@ -547,6 +583,10 @@ export function createCanvasViewController({
         getCanvasHtml: id => canvases.get(id)?.html ?? null,
       }));
       containerView = parentWindow.contentView;
+      scrim = new ViewClass();
+      scrim.setBackgroundColor('rgba(0, 0, 0, 0.12)');
+      scrim.setVisible(false);
+      containerView.addChildView(scrim);
       ipcMain.handle('canvas:snapshot', handleSnapshotIpc);
       ipcMain.on('canvas:collapse', handleCollapseIpc);
       ipcMain.on('canvas:resize', handleResizeIpc);
@@ -664,6 +704,8 @@ export function createCanvasViewController({
         for (const name of displayEvents) screen.removeListener(name, onResize);
       }
       detachView();
+      if (scrim && !parentWindow.isDestroyed?.()) containerView.removeChildView(scrim);
+      scrim = null;
       if (voiceView && parentWindow && !parentWindow.isDestroyed?.()) {
         const { width, height } = getContentDimensions();
         voiceView.setBounds?.({ x: 0, y: 0, width, height });

@@ -13,7 +13,7 @@ test('config is explicit, frozen and defaults muteShortcut, ptt, appearance and 
     ptt: DEFAULT_PTT,
     appearance: DEFAULT_APPEARANCE,
     devReload: false,
-    canvas: { panelWidth: 480 },
+    canvas: { panelWidth: 531 },
   });
   assert.equal(Object.isFrozen(config), true);
   assert.equal(Object.isFrozen(config.appearance), true);
@@ -164,8 +164,15 @@ test('saveConfig writes atomically with 0600 permissions, respects 0755 parent, 
 });
 
 test('canvas settings reject malformed and out-of-range panel widths', () => {
-  for (const canvas of [null, [], { extra: true }, { panelWidth: 279 }, { panelWidth: 1201 },
+  for (const canvas of [null, [], { extra: true }, { panelWidth: 279 }, { panelWidth: Number.MAX_SAFE_INTEGER + 1 },
     { panelWidth: '600' }, { panelWidth: NaN }, { panelWidth: 480.5 }]) {
     assert.throws(() => parseConfig({ allowedOrigin: 'https://voice.example', canvas }));
+  }
+});
+
+test('legacy canvas widths migrate to the new minimum, and restore widths are validated', () => {
+  assert.equal(parseConfig({ allowedOrigin: 'https://voice.example', canvas: { panelWidth: 280 } }).canvas.panelWidth, 360);
+  for (const restoreWidth of [null, '600', 359, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(() => parseConfig({ allowedOrigin: 'https://voice.example', canvas: { restoreWidth } }));
   }
 });

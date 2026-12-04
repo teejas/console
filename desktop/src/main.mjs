@@ -1,4 +1,4 @@
-import { app, BaseWindow, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, nativeTheme, protocol, screen, session, systemPreferences, Tray, WebContentsView } from 'electron';
+import { app, BaseWindow, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, nativeTheme, protocol, screen, session, systemPreferences, Tray, View, WebContentsView } from 'electron';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,7 +7,7 @@ import { appearanceMetrics, defaultConfigPath, loadConfig, mergeSettings, saveCo
 import { createDevReloader, isDevReloadEnabled, loadWindowBounds, saveWindowBounds } from './dev-reload.mjs';
 import { escapeHtml, installGuards, installSettingsSessionGuards, installSettingsWindowGuards, isAllowedUrl, isTrustedIpc, isTrustedSettingsIpc, OFFLINE_URL, SETTINGS_CSP, SETTINGS_URL } from './security.mjs';
 import { CANVAS_PARTITION } from './canvas-security.mjs';
-import { createCanvasClient, createCanvasViewController } from './canvas-view.mjs';
+import { createCanvasClient, createCanvasViewController, MIN_PANEL_WIDTH } from './canvas-view.mjs';
 import { initialState, shortcutWarning, transition, trayState } from './state.mjs';
 import { createShutdown } from './shutdown.mjs';
 import { createAvailabilityCheck } from './availability.mjs';
@@ -496,12 +496,14 @@ if (!app.requestSingleInstanceLock()) {
       parentWindow: window,
       canvasSession,
       WebContentsViewClass: WebContentsView,
+      ViewClass: View,
       voiceView,
       screen,
       panelWidth: config.canvas.panelWidth,
-      onPanelWidthChange: panelWidth => {
+      restoreWidth: config.canvas.restoreWidth,
+      onPanelWidthChange: (panelWidth, restoreWidth) => {
         const job = saveQueue.then(() => {
-          config = saveConfig(configPath, { ...config, canvas: { panelWidth } });
+          config = saveConfig(configPath, { ...config, canvas: { panelWidth: Math.max(MIN_PANEL_WIDTH, panelWidth), restoreWidth } });
         });
         saveQueue = job.catch(() => console.warn('[canvas] Could not save panel width.'));
       },

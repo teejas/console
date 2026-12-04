@@ -17,10 +17,16 @@
   const tabBarEl = document.getElementById('tabBar');
   const stageEl = document.getElementById('stage');
   const resizeHandle = document.getElementById('resizeHandle');
+  let captureEl = null;
+  const fullScreenBtn = document.getElementById('fullScreenButton');
+  const fullScreenIcon = document.getElementById('fullScreenIcon');
 
   let canvases = [];
   let selectedId = null;
   let collapsed = false;
+  let panelWidth = window.innerWidth;
+  let fullScreen = false;
+  let drag = null;
   let mountedFrame = null;
   let pingTimer = null;
   let pingSeq = 0;
@@ -181,7 +187,8 @@
       closeBtn.textContent = '×';
       closeBtn.addEventListener('click', () => api.closeCanvas(item.id));
 
-      tab.append(selectBtn, pinBtn, closeBtn);
+      tab.append(selectBtn);
+      if (item.id === selectedId) tab.append(pinBtn, closeBtn);
       tabBarEl.append(tab);
     }
   }
@@ -197,11 +204,34 @@
     syncFrame();
   }
 
+  function applyLayout(update) {
+    if (!Number.isFinite(update.panelWidth)) return;
+    panelWidth = update.panelWidth;
+    fullScreen = update.fullScreen;
+    panelEl.style.width = `${panelWidth}px`;
+    fullScreenBtn.setAttribute('aria-label', fullScreen ? 'Exit full screen' : 'Full screen');
+    fullScreenBtn.title = fullScreen ? 'Exit full screen' : 'Full screen';
+    fullScreenIcon.setAttribute('d', fullScreen
+      ? 'M3 8h5V3m8 0v5h5M8 21v-5H3m13 5v-5h5'
+      : 'M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5');
+    panelEl.setAttribute('data-full-screen', String(fullScreen));
+    resizeHandle.setAttribute('aria-valuemin', String(Math.min(360, update.windowWidth)));
+    resizeHandle.setAttribute('aria-valuemax', String(update.windowWidth));
+    resizeHandle.setAttribute('aria-valuenow', String(panelWidth));
+    if (!update.dragging && drag) stopDrag();
+  }
+
   function applyUpdate(update) {
     if (!update) return;
+    if (update.type === 'layout') {
+      applyLayout(update);
+      return;
+    }
     if (update.type === 'snapshot') {
+      applyLayout(update);
       canvases = [...update.canvases];
       collapsed = update.collapsed;
+      if (collapsed || canvases.length === 0) stopDrag();
       // Preserve the user's selected tab unless it is unset or was closed/evicted.
       if (!selectedId || !findCanvas(selectedId)) {
         selectedId = (update.activeId && findCanvas(update.activeId))
@@ -242,27 +272,48 @@
   collapseBtn.addEventListener('click', () => api.setCollapsed(true));
   expandBtn.addEventListener('click', () => api.setCollapsed(false));
 
-  let drag = null;
+  function toggleFullScreen() {
+    stopDrag();
+    api.setPanelWidth(panelWidth, { toggleFullScreen: true });
+  }
+  fullScreenBtn.addEventListener('click', toggleFullScreen);
+  resizeHandle.addEventListener('dblclick', toggleFullScreen);
+
   resizeHandle.addEventListener('pointerdown', event => {
-    if (event.button !== 0 || collapsed) return;
+    if (drag || event.button !== 0 || collapsed) return;
     event.preventDefault();
+    drag = { pointerId: event.pointerId, x: event.screenX, width: panelWidth, requestedWidth: panelWidth };
+    captureEl = document.createElement('div');
+    captureEl.className = 'drag-capture';
+    document.body.append(captureEl);
     resizeHandle.setPointerCapture(event.pointerId);
-    drag = { pointerId: event.pointerId, x: event.screenX, width: window.innerWidth };
+    api.setPanelWidth(panelWidth, { dragging: true });
   });
-  resizeHandle.addEventListener('pointermove', event => {
+  window.addEventListener('pointermove', event => {
     if (!drag || event.pointerId !== drag.pointerId) return;
-    // In normal windows the outer right edge moves with the panel width;
-    // screen coordinates keep this stable as the native view is relaid out.
-    api.setPanelWidth(drag.width + drag.x - event.screenX);
+    drag.requestedWidth = drag.width + drag.x - event.screenX;
+    api.setPanelWidth(drag.requestedWidth, { dragging: true });
   });
-  const stopDrag = () => { drag = null; };
-  resizeHandle.addEventListener('pointerup', stopDrag);
-  resizeHandle.addEventListener('pointercancel', stopDrag);
+  function stopDrag(event = undefined) {
+    if (!drag || (event?.pointerId !== undefined && event.pointerId !== drag.pointerId)) return;
+    const previous = drag;
+    drag = null;
+    captureEl.remove();
+    captureEl = null;
+    if (resizeHandle.hasPointerCapture?.(previous.pointerId)) resizeHandle.releasePointerCapture(previous.pointerId);
+    api.setPanelWidth(previous.requestedWidth, { dragging: false });
+  }
+  window.addEventListener('pointerup', stopDrag);
+  window.addEventListener('pointercancel', stopDrag);
+  window.addEventListener('pointerleave', stopDrag);
+  window.addEventListener('pointerout', event => { if (event.relatedTarget === null) stopDrag(); });
+  window.addEventListener('blur', stopDrag);
+  window.addEventListener('pagehide', stopDrag);
   resizeHandle.addEventListener('lostpointercapture', stopDrag);
   resizeHandle.addEventListener('keydown', event => {
     if (!['ArrowLeft', 'ArrowRight'].includes(event.key)) return;
     event.preventDefault();
-    api.setPanelWidth(window.innerWidth + (event.key === 'ArrowLeft' ? 20 : -20));
+    api.setPanelWidth(panelWidth + (event.key === 'ArrowLeft' ? 20 : -20));
   });
 
   api.onCanvasUpdate(applyUpdate);

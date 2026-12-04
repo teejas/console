@@ -22,6 +22,14 @@ function cleanCanvasMeta(item) {
   });
 }
 
+function cleanLayout(payload) {
+  if (!Number.isSafeInteger(payload.panelWidth) || payload.panelWidth < 0
+      || !Number.isSafeInteger(payload.windowWidth) || payload.windowWidth < 0
+      || typeof payload.fullScreen !== 'boolean' || typeof payload.dragging !== 'boolean') return null;
+  return { panelWidth: payload.panelWidth, windowWidth: payload.windowWidth,
+    fullScreen: payload.fullScreen, dragging: payload.dragging };
+}
+
 function cleanSnapshot(payload) {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
   if (!Array.isArray(payload.canvases) || typeof payload.collapsed !== 'boolean') return null;
@@ -37,12 +45,17 @@ function cleanSnapshot(payload) {
     canvases: Object.freeze(canvases),
     activeId,
     collapsed: payload.collapsed,
+    ...cleanLayout(payload),
   });
 }
 
 function cleanUpdate(payload) {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
   if (payload.type === 'snapshot') return cleanSnapshot(payload);
+  if (payload.type === 'layout') {
+    const layout = cleanLayout(payload);
+    return layout ? Object.freeze({ type: 'layout', ...layout }) : null;
+  }
   if (payload.type === 'set-data') {
     if (typeof payload.id !== 'string' || !CANVAS_ID_RE.test(payload.id)) return null;
     if (!Number.isInteger(payload.dataRevision) || payload.dataRevision < 0) return null;
@@ -81,9 +94,14 @@ contextBridge.exposeInMainWorld('consoleCanvasHost', Object.freeze({
     if (typeof collapsed !== 'boolean') return;
     ipcRenderer.send('canvas:collapse', { collapsed });
   },
-  setPanelWidth(width) {
+  setPanelWidth(width, options = {}) {
     if (!Number.isFinite(width)) return;
-    ipcRenderer.send('canvas:resize', { width });
+    if (options.dragging !== undefined && typeof options.dragging !== 'boolean') return;
+    if (options.toggleFullScreen !== undefined && typeof options.toggleFullScreen !== 'boolean') return;
+    ipcRenderer.send('canvas:resize', { width,
+      ...(options.dragging === undefined ? {} : { dragging: options.dragging }),
+      ...(options.toggleFullScreen === undefined ? {} : { toggleFullScreen: options.toggleFullScreen }),
+    });
   },
   togglePin(id) {
     if (typeof id !== 'string' || !CANVAS_ID_RE.test(id)) return;
