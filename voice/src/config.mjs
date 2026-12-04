@@ -1,4 +1,3 @@
-import { z } from 'zod';
 import { constants, closeSync, fstatSync, lstatSync, openSync, readFileSync } from 'node:fs';
 import os from 'node:os';
 import { DEFAULT_FUTURE_MARGIN_MS } from './transcript-buffer.mjs';
@@ -51,6 +50,10 @@ export function loadConfig(env = process.env) {
   if (!Number.isInteger(maxSessionMs) || maxSessionMs < 1 || maxSessionMs > 2_147_483_647) {
     throw new Error('VOICE_MAX_SESSION_MS must be a positive timer duration');
   }
+  const orchTransport = env.VOICE_ORCH_TRANSPORT || 'hc';
+  if (!['hc', 'auto', 'socket'].includes(orchTransport)) throw new Error('Invalid orchestrator transport');
+  const escalationUpdateTtlMs = positiveTimer(env.VOICE_ESCALATION_UPDATE_TTL_MS, 14_400_000);
+  if (escalationUpdateTtlMs > 86_400_000) throw new Error('Escalation update TTL exceeds retention');
   const stateDir = voiceStateDir(env);
   const tailnetTls = {
     enabled: tlsFlag === '1', bindHost: env.VOICE_TAILNET_TLS_BIND ?? '',
@@ -87,7 +90,7 @@ export function loadConfig(env = process.env) {
     keyPath: env.OPENAI_KEY_FILE || path.join(os.homedir(), '.config/console-voice/openai-key'),
     allowTailscale: env.ALLOW_TAILSCALE === '1',
     allowedTailscaleLogin,
-    orchTransport: z.enum(['hc', 'auto', 'socket']).parse(env.VOICE_ORCH_TRANSPORT || 'hc'),
+    orchTransport, escalationUpdateTtlMs,
     socketTimeoutMs: positiveTimer(env.VOICE_SOCKET_TIMEOUT_MS, 5000),
     orchestratorTerminal: env.VOICE_ORCH_TERMINAL || 'orch', hcBin: env.VOICE_HC_BIN || 'hc',
     tailscaleHost: tailscaleHost.toLowerCase(),

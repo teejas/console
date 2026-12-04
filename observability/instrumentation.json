@@ -1206,6 +1206,42 @@
           "event.name": "deferred_on_close"
         }
       }
+    },
+    {
+      "id": "voice.hook.recordFrontSendMessage",
+      "component": "voice.hook",
+      "kind": "hook",
+      "source": "voice/hooks/gate-front-send-message.mjs",
+      "status": "covered",
+      "scenario": "front-message-lifecycle",
+      "signal": {
+        "type": "log",
+        "name": "front.message_recorded"
+      }
+    },
+    {
+      "id": "voice.hook.clearFrontSendMessage",
+      "component": "voice.hook",
+      "kind": "hook",
+      "source": "voice/hooks/gate-front-send-message.mjs",
+      "status": "covered",
+      "scenario": "front-message-lifecycle",
+      "signal": {
+        "type": "log",
+        "name": "front.message_cleared"
+      }
+    },
+    {
+      "id": "voice.inbox.delivery.inbox.unanswered_stop",
+      "component": "voice.inbox.delivery",
+      "kind": "delivery_transition",
+      "source": "voice/src/inbox-delivery.mjs",
+      "status": "covered",
+      "scenario": "voice-socket-recovery",
+      "signal": {
+        "type": "log",
+        "name": "inbox.unanswered_stop"
+      }
     }
   ]
 }

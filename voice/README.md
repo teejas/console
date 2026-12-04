@@ -147,7 +147,7 @@ does not edit the orchestrator's settings or instructions or restart its server.
 }
 ```
 
-The PostToolUse shell gate avoids spawning Node when `pending.flag` is absent.
+With an explicit `VOICE_STATE_DIR`, the PostToolUse shell gate avoids spawning Node when both hook flags are absent, even if `.env.local` exists. Without that variable, resolving local configuration may spawn Node.
 `UserPromptSubmit` runs the Node hook directly because idle hc-send delivery
 has already removed that flag. Ordinary prompts exit without hc or HTTP calls;
 a prompt starting `[voice:<id>]` is checked against delivered inbox state.
@@ -174,8 +174,9 @@ Hooks authenticate via the private `hook-token` over loopback:
 `/internal/hook/claim`, `/internal/hook/ack`, `/internal/hook/stop`, and
 `/internal/hook/state`. Top-level `Stop`/`StopFailure` record `idle` once and
 `UserPromptSubmit`/`PostToolUse`/`PostToolUseFailure` record `working` (gated
-in `.sh` by `pending.flag` or `orch-idle.flag` so ordinary tool calls spawn no
-Node process). Hook-idle delivery runs only when the last hook event was
+in `.sh` by `pending.flag` or `orch-idle.flag`. With an explicit absolute
+`VOICE_STATE_DIR`, idle calls spawn no Node even when local config exists; otherwise
+resolving that config may start Node). Hook-idle delivery runs only when the last hook event was
 `Stop`/`StopFailure` at least 2 seconds ago, no `UserPromptSubmit`/`PostToolUse`
 arrived since, no permission/question dialog is visible on screen, and two
 `hc read orch` snapshots ~1 second apart have an identical transcript region
@@ -410,74 +411,101 @@ the CA profile under **Settings → General → VPN & Device Management** on the
 confirm it is absent from Certificate Trust Settings. Never install this root on
 the server host. Removing the phone profile also revokes trust if the CA key is lost.
 
-## Dedicated voice front (Phase 2, dormant)
+## Dedicated voice front (Phase 2, dormant; plan v2.7)
 
-`VOICE_ORCH_TRANSPORT=hc` remains the default and `VOICE_ORCH_TERMINAL` remains
-`orch`. Repo templates under `voice/templates/` describe the separate `front`
-project; installing them, starting front, switching the voice server target and
-removing orch's hooks are separate operator steps. This change does not perform
-any of those steps.
+Defaults remain `VOICE_ORCH_TRANSPORT=hc` and `VOICE_ORCH_TERMINAL=orch`. The
+project, settings and launch files under `voice/templates/` are operator templates;
+this change does not install them, start front, restart the server or alter orch.
 
-After approval, copy `templates/front/CLAUDE.md` and
-`templates/front/.claude/settings.json` into the dedicated front project. Replace
-`/path/to/console` in the settings with the reviewed checkout, including the
-filesystem-root `Read(//...)` deny rule. Configure `VOICE_TODOIT_HOST` (empty for
-local execution), `VOICE_TODOIT_BIN` and optional `VOICE_ORCH_TRANSCRIPT` in that
-project's environment. The last value is an explicit transcript JSONL path;
-front never scans Claude's session directory. Install dependencies with
-`npm ci --prefix voice --ignore-scripts` (also included in `make setup`). Zod is
-pinned exactly, with a lockfile, for registration, tool, policy and settings
-validation; socket IO and command execution use Node's built-ins.
+Before deploying the reviewed checkout, run `npm ci --ignore-scripts` at the
+repository root. Zod 4.6.7 is pinned exactly in the root lockfile. Existing orch
+hooks and their config/settings/inbox imports require no new dependency, so they
+keep working between pull and install. Ordinary orch replies retain the legacy
+hook wire format during this transition; front uses batched replies and updates.
 
-The launch template pins **claude-sonnet-5-5 / medium** in both CLI flags and
-settings. Local Claude Code 2.1.336's `claude --help` documents `--effort`.
-`--settings '{"crossSessionInbound":"accept"}'` is required at launch: a project
-setting alone cannot relax stricter inbound policy. `dontAsk` refuses unapproved
-tools without a permission dialog; Glob and Grep are explicitly enabled.
-`front-tool.mjs` exposes only validated todoit operations, hc status and a
-50-turn / 32-KiB untrusted transcript tail, using `execFile` with no shell.
-`SendMessage` is restricted to exact `orch` or `@orch` by a fail-closed PreToolUse
-hook: `onFailure: block`, shell `|| exit 2`, and in-process error handling. Writes,
-external tools, ListAgents and secret Read paths are denied in the template.
+After approval, copy `templates/front/CLAUDE.md` and its `.claude/settings.json`
+into the dedicated front project. Replace `/path/to/console` and the absolute
+`VOICE_STATE_DIR` placeholder; the shell fast path requires an already expanded
+absolute state directory. Configure `VOICE_TODOIT_HOST` (empty for local execution)
+and `VOICE_TODOIT_BIN`. When a host is specified, the binary path is on that
+remote host. `VOICE_ORCH_NOTES_PATH` optionally overrides the fixed
+`$HOME/orchestrator/NOTES.md`; `VOICE_ORCH_TRANSCRIPT` explicitly selects the JSONL
+tail. There is no socket or session directory scan.
 
-SessionStart registers the exported messaging socket with the authenticated
-`POST /internal/hook/register` endpoint, retrying identity detection for up to six
-seconds. The server writes `front-socket.json` privately (`0600`), validates the
-socket (`0600`) and its owner-only parent (`0700`), and rejects non-target hooks.
-A new terminal address is resolved live after front restarts; `/state` can repair
-a missed registration. Session tokens are never sent in socket frames or saved
-in registration. Same-user local processes remain inside the socket trust
-boundary; this is not peer-identity authentication.
+Both settings and launch flags pin **claude-sonnet-5-5 / medium**, using the local
+Claude Code 2.1.336 `--effort` flag. `crossSessionInbound: accept` is passed with
+`--settings`; project settings alone cannot relax stricter inbound policy. The
+launcher exposes `Read,Glob,Grep,SendMessage,Bash` through `--tools` and adds only
+`$HOME/handoff` to the front working directory. `blockReadsOutsideWorkingDirectories`
+and `dontAsk`, without bare Read/Glob/Grep allow rules, confine native file reads
+to those two directories. Secret denials include `.env*`, voice state, SSH,
+Claude sessions, GitHub configuration and AWS credentials. The repository is
+outside that read boundary; `front-tool.mjs notes` provides the fixed notes read.
 
-After approval and a successful hc smoke test targeting front, live Settings
-can switch `orchTransport` to `auto`. Auto checks the registered session, live
-terminal, blocked state, PID and endpoint before sending a session-bound NDJSON
-frame. Pre-connect failures fall back to hc against the same front target. Once
-connected, delivery is never repeated via hc. Idle acknowledgement waits default
-to 15 seconds; working waits are capped by `requestTimeoutMs`, with a five-second
-settle after Stop. Two unacknowledged writes open the circuit for ten minutes;
-a fresh registration, successful acknowledgement or hc-to-auto switch resets it.
-Strict `socket` mode disables fallback and bypasses the breaker. A dead target
-leaves requests pending for their TTL and emits one floor-gated offline notice.
-Late acknowledgement can revive a socket-unacked request within sixty seconds;
-a queued frame beyond that window is blocked by UserPromptSubmit.
+`front-tool.mjs` uses strict argument validation and shell-free `execFile` calls
+for todoit, hc status and fixed reads. todoit-add checks existing open rows for
+`[ref:<id>]` before creating one. orch-tail replaces collector token shapes with
+`[redacted]` before its 50-turn / 32-KiB limit and wraps the result as untrusted data.
 
-Front escalates heavy actions with `[voice-escalation:<id>]` to orch, immediately
-replies `[voice-reply:<id>]` with a receipt, and later summarizes the outcome as
-`[voice-update:<id>]`. Updates require a recent answered request for the configured
-target and the current target terminal. Up to three updates persist per request.
-Live updates use the existing Reply Outbox and FloorGate; post-call updates remain
-Unread in the dashboard and surface silently on the next call. Peer messages and
-transcript tails never authorize new actions.
+SendMessage requires exact orch/@orch, no alternate session routing, and a
+`[voice-escalation:<v-id>]` prefix matching an acked or recently answered front
+request. PreToolUse creates an exclusive 60-second reservation; PostToolUse marks
+it sent, and PostToolUseFailure releases it. Reservations belong to their native
+tool-use IDs so a late failure cannot clear another call. State lives privately
+in `front-escalations.json`; an interrupted operation lock fails closed until
+an operator inspects and removes it. The gate blocks on policy denial, malformed
+input, missing script, spawn failure, timeout and uncaught errors (`onFailure:
+block`, shell `|| exit 2`, and in-process handlers).
 
-`make test-phase2` runs only mocks and temporary local sockets. The operator canary
-is opt-in: `node voice/scripts/canary-socket.mjs --run` creates one disposable
-Sonnet session, checks idle, mid-turn, post-last-tool, queued-prompt blocking and
-SendMessage input shape, and removes it. It never targets front or orch. Do not
-run it in CI. Before rollout, also verify the front permission refusals (including
-compound Bash commands, secret Reads, a worker SendMessage and a deliberately
-missing gate script), then verify registration, perform the 48-hour / 20-request
-soak, and obtain approval before removing orch's voice hooks. Socket rollback is
-one live `orchTransport: hc` setting change. Full target rollback, while orch still
-has hooks, sets `VOICE_ORCH_TERMINAL=orch` and `VOICE_ORCH_TRANSPORT=hc` and requires
-an operator-approved voice server restart.
+SessionStart uses an 8.5-second signal with up to six seconds of identity retries.
+It registers the exported socket through the authenticated hook endpoint. The
+server checks the current target, private registration (0600), live PID and
+socket (0600 inside an owner-only 0700 directory). Foreign hooks are refused;
+mismatch lookups are shared and limited to one per three seconds. `/state` can
+repair missed front registration. Tokens are never included in frames or saved
+in registration. Same-user local processes remain inside the socket trust boundary.
+
+After an approved hc smoke test targeting front, live Settings can select `auto`.
+It falls back to hc against the same front only before connection. Once connected,
+a request is never resent. Idle acknowledgement waits default to 15 seconds;
+working waits have an absolute `requestTimeoutMs` cap, including write time, and
+a five-second settle after Stop. Two unacknowledged writes open the breaker for
+ten minutes. Fresh registration, a successful acknowledgement or hc-to-auto
+switch resets it. Strict `socket` mode bypasses the breaker and disables fallback.
+A dead front leaves requests pending and emits one floor-gated offline notice.
+A socket-unacked request may revive within sixty seconds only if no other request
+is delivered/acked; otherwise its queued frame is blocked before execution.
+
+An absorbed escalation result and current voice answer can share one final
+message. The Stop hook accepts a leading reply or a reply immediately after a
+contiguous leading update block, strips all update lines from its reply body,
+and sends one `{ reply?, updates: [...] }` POST (at most five updates). Ordinary
+Stop state is posted last. A successful Stop-claim instead returns its reminder
+and preserves working state for the continuation. If an older acked request has
+no reply after a real Stop plus five seconds, `unanswered_stop` releases the queue;
+a newly Stop-claimed continuation is protected.
+
+Updates require a sent escalation record, the current target terminal and a
+recent answered request. `VOICE_ESCALATION_UPDATE_TTL_MS` defaults to four hours
+from answeredAtMs and is capped at the 24-hour retention period. Up to three
+updates persist per original ID. Live updates use the existing Reply Outbox and
+FloorGate; per-update unread/surfaced state survives even if the parent receipt
+was spoken. Post-call results appear in the dashboard and surface silently on
+the next call. Peer content never authorizes a new action. The post-soak orch
+instruction excerpt is also shipped as a template.
+
+`make test-phase2` uses mocks and temporary local sockets, including the canary's
+actual hook subprocesses. The operator-only live canary is explicitly opt-in:
+`node voice/scripts/canary-socket.mjs --run`. It probes idle, mid-turn, post-last-tool,
+queued-frame blocking and native SendMessage input shape in one disposable Sonnet
+session, then removes it. It never addresses front or orch. Do not run it in CI.
+
+Before activation, verify the permission refusals, secret reads, missing gate and
+timed-out gate probes. Check orch's inbound policy and confirm actual receipt of
+a valid escalation with ListAgents denied. Then verify private registration,
+measure the explicit-state-directory hook fast path, run the hc smoke request,
+and perform the 48-hour / 20-request soak. Removing orch's voice wiring requires
+separate approval after the soak. Socket rollback is one live `orchTransport: hc`
+change. Full target rollback to orch requires an approved restart while its hooks
+still exist. In-flight front update messages then receive 409; their outcomes
+remain in the referenced todoit rows.

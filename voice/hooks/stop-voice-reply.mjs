@@ -17,28 +17,43 @@ export async function stopVoiceReply({ input, env = process.env, fetchImpl = fet
     const identity = await withinDeadline(() => identityImpl({ input, env, ...options, signal }), signal);
     if (!identity) return false;
     const failed = hookEvent === 'StopFailure';
-    let id, message, update = false, answered = false;
+    let reply = null, answered = false;
+    const updates = [];
     if (failed) {
       const entries = readInbox(voiceStateDir(env));
       const entry = [...entries.values()].find(entry => ['delivered', 'acked'].includes(effectiveState(entry, now(), {
         deliveredTtlMs: Number(env.VOICE_INBOX_DELIVERED_TTL_MS || 1_800_000),
       })) && (!entry.orchSessionId || sameSession(entry, identity)));
-      if (entry) { id = entry.id; message = 'The orchestrator turn failed. Check chat for details.'; }
+      if (entry) reply = { id: entry.id, message: 'The orchestrator turn failed. Check chat for details.',
+        matchedBy: 'inbox', failed: true, error: failureTypes.has(input.error) ? input.error : 'unknown' };
     } else if (typeof input.last_assistant_message === 'string') {
-      const match = input.last_assistant_message.match(/^\[voice-(reply|update):([A-Za-z0-9_-]+)\][ \t]*([\s\S]*)$/);
-      if (match) { [, , id, message] = match; update = match[1] === 'update'; }
+      const lines = input.last_assistant_message.split(/\r?\n/);
+      const updatePattern = /^\[voice-update:([A-Za-z0-9_-]+)\][ \t]+(.+)$/;
+      let first = 0;
+      while (first < lines.length && updatePattern.test(lines[first])) first++;
+      const match = lines[first]?.match(/^\[voice-reply:([A-Za-z0-9_-]+)\][ \t]*([\s\S]*)$/);
+      if (match) reply = { id: match[1], message: [match[2], ...lines.slice(first + 1)]
+        .filter(line => !/^\[voice-update:[^\n]*$/.test(line)).join('\n').trimEnd(), matchedBy: 'tag', failed: false, error: null };
+      for (const line of lines) {
+        const update = line.match(updatePattern);
+        if (update && updates.length < 5) updates.push({ id: update[1], message: update[2] });
+      }
     }
-    if (id) {
-      const result = await hookPost('stop', { id, message, spokenText: spokenReply(message), hookEvent,
-        matchedBy: failed ? 'inbox' : 'tag', failed, ...(update ? { update: true } : {}), ...identity, orch_session_id: input.session_id,
-        error: failed ? (failureTypes.has(input.error) ? input.error : 'unknown') : null }, { env, fetchImpl, signal });
+    if (reply || updates.length) {
+      const replyBody = reply ? { ...reply, spokenText: spokenReply(reply.message) } : null;
+      // Existing orch hooks must still speak to a pre-Phase-2 server during pull.
+      const payload = env.VOICE_ORCH_TERMINAL !== 'front' && replyBody && !updates.length
+        ? { ...replyBody, ...identity, hookEvent, orch_session_id: input.session_id }
+        : { ...identity, hookEvent, orch_session_id: input.session_id, ...(replyBody ? { reply: replyBody } : {}), updates };
+      const result = await hookPost('stop', payload, { env, fetchImpl, signal });
       answered = result.ok;
     }
     if (!failed && !input.stop_hook_active && pendingFlag(env)) {
       const result = await hookPost('claim', { ...identity, hookEvent: 'Stop' }, { env, fetchImpl, signal });
       if (result.ok && result.entry) return reminder(result.entry, 'Stop');
       // A successful claim with no entry already recorded Stop idle state on the server.
-      if (result.ok) return answered;
+      if (result.ok && env.VOICE_ORCH_TERMINAL !== 'front') return answered;
+      // With no continuation, front state is the last POST in the hook.
     }
     try { await hookPost('state', { ...identity, hookEvent }, { env, fetchImpl, signal }); } catch {}
     return answered;

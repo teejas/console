@@ -1,7 +1,10 @@
 import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
+import { voiceEnv, voiceStateDir } from '../src/config.mjs';
+import { readInbox, effectiveState } from '../src/inbox.mjs';
+import { reserveEscalation, finishEscalation } from '../src/front-escalations.mjs';
 import { createTelemetry } from '../src/telemetry.mjs';
-import { readHookInput } from './hook-client.mjs';
+import { isTopLevelHook, readHookInput } from './hook-client.mjs';
 
 const sendInput = z.object({
   to: z.string(), message: z.string().min(1).max(64 * 1024), summary: z.string().optional(),
@@ -9,28 +12,58 @@ const sendInput = z.object({
   options: z.object({ priority: z.enum(['now', 'next', 'later']).optional() }).strict().optional(),
 }).strict();
 const deny = () => ({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny',
-  permissionDecisionReason: 'Voice front may send messages only to its configured orchestrator.' } });
-export async function gateFrontSendMessage({ input, env = process.env, telemetry = createTelemetry({ env }) }) {
-  const finish = output => {
-    telemetry.log('front.message_policy', { 'error_class': output.hookSpecificOutput.permissionDecision === 'deny' ? 'denied' : 'allowed' });
-    return output;
-  };
-  try {
-    const target = env.VOICE_ESCALATION_TARGET || 'orch';
-    const parsed = sendInput.safeParse(input?.tool_input);
-    if (input?.hook_event_name !== 'PreToolUse' || input?.tool_name !== 'SendMessage'
-        || Object.hasOwn(input, 'agent_id') || !/^[a-z][a-z0-9_-]{0,31}$/.test(target) || !parsed.success
-        || ![target, `@${target}`].includes(parsed.data.to)) return finish(deny());
-    return finish({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow' } });
-  } catch { return finish(deny()); }
+  permissionDecisionReason: 'Voice front requires an active voice escalation to its configured orchestrator.' } });
+
+function escalationInput(input, env, event) {
+  const parsed = sendInput.safeParse(input?.tool_input), target = env.VOICE_ESCALATION_TARGET || 'orch';
+  if (!isTopLevelHook(input) || input.hook_event_name !== event || input.tool_name !== 'SendMessage'
+      || !/^[a-z][a-z0-9_-]{0,31}$/.test(target) || !parsed.success
+      || ![target, `@${target}`].includes(parsed.data.to)
+      || typeof input.tool_use_id !== 'string' || !input.tool_use_id || input.tool_use_id.length > 256) return null;
+  return parsed.data.message.match(/^\[voice-escalation:(v-[A-Za-z0-9_-]+)\](?:\s|$)/)?.[1] ?? null;
 }
+export async function gateFrontSendMessage({ input, env = process.env, now = Date.now, telemetry = createTelemetry({ env }) }) {
+  let output = deny();
+  try {
+    env = voiceEnv(env);
+    const id = escalationInput(input, env, 'PreToolUse');
+    if (id) {
+      const dir = voiceStateDir(env), entry = readInbox(dir).get(id), ts = now();
+      const valid = entry?.targetName === 'front' && (effectiveState(entry, ts) === 'acked'
+        || (entry.state === 'answered' && Number.isFinite(entry.answeredAtMs) && ts >= entry.answeredAtMs && ts - entry.answeredAtMs < 300_000));
+      if (valid && reserveEscalation(dir, id, input.tool_use_id, ts)) {
+        output = { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow', permissionDecisionReason: 'Validated voice escalation reservation.' } };
+      }
+    }
+  } catch {}
+  telemetry.log('front.message_policy', { 'error_class': output.hookSpecificOutput.permissionDecision === 'deny' ? 'denied' : 'allowed' });
+  return output;
+}
+async function complete({ input, env = process.env, now = Date.now, telemetry = createTelemetry({ env }) }, sent) {
+  try {
+    env = voiceEnv(env);
+    const id = escalationInput(input, env, sent ? 'PostToolUse' : 'PostToolUseFailure');
+    if (!id || !finishEscalation(voiceStateDir(env), id, input.tool_use_id, sent, now())) return false;
+    telemetry.log(sent ? 'front.message_recorded' : 'front.message_cleared');
+    return true;
+  } catch { return false; }
+}
+export async function recordFrontSendMessage(options) { return complete(options, true); }
+export async function clearFrontSendMessage(options) { return complete(options, false); }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const mode = process.argv[2];
   const fail = () => { process.stderr.write('Voice message policy check failed.\n'); process.exit(2); };
   process.on('uncaughtException', fail); process.on('unhandledRejection', fail);
   try {
-    const output = await gateFrontSendMessage({ input: await readHookInput() });
-    process.stdout.write(`${JSON.stringify(output)}\n`);
-    process.exitCode = output.hookSpecificOutput.permissionDecision === 'deny' ? 2 : 0;
+    const input = await readHookInput();
+    if (mode === '--record-sent') await recordFrontSendMessage({ input });
+    else if (mode === '--clear-reserved') await clearFrontSendMessage({ input });
+    else {
+      if (mode) fail();
+      const output = await gateFrontSendMessage({ input });
+      process.stdout.write(`${JSON.stringify(output)}\n`);
+      process.exitCode = output.hookSpecificOutput.permissionDecision === 'deny' ? 2 : 0;
+    }
   } catch { fail(); }
 }

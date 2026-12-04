@@ -19,7 +19,7 @@ let text='';for await(const chunk of process.stdin)text+=chunk;
 const input=JSON.parse(text);
 appendFileSync(process.env.CANARY_EVENTS,JSON.stringify({...input,socketPath:process.env.CLAUDE_CODE_MESSAGING_SOCKET})+'\\n');
 if(input.hook_event_name==='SessionStart')writeFileSync(process.env.CANARY_EVENTS+'.socket',process.env.CLAUDE_CODE_MESSAGING_SOCKET);
-if(input.hook_event_name==='UserPromptSubmit' && input.prompt?.includes('CANARY_BLOCK'))console.log(JSON.stringify({decision:'block',reason:'canary stale-frame refusal'}));
+if(input.hook_event_name==='UserPromptSubmit' && input.prompt?.includes('CANARY_BLOCK:'))console.log(JSON.stringify({decision:'block',reason:'canary stale-frame refusal'}));
 if(input.hook_event_name==='PreToolUse' && input.tool_name==='SendMessage')console.log(JSON.stringify({hookSpecificOutput:{hookEventName:'PreToolUse',permissionDecision:'deny',permissionDecisionReason:'canary: no peer messages'}}));
 `;
 export async function runCanary({ execImpl = exec, sendImpl = sendToSession, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),

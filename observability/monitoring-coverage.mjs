@@ -6,7 +6,8 @@ import { chmodSync } from 'node:fs';
 import { InboxDelivery } from '../voice/src/inbox-delivery.mjs';
 import { SessionSocketTransport } from '../voice/src/session-socket-transport.mjs';
 import { registerFrontSocket } from '../voice/hooks/register-front-socket.mjs';
-import { gateFrontSendMessage } from '../voice/hooks/gate-front-send-message.mjs';
+import { reserveEscalation, finishEscalation } from '../voice/src/front-escalations.mjs';
+import { gateFrontSendMessage, recordFrontSendMessage, clearFrontSendMessage } from '../voice/hooks/gate-front-send-message.mjs';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
@@ -510,6 +511,7 @@ async function hookScenario(env, mode) {
         env: { VOICE_STATE_DIR: stateDir, PORT: String(port) }, identityImpl: async () => identity }), true);
     }
     if (mode === 'update') {
+      reserveEscalation(stateDir, id, 'monitoring', now); finishEscalation(stateDir, id, 'monitoring', true, now);
       const response = await fetch(`${origin}/internal/hook/stop`, { method: 'POST', headers: { Authorization: `Bearer ${token}` },
         body: JSON.stringify({ ...identity, id, message: 'A fake update.', update: true }) });
       assert.equal(response.status, 200);
@@ -627,13 +629,34 @@ async function socketRecoveryScenario(env) {
     transport: { send: () => { throw new Error('must not fall back'); } },
   });
   try {
-    inbox.create({ id: 'recovery', sessionId: 'call', transcript: 'Fake request' });
+    inbox.create({ id: 'recovery', sessionId: 'call', targetName: 'front', transcript: 'Fake request' });
     const pending = queue.poll(); await new Promise(resolve => setImmediate(resolve));
     now += DEFAULT_SETTINGS.requestTimeoutMs; assert.ok(timer); timer(); await pending;
     queue.breaker.recordUnacked();
     queue.ack('recovery', identity); // Production late-ack path closes the open breaker.
+    now++; queue.onTargetStop(identity.terminalId, now); now += 5000; timer();
     return () => { queue.close(); telemetry.close(); rmSync(stateDir, { recursive: true, force: true }); };
   } catch (error) { queue.close(); telemetry.close(); rmSync(stateDir, { recursive: true, force: true }); throw error; }
+}
+
+/** @param {NodeJS.ProcessEnv} env */
+async function frontMessageLifecycle(env) {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'monitoring-front-policy-'));
+  const telemetry = createTelemetry({ env, maxInFlight: 32 });
+  const inbox = new VoiceInbox({ stateDir });
+  const identity = { sessionId: 'front-session', terminalId: 'front-terminal', interactivePid: 42 };
+  const input = { session_id: identity.sessionId, hook_event_name: 'PreToolUse', tool_name: 'SendMessage', tool_use_id: 'monitoring',
+    tool_input: { to: 'orch', message: '[voice-escalation:v-monitoring] Fake request.' } };
+  const options = { env: { ...env, VOICE_STATE_DIR: stateDir }, telemetry };
+  try {
+    inbox.create({ id: 'v-monitoring', targetName: 'front', sessionId: 'call', transcript: 'Fake request' });
+    inbox.deliver('v-monitoring', 'session-socket', identity); inbox.ack('v-monitoring', identity);
+    assert.equal((await gateFrontSendMessage({ ...options, input })).hookSpecificOutput.permissionDecision, 'allow');
+    assert.equal(await clearFrontSendMessage({ ...options, input: { ...input, hook_event_name: 'PostToolUseFailure' } }), true);
+    await gateFrontSendMessage({ ...options, input });
+    assert.equal(await recordFrontSendMessage({ ...options, input: { ...input, hook_event_name: 'PostToolUse' } }), true);
+    return () => { telemetry.close(); rmSync(stateDir, { recursive: true, force: true }); };
+  } catch (error) { telemetry.close(); rmSync(stateDir, { recursive: true, force: true }); throw error; }
 }
 
 // Each scenario drives real code with the given environment.
@@ -645,6 +668,7 @@ export const scenarios = {
   'telemetry-span': async env => { const t = createTelemetry({ env }); t.startSpan('monitoring.coverage.probe').end(); await t.flush(); return () => t.close(); },
   'telemetry-counter': async env => { const t = createTelemetry({ env }); t.counter('monitoring.coverage.probe'); await t.flush(); return () => t.close(); },
   'telemetry-log': async env => { const t = createTelemetry({ env }); t.log('monitoring.coverage.probe'); await t.flush(); return () => t.close(); },
+  'front-message-lifecycle': env => frontMessageLifecycle(env),
   'voice-socket-recovery': env => socketRecoveryScenario(env),
   'voice-socket-version': env => hookScenario(env, 'socket-version'),
   'voice-socket-delivered': env => hookScenario(env, 'socket'),

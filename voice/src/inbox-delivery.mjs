@@ -38,7 +38,7 @@ export class InboxDelivery {
       if (state === 'open') this.telemetry?.counter('voice_socket_circuit_open', 1, { 'executor.transport': 'session-socket' });
     } });
     this.mode = getSettings().orchTransport; this.registration = null;
-    this.waiters = new Map(); this.delivering = null; this.closed = false;
+    this.unansweredStops = new Map(); this.waiters = new Map(); this.delivering = null; this.closed = false;
   }
 
   send(request) {
@@ -111,6 +111,20 @@ export class InboxDelivery {
   }
 
   onTargetStop(terminalId, ts = this.now()) {
+    for (const entry of this.inbox.entries.values()) {
+      if (entry.targetName !== 'front' || this.inbox.state(entry) !== 'acked' || entry.terminalId !== terminalId
+          || !Number.isFinite(entry.ackedAtMs) || entry.ackedAtMs >= ts || this.unansweredStops.has(entry.id)) continue;
+      const ackedAtMs = entry.ackedAtMs;
+      const timer = this.setTimer(() => {
+        this.unansweredStops.delete(entry.id);
+        if (this.closed || this.inbox.state(entry) !== 'acked' || entry.ackedAtMs !== ackedAtMs) return;
+        this.inbox.withdraw(entry.id, 'unanswered_stop');
+        this.socketLog({ event: 'inbox.unanswered_stop', requestId: entry.id });
+        this.onNotice('unanswered', entry);
+        void this.poll();
+      }, Math.max(0, ts + 5000 - this.now()));
+      timer?.unref?.(); this.unansweredStops.set(entry.id, timer);
+    }
     const attempt = this.delivering;
     if (attempt?.socket && attempt.terminalId === terminalId && ts > attempt.writtenAtMs) {
       attempt.stopAtMs = ts;
@@ -274,6 +288,8 @@ export class InboxDelivery {
 
   close() {
     this.closed = true; this.delivering?.controller.abort();
+    for (const timer of this.unansweredStops.values()) this.clearTimer(timer);
+    this.unansweredStops.clear();
     for (const waiter of [...this.waiters.values()]) waiter.finish({ status: 'error', reason: 'closed' });
   }
 }

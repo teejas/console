@@ -8,6 +8,7 @@ import { VoiceInbox, readInbox } from '../src/inbox.mjs';
 import { InboxDelivery, SocketCircuitBreaker } from '../src/inbox-delivery.mjs';
 import { DEFAULT_SETTINGS, validateSettings } from '../src/settings-schema.mjs';
 import { loadConfig } from '../src/config.mjs';
+import { reserveEscalation, finishEscalation } from '../src/front-escalations.mjs';
 import { gateFrontSendMessage } from '../hooks/gate-front-send-message.mjs';
 import { registerFrontSocket } from '../hooks/register-front-socket.mjs';
 import { injectVoiceInbox } from '../hooks/inject-voice-inbox.mjs';
@@ -107,9 +108,9 @@ test('post-call updates persist, cap, expire and surface silently independently 
   for (let i = 0; i < 3; i++) assert.ok(f.inbox.recordUpdate('v-1', { updateId: `u${i}`, spokenText: 'Done' }));
   assert.equal(f.inbox.recordUpdate('v-1', {}), null); assert.equal(f.inbox.recordUpdate('missing', {}), null);
   f.inbox.compact(); const recovered = new VoiceInbox({ stateDir: f.dir, now: () => f.now });
-  assert.equal(recovered.unspokenPriorReplies('next-call').length, 3);
+  assert.equal(recovered.unspokenUpdates('next-call').length, 3);
   recovered.markUpdateState('v-1', 'u0', 'spoken'); recovered.markUpdateState('v-1', 'u1', 'surfaced_silent');
-  assert.equal(recovered.unspokenPriorReplies('next-call').length, 1); assert.equal(recovered.markUpdateState('v-1', 'missing', 'spoken'), null);
+  assert.equal(recovered.unspokenUpdates('next-call').length, 1); assert.equal(recovered.markUpdateState('v-1', 'missing', 'spoken'), null);
   assert.equal(readInbox(f.dir).get('v-1').targetName, 'front');
 });
 test('transport config and live settings enum validate without coercion', () => {
@@ -119,19 +120,26 @@ test('transport config and live settings enum validate without coercion', () => 
   for (const good of ['hc', 'auto', 'socket']) assert.equal(validateSettings({ orchTransport: good }).orchTransport, good);
   for (const bad of [null, 'bad', 1]) assert.throws(() => validateSettings({ orchTransport: bad }));
 });
-test('SendMessage gate permits only exact orchestrator addresses and rejects alternate routing', async () => {
-  const input = { hook_event_name: 'PreToolUse', tool_name: 'SendMessage', tool_input: { to: 'orch', message: 'hello' } };
-  for (const to of ['orch', '@orch']) assert.equal((await gateFrontSendMessage({ input: { ...input, tool_input: { ...input.tool_input, to } } })).hookSpecificOutput.permissionDecision, 'allow');
+test('SendMessage gate permits only exact orchestrator addresses and rejects alternate routing', async t => {
+  const f = fixture(t); f.create(); f.inbox.deliver('v-1', 'session-socket', identity); f.inbox.ack('v-1', identity);
+  const env = { VOICE_STATE_DIR: f.dir };
+  const input = { session_id: identity.sessionId, tool_use_id: 'tool', hook_event_name: 'PreToolUse', tool_name: 'SendMessage', tool_input: { to: 'orch', message: '[voice-escalation:v-1] hello' } };
+  for (const to of ['orch', '@orch']) {
+    assert.equal((await gateFrontSendMessage({ env, now: () => f.now, input: { ...input, tool_input: { ...input.tool_input, to } } })).hookSpecificOutput.permissionDecision, 'allow');
+    finishEscalation(f.dir, 'v-1', 'tool', false, f.now);
+  }
   for (const to of ['worker', '@find', '@parent', 'uds:/tmp/private', '*', '']) assert.equal((await gateFrontSendMessage({ input: { ...input, tool_input: { ...input.tool_input, to } } })).hookSpecificOutput.permissionDecision, 'deny');
   for (const bad of [null, {}, { ...input, agent_id: 'child' }, { ...input, tool_input: { ...input.tool_input, options: { session_name: 'orch' } } }]) assert.equal((await gateFrontSendMessage({ input: bad })).hookSpecificOutput.permissionDecision, 'deny');
   const bomb = { get tool_input() { throw new Error(); } }; assert.equal((await gateFrontSendMessage({ input: bomb })).hookSpecificOutput.permissionDecision, 'deny');
 });
-test('gate process blocks malformed input, missing paths and thrown errors; template pins model and effort', () => {
+test('gate process blocks malformed input, missing paths and thrown errors; template pins model and effort', t => {
   for (const stdin of ['bad json', '{}', JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'SendMessage', tool_input: { to: 'worker', message: 'x' } })]) {
     assert.equal(spawnSync(process.execPath, ['voice/hooks/gate-front-send-message.mjs'], { input: stdin }).status, 2);
   }
   assert.equal(spawnSync('/bin/sh', ['-c', 'node /nonexistent/gate.mjs || exit 2']).status, 2);
-  const valid = spawnSync(process.execPath, ['voice/hooks/gate-front-send-message.mjs'], { input: JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'SendMessage', tool_input: { to: 'orch', message: 'x' } }) });
+  const f = fixture(t), live = new VoiceInbox({ stateDir: f.dir });
+  live.create({ id: 'v-process', transcript: 'fixture', sessionId: 'call', targetName: 'front' }); live.deliver('v-process', 'hc-send', identity); live.ack('v-process', identity);
+  const valid = spawnSync(process.execPath, ['voice/hooks/gate-front-send-message.mjs'], { env: { ...process.env, VOICE_STATE_DIR: f.dir }, input: JSON.stringify({ session_id: identity.sessionId, tool_use_id: 'process', hook_event_name: 'PreToolUse', tool_name: 'SendMessage', tool_input: { to: 'orch', message: '[voice-escalation:v-process] x' } }) });
   assert.equal(valid.status, 0);
   const settings = JSON.parse(readFileSync('voice/templates/front/.claude/settings.json', 'utf8'));
   assert.equal(settings.model, 'claude-sonnet-5-5'); assert.equal(settings.effortLevel, 'medium'); assert.equal(settings.permissions.defaultMode, 'dontAsk');
@@ -163,7 +171,7 @@ test('stale socket ack blocks UserPromptSubmit and update Stop posts its origina
   const posts = [];
   assert.equal(await stopVoiceReply({ ...options, input: { session_id: 'front', hook_event_name: 'Stop', last_assistant_message: '[voice-update:v-1] Done.' },
     fetchImpl: async (_url, init) => { posts.push(JSON.parse(init.body)); return Response.json({ ok: true }); } }), true);
-  assert.equal(posts[0].update, true); assert.equal(posts[0].id, 'v-1');
+  assert.deepEqual(posts[0].updates, [{ id: 'v-1', message: 'Done.' }]);
 });
 
 test('front stays queued while offline even with the hc rollback transport selected', async t => {

@@ -5,20 +5,132 @@
     "VOICE_ORCH_TERMINAL": "front",
     "VOICE_ESCALATION_TARGET": "orch",
     "VOICE_TODOIT_HOST": "",
-    "VOICE_TODOIT_BIN": "todoit"
+    "VOICE_TODOIT_BIN": "todoit",
+    "VOICE_STATE_DIR": "/path/to/voice-state"
   },
   "permissions": {
     "defaultMode": "dontAsk",
-    "allow": ["Read", "Glob", "Grep", "SendMessage", "Bash(node /path/to/console/voice/bin/front-tool.mjs *)", "Bash(node /path/to/console/voice/bin/inbox-check.mjs *)"],
-    "deny": ["Write", "Edit", "NotebookEdit", "WebFetch", "WebSearch", "ListAgents", "Read(~/.config/console-voice/**)", "Read(//path/to/console/voice/.env.local)", "Read(~/.ssh/**)", "Read(~/.claude/sessions/**)"]
+    "allow": [
+      "SendMessage",
+      "Bash(node /path/to/console/voice/bin/front-tool.mjs *)",
+      "Bash(node /path/to/console/voice/bin/inbox-check.mjs *)"
+    ],
+    "deny": [
+      "Write",
+      "Edit",
+      "NotebookEdit",
+      "WebFetch",
+      "WebSearch",
+      "ListAgents",
+      "Read(~/.config/console-voice/**)",
+      "Read(//path/to/console/voice/.env.local)",
+      "Read(~/.ssh/**)",
+      "Read(~/.claude/sessions/**)",
+      "Read(**/.env*)",
+      "Read(~/.config/gh/**)",
+      "Read(~/.aws/**)"
+    ],
+    "blockReadsOutsideWorkingDirectories": true
   },
   "hooks": {
-    "SessionStart": [{"hooks": [{"type": "command", "command": "node /path/to/console/voice/hooks/register-front-socket.mjs", "timeout": 10}]}],
-    "PreToolUse": [{"matcher": "SendMessage", "hooks": [{"type": "command", "command": "node /path/to/console/voice/hooks/gate-front-send-message.mjs || exit 2", "onFailure": "block", "timeout": 10}]}],
-    "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "node /path/to/console/voice/hooks/inject-voice-inbox.mjs", "timeout": 10}]}],
-    "PostToolUse": [{"hooks": [{"type": "command", "command": "sh /path/to/console/voice/hooks/inject-voice-inbox.sh", "timeout": 10}]}],
-    "PostToolUseFailure": [{"hooks": [{"type": "command", "command": "sh /path/to/console/voice/hooks/inject-voice-inbox.sh", "timeout": 10}]}],
-    "Stop": [{"hooks": [{"type": "command", "command": "node /path/to/console/voice/hooks/stop-voice-reply.mjs", "timeout": 10}]}],
-    "StopFailure": [{"hooks": [{"type": "command", "command": "node /path/to/console/voice/hooks/stop-voice-reply.mjs", "timeout": 10}]}]
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node /path/to/console/voice/hooks/register-front-socket.mjs",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "SendMessage",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node /path/to/console/voice/hooks/gate-front-send-message.mjs || exit 2",
+            "onFailure": "block",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node /path/to/console/voice/hooks/inject-voice-inbox.mjs",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "SendMessage",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node /path/to/console/voice/hooks/gate-front-send-message.mjs --record-sent",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh /path/to/console/voice/hooks/inject-voice-inbox.sh",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "SendMessage",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node /path/to/console/voice/hooks/gate-front-send-message.mjs --clear-reserved",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh /path/to/console/voice/hooks/inject-voice-inbox.sh",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node /path/to/console/voice/hooks/stop-voice-reply.mjs",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "StopFailure": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node /path/to/console/voice/hooks/stop-voice-reply.mjs",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
   }
 }

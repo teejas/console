@@ -1,5 +1,3 @@
-import { z } from 'zod';
-
 export const ORCH_TRANSPORTS = ['hc', 'auto', 'socket'];
 export const SETTINGS_RANGES = Object.freeze(Object.fromEntries(Object.entries({
   presendMs: [2000, 20000], sendMs: [5000, 60000], ackWaitMs: [5000, 60000],
@@ -29,13 +27,13 @@ export function validateSettings(patch, previous = DEFAULT_SETTINGS) {
   }
   for (const [key, value] of Object.entries(patch)) {
     if (key === 'orchTransport') {
-      if (!z.enum(['hc', 'auto', 'socket']).safeParse(value).success) errors[key] = 'Use hc, auto, or socket.';
+      if (!ORCH_TRANSPORTS.includes(value)) errors[key] = 'Use hc, auto, or socket.';
     } else if (!Object.hasOwn(SETTINGS_RANGES, key)) errors[key] = 'Unknown setting.';
     else {
       const range = SETTINGS_RANGES[key];
       const isFloat = range.step !== undefined && !Number.isInteger(range.step);
-      const schema = z.number().min(range.min).max(range.max);
-      const valid = (isFloat ? schema : schema.int()).safeParse(value).success;
+      const valid = typeof value === 'number' && Number.isFinite(value) && value >= range.min && value <= range.max
+        && (isFloat || Number.isInteger(value));
       if (!valid) {
         errors[key] = isFloat
           ? `Use a number from ${range.min} to ${range.max}.`

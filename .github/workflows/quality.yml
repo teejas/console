@@ -53,6 +53,7 @@ jobs:
       - run: npm --prefix voice ci --ignore-scripts
       - id: range
         run: node scripts/ci-range.mjs >> "$GITHUB_OUTPUT"
+      - run: npm ci --ignore-scripts
       - run: make monitoring-coverage
         env:
           PYTHON: python

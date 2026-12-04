@@ -683,7 +683,8 @@ export class VoiceBridge {
         key: 'status_notice',
         delegationId: active.delegationId,
         content: active.blockedKind ? blockedNotice(active.blockedKind)
-          : reason === 'socket_unacked' ? "I couldn't confirm that reached voice front — check the terminal."
+          : reason === 'unanswered_stop' ? 'Voice front stopped without an answer. Please ask again.'
+            : reason === 'socket_unacked' ? "I couldn't confirm that reached voice front — check the terminal."
             : reason === 'send_timeout' ? "I couldn't confirm it reached your orchestrator. Check the terminal."
             : "I couldn't reach your orchestrator right now. Check the terminal.",
         priority: 'urgent',

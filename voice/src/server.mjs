@@ -1,3 +1,4 @@
+import { wasEscalationSent } from './front-escalations.mjs';
 import { randomUUID } from 'node:crypto';
 import { SessionSocketTransport, readTarget, registerSocket, loadSocketRegistration, TESTED_CLAUDE_SOCKET_VERSIONS } from './session-socket-transport.mjs';
 import { summarizeOrchestratorStatus } from './blocked-alerts.mjs';
@@ -89,7 +90,7 @@ export function loadTailnetTlsCredentials(config, { now = Date.now } = {}) {
 
 /**
  * @param {{ config: any, apiKey: string, fetchImpl?: typeof fetch, WebSocketImpl?: typeof WebSocket,
- *   transport?: any, hcExecFileImpl?: any, readTargetImpl?: any, socketTransport?: any, hookToken?: string, canvasToken?: string, canvasStore?: CanvasStore,
+ *   transport?: any, hcExecFileImpl?: any, deliverySetTimer?: any, deliveryClearTimer?: any, readTargetImpl?: any, socketTransport?: any, hookToken?: string, canvasToken?: string, canvasStore?: CanvasStore,
  *   todoitExecFileImpl?: any, dashboardAssets?: DashboardAssets, stateDir?: string, now?: () => number,
  *   closeTimeoutMs?: number, closeRetryMs?: number, statusRetentionMs?: number, hookIdleSettleMs?: any,
  *   screenStabilityMs?: any, readOrchestratorStatus?: any, log?: (entry: any) => void,
@@ -97,7 +98,7 @@ export function loadTailnetTlsCredentials(config, { now = Date.now } = {}) {
  *   allowLoopbackTlsForTest?: boolean }} options
  */
 export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketImpl = WebSocket,
-  transport, hcExecFileImpl, readTargetImpl, socketTransport, hookToken, canvasToken, canvasStore, todoitExecFileImpl, dashboardAssets = new DashboardAssets({ file: indexUrl }), stateDir = config.stateDir, now = Date.now, closeTimeoutMs = 10_000,
+  transport, hcExecFileImpl, deliverySetTimer, deliveryClearTimer, readTargetImpl, socketTransport, hookToken, canvasToken, canvasStore, todoitExecFileImpl, dashboardAssets = new DashboardAssets({ file: indexUrl }), stateDir = config.stateDir, now = Date.now, closeTimeoutMs = 10_000,
   closeRetryMs = 10_000, statusRetentionMs = 30_000, hookIdleSettleMs, screenStabilityMs, readOrchestratorStatus,
   log = createJsonlLogger(config), telemetry = createTelemetry(), tailnetWhois, allowLoopbackTlsForTest = false }) {
   if (config.host !== '127.0.0.1') throw new Error('Server must bind to 127.0.0.1');
@@ -134,6 +135,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
   let shutdownPromise = null;
   const turnStateByTerminal = new Map();
   let activeTargetAddress = null, targetState = 'unavailable', idleSettleTimer = null;
+  let lastMismatchResolveMs = -Infinity, mismatchResolution = null;
   const resolveTarget = async (options = {}) => {
     const target = await (readTargetImpl ?? readTarget)({ hcBin: config.hcBin,
       terminal: config.orchestratorTerminal, ...(hcExecFileImpl ? { execFileImpl: hcExecFileImpl } : {}), ...options });
@@ -143,7 +145,13 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
   };
   const isTarget = async terminalId => {
     if (typeof terminalId !== 'string' || !terminalId) return false;
-    if (terminalId !== activeTargetAddress) await resolveTarget();
+    if (terminalId !== activeTargetAddress) {
+      if (!mismatchResolution && now() - lastMismatchResolveMs >= 3000) {
+        lastMismatchResolveMs = now();
+        mismatchResolution = resolveTarget({ timeoutMs: 700 }).finally(() => { mismatchResolution = null; });
+      }
+      if (mismatchResolution) await mismatchResolution;
+    }
     return terminalId === activeTargetAddress;
   };
   settings.subscribe(() => { active?.bridge?.onSettingsReload(getSettings()); delivery?.onSettingsReload(getSettings()); });
@@ -160,6 +168,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     const terminalId = meta.terminalId ?? prev?.terminalId ?? null;
     const sessionId = meta.sessionId ?? prev?.sessionId ?? null;
     const isStop = ['Stop', 'StopFailure'].includes(hookEvent);
+    const stopMs = meta.stopMs ?? now();
     const state = isStop ? 'idle' : 'working';
     // Record a Stop once: a duplicate Stop while already idle keeps its original
     // idleSinceMs and does not re-log or re-arm timers.
@@ -168,7 +177,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     }
     const idleSinceMs = isStop ? now() : null;
     turnStateByTerminal.set(terminalId, { state, atMs: now(), idleSinceMs, terminalId, sessionId, hookEvent });
-    if (isStop) delivery?.onTargetStop(terminalId, now());
+    if (isStop) delivery?.onTargetStop(terminalId, stopMs);
     syncOrchIdleFlag(isStop);
     clearTimeout(idleSettleTimer); idleSettleTimer = null;
     if (isStop && !stopping) {
@@ -198,7 +207,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     isHookIdle,
   })) : null;
   const inbox = clientMode ? new VoiceInbox({ stateDir, now, pendingTtlMs: getSettings().pendingTtlMs,
-    deliveredTtlMs: config.inboxDeliveredTtlMs, initialize: false }) : null;
+    deliveredTtlMs: config.inboxDeliveredTtlMs, escalationUpdateTtlMs: config.escalationUpdateTtlMs, initialize: false }) : null;
   const requestAttributes = id => {
     const entry = inbox?.entries.get(id);
     return safeAttributes({ 'voice.request_id': id, correlation_id: entry?.correlation_id ?? id,
@@ -218,17 +227,19 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
   const updateSpans = new Map();
   const record = (event, sessionId, status = 200) => log({ ts: new Date().toISOString(), event, sessionId, status, ms: 0 });
 
-  const delivery = clientMode ? new InboxDelivery({ inbox, transport: orchestrator, now, getSettings, telemetry, readTarget: resolveTarget, queueWhenTargetDown: config.orchestratorTerminal === 'front',
+  const delivery = clientMode ? new InboxDelivery({ inbox, transport: orchestrator, now, getSettings, telemetry,
+    ...(deliverySetTimer ? { setTimer: deliverySetTimer } : {}), ...(deliveryClearTimer ? { clearTimer: deliveryClearTimer } : {}), readTarget: resolveTarget, queueWhenTargetDown: config.orchestratorTerminal === 'front',
     socketTransport: socketTransport ?? new SessionSocketTransport({ stateDir, timeoutMs: config.socketTimeoutMs, readTargetImpl: resolveTarget }),
     onNotice: (kind, entry) => {
       const bridge = active?.bridge;
       if (!bridge) return;
       if (kind === 'offline') { if (active.offlineNoticeSent) return; active.offlineNoticeSent = true; }
       if (kind === 'unacked' && bridge.inFlight?.requestId === entry.id) return;
+      if (kind === 'unanswered' && bridge.inFlight?.requestId === entry.id) { bridge.deliveryFailed(bridge.inFlight, 'unanswered_stop'); return; }
       if (kind === 'working') {
         if (bridge.inFlight?.requestId === entry.id) bridge.markSent(bridge.inFlight, 'working');
       } else bridge.enqueueNotice({ key: kind === 'offline' ? 'front_offline' : `socket_unacked_${entry.id}`,
-        content: kind === 'offline' ? "Voice front is offline — your request is queued and will run once it's back."
+        content: kind === 'unanswered' ? 'Voice front stopped without an answer. Please ask again.' : kind === 'offline' ? "Voice front is offline — your request is queued and will run once it's back."
           : "I couldn't confirm that reached voice front — check the terminal.", priority: 'urgent' });
     },
     log: entry => requestLog({ sessionId: active?.id ?? null,
@@ -247,7 +258,8 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
 
   function surfacePriorSessionReplies({ includeSameSession = false } = {}) {
     if (!active?.started || active.closing || active.ended) return;
-    const entries = inbox.unspokenPriorReplies(includeSameSession ? null : active.id, 5);
+    const priorSession = includeSameSession ? null : active.id;
+    const entries = [...inbox.unspokenPriorReplies(priorSession, 5), ...inbox.unspokenUpdates(priorSession, 5)];
     for (const entry of entries) {
       const event = { type: 'session.thinking.append', delegation_id: null,
         event_id: `late_${entry.id}`, content: `Late voice answer to ${JSON.stringify(entry.transcript)}: ${entry.spokenText}` };
@@ -509,6 +521,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
         }
         if (req.method !== 'POST') { req.resume(); json(res, 405, { error: 'Method not allowed' }, { Allow: 'POST' }); return; }
         const body = await readJson(req);
+        const stopMs = now();
         if (Object.hasOwn(body, 'agent_id')) { json(res, 403, { error: 'Top-level hook required' }); return; }
         if ((pathname.endsWith('/claim') || pathname.endsWith('/ack') || pathname.endsWith('/state'))
             && (typeof body.sessionId !== 'string' || !body.sessionId || typeof body.terminalId !== 'string'
@@ -542,111 +555,129 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
                   interactivePid: body.interactivePid, socketPath: body.socketPath }); } catch {}
               }
             }
-            const state = recordOrchEvent(body.hookEvent, body);
+            const state = recordOrchEvent(body.hookEvent, { ...body, stopMs });
             json(res, 200, { ok: true, state }); return;
           }
           if (pathname.endsWith('/claim')) {
             const entry = delivery.claim(body);
-            recordOrchEvent(entry && body.hookEvent === 'Stop' ? 'Stop-claim' : body.hookEvent, body);
+            recordOrchEvent(entry && body.hookEvent === 'Stop' ? 'Stop-claim' : body.hookEvent, { ...body, stopMs });
             json(res, 200, { ok: true, entry }); return;
           }
           const result = delivery.ack(body.id, body);
           recordOrchEvent('UserPromptSubmit', body);
           json(res, result.valid ? 200 : 409, { ok: result.valid, ...result }); return;
         }
-        recordOrchEvent(body.hookEvent === 'StopFailure' ? 'StopFailure' : 'Stop', body);
-        if (typeof body.id !== 'string' || !/^[A-Za-z0-9_-]+$/.test(body.id) || typeof body.message !== 'string') {
-          throw new RequestError(400, 'Invalid hook reply');
-        }
-        // Invalid telemetry metadata must not interfere with reply delivery.
-        requestId = body.id;
-        let orchSessionId = body.orch_session_id;
-        if (Object.hasOwn(body, 'orch_session_id') && (typeof orchSessionId !== 'string'
-            || safeAttributes({ 'orch.session_id': orchSessionId })['orch.session_id'] !== orchSessionId
-            || orchSessionId !== body.sessionId)) {
-          orchSessionId = undefined;
-          requestLog({ event: 'hook.orch_session_id_invalid', requestId });
-          telemetry.log('hook.orch_session_id_invalid', requestAttributes(requestId),
-            { traceparent: inbox.entries.get(requestId)?.traceparent });
-        }
-        inbox.expire();
-        const entry = inbox.entries.get(body.id);
-        if (body.update === true) {
-          if (!entry || entry.targetName !== config.orchestratorTerminal) {
-            json(res, 409, { accepted: false }); return;
+        recordOrchEvent(body.hookEvent === 'StopFailure' ? 'StopFailure' : 'Stop', { ...body, stopMs });
+        const processItem = body => {
+          if (typeof body.id !== 'string' || !/^[A-Za-z0-9_-]+$/.test(body.id) || typeof body.message !== 'string') {
+            throw new RequestError(400, 'Invalid hook reply');
           }
-          const update = inbox.recordUpdate(entry.id, { updateId: `update_${randomUUID()}`,
-            replyText: body.message, spokenText: spokenReply(body.message), queuedAtMs: now() });
-          if (!update) { json(res, 409, { accepted: false }); return; }
-          const span = telemetry.startSpan('voice.reply.update', /** @type {any} */ ({ parent: entry.traceparent, attributes: requestAttributes(entry.id) }));
-          const live = active?.id === entry.sessionId && !active.closing && !active.ended && active.bridge;
-          if (live) updateSpans.set(update.updateId, { span, sessionId: entry.sessionId });
-          if (live) active.bridge.enqueueReply({ id: update.updateId, delegationId: null, spokenText: update.spokenText,
-            queuedAtMs: update.queuedAtMs, priority: 'normal', late: true, traceparent: entry.traceparent });
-          if (!live) span.end({ 'event.name': 'deferred_on_close' });
-          json(res, 200, { ok: true, accepted: true }); return;
-        }
-        if (entry?.state === 'answered') { json(res, 200, { accepted: false, duplicate: true }); return; }
-        if (entry && ['delivered', 'acked'].includes(inbox.state(entry)) && entry.orchSessionId
-            && body.terminalId === entry.terminalId && typeof body.sessionId === 'string' && !sameSession(entry, body)) {
-          inbox.withdraw(entry.id, 'orch_session_changed');
-          if (active?.bridge?.inFlight?.requestId === entry.id) {
-            active.bridge.retire('session_changed'); active.bridge.scheduleFollowUp();
+          // Invalid telemetry metadata must not interfere with reply delivery.
+          requestId = body.id;
+          let orchSessionId = body.orch_session_id;
+          if (Object.hasOwn(body, 'orch_session_id') && (typeof orchSessionId !== 'string'
+              || safeAttributes({ 'orch.session_id': orchSessionId })['orch.session_id'] !== orchSessionId
+              || orchSessionId !== body.sessionId)) {
+            orchSessionId = undefined;
+            requestLog({ event: 'hook.orch_session_id_invalid', requestId });
+            telemetry.log('hook.orch_session_id_invalid', requestAttributes(requestId),
+              { traceparent: inbox.entries.get(requestId)?.traceparent });
           }
-          if (active?.started && !active.closing && !active.ended) {
-            active.bridge?.enqueueNotice({
-              key: `voice_lost_${entry.id}`,
-              delegationId: null,
-              content: 'I lost track of that, please ask again.',
-              priority: 'urgent',
-              eventId: `voice_lost_${entry.id}`,
-            });
+          inbox.expire();
+          const entry = inbox.entries.get(body.id);
+          if (body.update === true) {
+            if (!entry || entry.targetName !== config.orchestratorTerminal
+                || !wasEscalationSent(stateDir, entry.id, now(), config.escalationUpdateTtlMs)) {
+              return { status: 409, body: { accepted: false } };
+            }
+            const update = inbox.recordUpdate(entry.id, { updateId: `update_${randomUUID()}`,
+              replyText: body.message, spokenText: spokenReply(body.message), queuedAtMs: now() });
+            if (!update) { return { status: 409, body: { accepted: false } }; }
+            const span = telemetry.startSpan('voice.reply.update', /** @type {any} */ ({ parent: entry.traceparent, attributes: requestAttributes(entry.id) }));
+            const live = active?.id === entry.sessionId && !active.closing && !active.ended && active.bridge;
+            if (live) updateSpans.set(update.updateId, { span, sessionId: entry.sessionId });
+            if (live) active.bridge.enqueueReply({ id: update.updateId, delegationId: null, spokenText: update.spokenText,
+              queuedAtMs: update.queuedAtMs, priority: 'normal', late: true, traceparent: entry.traceparent });
+            if (!live) span.end({ 'event.name': 'deferred_on_close' });
+            return { status: 200, body: { ok: true, accepted: true } };
+          }
+          if (entry?.state === 'answered') { return { status: 200, body: { accepted: false, duplicate: true } }; }
+          if (entry && ['delivered', 'acked'].includes(inbox.state(entry)) && entry.orchSessionId
+              && body.terminalId === entry.terminalId && typeof body.sessionId === 'string' && !sameSession(entry, body)) {
+            inbox.withdraw(entry.id, 'orch_session_changed');
+            if (active?.bridge?.inFlight?.requestId === entry.id) {
+              active.bridge.retire('session_changed'); active.bridge.scheduleFollowUp();
+            }
+            if (active?.started && !active.closing && !active.ended) {
+              active.bridge?.enqueueNotice({
+                key: `voice_lost_${entry.id}`,
+                delegationId: null,
+                content: 'I lost track of that, please ask again.',
+                priority: 'urgent',
+                eventId: `voice_lost_${entry.id}`,
+              });
+            }
+            void delivery.poll();
+            return { status: 409, body: { accepted: false, reason: 'session_changed', error: 'Orchestrator session changed' } };
+          }
+          if (!entry || !['delivered', 'acked'].includes(inbox.state(entry))
+              || (entry.orchSessionId && !sameSession(entry, body))) {
+            return { status: 409, body: { accepted: false, error: 'No matching active request' } };
+          }
+          sessionId = entry.sessionId;
+          if (orchSessionId && entry.orch_session_id !== orchSessionId) {
+            inbox.transition(entry.id, entry.state, { orch_session_id: orchSessionId });
+          }
+          const spokenText = body.failed ? 'The orchestrator hit an error handling that request — check chat for details.'
+            : spokenReply(body.message, config.maxCommentaryChars);
+          const bridge = active?.bridge;
+          let result;
+          if (active?.id === entry.sessionId && !active.closing && bridge?.inFlight?.requestId === entry.id
+              && now() - (entry.deliveredAtMs ?? entry.createdAtMs) < bridge.inFlight.answerTimeoutMs) {
+            result = bridge.onHookReply({ id: entry.id, message: body.message, hookEvent: body.hookEvent, failed: body.failed === true });
+            if (result.accepted && !result.deferred && body.failed) inbox.transition(entry.id, 'answered', { error: body.error || 'unknown' });
+          } else {
+            const priority = body.failed === true ? 'urgent' : 'normal';
+            const queuedAtMs = now();
+            result = inbox.answer(entry.id, { replyText: body.message, spokenText, replySpoken: false,
+              late: true, lateSurfacedAtMs: null, failed: body.failed === true,
+              error: body.failed ? body.error || 'unknown' : null,
+              replyState: 'queued', replyPriority: priority, replyQueuedAtMs: queuedAtMs });
+            if (result.accepted) {
+              if (bridge?.inFlight?.requestId === entry.id) bridge.endRequestSpan(bridge.inFlight, 'timed_out');
+              const replyContext = { parent: entry.traceparent, attributes: requestAttributes(entry.id) };
+              const replySpan = telemetry.startSpan('voice.reply', replyContext);
+              replySpan.end({ 'event.name': body.failed ? 'failed' : 'answered' });
+              requestLog({ event: 'hook_late_accepted', sessionId, requestId: entry.id,
+                trace_id: replySpan.traceId, span_id: replySpan.spanId });
+            }
+            if (active?.id === entry.sessionId && !active.closing && !active.ended && active.bridge) {
+              active.bridge.enqueueReply({
+                id: entry.id, delegationId: null, spokenText, priority, queuedAtMs, late: true,
+                traceparent: entry.traceparent,
+              });
+            } else {
+              surfacePriorSessionReplies();
+            }
           }
           void delivery.poll();
-          json(res, 409, { accepted: false, reason: 'session_changed', error: 'Orchestrator session changed' }); return;
+          return { status: 200, body: { ok: true, ...result } };
+        };
+        if (Object.hasOwn(body, 'reply') || Object.hasOwn(body, 'updates')) {
+          if ((body.reply !== undefined && (!body.reply || typeof body.reply !== 'object' || Array.isArray(body.reply)))
+              || !Array.isArray(body.updates) || body.updates.length > 5) throw new RequestError(400, 'Invalid batched hook reply');
+          const validItem = item => item && typeof item.id === 'string' && /^[A-Za-z0-9_-]+$/.test(item.id) && typeof item.message === 'string';
+          if ((body.reply && !validItem(body.reply)) || body.updates.some(item => !validItem(item))) throw new RequestError(400, 'Invalid batched hook reply');
+          const identity = { sessionId: body.sessionId, terminalId: body.terminalId, interactivePid: body.interactivePid,
+            hookEvent: body.hookEvent, orch_session_id: body.orch_session_id };
+          const reply = body.reply ? processItem({ ...body.reply, ...identity, update: false }) : null;
+          const updates = body.updates.map(item => processItem({ ...item, ...identity, update: true }));
+          const accepted = [reply, ...updates].some(result => result?.body.accepted === true);
+          json(res, accepted || reply?.body.duplicate ? 200 : 409, { ok: accepted || reply?.body.duplicate === true,
+            accepted, reply: reply?.body ?? null, updates: updates.map(result => result.body) }); return;
         }
-        if (!entry || !['delivered', 'acked'].includes(inbox.state(entry))
-            || (entry.orchSessionId && !sameSession(entry, body))) {
-          json(res, 409, { accepted: false, error: 'No matching active request' }); return;
-        }
-        sessionId = entry.sessionId;
-        if (orchSessionId && entry.orch_session_id !== orchSessionId) {
-          inbox.transition(entry.id, entry.state, { orch_session_id: orchSessionId });
-        }
-        const spokenText = body.failed ? 'The orchestrator hit an error handling that request — check chat for details.'
-          : spokenReply(body.message, config.maxCommentaryChars);
-        const bridge = active?.bridge;
-        let result;
-        if (active?.id === entry.sessionId && !active.closing && bridge?.inFlight?.requestId === entry.id
-            && now() - (entry.deliveredAtMs ?? entry.createdAtMs) < bridge.inFlight.answerTimeoutMs) {
-          result = bridge.onHookReply({ id: entry.id, message: body.message, hookEvent: body.hookEvent, failed: body.failed === true });
-          if (result.accepted && !result.deferred && body.failed) inbox.transition(entry.id, 'answered', { error: body.error || 'unknown' });
-        } else {
-          const priority = body.failed === true ? 'urgent' : 'normal';
-          const queuedAtMs = now();
-          result = inbox.answer(entry.id, { replyText: body.message, spokenText, replySpoken: false,
-            late: true, lateSurfacedAtMs: null, failed: body.failed === true,
-            error: body.failed ? body.error || 'unknown' : null,
-            replyState: 'queued', replyPriority: priority, replyQueuedAtMs: queuedAtMs });
-          if (result.accepted) {
-            if (bridge?.inFlight?.requestId === entry.id) bridge.endRequestSpan(bridge.inFlight, 'timed_out');
-            const replyContext = { parent: entry.traceparent, attributes: requestAttributes(entry.id) };
-            const replySpan = telemetry.startSpan('voice.reply', replyContext);
-            replySpan.end({ 'event.name': body.failed ? 'failed' : 'answered' });
-            requestLog({ event: 'hook_late_accepted', sessionId, requestId: entry.id,
-              trace_id: replySpan.traceId, span_id: replySpan.spanId });
-          }
-          if (active?.id === entry.sessionId && !active.closing && !active.ended && active.bridge) {
-            active.bridge.enqueueReply({
-              id: entry.id, delegationId: null, spokenText, priority, queuedAtMs, late: true,
-              traceparent: entry.traceparent,
-            });
-          } else {
-            surfacePriorSessionReplies();
-          }
-        }
-        void delivery.poll();
-        json(res, 200, { ok: true, ...result }); return;
+        const result = processItem(body);
+        json(res, result.status, result.body); return;
       }
       if (pathname === '/internal/canvas' || pathname.startsWith('/internal/canvas/')) {
         if (!canvasHandler) { req.resume(); json(res, 403, { error: 'forbidden' }); return; }
