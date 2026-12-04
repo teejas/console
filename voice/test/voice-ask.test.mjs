@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { questionsHash } from '../src/question-session.mjs';
 import { voiceAsk } from '../hooks/voice-ask.mjs';
 
+const hookPath = fileURLToPath(new URL('../hooks/voice-ask.mjs', import.meta.url));
 const questions = [{ question: 'Which color?', header: 'Color', multiSelect: false,
   options: [{ label: 'Blue', description: 'Cool' }, { label: 'Green', description: 'Natural' }] }];
 const input = { hook_event_name: 'PreToolUse', tool_name: 'AskUserQuestion', tool_use_id: 'toolu_fixture',
@@ -67,7 +69,7 @@ test('hook refuses stale, forged, unsupported and timed-out answer results', asy
 
 test('CLI fails quietly for malformed, unsupported, oversized or subagent input', () => {
   for (const stdin of ['not json', JSON.stringify({ ...input, agent_id: 'worker' }), JSON.stringify({ ...input, tool_name: 'Bash' }), 'x'.repeat(1024*1024+1)]) {
-    const result = spawnSync(process.execPath, ['voice/hooks/voice-ask.mjs'], { input: stdin, encoding: 'utf8', env: { PATH: process.env.PATH } });
+    const result = spawnSync(process.execPath, [hookPath], { input: stdin, encoding: 'utf8', env: { PATH: process.env.PATH } });
     assert.equal(result.status, 0); assert.equal(result.stdout, ''); assert.equal(result.stderr, '');
   }
 });

@@ -641,7 +641,10 @@ the server as appropriate, add a `PreToolUse` matcher `^AskUserQuestion$` runnin
 orchestrator's existing hooks, and enable the setting. Preserve the existing
 inbox acknowledgement hooks and private `VOICE_CONFIG_FILE` environment. A
 question from a typed turn falls through even while a voice call is live.
-To roll back, disable the setting and remove only that matcher entry.
+To roll back, disable the setting and remove only that matcher entry. Before rolling code
+back to a version without this feature, remove both `voiceAnswersEnabled` and
+`voiceAnswerWindowMs` from the persisted settings file, preserving all other
+keys. Older code rejects the entire file if those unknown keys remain.
 
 The Claude Code 2.1.337 capability probe confirmed `tool_use_id` on PreToolUse
 and a real tool result from `allow` plus `updatedInput: {questions, answers}`;
