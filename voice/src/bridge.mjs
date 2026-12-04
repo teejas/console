@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { blockedNotice } from './blocked-alerts.mjs';
 import { FloorGate } from './floor-gate.mjs';
 import { TranscriptBuffer } from './transcript-buffer.mjs';
+import { QuestionSession } from './question-session.mjs';
 import { DEFAULT_SETTINGS } from './settings-schema.mjs';
 
 const withdrawal = /^(?:(?:actually|okay|ok|oh)[,\s]+)*(?:never\s*mind(?:\s+that)?|cancel\s+that|forget\s+it|scratch\s+that)\b(.*)$/is;
@@ -196,6 +197,10 @@ export class VoiceBridge {
       assistantRmsThreshold: initialSettings.assistantRmsThreshold,
     });
     this.inputMode = config.inputMode === 'ptt' ? 'ptt' : 'hands_free';
+    this.questions = new QuestionSession({ now, setTimer, clearTimer, floor: this.floor,
+      sessionStartMs: this.config.sessionStartMs ?? now(),
+      enqueueNotice: notice => this.enqueueNotice(notice), dropNotice: key => this.dropNotice(key),
+      log: entry => this.record(entry.event, null, entry) });
     this.seenIds = new Set(); this.supersededIds = new Set(); this.deliveredIds = new Set();
     this.retiredReasons = new Map(); this.followUps = []; this.followUpTimer = null;
     /** @type {any[]} */
@@ -214,6 +219,7 @@ export class VoiceBridge {
   }
 
   onSettingsReload(settings) {
+    if (!settings.voiceAnswersEnabled) this.questions.cancel('disabled');
     this.transcriptWindowMs = settings.transcriptWindowMs;
     this.updateTranscriptRetention();
     this.floor.updateConfig(settings);
@@ -319,6 +325,7 @@ export class VoiceBridge {
   onAudioActivity(sample) {
     if (this.closed) return;
     const result = this.floor.onAudioActivity(sample);
+    this.questions.onAudio(sample);
     if (result.active && result.role === 'user') this.requeueDraining('user_speech');
     if (result.changed) this.scheduleDrain();
   }
@@ -338,6 +345,7 @@ export class VoiceBridge {
       return;
     }
     if (event.type === 'session.closed') {
+      this.questions.cancel('closed');
       this.closed = true;
       if (this.pending) this.clearTimer(this.pending.timer);
       this.clearTimer(this.followUpTimer); this.followUps = [];
@@ -370,6 +378,12 @@ export class VoiceBridge {
           end_ms: result.endMs, elapsedMs: result.elapsedMs, ceilingMs: result.ceilingMs });
       }
       if (result.accepted && event.type === 'session.input_transcript.delta') {
+        if (this.questions.onTranscript(event)) {
+          this.consumedThroughMs = Math.max(this.consumedThroughMs, event.end_ms);
+          this.floor.onTranscript({ role: 'user', text: event.delta });
+          this.scheduleDrain();
+          return;
+        }
         this.emptyDelegations = 0;
         if (event.delta.trim()) {
           const userHoldOff = this.floor.inputMuted ? this.floor.pttUserHoldOffMs : this.floor.userHoldOffMs;
@@ -380,6 +394,7 @@ export class VoiceBridge {
         }
       }
       if (result.accepted && event.type === 'session.output_transcript.delta') {
+        this.questions.onTranscript(event);
         if (event.delta.trim()) this.floor.onTranscript({ role: 'assistant', text: event.delta });
         this.observeOutputTranscript(event);
         this.scheduleDrain();
@@ -392,6 +407,7 @@ export class VoiceBridge {
     }
     if (event.type !== 'session.delegation.created' || event.delegation?.target !== 'client'
         || typeof event.delegation.id !== 'string' || !event.delegation.id || !Number.isFinite(event.offset_ms)) return;
+    if (this.questions.active || event.offset_ms <= this.consumedThroughMs && this.questions.current) return;
     this.record('delegation_received', this.inFlight?.requestId, { offsetMs: event.offset_ms,
       delegationId: /^[A-Za-z0-9_-]{1,128}$/.test(event.delegation.id) ? event.delegation.id : null });
     const supersedesId = this.pending?.supersedesId;
@@ -813,9 +829,9 @@ export class VoiceBridge {
 
   /**
    * Enqueue an ephemeral status notice or blocked alert into the same floor-gated outbox.
-   * @param {{ key?: string, requestId?: string | null, delegationId?: string | null, content?: string, priority?: 'urgent' | 'normal', eventId?: string, staleMs?: number }} [options]
+   * @param {{ key?: string, requestId?: string | null, delegationId?: string | null, content?: string, priority?: 'urgent' | 'normal', eventId?: string, staleMs?: number, onEmit?: () => void }} [options]
    */
-  enqueueNotice({ key, requestId = null, delegationId = null, content, priority = 'normal', eventId, staleMs } = {}) {
+  enqueueNotice({ key, requestId = null, delegationId = null, content, priority = 'normal', eventId, staleMs, onEmit } = {}) {
     if (this.closed || typeof content !== 'string' || !content.trim()) return false;
     if (key) {
       for (let i = this.replyOutbox.length - 1; i >= 0; i--) {
@@ -831,6 +847,7 @@ export class VoiceBridge {
       content,
       priority: priority === 'urgent' ? 'urgent' : 'normal',
       eventId,
+      onEmit,
       staleAtMs: Number.isFinite(staleMs) ? now + staleMs : Infinity,
       seq: ++this.replySeq,
     });
@@ -923,6 +940,7 @@ export class VoiceBridge {
     const item = this.replyOutbox.shift();
     if (item.kind === 'notice') {
       this.emit('session.commentary.append', item.delegationId ?? null, item.content, item.eventId);
+      item.onEmit?.();
       this.floor.noteAssistantActivity(now);
       this.scheduleDrain();
       return;

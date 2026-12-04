@@ -200,6 +200,7 @@ startAssetUpdates();
 
 const settingLabels = {
   orchTransport: 'Request transport',
+  voiceAnswersEnabled: 'Answer questions by voice', voiceAnswerWindowMs: 'Voice question timeout',
   presendMs: 'Pre-send checks', sendMs: 'Send timeout', ackWaitMs: 'Hook acknowledgement',
   settleMs: 'Stop settle time', stabilityGapMs: 'Screen read gap', requestTimeoutMs: 'Request transport timeout', answerTimeoutMs: 'Answer timeout',
   pendingTtlMs: 'Queued request lifetime', transcriptWindowMs: 'Transcript window', transcriptCapChars: 'Prompt character cap',
@@ -222,6 +223,7 @@ function validSettingNumber(value, isFloat) {
 }
 function renderSettings(schema) {
   for (const key of Object.keys(settingLabels)) {
+    if (key === 'voiceAnswersEnabled') { if (typeof schema?.values?.[key] !== 'boolean') throw new Error('Invalid settings'); continue; }
     if (key === 'orchTransport') { if (!['hc', 'auto', 'socket'].includes(schema?.values?.[key])) throw new Error('Invalid settings'); continue; }
     const range = schema?.ranges?.[key], isFloat = isFloatRange(range);
     if (!validSettingNumber(schema?.values?.[key], isFloat) || !validSettingNumber(schema?.defaults?.[key], isFloat)
@@ -236,7 +238,8 @@ function renderSettings(schema) {
       const input = document.createElement(key === 'orchTransport' ? 'select' : 'input'); input.id = label.htmlFor;
       if (key === 'orchTransport') {
         for (const value of ['hc', 'auto', 'socket']) { const option = document.createElement('option'); option.value = value; option.textContent = value; input.append(option); }
-      } else { input.type = 'number'; input.step = '1'; input.required = true; }
+      } else if (key === 'voiceAnswersEnabled') { input.type = 'checkbox'; }
+      else { input.type = 'number'; input.step = '1'; input.required = true; }
       const hint = document.createElement('span'); hint.id = `${input.id}-hint`; hint.className = 'setting-hint';
       const error = document.createElement('span'); error.id = `${input.id}-error`; error.className = 'setting-error';
       input.setAttribute('aria-describedby', `${hint.id} ${error.id}`);
@@ -248,6 +251,7 @@ function renderSettings(schema) {
       control = { input, hint, error }; settingsControls.set(key, control);
     }
     if (key === 'orchTransport') { control.input.value = schema.values[key]; control.hint.textContent = 'hc: terminal · auto: socket with fallback · socket: strict'; continue; }
+    if (key === 'voiceAnswersEnabled') { control.input.checked = schema.values[key]; control.hint.textContent = 'Off by default. Single-choice questions require a spoken yes after read-back.'; continue; }
     const range = schema.ranges[key], { min, max } = range, isFloat = isFloatRange(range);
     const fmt = v => isFloat ? String(v) : v.toLocaleString();
     const unit = key === 'transcriptCapChars' ? 'characters' : isFloat ? 'RMS' : 'ms';
@@ -277,6 +281,7 @@ async function saveSettings(event) {
   const values = {}, errors = {};
   for (const [key, { input }] of settingsControls) {
     if (key === 'orchTransport') { values[key] = input.value; if (!['hc', 'auto', 'socket'].includes(input.value)) errors[key] = 'Invalid transport.'; continue; }
+    if (key === 'voiceAnswersEnabled') { values[key] = input.checked; continue; }
     const value = input.value.trim() === '' ? NaN : Number(input.value);
     const range = settingsSchema.ranges[key], { min, max } = range, isFloat = isFloatRange(range);
     const valid = isFloat ? Number.isFinite(value) && value >= min && value <= max : Number.isInteger(value) && value >= min && value <= max;

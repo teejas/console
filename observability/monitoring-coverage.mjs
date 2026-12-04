@@ -90,6 +90,9 @@ export function enumerateVoiceRoutes(src, canvasSrc) {
     for (const method of methods) add(method, m[1]);
   }
   for (const m of src.matchAll(/pathname\.match\(\/\^(.+?)\$\/\)/g)) {
+    if (m[1] === String.raw`\/internal\/question\/(q-[a-f0-9-]{36})\/wait`) {
+      add('POST', '/internal/question/:qid/wait'); continue;
+    }
     const pattern = m[1].replace(/\\\//g, '/').replace(/\(\[\^\/\]\+\)/g, ':id');
     const group = /\(([a-z|]+)\)/.exec(pattern);
     const ternary = /=== '([a-z]+)' \? '([A-Z]+)' : '([A-Z]+)'/.exec(src.slice(m.index, m.index + 400));
@@ -199,6 +202,9 @@ export function enumerateAll({ executor = enumerateExecutor(), sources = {} } = 
   for (const e of group(enumerateEvents(src('voice/src/bridge.mjs')), 'bridge delivery events')) {
     add(`voice.delivery.${e}`, 'voice.delivery', 'delivery_transition', 'voice/src/bridge.mjs');
   }
+  for (const e of enumerateEvents(src('voice/src/question-session.mjs'))) {
+    add(`voice.question.${e}`, 'voice.question', 'question_transition', 'voice/src/question-session.mjs');
+  }
   for (const e of group(enumerateEvents(src('voice/src/server.mjs')), 'server session events')) {
     add(`voice.session.${e}`, 'voice.session', 'session_transition', 'voice/src/server.mjs');
   }
@@ -209,7 +215,7 @@ export function enumerateAll({ executor = enumerateExecutor(), sources = {} } = 
   for (const e of enumerateEvents(src('voice/src/secretary-escalations.mjs'))) {
     add(`voice.secretary.${e}`, 'voice.secretary', 'lock_recovery', 'voice/src/secretary-escalations.mjs');
   }
-  for (const file of ['voice/hooks/stop-voice-reply.mjs', 'voice/hooks/inject-voice-inbox.mjs', 'voice/hooks/register-secretary-socket.mjs', 'voice/hooks/gate-secretary-send-message.mjs', 'voice/hooks/record-escalation-handback.mjs']) {
+  for (const file of ['voice/hooks/stop-voice-reply.mjs', 'voice/hooks/inject-voice-inbox.mjs', 'voice/hooks/register-secretary-socket.mjs', 'voice/hooks/gate-secretary-send-message.mjs', 'voice/hooks/record-escalation-handback.mjs', 'voice/hooks/voice-ask.mjs']) {
     for (const name of group(enumerateExports(src(file)), 'hook exports')) add(`voice.hook.${name}`, 'voice.hook', 'hook', file);
   }
   for (const e of enumerateEvents(src('voice/hooks/register-secretary-socket.mjs'))) add(`voice.session.${e}`, 'voice.session', 'session_transition', 'voice/hooks/register-secretary-socket.mjs');

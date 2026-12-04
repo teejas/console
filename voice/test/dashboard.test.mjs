@@ -597,12 +597,13 @@ function changeSetting(browser, key, value) {
   const { input } = setting(browser, key); input.value = value; input.listeners.input();
 }
 
-test('Settings renders all fifteen effective values, ranges and defaults in a collapsible form', async () => {
+test('Settings renders all effective values, ranges and defaults in a collapsible form', async () => {
   const b = await browserFixture();
   assert.equal(b.get('settingsFields').children.length, Object.keys(DEFAULT_SETTINGS).length);
   assert.equal(b.get('saveSettings').disabled, true);
   for (const [key, value] of Object.entries(DEFAULT_SETTINGS)) {
     const control = setting(b, key);
+    if (key === 'voiceAnswersEnabled') { assert.equal(control.input.type, 'checkbox'); assert.equal(control.input.checked, false); continue; }
     if (key === 'orchTransport') { assert.equal(control.input.value, value); continue; }
     assert.equal(control.input.value, String(value)); assert.equal(control.input.min, String(SETTINGS_RANGES[key].min));
     assert.equal(control.input.max, String(SETTINGS_RANGES[key].max));
@@ -665,4 +666,16 @@ test('hot reload preserves unsaved settings and a save in flight, then reloads o
   b.runTimers(); assert.equal(b.reloads, 0); assert.equal(setting(b, 'settleMs').input.disabled, true);
   finish(new Response(JSON.stringify({ values: { ...DEFAULT_SETTINGS, settleMs: 3000 }, defaults: DEFAULT_SETTINGS, ranges: SETTINGS_RANGES })));
   await saving; b.runTimers(); assert.equal(b.reloads, 1);
+});
+
+test('Settings saves the voice answer toggle as a boolean', async () => {
+  const b = await browserFixture(), posts = [];
+  b.context.fetch = async (url, options) => {
+    posts.push(JSON.parse(options.body));
+    return new Response(JSON.stringify({ values: { ...DEFAULT_SETTINGS, voiceAnswersEnabled: true }, defaults: DEFAULT_SETTINGS, ranges: SETTINGS_RANGES }));
+  };
+  const input = setting(b, 'voiceAnswersEnabled').input;
+  input.checked = true; input.listeners.input();
+  await vm.runInContext('saveSettings()', b.context);
+  assert.deepEqual(posts, [{ voiceAnswersEnabled: true }]);
 });

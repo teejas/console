@@ -861,7 +861,7 @@ test('hook idle delivery requires Stop, no newer prompt/tool, settle window, sta
 test('file reload in a live session applies to the next request and preserves the active snapshot', async t => {
   const f = await fixture(t); await f.create(); const first = await f.delegate();
   assert.equal(first.settings.requestTimeoutMs, 45000); assert.equal(first.settings.pendingTtlMs, 900000);
-  const changed = { orchTransport: 'hc', presendMs: 8000, sendMs: 20000, ackWaitMs: 10000, settleMs: 3000,
+  const changed = { voiceAnswersEnabled: false, voiceAnswerWindowMs: 75000, orchTransport: 'hc', presendMs: 8000, sendMs: 20000, ackWaitMs: 10000, settleMs: 3000,
     stabilityGapMs: 2000, requestTimeoutMs: 60000, answerTimeoutMs: 180000, pendingTtlMs: 1200000,
     transcriptWindowMs: 900000, transcriptCapChars: 1000,
     userHoldOffMs: 1200, pttUserHoldOffMs: 400, assistantHoldOffMs: 600,

@@ -603,3 +603,48 @@ Notice telemetry contains only the namespaced allowlisted attributes `notice.key
 `notice.priority` and `notice.outcome`; text and worker display names are never
 exported. The collector allowlist and monitoring coverage include the new route.
 This code change does not restart the live server; the operator deploys it.
+
+### Optional voice answers to question dialogs
+
+Voice answers are **off by default**. When enabled, `hooks/voice-ask.mjs` can
+answer one single-select `AskUserQuestion` in the top-level orchestrator's
+current acknowledged voice turn. It cannot handle permission or trust prompts,
+`ExitPlanMode`, worker hooks, multiple questions, multi-select, or free text.
+Unsupported input, missing identity/session/audio evidence, ambiguity, skip,
+disconnection, and timeout fall through to the ordinary dialog without a hook
+decision. Nothing installs the hook automatically.
+
+The loopback hook-token routes are `POST /internal/question` and
+`POST /internal/question/:qid/wait`. Both require `toolName: "AskUserQuestion"`
+and `hookEvent: "PreToolUse"`, the registered terminal/session/process identity,
+and a tool-use ID plus SHA-256 of the exact `questions` JSON. A new question or
+orchestrator turn invalidates the old binding. Each result can be claimed once.
+These routes are forbidden on the tailnet listener.
+
+Say an option number, ordinal, or distinctive label. The server deterministically
+matches the settled user transcript, reads the selected label back, and asks for
+"yes". Confirmation requires a separate user utterance that **starts after the
+read-back audio ends**. Assistant transcript text alone, absent audio timestamps,
+silent audio, overlapping speech, and a pre-existing "yes" cannot confirm. Say
+"no, the first one" to correct, or "skip"/"stop" to return to the dialog. All
+choices require confirmation. The speaker model never chooses an answer.
+
+Settings exposes `voiceAnswersEnabled` (boolean, default `false`) and
+`voiceAnswerWindowMs` (5,000–75,000 ms, default `75000`). The window includes the
+question, choice and confirmation; it never extends on a correction. The hook
+has an 80-second overall deadline; configure its Claude timeout at 85 seconds.
+Disabling the setting releases any waiting hook.
+
+Activation requires the operator's separate approval: deploy the code, restart
+the server as appropriate, add a `PreToolUse` matcher `^AskUserQuestion$` running
+`node /absolute/path/to/voice/hooks/voice-ask.mjs` with `timeout: 85` to the
+orchestrator's existing hooks, and enable the setting. Preserve the existing
+inbox acknowledgement hooks and private `VOICE_CONFIG_FILE` environment. A
+question from a typed turn falls through even while a voice call is live.
+To roll back, disable the setting and remove only that matcher entry.
+
+The Claude Code 2.1.337 capability probe confirmed `tool_use_id` on PreToolUse
+and a real tool result from `allow` plus `updatedInput: {questions, answers}`;
+see the [Claude Code hooks reference](https://code.claude.com/docs/en/hooks#tools-that-require-user-interaction).
+All committed regression tests use mocked voice/upstream/orchestrator services.
+Live microphone playback timing still needs an operator-approved activation check.

@@ -60,7 +60,8 @@ export async function hookIdentity({ input, env = process.env, execImpl = exec, 
   return { terminalId: orch.address, interactivePid, sessionId: input.session_id };
 }
 
-export async function hookPost(endpoint, body, { env = process.env, fetchImpl = fetch, signal = hookSignal() } = {}) {
+export async function hookPost(endpoint, body, { env = process.env, fetchImpl = fetch, signal = hookSignal(),
+  basePath = '/internal/hook/', timeoutMs = 1500 } = {}) {
   env = voiceEnv(env);
   signal.throwIfAborted();
   const dir = voiceStateDir(env);
@@ -68,8 +69,8 @@ export async function hookPost(endpoint, body, { env = process.env, fetchImpl = 
   const token = loadHookToken(path.join(dir, 'hook-token'));
   const port = Number(env.PORT || 4791);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid port');
-  const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(1500)]);
-  const response = await withinDeadline(() => fetchImpl(`http://127.0.0.1:${port}/internal/hook/${endpoint}`, {
+  const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
+  const response = await withinDeadline(() => fetchImpl(`http://127.0.0.1:${port}${basePath}${endpoint}`, {
     method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
     body: JSON.stringify(body), signal: requestSignal, redirect: 'error',
   }), requestSignal);

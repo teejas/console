@@ -4,11 +4,13 @@ export const SETTINGS_RANGES = Object.freeze(Object.fromEntries(Object.entries({
   settleMs: [500, 10000], stabilityGapMs: [300, 5000], requestTimeoutMs: [15000, 180000],
   answerTimeoutMs: [30000, 600000], pendingTtlMs: [60000, 3600000], transcriptWindowMs: [120000, 1800000],
   transcriptCapChars: [1000, 20000],
+  voiceAnswerWindowMs: [5000, 75000],
   userHoldOffMs: [300, 5000], pttUserHoldOffMs: [100, 3000], assistantHoldOffMs: [200, 3000],
   userRmsThreshold: [0.001, 0.5, 0.001], assistantRmsThreshold: [0.001, 0.5, 0.001],
 }).map(([key, [min, max, step]]) => [key, Object.freeze(step === undefined ? { min, max } : { min, max, step })])));
 
 export const DEFAULT_SETTINGS = Object.freeze({
+  voiceAnswersEnabled: false, voiceAnswerWindowMs: 75000,
   orchTransport: 'hc', presendMs: 5000, sendMs: 15000, ackWaitMs: 15000, settleMs: 2000, stabilityGapMs: 1000,
   requestTimeoutMs: 45000, answerTimeoutMs: 120000, pendingTtlMs: 900000, transcriptWindowMs: 600000, transcriptCapChars: 4000,
   userHoldOffMs: 1500, pttUserHoldOffMs: 500, assistantHoldOffMs: 800,
@@ -26,7 +28,9 @@ export function validateSettings(patch, previous = DEFAULT_SETTINGS) {
     throw new SettingsValidationError({ settings: 'Expected an object of settings.' });
   }
   for (const [key, value] of Object.entries(patch)) {
-    if (key === 'orchTransport') {
+    if (key === 'voiceAnswersEnabled') {
+      if (typeof value !== 'boolean') errors[key] = 'Use true or false.';
+    } else if (key === 'orchTransport') {
       if (!ORCH_TRANSPORTS.includes(value)) errors[key] = 'Use hc, auto, or socket.';
     } else if (!Object.hasOwn(SETTINGS_RANGES, key)) errors[key] = 'Unknown setting.';
     else {

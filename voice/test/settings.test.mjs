@@ -54,7 +54,7 @@ test('missing file and missing keys use the approved defaults', t => {
   const f = fixture(t);
   assert.deepEqual(f.settings.describe(), { values: DEFAULT_SETTINGS, defaults: DEFAULT_SETTINGS, ranges: SETTINGS_RANGES });
   assert.deepEqual(validateSettings({}), DEFAULT_SETTINGS);
-  assert.deepEqual(DEFAULT_SETTINGS, { orchTransport: 'hc', presendMs: 5000, sendMs: 15000, ackWaitMs: 15000,
+  assert.deepEqual(DEFAULT_SETTINGS, { voiceAnswersEnabled: false, voiceAnswerWindowMs: 75000, orchTransport: 'hc', presendMs: 5000, sendMs: 15000, ackWaitMs: 15000,
     settleMs: 2000, stabilityGapMs: 1000, requestTimeoutMs: 45000, answerTimeoutMs: 120000, pendingTtlMs: 900000,
     transcriptWindowMs: 600000, transcriptCapChars: 4000,
     userHoldOffMs: 1500, pttUserHoldOffMs: 500, assistantHoldOffMs: 800,
@@ -178,4 +178,9 @@ test('settings subscribers receive accepted reloads and API changes, never rejec
   f.settings.update({ transcriptWindowMs: 120000 });
   assert.equal(updates.length, 2); assert.equal(updates[1].transcriptWindowMs, 120000);
   unsubscribe(); f.settings.update({ transcriptWindowMs: 600000 }); assert.equal(updates.length, 2);
+});
+
+test('voice answers require an explicit boolean and a bounded window', () => {
+  assert.equal(validateSettings({ voiceAnswersEnabled: true }).voiceAnswersEnabled, true);
+  for (const value of ['true', 1, null, {}]) assert.throws(() => validateSettings({ voiceAnswersEnabled: value }), SettingsValidationError);
 });

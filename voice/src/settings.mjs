@@ -35,7 +35,7 @@ export class VoiceSettings {
     this.log({ event: 'settings.rejected', source,
       reason: error instanceof SettingsValidationError ? 'validation' : error instanceof SyntaxError ? 'invalid_json' : 'unsafe_or_unreadable_file',
       ...(error instanceof SettingsValidationError ? { errors: Object.fromEntries(
-        Object.entries(error.errors).filter(([key]) => Object.hasOwn(SETTINGS_RANGES, key) || key === 'orchTransport' || key === 'settings')) } : {}) });
+        Object.entries(error.errors).filter(([key]) => Object.hasOwn(DEFAULT_SETTINGS, key) || key === 'settings')) } : {}) });
   }
 
   swap(values, source) {

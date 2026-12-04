@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { SessionSocketTransport, readTarget, registerSocket, loadSocketRegistration, TESTED_CLAUDE_SOCKET_VERSIONS } from './session-socket-transport.mjs';
 import { summarizeOrchestratorStatus } from './blocked-alerts.mjs';
 import { DEFAULT_SETTINGS } from './settings-schema.mjs';
+import { questionsHash, validQuestions } from './question-session.mjs';
 import { unlinkSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
@@ -91,7 +92,7 @@ export function loadTailnetTlsCredentials(config, { now = Date.now } = {}) {
 
 /**
  * @param {{ config: any, apiKey: string, fetchImpl?: typeof fetch, WebSocketImpl?: typeof WebSocket,
- *   transport?: any, hcExecFileImpl?: any, deliverySetTimer?: any, deliveryClearTimer?: any, readTargetImpl?: any, socketTransport?: any, hookToken?: string, canvasToken?: string, canvasStore?: CanvasStore,
+ *   transport?: any, bridgeSetTimer?: any, bridgeClearTimer?: any, hcExecFileImpl?: any, deliverySetTimer?: any, deliveryClearTimer?: any, readTargetImpl?: any, socketTransport?: any, hookToken?: string, canvasToken?: string, canvasStore?: CanvasStore,
  *   todoitExecFileImpl?: any, dashboardAssets?: DashboardAssets, stateDir?: string, now?: () => number,
  *   closeTimeoutMs?: number, closeRetryMs?: number, statusRetentionMs?: number, hookIdleSettleMs?: any,
  *   screenStabilityMs?: any, readOrchestratorStatus?: any, readManagedTerminalsImpl?: any, log?: (entry: any) => void,
@@ -99,7 +100,7 @@ export function loadTailnetTlsCredentials(config, { now = Date.now } = {}) {
  *   allowLoopbackTlsForTest?: boolean }} options
  */
 export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketImpl = WebSocket,
-  transport, hcExecFileImpl, deliverySetTimer, deliveryClearTimer, readTargetImpl, socketTransport, hookToken, canvasToken, canvasStore, todoitExecFileImpl, dashboardAssets = new DashboardAssets({ file: indexUrl }), stateDir = config.stateDir, now = Date.now, closeTimeoutMs = 10_000,
+  transport, bridgeSetTimer, bridgeClearTimer, hcExecFileImpl, deliverySetTimer, deliveryClearTimer, readTargetImpl, socketTransport, hookToken, canvasToken, canvasStore, todoitExecFileImpl, dashboardAssets = new DashboardAssets({ file: indexUrl }), stateDir = config.stateDir, now = Date.now, closeTimeoutMs = 10_000,
   closeRetryMs = 10_000, statusRetentionMs = 30_000, hookIdleSettleMs, screenStabilityMs, readOrchestratorStatus, readManagedTerminalsImpl,
   log = createJsonlLogger(config), telemetry = createTelemetry(), tailnetWhois, allowLoopbackTlsForTest = false }) {
   if (config.host !== '127.0.0.1') throw new Error('Server must bind to 127.0.0.1');
@@ -178,7 +179,12 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
       return state;
     }
     const idleSinceMs = isStop ? now() : null;
-    turnStateByTerminal.set(terminalId, { state, atMs: now(), idleSinceMs, terminalId, sessionId, hookEvent });
+    const voiceRequestId = Object.hasOwn(meta, 'voiceRequestId') ? meta.voiceRequestId
+      : hookEvent === 'UserPromptSubmit' || isStop || prev?.sessionId !== sessionId ? null : prev?.voiceRequestId ?? null;
+    turnStateByTerminal.set(terminalId, { state, atMs: now(), idleSinceMs, terminalId, sessionId, hookEvent, voiceRequestId });
+    const question = active?.bridge?.questions.current;
+    if (question && (question.sessionId !== sessionId || question.terminalId !== terminalId
+        || question.voiceRequestId !== voiceRequestId || isStop)) active.bridge.questions.cancel('turn_changed');
     if (isStop) delivery?.onTargetStop(terminalId, stopMs);
     syncOrchIdleFlag(isStop);
     clearTimeout(idleSettleTimer); idleSettleTimer = null;
@@ -396,6 +402,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     session.whenClosed = new Promise(resolve => { session.resolveClosed = resolve; });
     session.bridge = new VoiceBridge({ sessionId: id, config: { ...config, sessionStartMs, inputMode }, getSettings, now,
       telemetry, requestAttributes,
+      ...(bridgeSetTimer ? { setTimer: bridgeSetTimer } : {}), ...(bridgeClearTimer ? { clearTimer: bridgeClearTimer } : {}),
       sendSideband: event => { if (!session.sideband?.send(event)) throw new Error('Sideband unavailable'); },
       sendToOrchestrator: request => delivery.send(request),
       createRequest: value => inbox.create({ ...value, targetName: config.orchestratorTerminal }),
@@ -530,6 +537,53 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
         if (result.status === 429) res.setHeader('Retry-After', '60');
         json(res, result.status, result.body); return;
       }
+      if (pathname === '/internal/question' || pathname.startsWith('/internal/question/')) {
+        if (!clientMode || !authorizeInternalHook(req, token).ok) {
+          req.resume(); json(res, 403, { error: 'forbidden' }); return;
+        }
+        const waiting = pathname.match(/^\/internal\/question\/(q-[a-f0-9-]{36})\/wait$/);
+        if (pathname !== '/internal/question' && !waiting) { req.resume(); json(res, 404, { error: 'Not found' }); return; }
+        if (req.method !== 'POST') { req.resume(); json(res, 405, { error: 'Method not allowed' }, { Allow: 'POST' }); return; }
+        const body = await readJson(req);
+        // This path cannot represent permission, trust, ExitPlanMode, or worker prompts.
+        if (Object.hasOwn(body, 'agent_id') || body.hookEvent !== 'PreToolUse' || body.toolName !== 'AskUserQuestion') {
+          json(res, 400, { error: 'AskUserQuestion top-level PreToolUse required' }); return;
+        }
+        if (typeof body.sessionId !== 'string' || !body.sessionId || body.sessionId.length > 256
+            || typeof body.terminalId !== 'string' || !Number.isInteger(body.interactivePid) || body.interactivePid < 1
+            || typeof body.toolUseId !== 'string' || !/^[A-Za-z0-9_-]{1,256}$/.test(body.toolUseId)
+            || typeof body.questionsHash !== 'string' || !/^[a-f0-9]{64}$/.test(body.questionsHash)) {
+          throw new RequestError(400, 'Invalid question binding');
+        }
+        if (!waiting && (!validQuestions(body.questions) || questionsHash(body.questions) !== body.questionsHash)) {
+          throw new RequestError(400, 'Invalid single-choice question');
+        }
+        if (!await isTarget(body.terminalId)) { json(res, 409, { error: 'Non-target hook' }); return; }
+        const live = active;
+        const turn = turnStateByTerminal.get(body.terminalId);
+        const entry = inbox.entries.get(turn?.voiceRequestId);
+        const voiceTurn = () => active === live && live?.started && !live.closing && !live.ended && live.bridge
+          && getSettings().voiceAnswersEnabled && turnStateByTerminal.get(body.terminalId)?.voiceRequestId === turn?.voiceRequestId
+          && turnStateByTerminal.get(body.terminalId)?.sessionId === body.sessionId
+          && turnStateByTerminal.get(body.terminalId)?.state === 'working'
+          && turn?.state === 'working' && turn.sessionId === body.sessionId && entry?.state === 'acked'
+          && entry.interactivePid === body.interactivePid && entry.sessionId === live.id && entry.targetName === config.orchestratorTerminal && sameSession(entry, body);
+        if (!voiceTurn()) { json(res, 409, { error: 'No active voice turn' }); return; }
+        if (!waiting) {
+          const opened = live.bridge.questions.start({ ...body, voiceRequestId: entry.id }, body.questions, getSettings().voiceAnswerWindowMs);
+          json(res, 200, { ok: true, ...opened }); return;
+        }
+        const controller = new AbortController();
+        const disconnected = () => { if (!res.writableEnded) controller.abort(); };
+        res.once('close', disconnected);
+        let result;
+        try { result = await live.bridge.questions.wait(waiting[1], body, controller.signal); }
+        finally { res.off('close', disconnected); }
+        if (!result || !voiceTurn() || live.bridge.questions.current?.qid !== waiting[1]) {
+          json(res, 409, { error: 'Stale question' }); return;
+        }
+        json(res, 200, { ok: true, ...result }); return;
+      }
       if (pathname.startsWith('/internal/hook/')) {
         if (!clientMode || !authorizeInternalHook(req, token).ok) {
           req.resume(); json(res, 403, { error: 'forbidden' }); return;
@@ -578,11 +632,11 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
           }
           if (pathname.endsWith('/claim')) {
             const entry = delivery.claim(body);
-            recordOrchEvent(entry && body.hookEvent === 'Stop' ? 'Stop-claim' : body.hookEvent, { ...body, stopMs });
+            recordOrchEvent(entry && body.hookEvent === 'Stop' ? 'Stop-claim' : body.hookEvent, { ...body, stopMs, ...(entry ? { voiceRequestId: entry.id } : {}) });
             json(res, 200, { ok: true, entry }); return;
           }
           const result = delivery.ack(body.id, body);
-          recordOrchEvent('UserPromptSubmit', body);
+          recordOrchEvent('UserPromptSubmit', { ...body, voiceRequestId: result.valid ? result.entry.id : null });
           json(res, result.valid ? 200 : 409, { ok: result.valid, ...result }); return;
         }
         recordOrchEvent(body.hookEvent === 'StopFailure' ? 'StopFailure' : 'Stop', { ...body, stopMs });

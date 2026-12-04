@@ -318,7 +318,7 @@ test('TLS prechecks reject spoofed headers, Host, Origin and every internal rout
   const f = await fixture(t);
   for (const headers of [{ 'tailscale-user-login': login }, { 'x-forwarded-for': ip }, { Forwarded: 'for=example' }, { Host: 'evil.example:4792' }]) assert.equal((await f.request('/api/health', { headers })).status, 403);
   for (const headers of [{}, { Origin: 'https://evil.example' }]) assert.equal((await f.request('/api/session', { method: 'POST', headers, body: '{}' })).status, 403);
-  for (const url of ['/internal', '/internal/', '/internal/notice', '/internal/hook/state', '/internal/hook/stop', '/internal/canvas', '/internal/canvas/render', '/internal/canvas/close', '/internal%2fcanvas']) {
+  for (const url of ['/internal', '/internal/', '/internal/notice', '/internal/question', '/internal/question/q-fixture/wait', '/internal/hook/state', '/internal/hook/stop', '/internal/canvas', '/internal/canvas/render', '/internal/canvas/close', '/internal%2fcanvas']) {
     assert.equal((await f.request(url, { method: 'POST', headers: { Authorization: `Bearer ${token}` }, body: '{}' })).status, 403);
   }
   assert.equal(f.calls(), 0);
@@ -420,5 +420,6 @@ test('internal listener guard does not add a spurious route to monitoring enumer
     'GET /api/todoit', 'GET /internal/canvas', 'POST /api/session', 'POST /api/session/:id/close', 'POST /api/settings',
     'POST /internal/canvas/close', 'POST /internal/canvas/render', 'POST /internal/canvas/set-data',
     'POST /internal/hook/ack', 'POST /internal/hook/claim', 'POST /internal/hook/register', 'POST /internal/hook/state', 'POST /internal/hook/stop', 'POST /internal/notice',
+    'POST /internal/question', 'POST /internal/question/:qid/wait',
   ]);
 });
