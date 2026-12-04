@@ -1625,3 +1625,16 @@ test('reply telemetry preserves the floor blocker after the hold-off expires and
     assert.ok(!JSON.stringify(attrs).includes('Synthetic'));
   }
 });
+
+
+test('a timeout retry clears the previous drain blocker when the floor is now idle', () => {
+  const f = fixture();
+  transcript(f, 'user', 'Synthetic input.', 0);
+  f.bridge.enqueueReply({ id: 'v-retry-attribution', spokenText: 'Synthetic answer.' });
+  f.time.advance(1500);
+  assert.equal(f.logs.find(row => row.event === 'reply_draining').floor_blocked_reason, 'user_transcript');
+  f.time.advance(5000);
+  const drains = f.logs.filter(row => row.event === 'reply_draining');
+  assert.equal(drains.length, 2);
+  assert.equal(drains[1].floor_blocked_reason, 'idle');
+});

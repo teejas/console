@@ -956,6 +956,7 @@ export class VoiceBridge {
     this.drainingReply = null;
     if (item.attempts < this.config.maxSpeakRetries) {
       const now = this.now();
+      item.floorBlockedReason = null;
       item.retryNotBeforeMs = reason === 'speak_timeout' ? now : now + this.config.try2GraceMs;
       this.insertOutboxItem(item);
       this.markReplyState?.(item.id, 'queued');

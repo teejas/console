@@ -16,8 +16,8 @@ reading the marker or observing the test row update, rather than sender success.
 ## Optional handback measurement (PR 1)
 
 After reviewing the build, the operator may add a PostToolUse hook with matcher
-`SendMessage`, command `node /path/to/console/voice/hooks/record-escalation-handback.mjs`
-and timeout 5 seconds to the orchestrator's project settings. Set VOICE_STATE_DIR
+`SendMessage`, command `node /path/to/voice-deploy/voice/hooks/record-escalation-handback.mjs`
+from the voice-deploy checkout, and timeout 5 seconds to the orchestrator's project settings. Set VOICE_STATE_DIR
 in that project's environment to the same private voice state directory. Preserve
 all existing hooks. This template does not install or modify live settings.
 
