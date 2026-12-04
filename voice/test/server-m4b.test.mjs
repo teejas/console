@@ -1,3 +1,4 @@
+import { recordHandback } from '../hooks/record-escalation-handback.mjs';
 import { reserveEscalation, finishEscalation } from '../src/secretary-escalations.mjs';
 import net from 'node:net';
 import assert from 'node:assert/strict';
@@ -122,7 +123,7 @@ async function fixture(t, options = {}) {
     await upstream.close(); rmSync(stateDir, { recursive: true, force: true });
   });
   const url = `http://127.0.0.1:${server.address().port}`;
-  const create = () => fetch(`${url}/api/session`, { method: 'POST', headers: { Origin: url, 'Content-Type': 'application/json' }, body: JSON.stringify({ sdp: offer }) });
+  const create = (inputMode = 'hands_free') => fetch(`${url}/api/session`, { method: 'POST', headers: { Origin: url, 'Content-Type': 'application/json' }, body: JSON.stringify({ sdp: offer, inputMode }) });
   const hook = (body, headers = {}) => fetch(`${url}/internal/hook/stop`, { method: 'POST',
     headers: { Authorization: `Bearer ${hookToken}`, 'Content-Type': 'application/json', ...headers }, body: JSON.stringify({ sessionId: 'fake-orch-session', terminalId: 'fake-orch', interactivePid: 42, ...body }) });
   const delegate = async () => {
@@ -1333,4 +1334,35 @@ test('managed worker blocks are wired to spoken commentary without changing targ
   assert.equal(client.received.find(event => event.content?.startsWith('Review task')).type, 'session.commentary.append');
   const state = await (await fetch(`${f.url}/api/session/live_test1/status`)).json(); assert.equal(state.orchestrator.state, 'idle');
   assert.equal(f.requests.length, 0); assert.ok(!JSON.stringify([client.received, f.logs]).includes('private'));
+});
+
+
+test('successful orch handback reaches safe OTLP timing on the first accepted update only', async t => {
+  const sink = await mockTelemetry(t);
+  let time = 10000;
+  const f = await fixture(t, { telemetry: sink.telemetry, now: () => time });
+  await f.create('ptt');
+  const request = await f.delegate();
+  assert.equal((await f.hook({ id: request.requestId, message: 'Synthetic receipt.' })).status, 200);
+  reserveEscalation(f.stateDir, request.requestId, 'tool-1', time);
+  finishEscalation(f.stateDir, request.requestId, 'tool-1', true, time);
+  time += 6000;
+  assert.equal(recordHandback({ input: { session_id: 'fake-orch-session', hook_event_name: 'PostToolUse', tool_name: 'SendMessage',
+    tool_input: { to: 'secretary', message: `[voice-escalation-result:${request.requestId}] Synthetic result.` } },
+    env: { VOICE_STATE_DIR: f.stateDir }, now: () => time }), true);
+  time += 2500;
+  assert.equal((await f.hook({ id: request.requestId, message: 'Synthetic result.', update: true })).status, 200);
+  assert.equal((await f.hook({ id: request.requestId, message: 'Another synthetic result.', update: true })).status, 200);
+  const records = f.logs.filter(row => row.event === 'escalation.handback');
+  assert.equal(records.length, 1);
+  assert.equal(records[0].orch_handback_ms, 16000);
+  assert.equal(records[0].orch_work_ms, 6000);
+  assert.equal(records[0].secretary_return_ms, 2500);
+  await sink.flush();
+  const log = sink.logs.find(row => row.attributes?.some(a => a.key === 'event.name' && a.value?.stringValue === 'escalation.handback'));
+  assert.ok(log);
+  const attrs = Object.fromEntries(log.attributes.map(a => [a.key, a.value.stringValue ?? Number(a.value.intValue ?? a.value.doubleValue)]));
+  assert.equal(attrs.orch_work_ms, 6000); assert.equal(attrs.secretary_return_ms, 2500);
+  assert.ok(!JSON.stringify(log).includes('Synthetic'));
+  assert.equal(f.logs.find(row => row.event === 'reply_draining').input_mode, 'ptt');
 });

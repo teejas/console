@@ -1598,3 +1598,30 @@ test('external notices wait for the floor, urgent goes first and cancelled worke
   assert.ok(f.events.every(event => event.type === 'session.commentary.append' && event.delegation_id === null));
   assert.equal(f.requests.length, 0);
 });
+
+test('reply telemetry preserves the floor blocker after the hold-off expires and attributes reparks and drops', () => {
+  const telemetryLogs = [];
+  const f = fixture({ config: { inputMode: 'ptt' }, telemetry: {
+    log: (name, attrs) => telemetryLogs.push({ name, attrs }), counter() {}, startSpan() { return null; },
+  } });
+  f.bridge.onSidebandEvent({ type: 'session.input_audio.muted' });
+  transcript(f, 'user', 'Synthetic trailing input.', 0);
+  f.bridge.enqueueReply({ id: 'v-attribution', spokenText: 'The synthetic answer is ready.' });
+  f.time.advance(500);
+  const drain = f.logs.find(row => row.event === 'reply_draining');
+  assert.equal(drain.floor_blocked_reason, 'user_transcript');
+  assert.equal(drain.input_mode, 'ptt'); assert.equal(drain.waitMs, 500);
+  f.time.advance(40);
+  transcript(f, 'user', 'Another synthetic fragment.', 10);
+  const requeue = f.logs.find(row => row.event === 'reply_requeued');
+  assert.equal(requeue.floor_blocked_reason, 'user_transcript');
+  assert.equal(requeue.ms_since_draining, 40); assert.equal(requeue.outbox_depth, 1);
+  f.time.advance(2500);
+  f.bridge.onSidebandEvent({ type: 'session.closed' });
+  assert.equal(f.logs.find(row => row.event === 'reply_dropped').input_mode, 'ptt');
+  assert.deepEqual(telemetryLogs.map(row => row.name), ['reply.draining', 'reply.requeued', 'reply.draining', 'reply.dropped']);
+  for (const { attrs } of telemetryLogs) {
+    for (const key of ['floor_blocked_reason', 'input_mode', 'outbox_depth', 'ms_since_draining']) assert.ok(Object.hasOwn(attrs, key));
+    assert.ok(!JSON.stringify(attrs).includes('Synthetic'));
+  }
+});

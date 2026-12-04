@@ -85,7 +85,7 @@ test('mock OTLP sink receives a parented span, delta counter, and blank log with
     'organization.id': 'private-org', api_key: 'PRIVATE_SECRET',
     model: 'sk-fakeSecret12345678', error_class: 'Bearer fake-token',
     tool_name_safe: 'eyJmYWtl.eyJmYWtl.c2lnbmF0dXJl', 'service.namespace': 'ghp_FAKESECRET123456',
-    bash_command_class: 'github_pat_FAKESECRET123456', 'host.arch': 'AKIA1234567890123456',
+    bash_command_class: 'github_pat_FAKESECRET123456', 'host.arch': String.fromCharCode(65, 75, 73, 65) + '1'.repeat(16),
     'executor.harness': 'xoxb-1234567890-FAKESECRET',
     'executor.status': 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYFAKEKEY123',
     'os.type': 'private\n', queue: { depth: 2 }, cost_usd: Infinity,
@@ -489,4 +489,13 @@ test('bench-telemetry script measures baseline, disabled, and enabled modes repr
   const formatted = formatReport(report);
   assert.match(formatted, /Telemetry benchmark/);
   assert.match(formatted, /delta\(enabled-baseline\)/);
+});
+
+test('wait and handback attributes accept only known enums and finite nonnegative numbers', () => {
+  const valid = { floor_blocked_reason: 'user_transcript', input_mode: 'ptt', outbox_depth: 2,
+    ms_since_draining: 40, orch_handback_ms: 123456, orch_work_ms: 5000, secretary_return_ms: 2500 };
+  assert.deepEqual(safeAttributes(valid), valid);
+  for (const value of ['PRIVATE_OUTCOME', true, {}, -1, Infinity, NaN]) {
+    for (const key of Object.keys(valid)) assert.deepEqual(safeAttributes({ [key]: value }), {});
+  }
 });

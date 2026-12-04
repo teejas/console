@@ -1271,6 +1271,34 @@
           "notice.outcome": "queued"
         }
       }
+    },
+    {
+      "id": "voice.session.escalation.handback",
+      "component": "voice.session",
+      "kind": "session_transition",
+      "source": "voice/src/server.mjs",
+      "status": "covered",
+      "scenario": "voice-escalation-update",
+      "signal": {
+        "type": "log",
+        "name": "escalation.handback",
+        "attributes": {
+          "orch_work_ms": 2000,
+          "secretary_return_ms": 1000
+        }
+      }
+    },
+    {
+      "id": "voice.hook.recordHandback",
+      "component": "voice.hook",
+      "kind": "hook",
+      "source": "voice/hooks/record-escalation-handback.mjs",
+      "status": "covered",
+      "scenario": "voice-escalation-update",
+      "signal": {
+        "type": "log",
+        "name": "escalation.handback"
+      }
     }
   ]
 }

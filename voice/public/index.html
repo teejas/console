@@ -819,7 +819,7 @@ async function connect() {
     if (call !== current || current.cancelled) return;
     current.creatingSession = true;
     const response = await fetch('/api/session', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sdp: current.pc.localDescription.sdp }), signal: AbortSignal.any([current.abortController.signal, AbortSignal.timeout(25000)]) });
+      body: JSON.stringify({ sdp: current.pc.localDescription.sdp, inputMode: desktop ? 'ptt' : 'hands_free' }), signal: AbortSignal.any([current.abortController.signal, AbortSignal.timeout(25000)]) });
     if (!response.ok) {
       let body;
       try { body = await response.json(); } catch {}

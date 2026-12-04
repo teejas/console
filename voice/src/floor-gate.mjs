@@ -63,6 +63,8 @@ export class FloorGate {
     this.mutedAtMs = -Infinity;
     this.lastUserActivityMs = -Infinity;
     this.lastAssistantActivityMs = -Infinity;
+    this.lastUserActivitySource = 'user_audio';
+    this.lastAssistantActivitySource = 'assistant_audio';
     this.userAudioActive = false;
     this.assistantAudioActive = false;
     this.userHangUntilMs = -Infinity;
@@ -93,10 +95,12 @@ export class FloorGate {
         if (role === 'user') {
           this.userAudioActive = false;
           this.lastUserActivityMs = t;
+          this.lastUserActivitySource = 'user_audio';
           this.userHangUntilMs = t + this.audioHangMs;
         } else {
           this.assistantAudioActive = false;
           this.lastAssistantActivityMs = t;
+          this.lastAssistantActivitySource = 'assistant_audio';
           this.assistantHangUntilMs = t + this.audioHangMs;
         }
         return { role, active: true, changed: true };
@@ -109,12 +113,14 @@ export class FloorGate {
         const prev = this.userAudioActive;
         this.userAudioActive = active;
         this.lastUserActivityMs = t;
+        this.lastUserActivitySource = 'user_audio';
         if (!active) this.userHangUntilMs = -Infinity;
         return { role, active, changed: prev !== active || active };
       }
       const prev = this.assistantAudioActive;
       this.assistantAudioActive = active;
       this.lastAssistantActivityMs = t;
+      this.lastAssistantActivitySource = 'assistant_audio';
       if (!active) this.assistantHangUntilMs = -Infinity;
       return { role, active, changed: prev !== active || active };
     }
@@ -128,14 +134,15 @@ export class FloorGate {
   onTranscript({ role, text } = {}) {
     if (typeof text !== 'string' || !text.trim()) return false;
     const t = this.now();
-    if (role === 'user') { this.lastUserActivityMs = t; return true; }
-    if (role === 'assistant') { this.lastAssistantActivityMs = t; return true; }
+    if (role === 'user') { this.lastUserActivityMs = t; this.lastUserActivitySource = 'user_transcript'; return true; }
+    if (role === 'assistant') { this.lastAssistantActivityMs = t; this.lastAssistantActivitySource = 'assistant_transcript'; return true; }
     return false;
   }
 
   /** @param {number} [t] */
   noteAssistantActivity(t = this.now()) {
     this.lastAssistantActivityMs = Math.max(this.lastAssistantActivityMs, t);
+    this.lastAssistantActivitySource = 'assistant_transcript';
   }
 
   /** @param {boolean} muted */
@@ -162,6 +169,21 @@ export class FloorGate {
   /** @param {number} [t] */
   isAssistantSpeaking(t = this.now()) {
     return this.assistantAudioActive || t < this.assistantHangUntilMs;
+  }
+
+  /** The blocker with the longest remaining hold-off; ties prefer the user. @param {number} [t] */
+  blockReason(t = this.now()) {
+    if (this.hasPendingDelegation()) return 'pending_delegation';
+    const userHoldOff = this.inputMuted ? this.pttUserHoldOffMs : this.userHoldOffMs;
+    const userWait = this.userAudioActive ? Infinity
+      : Math.max(0, this.lastUserActivityMs + userHoldOff - t, this.userHangUntilMs - t);
+    const assistantWait = this.assistantAudioActive ? Infinity
+      : Math.max(0, this.lastAssistantActivityMs + this.assistantHoldOffMs - t, this.assistantHangUntilMs - t);
+    if (userWait === 0 && assistantWait === 0) return 'idle';
+    if (userWait >= assistantWait) return this.userAudioActive || this.userHangUntilMs > this.lastUserActivityMs + userHoldOff
+      ? 'user_audio' : this.lastUserActivitySource;
+    return this.assistantAudioActive || this.assistantHangUntilMs > this.lastAssistantActivityMs + this.assistantHoldOffMs
+      ? 'assistant_audio' : this.lastAssistantActivitySource;
   }
 
   /** @param {number} [t] */

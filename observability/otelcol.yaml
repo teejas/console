@@ -116,6 +116,13 @@ processors:
       - speech_to_dispatch_ms
       - speech_to_first_audio_ms
       - speech_to_spoken_ms
+      - floor_blocked_reason
+      - input_mode
+      - outbox_depth
+      - ms_since_draining
+      - orch_handback_ms
+      - orch_work_ms
+      - secretary_return_ms
     # Preserve complete git SHAs while retaining the broader AWS-secret filter.
     allowed_values:
       - '^[0-9a-f]{40}$'

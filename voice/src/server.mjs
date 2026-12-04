@@ -1,4 +1,4 @@
-import { wasEscalationSent } from './secretary-escalations.mjs';
+import { wasEscalationSent, escalationHandbackTiming } from './secretary-escalations.mjs';
 import { randomUUID } from 'node:crypto';
 import { SessionSocketTransport, readTarget, registerSocket, loadSocketRegistration, TESTED_CLAUDE_SOCKET_VERSIONS } from './session-socket-transport.mjs';
 import { summarizeOrchestratorStatus } from './blocked-alerts.mjs';
@@ -390,11 +390,11 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     return session.closePromise;
   }
 
-  async function attachSession(id, sessionStartMs) {
+  async function attachSession(id, sessionStartMs, inputMode) {
     const session = { id, confirmed: false, closing: false, ended: false, started: false,
       closeAttempts: 0, retryDeadlineMs: sessionStartMs + config.maxSessionMs };
     session.whenClosed = new Promise(resolve => { session.resolveClosed = resolve; });
-    session.bridge = new VoiceBridge({ sessionId: id, config: { ...config, sessionStartMs }, getSettings, now,
+    session.bridge = new VoiceBridge({ sessionId: id, config: { ...config, sessionStartMs, inputMode }, getSettings, now,
       telemetry, requestAttributes,
       sendSideband: event => { if (!session.sideband?.send(event)) throw new Error('Sideband unavailable'); },
       sendToOrchestrator: request => delivery.send(request),
@@ -611,7 +611,14 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
             const update = inbox.recordUpdate(entry.id, { updateId: `update_${randomUUID()}`,
               replyText: body.message, spokenText: spokenReply(body.message), queuedAtMs: now() });
             if (!update) { return { status: 409, body: { accepted: false } }; }
-            const span = telemetry.startSpan('voice.reply.update', /** @type {any} */ ({ parent: entry.traceparent, attributes: requestAttributes(entry.id) }));
+            const timing = entry.updates.length === 1
+              ? escalationHandbackTiming(stateDir, entry.id, update.queuedAtMs, config.escalationUpdateTtlMs) : {};
+            if (Object.keys(timing).length) {
+              requestLog({ event: 'escalation.handback', requestId: entry.id, ...timing });
+              telemetry.log('escalation.handback', { ...requestAttributes(entry.id), ...timing }, { traceparent: entry.traceparent });
+            }
+            const span = telemetry.startSpan('voice.reply.update', /** @type {any} */ ({ parent: entry.traceparent,
+              attributes: { ...requestAttributes(entry.id), ...timing } }));
             const live = active?.id === entry.sessionId && !active.closing && !active.ended && active.bridge;
             if (live) updateSpans.set(update.updateId, { span, sessionId: entry.sessionId });
             if (live) active.bridge.enqueueReply({ id: update.updateId, delegationId: null, spokenText: update.spokenText,
@@ -785,7 +792,8 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
       } else if (pathname === '/api/health') {
         json(res, 200, { ok: true, mode: config.mode, voice: config.voice, liveUsdPerMinute: config.liveUsdPerMinute, maxSessionMs: config.maxSessionMs });
       } else {
-        const { sdp } = await readJson(req);
+        const { sdp, inputMode = 'hands_free' } = await readJson(req);
+        if (!['ptt', 'hands_free'].includes(inputMode)) throw new RequestError(400, 'Invalid input mode');
         buildSessionPayload({ mode: config.mode, sdp, config });
         if (stopping) { json(res, 503, { error: 'Server is shutting down' }); return; }
         if (creating) { json(res, 409, { error: 'Session creation already in progress' }); return; }
@@ -794,7 +802,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
           const sessionStartMs = now();
           const result = await createLiveWebRTCSession({ apiKey, mode: config.mode, sdp, config, fetchImpl });
           sessionId = result.session.id;
-          if (clientMode) await attachSession(sessionId, sessionStartMs);
+          if (clientMode) await attachSession(sessionId, sessionStartMs, inputMode);
           return result;
         })();
         try {

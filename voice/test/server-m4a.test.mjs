@@ -328,7 +328,7 @@ test('mocked WebRTC flow unlocks audio in the tap, sends SDP, opens events and s
   assert.ok(flow.indexOf('offer.set') < flow.indexOf('broker:/api/session'));
   assert.ok(flow.includes('answer.set:v=0-fake-answer'));
   assert.ok(!flow.includes('session.start'));
-  assert.deepEqual(JSON.parse(browser.run('posted.body')), { sdp: 'v=0-fake-offer' });
+  assert.deepEqual(JSON.parse(browser.run('posted.body')), { sdp: 'v=0-fake-offer', inputMode: 'hands_free' });
   assert.equal(browser.run('posted.headers.Authorization'), undefined);
   assert.equal(browser.get('session').textContent, 'live_browser_fake');
   browser.get('mute').listeners.click();
@@ -822,4 +822,11 @@ test('desktop quit joins an in-progress disconnect and only confirms acknowledge
   const unconfirmed = command('disconnect');
   for (const timer of [...browser.timers.values()]) timer.fn();
   assert.equal((await unconfirmed).closed, false);
+});
+
+test('session input mode accepts only safe enums before creating an upstream session', async t => {
+  const f = await fixture(t);
+  for (const inputMode of ['other', true, null, {}]) assert.equal((await f.post(JSON.stringify({ sdp: offer, inputMode }))).status, 400);
+  assert.equal(f.calls.length, 0);
+  assert.equal((await f.post(JSON.stringify({ sdp: offer, inputMode: 'ptt' }))).status, 201);
 });

@@ -6,6 +6,7 @@ import { chmodSync } from 'node:fs';
 import { InboxDelivery } from '../voice/src/inbox-delivery.mjs';
 import { SessionSocketTransport } from '../voice/src/session-socket-transport.mjs';
 import { registerSecretarySocket } from '../voice/hooks/register-secretary-socket.mjs';
+import { recordHandback } from '../voice/hooks/record-escalation-handback.mjs';
 import { acquireEscalationLock, reserveEscalation, finishEscalation } from '../voice/src/secretary-escalations.mjs';
 import { gateSecretarySendMessage, recordSecretarySendMessage, clearSecretarySendMessage } from '../voice/hooks/gate-secretary-send-message.mjs';
 import { execFileSync } from 'node:child_process';
@@ -120,7 +121,7 @@ export function enumerateTransportPhases(src) {
 /** @param {string} src @returns {string[]} */
 export function enumerateEvents(src) {
   const names = new Set();
-  for (const m of src.matchAll(/(?<![\w.])(?:this\.)?record\(([^,)]+)[,)]/g)) {
+  for (const m of src.matchAll(/(?<![\w.])(?:this\.)?record(?:ReplyEvent)?\(([^,)]+)[,)]/g)) {
     for (const s of m[1].matchAll(/'([a-z][a-z0-9_.]*)'/g)) names.add(s[1]);
   }
   for (const m of src.matchAll(/event: '([a-z][a-z0-9_.]*)'/g)) names.add(m[1]);
@@ -208,7 +209,7 @@ export function enumerateAll({ executor = enumerateExecutor(), sources = {} } = 
   for (const e of enumerateEvents(src('voice/src/secretary-escalations.mjs'))) {
     add(`voice.secretary.${e}`, 'voice.secretary', 'lock_recovery', 'voice/src/secretary-escalations.mjs');
   }
-  for (const file of ['voice/hooks/stop-voice-reply.mjs', 'voice/hooks/inject-voice-inbox.mjs', 'voice/hooks/register-secretary-socket.mjs', 'voice/hooks/gate-secretary-send-message.mjs']) {
+  for (const file of ['voice/hooks/stop-voice-reply.mjs', 'voice/hooks/inject-voice-inbox.mjs', 'voice/hooks/register-secretary-socket.mjs', 'voice/hooks/gate-secretary-send-message.mjs', 'voice/hooks/record-escalation-handback.mjs']) {
     for (const name of group(enumerateExports(src(file)), 'hook exports')) add(`voice.hook.${name}`, 'voice.hook', 'hook', file);
   }
   for (const e of enumerateEvents(src('voice/hooks/register-secretary-socket.mjs'))) add(`voice.session.${e}`, 'voice.session', 'session_transition', 'voice/hooks/register-secretary-socket.mjs');
@@ -522,6 +523,11 @@ async function hookScenario(env, mode) {
     }
     if (mode === 'update') {
       reserveEscalation(stateDir, id, 'monitoring', now); finishEscalation(stateDir, id, 'monitoring', true, now);
+      now += 2000;
+      assert.equal(recordHandback({ input: { session_id: identity.sessionId, hook_event_name: 'PostToolUse', tool_name: 'SendMessage',
+        tool_input: { to: 'secretary', message: `[voice-escalation-result:${id}] Synthetic outcome.` } },
+        env: { VOICE_STATE_DIR: stateDir }, now: () => now }), true);
+      now += 1000;
       const response = await fetch(`${origin}/internal/hook/stop`, { method: 'POST', headers: { Authorization: `Bearer ${token}` },
         body: JSON.stringify({ ...identity, id, message: 'A fake update.', update: true }) });
       assert.equal(response.status, 200);

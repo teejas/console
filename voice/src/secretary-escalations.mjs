@@ -10,7 +10,8 @@ import { ensureStateDirectory, writePrivateJson } from './private-state.mjs';
 export const RESERVATION_TTL_MS = 60_000;
 export const SENT_TTL_MS = 14_400_000;
 const recordSchema = z.object({ id: z.string().regex(/^v-[A-Za-z0-9_-]+$/), owner: z.string().min(1).max(256),
-  status: z.enum(['reserved', 'sent']), atMs: z.number().finite().nonnegative() }).strict();
+  status: z.enum(['reserved', 'sent']), atMs: z.number().finite().nonnegative(),
+  handbackAtMs: z.number().finite().nonnegative().optional() }).strict();
 const stateSchema = z.object({ version: z.literal(1), records: z.array(recordSchema).max(1000) }).strict();
 
 export function readEscalations(stateDir) {
@@ -115,4 +116,25 @@ export function wasEscalationSent(stateDir, id, now = Date.now(), ttlMs = SENT_T
     return readEscalations(stateDir).records.some(record => record.id === id && record.status === 'sent'
       && now >= record.atMs && now - record.atMs < ttlMs);
   } catch { return false; }
+}
+
+// Observational only: existing sent provenance is required; no inbox authority is granted.
+export function recordEscalationHandback(stateDir, id, now = Date.now(), ttlMs = SENT_TTL_MS) {
+  return change(stateDir, now, records => {
+    const record = records.find(record => record.id === id && record.status === 'sent'
+      && now >= record.atMs && now - record.atMs < ttlMs);
+    if (!record || record.handbackAtMs !== undefined) return false;
+    record.handbackAtMs = now;
+    return true;
+  });
+}
+
+export function escalationHandbackTiming(stateDir, id, now = Date.now(), ttlMs = SENT_TTL_MS) {
+  try {
+    const record = readEscalations(stateDir).records.find(record => record.id === id && record.status === 'sent'
+      && now >= record.atMs && now - record.atMs < ttlMs);
+    if (!record || !Number.isFinite(record.handbackAtMs) || record.handbackAtMs < record.atMs || record.handbackAtMs > now) return {};
+    return { orch_handback_ms: record.handbackAtMs, orch_work_ms: record.handbackAtMs - record.atMs,
+      secretary_return_ms: now - record.handbackAtMs };
+  } catch { return {}; }
 }

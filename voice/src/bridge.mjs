@@ -195,6 +195,7 @@ export class VoiceBridge {
       userRmsThreshold: initialSettings.userRmsThreshold,
       assistantRmsThreshold: initialSettings.assistantRmsThreshold,
     });
+    this.inputMode = config.inputMode === 'ptt' ? 'ptt' : 'hands_free';
     this.seenIds = new Set(); this.supersededIds = new Set(); this.deliveredIds = new Set();
     this.retiredReasons = new Map(); this.followUps = []; this.followUpTimer = null;
     /** @type {any[]} */
@@ -281,6 +282,24 @@ export class VoiceBridge {
       : {};
   }
 
+  replyWaitDetails(item, { lastBlock = false } = {}) {
+    return {
+      floor_blocked_reason: lastBlock ? item.floorBlockedReason ?? this.floor.blockReason() : this.floor.blockReason(),
+      input_mode: this.inputMode,
+      outbox_depth: this.replyOutbox.length,
+      ms_since_draining: Number.isFinite(item.emittedAtMs) ? Math.max(0, this.now() - item.emittedAtMs) : 0,
+    };
+  }
+
+  recordReplyEvent(event, item, details = {}) {
+    const attribution = this.replyWaitDetails(item, { lastBlock: event === 'reply_draining' });
+    this.telemetry?.log(event.replace('reply_', 'reply.'), {
+      ...this.requestAttributes(item.id), 'voice.request_id': item.id, correlation_id: item.id,
+      ...attribution, ...(Number.isFinite(details.waitMs) ? { duration_ms: details.waitMs } : {}),
+    }, { traceparent: item.deliverySpan?.traceparent ?? item.traceparent });
+    this.record(event, item.id, { ...this.deliveryTraceDetails(item), ...details, ...attribution });
+  }
+
   retire(reason = 'superseded', outcome) {
     const active = this.inFlight;
     if (!active) return null;
@@ -329,12 +348,12 @@ export class VoiceBridge {
         this.drainingReply = null;
         this.markReplyState?.(draining.id, 'queued');
         this.endDeliverySpan(draining, 'deferred_on_close', { countDrop: true });
-        this.record('reply_dropped', draining.id, { ...this.deliveryTraceDetails(draining), reason: 'deferred_on_close' });
+        this.recordReplyEvent('reply_dropped', draining, { reason: 'deferred_on_close' });
       }
       for (const item of this.replyOutbox) {
         if (item.kind === 'reply') {
           this.endDeliverySpan(item, 'deferred_on_close', { countDrop: true });
-          this.record('reply_dropped', item.id, { ...this.deliveryTraceDetails(item), reason: 'deferred_on_close' });
+          this.recordReplyEvent('reply_dropped', item, { reason: 'deferred_on_close' });
         }
       }
       this.replyOutbox = [];
@@ -743,7 +762,7 @@ export class VoiceBridge {
         const [dropped] = this.replyOutbox.splice(index, 1);
         this.markReplyState?.(dropped.id, 'stale');
         this.endDeliverySpan(dropped, 'stale', { countDrop: true });
-        this.record('reply_dropped', dropped.id, { ...this.deliveryTraceDetails(dropped), reason: 'outbox_cap' });
+        this.recordReplyEvent('reply_dropped', dropped, { reason: 'outbox_cap' });
       }
     }
     this.replyOutbox.push(item);
@@ -839,7 +858,7 @@ export class VoiceBridge {
       this.drainingReply = null;
       this.markReplyState?.(item.id, reason);
       this.endDeliverySpan(item, reason, { countDrop: true });
-      this.record('reply_dropped', item.id, { ...this.deliveryTraceDetails(item), reason });
+      this.recordReplyEvent('reply_dropped', item, { reason });
       return item.id;
     }
     const idx = this.replyOutbox.findIndex(entry => entry.kind === 'reply' && entry.id === id);
@@ -847,7 +866,7 @@ export class VoiceBridge {
     const [item] = this.replyOutbox.splice(idx, 1);
     this.markReplyState?.(item.id, reason);
     this.endDeliverySpan(item, reason, { countDrop: true });
-    this.record('reply_dropped', item.id, { ...this.deliveryTraceDetails(item), reason });
+    this.recordReplyEvent('reply_dropped', item, { reason });
     return item.id;
   }
 
@@ -871,7 +890,7 @@ export class VoiceBridge {
         if (item.kind === 'reply') {
           this.markReplyState?.(item.id, 'stale');
           this.endDeliverySpan(item, 'stale', { countDrop: true });
-          this.record('reply_dropped', item.id, { ...this.deliveryTraceDetails(item), reason: 'stale' });
+          this.recordReplyEvent('reply_dropped', item, { reason: 'stale' });
         }
       }
     }
@@ -886,6 +905,8 @@ export class VoiceBridge {
     const nextItem = this.replyOutbox[0];
     const retryWaitMs = nextItem?.retryNotBeforeMs ? Math.max(0, nextItem.retryNotBeforeMs - now) : 0;
     const waitMs = Math.max(this.floor.msUntilIdle(now), retryWaitMs);
+    const reason = this.floor.blockReason(now);
+    if (reason !== 'idle') nextItem.floorBlockedReason = reason;
     if (waitMs === 0) {
       this.drainNext(now);
       return;
@@ -919,10 +940,7 @@ export class VoiceBridge {
     this.drainingReply = item;
     this.markReplyState?.(item.id, 'draining');
     const waitMs = Math.max(0, now - item.queuedAtMs);
-    this.telemetry?.log('reply.draining',
-      { ...this.requestAttributes(item.id), 'voice.request_id': item.id, correlation_id: item.id, duration_ms: waitMs },
-      { traceparent: item.deliverySpan?.traceparent ?? item.traceparent });
-    this.record('reply_draining', item.id, {
+    this.recordReplyEvent('reply_draining', item, {
       attempt: item.attempts,
       waitMs,
       anchored,
@@ -944,12 +962,12 @@ export class VoiceBridge {
       this.telemetry?.counter('reply_outbox_requeued', 1, {
         ...this.requestAttributes(item.id), 'voice.request_id': item.id, correlation_id: item.id, 'failure.count': item.attempts,
       });
-      this.record('reply_requeued', item.id, { reason, attempt: item.attempts });
+      this.recordReplyEvent('reply_requeued', item, { reason, attempt: item.attempts });
     } else {
       const outcome = reason === 'speak_timeout' ? 'speak_failed' : 'interrupted';
       this.markReplyState?.(item.id, outcome);
       this.endDeliverySpan(item, outcome, { countDrop: true });
-      this.record('reply_dropped', item.id, { ...this.deliveryTraceDetails(item), reason: outcome, attempt: item.attempts });
+      this.recordReplyEvent('reply_dropped', item, { reason: outcome, attempt: item.attempts });
     }
     this.scheduleDrain();
   }

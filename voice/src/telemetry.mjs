@@ -18,8 +18,15 @@ export const SAFE_ATTRIBUTE_KEYS = Object.freeze([
   'http.route', 'http.request.method',
   'notice.key', 'notice.priority', 'notice.outcome',
   'speech_to_dispatch_ms', 'speech_to_first_audio_ms', 'speech_to_spoken_ms',
+  'floor_blocked_reason', 'input_mode', 'outbox_depth', 'ms_since_draining',
+  'orch_handback_ms', 'orch_work_ms', 'secretary_return_ms',
 ]);
 const allowed = new Set(SAFE_ATTRIBUTE_KEYS);
+const attributionEnums = {
+  floor_blocked_reason: new Set(['pending_delegation', 'user_audio', 'user_transcript', 'assistant_audio', 'assistant_transcript', 'idle']),
+  input_mode: new Set(['ptt', 'hands_free']),
+};
+const attributionNumbers = new Set(['outbox_depth', 'ms_since_draining', 'orch_handback_ms', 'orch_work_ms', 'secretary_return_ms']);
 const identifier = /^[a-zA-Z0-9_.:/+-]{1,128}(?![\s\S])/;
 const signalName = /^[a-zA-Z][a-zA-Z0-9_.-]{0,63}(?![\s\S])/;
 const EXPORT_RESULT_SUCCESS = 0;
@@ -33,7 +40,9 @@ const DROP_CLASSES = new Set([
 
 /** @param {Record<string, any>} [attributes] @returns {Record<string, string | number | boolean>} */
 export function safeAttributes(attributes = {}) {
-  return Object.fromEntries(Object.entries(attributes).filter(([key, value]) => allowed.has(key) && (
+  return Object.fromEntries(Object.entries(attributes).filter(([key, value]) => allowed.has(key)
+    && (!Object.hasOwn(attributionEnums, key) || attributionEnums[key].has(value))
+    && (!attributionNumbers.has(key) || typeof value === 'number') && (
     typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value) && value >= 0)
     || (typeof value === 'string' && identifier.test(value) && !containsSecret(value))
   )));

@@ -151,3 +151,23 @@ test('explicit boolean audio activity, noteAssistantActivity, invalid inputs, an
   assert.equal(gate.onAudioActivity({ role: 'user', rms: 0.06 }).active, true);
   assert.equal(gate.msUntilIdle(), 900);
 });
+
+test('blockReason attributes the limiting activity without changing idle timing', () => {
+  let time = 1000, pending = false;
+  const gate = new FloorGate({ now: () => time, hasPendingDelegation: () => pending });
+  assert.equal(gate.blockReason(), 'idle');
+  gate.onAudioActivity({ role: 'user', rms: 0.1 });
+  assert.equal(gate.blockReason(), 'user_audio');
+  time += 30;
+  gate.onTranscript({ role: 'user', text: 'Synthetic trailing words.' });
+  assert.equal(gate.blockReason(), 'user_transcript');
+  pending = true; assert.equal(gate.blockReason(), 'pending_delegation'); pending = false;
+  gate.onMuteChange(true);
+  gate.onTranscript({ role: 'assistant', text: 'Synthetic response.' });
+  assert.equal(gate.blockReason(), 'assistant_transcript');
+  gate.onAudioActivity({ role: 'assistant', active: true });
+  assert.equal(gate.blockReason(), 'assistant_audio');
+  time += 5000; assert.equal(gate.blockReason(), 'assistant_audio');
+  gate.onAudioActivity({ role: 'assistant', active: false });
+  time += 800; assert.equal(gate.blockReason(), 'idle'); assert.equal(gate.msUntilIdle(), 0);
+});
