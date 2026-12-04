@@ -174,7 +174,8 @@ test('templates narrow working directories, pin the model/effort and record or c
   assert.match(settings.env.VOICE_STATE_DIR, /^\//);
   const launch = readFileSync('voice/templates/start-secretary.sh', 'utf8');
   assert.doesNotMatch(launch, /--allowedTools/); assert.match(launch, /--tools "Read,Glob,Grep,SendMessage,Bash"/);
-  assert.equal((launch.match(/--add-dir/g) ?? []).length, 1); assert.match(launch, /--add-dir "\$HOME\/handoff"/);
+  assert.equal((launch.match(/--add-dir/g) ?? []).length, 1); assert.match(launch, /--add-dir "\$HOME\/handoff\/secretary"/);
+  assert.match(launch, /--strict-mcp-config/);
   assert.match(launch, /--model claude-sonnet-5-5 --effort medium/); assert.match(launch, /--setting-sources project,local/);
   assert.equal(loadConfig({}).escalationUpdateTtlMs, 14_400_000);
   assert.equal(loadConfig({ VOICE_ESCALATION_UPDATE_TTL_MS: '86400000' }).escalationUpdateTtlMs, 86_400_000);

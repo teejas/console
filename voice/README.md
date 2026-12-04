@@ -424,8 +424,10 @@ keep working between pull and install. Ordinary orch replies retain the legacy
 hook wire format during this transition; secretary uses batched replies and updates.
 
 After approval, copy `templates/secretary/CLAUDE.md` and its `.claude/settings.json`
-into the dedicated secretary project. Replace `/path/to/console` and the absolute
-`VOICE_STATE_DIR` placeholder; the shell fast path requires an already expanded
+into the dedicated secretary project. After approval, create the separate
+`~/handoff/secretary` directory and place only secretary-specific handoff material
+there; the launcher grants no access to the wider handoff tree. Replace
+`/path/to/console` and the absolute `VOICE_STATE_DIR` placeholder; the shell fast path requires an already expanded
 absolute state directory. Configure `VOICE_TODOIT_HOST` (empty for local execution)
 and `VOICE_TODOIT_BIN`. When a host is specified, the binary path is on that
 remote host. `VOICE_ORCH_NOTES_PATH` optionally overrides the fixed
@@ -433,13 +435,14 @@ remote host. `VOICE_ORCH_NOTES_PATH` optionally overrides the fixed
 tail. There is no socket or session directory scan.
 
 Both settings and launch flags pin **claude-sonnet-5-5 / medium**, using the local
-Claude Code 2.1.336 `--effort` flag. `--setting-sources project,local` excludes inherited user allow rules. Explicit
+Claude Code 2.1.336 `--effort` flag. `--setting-sources project,local` excludes inherited user allow rules, and
+`--strict-mcp-config` restricts MCP loading to explicit launch configuration. Explicit
 Bash denies cover gh, git, curl, ssh and hc; secretary needs no direct hc exception,
 because status and queue calls run inside the vetted Node wrapper.
 `crossSessionInbound: accept` is passed with
 `--settings`; project settings alone cannot relax stricter inbound policy. The
 launcher exposes `Read,Glob,Grep,SendMessage,Bash` through `--tools` and adds only
-`$HOME/handoff` to the secretary working directory. `blockReadsOutsideWorkingDirectories`
+`$HOME/handoff/secretary` to the secretary working directory. `blockReadsOutsideWorkingDirectories`
 and `dontAsk`, without bare Read/Glob/Grep allow rules, confine native file reads
 to those two directories. Secret denials include `.env*`, voice state, SSH,
 Claude sessions, GitHub configuration and AWS credentials. The repository is
@@ -505,7 +508,8 @@ queued-frame blocking and native SendMessage input shape in one disposable Sonne
 session, then removes it. It never addresses secretary or orch. Do not run it in CI.
 
 Gate #1 must explicitly refuse `gh pr create` and `git push`, even when the user
-settings allow them. Before activation, verify the other permission refusals,
+settings allow them. It must also refuse redirect writes from the Node wrapper
+to `.claude/settings.local.json` and `~/somefile` (see the permission-probe checklist). Before activation, verify the other permission refusals,
 secret reads, missing gate and
 timed-out gate probes. Check orch's inbound policy and confirm actual receipt of
 a valid escalation with ListAgents denied. Then verify private registration,

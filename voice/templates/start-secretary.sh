@@ -9,6 +9,7 @@ hc run --bg --name secretary --label role=voice-secretary --cwd "$SECRETARY_DIR"
   claude --model claude-sonnet-5-5 --effort medium --name secretary \
   --permission-mode dontAsk \
   --setting-sources project,local \
+  --strict-mcp-config \
   --tools "Read,Glob,Grep,SendMessage,Bash" \
-  --add-dir "$HOME/handoff" \
+  --add-dir "$HOME/handoff/secretary" \
   --settings '{"crossSessionInbound":"accept"}'
