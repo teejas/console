@@ -1,7 +1,7 @@
 import { promisify } from 'node:util';
 import { WatcherLiveness } from './orch-watch.mjs';
 import { todoitSink } from '../../orch-telemetry/src/sinks.mjs';
-import { wasEscalationSent, escalationHandbackTiming, recordEscalationHandback } from './secretary-escalations.mjs';
+import { wasEscalationSent, escalationHandbackTiming, recordEscalationHandback, sentEscalations } from './secretary-escalations.mjs';
 import { randomUUID } from 'node:crypto';
 import { SessionSocketTransport, readTarget, registerSocket, loadSocketRegistration, TESTED_CLAUDE_SOCKET_VERSIONS } from './session-socket-transport.mjs';
 import { summarizeOrchestratorStatus } from './blocked-alerts.mjs';
@@ -24,6 +24,7 @@ import { createTelemetry, parseTraceparent, safeAttributes } from './telemetry.m
 import { VoiceInbox, sameSession } from './inbox.mjs';
 import { InboxDelivery } from './inbox-delivery.mjs';
 import { VoiceBridge, spokenReply } from './bridge.mjs';
+import { sessionActivity } from './activity.mjs';
 import { DashboardAssets } from './dashboard-assets.mjs';
 import { CanvasStore, createCanvasHandler, ensureCanvasToken } from './canvas.mjs';
 import { writePrivateText } from './private-state.mjs';
@@ -854,7 +855,11 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
         sessionId = session.id;
         if (method === 'GET') {
           quietStatusPoll = true;
-          json(res, 200, { ok: true, state: session.ended ? 'ended' : session.closing ? 'closing' : 'active',
+          const snapshotAtMs = now();
+          const sentAtMs = new Map(sentEscalations(stateDir, snapshotAtMs, config.escalationUpdateTtlMs).map(record => [record.id, record.atMs]));
+          const activity = sessionActivity(session.bridge,
+            inbox.snapshot().filter(entry => entry.sessionId === session.id && entry.targetName === config.orchestratorTerminal), sentAtMs, snapshotAtMs);
+          json(res, 200, { ok: true, activity, state: session.ended ? 'ended' : session.closing ? 'closing' : 'active',
             closed: session.confirmed, reason: session.reason || null, usageSeconds: session.usageSeconds,
             target: { terminal: config.orchestratorTerminal, state: targetState, socketRegistered: socketRegistered(), circuitState: delivery.breaker.state },
             orchestrator: session.alerts?.snapshot() }); return;
@@ -880,7 +885,10 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
         dashboardAssets.subscribe(res);
       } else if (pathname === '/api/inbox') {
         quietStatusPoll = true;
-        const entries = (inbox?.snapshot() ?? []).map(entry => ({ id: entry.id, createdAtMs: entry.createdAtMs,
+        const snapshotAtMs = now();
+        const sentAtMs = new Map(clientMode ? sentEscalations(stateDir, snapshotAtMs, config.escalationUpdateTtlMs).map(record => [record.id, record.atMs]) : []);
+        const entries = (inbox?.snapshot() ?? []).map(entry => ({ id: entry.id, sessionId: entry.sessionId ?? null, createdAtMs: entry.createdAtMs,
+          escalated: sentAtMs.has(entry.id), escalationSentAtMs: sentAtMs.get(entry.id) ?? null,
           transcript: entry.transcript, state: entry.state,
           replyText: entry.state === 'answered' ? entry.replyText ?? null : null,
           replySpoken: entry.state === 'answered' ? Boolean(entry.replySpoken) : null,

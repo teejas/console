@@ -639,12 +639,12 @@ for (const responseId of [null, 'reply-1']) test(`late commentary labels one gro
   const rows = browser.get('conversation').children;
   assert.equal(rows.length, 1); assert.equal(rows[0], browser.run('firstReplyRow'));
   assert.equal(rows[0].children[0].textContent, 'Heads up: your orchestrator is waiting.');
-  assert.equal(rows[0].children[1].textContent, 'Assistant · via orchestrator · speaking…');
+  assert.equal(rows[0].children[1].textContent, 'Orch · speaking…');
   browser.run(`onEvent(active, { type: 'response.done', response: { id: ${JSON.stringify(responseId)} } });`);
   assert.equal(rows[0].className, 'message output');
-  assert.equal(rows[0].children[1].textContent, 'Assistant · via orchestrator · ' + browser.run('replyTime'));
+  assert.equal(rows[0].children[1].textContent, 'Orch · ' + browser.run('replyTime'));
   browser.run(`onEvent(active, { type: 'session.output_transcript.delta', response_id: 'next-reply', start_ms: 300, delta: 'Next.' });`);
-  assert.equal(rows[1].children[1].textContent, 'Assistant · speaking…');
+  assert.equal(rows[1].children[1].textContent, 'Orch · speaking…');
 });
 
 for (const idField of ['response_id', 'item_id']) test(`${idField} groups long pauses and late deltas while keeping different replies separate`, () => {
@@ -713,11 +713,14 @@ test('commentary before speech labels its matching response without creating a b
   browser.run(`serverMode = 'client';
     onEvent(active, { type: 'session.commentary.appended', response_id: 'reply' });
     onEvent(active, { type: 'session.output_transcript.delta', response_id: 'other', delta: 'Checking.' });
+    var pendingAfterOther = active.nextCaptionViaOrchestrator;
     onEvent(active, { type: 'session.output_transcript.delta', response_id: 'reply', delta: 'Ready.' });
   `);
   const rows = browser.get('conversation').children;
-  assert.equal(rows[0].children[1].textContent.startsWith('Assistant · via orchestrator'), false);
-  assert.equal(rows[1].children[1].textContent, 'Assistant · via orchestrator · speaking…');
+  assert.equal(browser.run('pendingAfterOther.responseId'), 'reply');
+  assert.equal(browser.run('active.nextCaptionViaOrchestrator'), null);
+  assert.equal(rows[0].children[1].textContent, 'Orch · ' + browser.run('active.captionTurns[0].time'));
+  assert.equal(rows[1].children[1].textContent, 'Orch · speaking…');
 });
 
 test('pure caption policy uses identities, speaker timelines, pauses and completion', () => {
@@ -901,4 +904,75 @@ test('desktop microphone preference reaches getUserMedia and a live selection re
   assert.equal(browser.run('call.micSender.track'),browser.run('micTrack'));assert.equal(browser.run('usbTrack.readyState'),'ended');
   assert.equal(browser.run('micTrack.enabled'),false);assert.equal(browser.run('flow.filter(x=>x.startsWith("broker:")).length'),1);
   command('set-mic',{muted:false,pttActive:true,latched:false});assert.equal(browser.run('micTrack.enabled'),true);
+});
+
+test('live status activity renders fixed phase text and elapsed seconds without copying unknown fields', async () => {
+  const browser = browserFixture(); fakeActiveCall(browser);
+  browser.run(`serverMode = 'client'; fetch = async () => ({ ok: true, json: async () => ({ state: 'active',
+    activity: { phase: 'thinking', elapsedMs: 4900, floorState: 'idle', activeEscalations: 0, text: 'PRIVATE_STATUS' } }) });`);
+  await browser.run('pollServerStatus(active)'); assert.equal(browser.get('delegation').textContent, 'Thinking · 4 s');
+  browser.run("renderActivity({ phase: 'escalated', elapsedMs: 42000 })");
+  assert.equal(browser.get('delegation').textContent, 'Escalated · 42 s');
+  browser.run("renderActivity({ phase: 'waiting_for_pause', elapsedMs: 5000 })");
+  assert.equal(browser.get('delegation').textContent, 'Waiting for pause…');
+  browser.run("renderActivity({ phase: 'PRIVATE_STATUS', elapsedMs: 5000 })");
+  assert.equal(browser.get('delegation').textContent, 'Waiting for pause…');
+});
+
+function installEarconMocks(browser) {
+  browser.run(`var cueOps = []; call.context.state = 'running'; call.context.currentTime = 10; call.context.destination = {};
+    call.context.createOscillator = () => ({ frequency: { value: 0 }, connect() {}, disconnect() {},
+      start(at) { cueOps.push({ type: 'start', frequency: this.frequency.value, at }); },
+      stop(at) { cueOps.push({ type: 'stop', at }); } });
+    call.context.createGain = () => ({ gain: { value: 0, setValueAtTime() {}, cancelScheduledValues() {},
+      linearRampToValueAtTime(value) { cueOps.push({ type: 'gain', value }); } }, connect() {}, disconnect() {} });`);
+}
+const cueRow = (patch = {}) => ({ id: 'v-cue', sessionId: 'live_browser_fake', createdAtMs: 1, state: 'answered',
+  transcript: 'Synthetic work.', replyText: 'Sent.', replySpoken: true, escalated: true, escalationSentAtMs: 1000, ...patch });
+
+test('escalated badge requires a strict checked boolean and sounds are local, soft, short and deduped', async () => {
+  const browser = browserFixture(); installWebRtcMocks(browser); await browser.run('connect()'); installEarconMocks(browser);
+  browser.run('setMicMuted(true)'); browser.get('earcons').checked = true;
+  const render = row => browser.run(`renderInbox(${JSON.stringify([row])})`);
+  render(cueRow({ escalated: false, escalationIntended: true }));
+  assert.ok(!browser.get('voiceInbox').children[0].children[0].children.some(node => node.textContent === 'escalated'));
+  assert.equal(browser.run("cueOps.filter(op => op.type === 'start').length"), 0);
+  render(cueRow({ escalated: 'true' }));
+  assert.ok(!browser.get('voiceInbox').children[0].children[0].children.some(node => node.textContent === 'escalated'));
+  render(cueRow());
+  assert.ok(browser.get('voiceInbox').children[0].children[0].children.some(node => node.textContent === 'escalated'));
+  assert.equal(browser.run("cueOps.filter(op => op.type === 'start')[0].frequency"), 440);
+  render(cueRow()); assert.equal(browser.run("cueOps.filter(op => op.type === 'start').length"), 1);
+  render(cueRow({ updates: [{ updateId: 'u-long', queuedAtMs: 17_001, replyText: 'Synthetic outcome.', replyState: 'queued' }] }));
+  assert.equal(browser.run("cueOps.filter(op => op.type === 'start').at(-1).frequency"), 660);
+  assert.equal(browser.run("cueOps.filter(op => op.type === 'start').length"), 2);
+  assert.equal(browser.run("Math.max(...cueOps.filter(op => op.type === 'gain').map(op => op.value))"), 0.05);
+  assert.equal(browser.run("cueOps.find(op => op.type === 'stop').at - cueOps.find(op => op.type === 'start').at >= 0.04 && cueOps.find(op => op.type === 'stop').at - cueOps.find(op => op.type === 'start').at <= 0.06"), true);
+  render(cueRow({ updates: [{ updateId: 'u-long', queuedAtMs: 17_001, replyText: 'Synthetic outcome.', replyState: 'queued' }] }));
+  assert.equal(browser.run("cueOps.filter(op => op.type === 'start').length"), 2);
+  render(cueRow({ updates: [{ updateId: 'u-boundary', queuedAtMs: 16_000, replyText: 'Synthetic boundary.', replyState: 'queued' }] }));
+  assert.equal(browser.run("cueOps.filter(op => op.type === 'start').length"), 2);
+  const batch = [cueRow({ id: 'v-batch-pulse' }), cueRow({ id: 'v-batch-result', updates: [
+    { updateId: 'u-batch', queuedAtMs: 18_000, replyText: 'Synthetic batch outcome.', replyState: 'queued' }] })];
+  browser.run(`renderInbox(${JSON.stringify(batch)})`);
+  assert.equal(browser.run("cueOps.filter(op => op.type === 'start').length"), 3);
+  assert.equal(browser.run("cueOps.filter(op => op.type === 'start').at(-1).frequency"), 660);
+  browser.run('setMicMuted(false)'); assert.equal(browser.run('call.earconNodes.size'), 0);
+  assert.ok(!browser.run("flow.some(type => type.includes('fixture.play'))"));
+});
+
+test('sound opt-in and mic state never replay old events, other-call results or close-time cues', async () => {
+  const browser = browserFixture(); installWebRtcMocks(browser); await browser.run('connect()'); installEarconMocks(browser);
+  const render = row => browser.run(`renderInbox(${JSON.stringify([row])})`);
+  render(cueRow()); assert.equal(browser.run("cueOps.filter(op => op.type === 'start').length"), 0);
+  browser.get('earcons').checked = true; browser.run('setMicMuted(true)');
+  render(cueRow()); assert.equal(browser.run("cueOps.filter(op => op.type === 'start').length"), 0);
+  render(cueRow({ id: 'v-old', sessionId: 'old-call' }));
+  assert.equal(browser.run("cueOps.filter(op => op.type === 'start').length"), 0);
+  browser.run('setMicMuted(false)'); render(cueRow({ id: 'v-unmuted' }));
+  browser.run('setMicMuted(true)'); render(cueRow({ id: 'v-unmuted' }));
+  assert.equal(browser.run("cueOps.filter(op => op.type === 'start').length"), 0);
+  render(cueRow({ id: 'v-fresh' })); assert.equal(browser.run("cueOps.filter(op => op.type === 'start').length"), 1);
+  browser.run("setPhase('closing', 'Closing')"); assert.equal(browser.run('call.earconNodes.size'), 0);
+  render(cueRow({ id: 'v-after-close' })); assert.equal(browser.run("cueOps.filter(op => op.type === 'start').length"), 1);
 });

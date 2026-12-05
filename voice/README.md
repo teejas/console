@@ -45,6 +45,31 @@ This is a prompt/template and server change only; the operator applies the
 secretary template to the live project after review. No live instructions or
 settings are installed automatically.
 
+## Live voice activity and soft sounds
+
+The client status route reports `activity: { phase, elapsedMs, floorState,
+activeEscalations }` using only fixed enums and numbers. Thinking time is the
+current request's wait; escalation time starts at the oldest active sent record;
+waiting-for-pause time starts when the reply was queued. Reply ready does not
+claim playback; Speaking requires assistant audio activity. Closed calls report
+closed activity. Existing connection/microphone state is unchanged.
+
+Inbox rows show an escalated pill only for a real unexpired sent escalation,
+using the same predicate as `wasEscalationSent`. Intent markers and reservations
+are not proof. `sessionId` and `escalationSentAtMs` let the client bind cues to
+the active call. A fresh record snapshot is read once per API request, not once
+per row; no new activity text is exported.
+
+Soft sounds when muted is a local opt-in, off by default and remembered per
+origin. It plays a 50 ms sine pulse at gain no higher than 0.05 for a newly
+confirmed handoff, or a soft higher chime for an escalation result queued more
+than fifteen seconds after its sent record. A poll batch produces at most one
+cue, preferring the result chime. Active calls keep polling inbox proof even while the window is hidden.
+Cues are deduped per request/update, never replayed after enabling or muting, and never played for another call. Sounds
+stop immediately on unmute, closing, disconnect or disabling the option. They
+use the existing local AudioContext and never send a provider audio-fixture
+event or affect transcript/tool authority.
+
 ## Inbox and delivery
 
 `VOICE_STATE_DIR` defaults to `~/.config/console-voice` and must be an owner-only

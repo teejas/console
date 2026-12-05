@@ -100,10 +100,10 @@
 </head>
 <body>
   <header>
-    <div class="heading"><h1>Console</h1><span class="connection-status" role="status" aria-live="polite"><span id="status" class="status-pill idle">Disconnected</span><span class="delegation-status">· <span id="delegation">Ready</span></span></span></div>
+    <div class="heading"><h1>Console</h1><span class="connection-status" role="status" aria-live="polite"><span id="status" class="status-pill idle">Disconnected</span><span class="delegation-status">· <span id="delegation" aria-live="off">Ready</span></span></span></div>
     <div class="actions"><button id="connect" disabled>Connect</button><button id="mute" disabled hidden>Mute Mic</button><button id="disconnect" disabled hidden>Disconnect</button></div>
   </header>
-  <div class="session-summary numeric" aria-label="Session time and estimated cost"><span id="sessionTime">00:00</span> / <span id="sessionLimit">—</span> · <span id="estimatedCost">$0.00</span> est.</div>
+  <div class="session-summary numeric" aria-label="Session time and estimated cost"><span id="sessionTime">00:00</span> / <span id="sessionLimit">—</span> · <span id="estimatedCost">$0.00</span> est. <label><input id="earcons" type="checkbox">Soft sounds when muted</label></div>
   <div hidden aria-hidden="true"><span id="mode">Loading mode…</span><span id="usage">0</span><span id="rateLabel">Loading rate…</span></div>
   <div id="blockedBanner" role="alert" hidden></div>
   <div id="desktopNotice" role="status" aria-live="polite" hidden></div>
@@ -149,6 +149,66 @@ let serverMode = 'responses';
 let liveUsdPerMinute = null;
 let phase = 'idle';
 let settingsDirty = false, settingsSaving = false;
+
+const activityLabels = { listening: 'Listening', thinking: 'Thinking', escalated: 'Escalated',
+  waiting_for_pause: 'Waiting for pause…', speaking: 'Speaking', reply_ready: 'Reply ready', closed: 'Closed' };
+try { $('earcons').checked = window.localStorage?.getItem('console.voice.earcons') === 'true'; } catch {}
+$('earcons').addEventListener('change', () => {
+  try { window.localStorage?.setItem('console.voice.earcons', String($('earcons').checked === true)); } catch {}
+  if (!$('earcons').checked) stopEarcons(call);
+  else if (call?.context?.state === 'suspended') void call.context.resume().catch(() => {});
+});
+function renderActivity(activity) {
+  if (phase !== 'connected' || !Object.hasOwn(activityLabels, activity?.phase)) return;
+  const label = activityLabels[activity.phase];
+  const elapsed = Number.isFinite(activity.elapsedMs) ? Math.floor(Math.max(0, activity.elapsedMs) / 1000) : 0;
+  $('delegation').textContent = label + (['thinking', 'escalated'].includes(activity.phase) ? ` · ${elapsed} s` : '');
+  $('delegation').ariaLabel = label;
+}
+function stopEarcons(current) {
+  for (const cue of current?.earconNodes || []) {
+    try { cue.gain.gain.cancelScheduledValues(current.context.currentTime); cue.gain.gain.value = 0; } catch {}
+    try { cue.oscillator.onended = null; cue.oscillator.stop(); } catch {}
+    try { cue.oscillator.disconnect(); cue.gain.disconnect(); } catch {}
+  }
+  current?.earconNodes?.clear();
+}
+function playEarcon(current, kind) {
+  if (!current || call !== current || phase !== 'connected' || !current.muted || $('earcons').checked !== true
+      || current.context?.state !== 'running') return;
+  try {
+    stopEarcons(current);
+    const context = current.context, at = context.currentTime;
+    const oscillator = context.createOscillator(), gain = context.createGain();
+    gain.gain.setValueAtTime(0, at); gain.gain.linearRampToValueAtTime(0.05, at + 0.008);
+    gain.gain.linearRampToValueAtTime(0, at + 0.05);
+    oscillator.type = 'sine'; oscillator.frequency.value = kind === 'result' ? 660 : 440;
+    oscillator.connect(gain); gain.connect(context.destination);
+    const cue = { oscillator, gain }; current.earconNodes ??= new Set(); current.earconNodes.add(cue);
+    oscillator.onended = () => { try { oscillator.disconnect(); gain.disconnect(); } catch {} current.earconNodes.delete(cue); };
+    oscillator.start(at); oscillator.stop(at + 0.05);
+  } catch { /* Local sound support must never interrupt the call. */ }
+}
+function observeInboxSounds(entries) {
+  const current = call;
+  if (!current?.sessionId) return;
+  current.seenEscalations ??= new Set(); current.seenEscalationResults ??= new Set();
+  let cue = null;
+  for (const entry of entries) {
+    if (entry.sessionId !== current.sessionId || typeof entry.id !== 'string') continue;
+    if (entry.escalated === true && !current.seenEscalations.has(entry.id)) {
+      current.seenEscalations.add(entry.id); cue ??= 'escalated';
+    }
+    for (const update of entry.updates || []) {
+      if (typeof update.updateId !== 'string' || current.seenEscalationResults.has(update.updateId)) continue;
+      current.seenEscalationResults.add(update.updateId);
+      if (entry.escalated === true && Number.isFinite(entry.escalationSentAtMs) && Number.isFinite(update.queuedAtMs)
+          && update.queuedAtMs - entry.escalationSentAtMs > 15_000) cue = 'result';
+    }
+  }
+  if (cue) playEarcon(current, cue);
+}
+
 
 let dashboardVersion = $('dashboardVersion')?.content || null;
 let dashboardUpdatePending = false, dashboardReloadTimer = null;
@@ -356,6 +416,7 @@ function reconcileList(list, nodes) {
 function renderInbox(entries) {
   if (!Array.isArray(entries)) throw new Error('Invalid inbox');
   const unanswered = entry => !['answered', 'withdrawn', 'expired'].includes(entry.state);
+  observeInboxSounds(entries);
   const sorted = [...entries].sort((a, b) => Number(unanswered(b)) - Number(unanswered(a)) || b.createdAtMs - a.createdAtMs);
   for (const entry of sorted) {
     if (!entry || typeof entry.transcript !== 'string' || !Number.isFinite(entry.createdAtMs) || !inboxStates.includes(entry.state)) throw new Error('Invalid inbox');
@@ -382,6 +443,11 @@ function renderInbox(entries) {
     if (rec.time.dateTime !== iso) rec.time.dateTime = iso;
     setText(rec.time, date.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }));
     setClass(rec.state, `state-pill state-${entry.state}`); setText(rec.state, entry.state);
+    if (entry.escalated === true) {
+      if (!rec.escalated) { rec.escalated = document.createElement('span'); rec.escalated.className = 'state-pill';
+        rec.escalated.textContent = 'escalated'; rec.heading.append(rec.escalated); }
+    } else if (rec.escalated) { removeNode(rec.heading, rec.escalated); rec.escalated = null; }
+
     if (entry.state === 'answered' && (entry.replySpoken === false || entry.updates?.some(update => update.replyState === 'queued'))) {
       if (!rec.unread) {
         rec.unread = document.createElement('span'); rec.unread.className = 'state-pill state-unread';
@@ -484,12 +550,14 @@ window.addEventListener('online', () => { void loadInbox(); void loadTodoit(); }
 const phonePanels = window.matchMedia?.('(max-width: 720px)');
 function collapsePanels(media) { for (const id of ['inboxPanel', 'todoitPanel']) $(id).open = !media.matches; }
 if (phonePanels) { collapsePanels(phonePanels); phonePanels.addEventListener?.('change', collapsePanels); }
-setInterval(() => { if (!document.hidden) void loadInbox(); }, DASHBOARD_POLL_MS);
+// Keep current-call proof/sound events observed even when the desktop window is hidden.
+setInterval(() => { if (!document.hidden || call) void loadInbox(); }, DASHBOARD_POLL_MS);
 setInterval(() => { if (!document.hidden) void loadTodoit(); }, 60000);
 void loadInbox(); void loadTodoit();
 
 function setPhase(value, label) {
   phase = value;
+  if (value !== 'connected') stopEarcons(call);
   $('status').textContent = label; $('status').className = `status-pill ${value}`;
   $('connect').hidden = value === 'connected' || value === 'closing';
   $('disconnect').hidden = value === 'idle'; $('mute').hidden = value !== 'connected';
@@ -553,7 +621,7 @@ function tagOrchestratorCaption(current, event) {
     ? turns.find(turn => turn.role === 'output' && matchesCaptionIdentity(turn, identity))
     : turns.findLast(turn => turn.role === 'output' && !turn.finished);
   if (!turn) { current.nextCaptionViaOrchestrator = identity; return; }
-  turn.name = 'Assistant · via orchestrator';
+  turn.name = 'Orch';
   turn.stamp.textContent = `${turn.name} · ${turn.finished ? turn.time : 'speaking…'}`;
 }
 function caption(current, role, event) {
@@ -568,7 +636,7 @@ function caption(current, role, event) {
     const identity = captionIdentity(event), pending = current.nextCaptionViaOrchestrator;
     const viaOrchestrator = role === 'output' && pending && ((!pending.responseId && !pending.itemId)
       || (pending.responseId && pending.responseId === identity.responseId) || (pending.itemId && pending.itemId === identity.itemId));
-    const name = role === 'input' ? 'You' : `Assistant${viaOrchestrator ? ' · via orchestrator' : ''}`;
+    const name = role === 'input' ? 'You' : serverMode === 'client' || viaOrchestrator ? 'Orch' : 'Assistant';
     const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     stamp.textContent = `${name} · speaking…`;
     row.append(segment, stamp);
@@ -606,7 +674,7 @@ function renderBlockedBanner(status) {
   const blocked = status?.state === 'blocked';
   $('blockedBanner').hidden = !blocked;
   $('blockedBanner').textContent = blocked
-    ? `Heads up: your orchestrator is waiting on ${status.kind === 'question' ? 'a question' : 'a permission prompt'} in its terminal. Please clear it.` : '';
+    ? `Heads up: I'm waiting on ${status.kind === 'question' ? 'a question' : 'a permission prompt'} in my terminal. Please clear it.` : '';
 }
 async function pollServerStatus(current) {
   if (serverMode !== 'client' || call !== current || !current.sessionId || current.serverEnded) return;
@@ -615,6 +683,7 @@ async function pollServerStatus(current) {
     if (!response.ok && ![404, 409].includes(response.status)) return;
     const status = response.ok ? await response.json() : { state: 'ended', closed: false };
     if (call === current && status.orchestrator) renderBlockedBanner(status.orchestrator);
+    if (call === current && status.state === 'active') renderActivity(status.activity);
     if (call === current && status.state === 'closing' && phase !== 'closing') {
       current.cancelled = true;
       current.muted = true; current.pttActive = false; current.latched = false;
@@ -650,7 +719,10 @@ function onEvent(current, event) {
     void microphoneCapture.refresh(true);
     $('delegation').textContent = 'Listening';
   }
-  if (event.type === 'session.delegation.created') $('delegation').textContent = serverMode === 'client' ? 'Checking with orchestrator…' : 'Checking…';
+  if (event.type === 'session.delegation.created') {
+    if (serverMode === 'client') renderActivity({ phase: 'thinking', elapsedMs: 0 });
+    else $('delegation').textContent = 'Checking…';
+  }
   if (event.type === 'session.commentary.appended') {
     $('delegation').textContent = 'Reply ready'; tagOrchestratorCaption(current, event);
   }
@@ -720,6 +792,7 @@ function waitForChannel(current) {
 }
 function cleanup(current) {
   if (current.cleaned) return;
+  stopEarcons(current);
   current.cleaned = true; finishCaptionTurn(current);
   microphoneCapture.detach(current);
   $('microphoneNotice').textContent = ''; $('microphoneNotice').hidden = true;
@@ -1103,6 +1176,7 @@ $('connect').addEventListener('click', connect);
 $('disconnect').addEventListener('click', () => { void disconnect(); });
 function setMicMuted(muted, pttActive = false, latched = false) {
   if (!call || phase !== 'connected' || typeof muted !== 'boolean') return;
+  if (!muted) stopEarcons(call);
   call.muted = muted;
   call.pttActive = !muted && pttActive;
   call.latched = !muted && latched;

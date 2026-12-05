@@ -1603,3 +1603,37 @@ for (const marked of [false, true]) test(`only an accepted explicit escalation-i
   assert.equal((await duplicate.json()).duplicate, true); assert.equal(watches.size, marked ? 1 : 0);
   await f.server.shutdown(); assert.equal(watches.size, 0);
 });
+
+test('activity and inbox escalation proof come from sent records, not intent or reservation, and completed work leaves the active count', async t => {
+  let time = 10_000;
+  const f = await fixture(t, { now: () => time, env: { VOICE_ORCH_TERMINAL: 'secretary' } });
+  const status = async () => (await (await fetch(`${f.url}/api/session/live_test1/status`)).json()).activity;
+  const inbox = async () => (await (await fetch(`${f.url}/api/inbox`)).json()).entries;
+  await f.create(); assert.equal((await status()).phase, 'listening');
+  const request = await f.delegate(); time = 14_000;
+  const thinking = await status(); assert.equal(thinking.phase, 'thinking'); assert.equal(thinking.elapsedMs, 4000);
+  reserveEscalation(f.stateDir, request.requestId, 'activity-tool', time);
+  await f.hook({ id: request.requestId, message: 'Sent.', escalationIntended: true });
+  let entry = (await inbox()).find(row => row.id === request.requestId);
+  assert.equal(entry.escalated, false); assert.equal(entry.escalationSentAtMs, null);
+  finishEscalation(f.stateDir, request.requestId, 'activity-tool', true, time);
+  entry = (await inbox()).find(row => row.id === request.requestId);
+  assert.equal(entry.escalated, true); assert.equal(entry.escalationSentAtMs, 14_000); assert.equal(entry.sessionId, 'live_test1');
+  const client = f.upstream.clients[0];
+  await until(f.bus, () => client.received.some(event => event.content === 'Sent.'));
+  client.send({ type: 'session.output_transcript.delta', start_ms: 2000, end_ms: 2300, delta: 'Sent.' });
+  await until(f.bus, () => readInbox(f.stateDir).get(request.requestId).replyState === 'spoken');
+  time = 30_000;
+  const escalated = await status(); assert.equal(escalated.phase, 'escalated'); assert.equal(escalated.elapsedMs, 16_000); assert.equal(escalated.activeEscalations, 1);
+  client.send({ type: 'session.input_transcript.delta', start_ms: 3000, end_ms: 3100, delta: 'Another synthetic request.' });
+  client.send({ type: 'session.delegation.created', offset_ms: 3100, delegation: { id: 'second-activity-delegation', target: 'client' } });
+  await until(f.bus, () => f.requests.length === 2);
+  assert.equal((await f.hook({ id: request.requestId, message: 'Synthetic outcome.', update: true })).status, 200);
+  const waiting = await status(); assert.equal(waiting.phase, 'waiting_for_pause'); assert.equal(waiting.activeEscalations, 0);
+  assert.deepEqual(Object.keys(waiting).sort(), ['activeEscalations', 'elapsedMs', 'floorState', 'phase']);
+  assert.ok(!JSON.stringify(waiting).includes('Synthetic'));
+  time = 14_000 + 14_400_000;
+  entry = (await inbox()).find(row => row.id === request.requestId); assert.equal(entry.escalated, false);
+  const closed = await fetch(`${f.url}/api/session/live_test1/close`, { method: 'POST', headers: { Origin: f.url } });
+  assert.equal(closed.status, 200); assert.equal((await status()).phase, 'closed');
+});

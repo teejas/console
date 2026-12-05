@@ -111,11 +111,15 @@ export function finishEscalation(stateDir, id, owner, sent, now = Date.now(), op
     return true;
   }, options);
 }
-export function wasEscalationSent(stateDir, id, now = Date.now(), ttlMs = SENT_TTL_MS) {
+// A fresh per-request snapshot shares the exact provenance predicate with auth checks.
+export function sentEscalations(stateDir, now = Date.now(), ttlMs = SENT_TTL_MS) {
   try {
-    return readEscalations(stateDir).records.some(record => record.id === id && record.status === 'sent'
-      && now >= record.atMs && now - record.atMs < ttlMs);
-  } catch { return false; }
+    return readEscalations(stateDir).records.filter(record => record.status === 'sent'
+      && now >= record.atMs && now - record.atMs < ttlMs).map(record => ({ id: record.id, atMs: record.atMs }));
+  } catch { return []; }
+}
+export function wasEscalationSent(stateDir, id, now = Date.now(), ttlMs = SENT_TTL_MS) {
+  return sentEscalations(stateDir, now, ttlMs).some(record => record.id === id);
 }
 
 // Observational only: existing sent provenance is required; no inbox authority is granted.
