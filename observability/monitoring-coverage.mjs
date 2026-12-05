@@ -247,7 +247,7 @@ export function enumerateVoiceRoutes(src, canvasSrc) {
       add('POST', '/internal/question/:qid/wait'); continue;
     }
     const pattern = m[1].replace(/\\\//g, '/').replace(/\(\[\^\/\]\+\)/g, ':id');
-    const group = /\(([a-z|]+)\)/.exec(pattern);
+    const group = /\(([a-z|_-]+)\)/.exec(pattern);
     const ternary = /=== '([a-z]+)' \? '([A-Z]+)' : '([A-Z]+)'/.exec(src.slice(m.index, m.index + 400));
     if (!group || !ternary) throw new Error('Session routing declarations changed; update the monitoring enumerator');
     for (const option of group[1].split('|')) add(option === ternary[1] ? ternary[2] : ternary[3], pattern.replace(group[0], option));
@@ -1035,6 +1035,10 @@ async function sessionLifecycleScenario(env) {
     const origin = `http://127.0.0.1:${port}`;
     const created1 = await fetch(`${origin}/api/session`, { method: 'POST', headers: { Origin: origin }, body: JSON.stringify({ sdp: 'v=0\r\ns=fake-offer\r\n' }) });
     assert.equal(created1.status, 201); await created1.arrayBuffer();
+    const micReport = await fetch(`${origin}/api/session/live_mon_sess_1/mic-state`, { method: 'POST', headers: { Origin: origin }, body: '{"latched":false}' });
+    assert.equal(micReport.status, 409); await micReport.arrayBuffer();
+    socket.emit({ type: 'session.input_audio.muted' });
+    socket.emit({ type: 'session.input_audio.unmuted' });
     await new Promise(resolve => setTimeout(resolve, 60));
     socket.emitRaw('{not-json');
     await (await fetch(`${origin}/internal/hook/state`, { method: 'POST', headers: { Authorization: `Bearer ${token}` },

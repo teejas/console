@@ -590,7 +590,7 @@ test('Settings renders all effective values, ranges and defaults in a collapsibl
     const control = setting(b, key);
     if (typeof value === 'boolean') { assert.equal(control.input.type, 'checkbox'); assert.equal(control.input.checked, value); continue; }
     if (key === 'orchTransport') { assert.equal(control.input.value, value); continue; }
-    assert.equal(control.input.value, String(value)); assert.equal(control.input.min, String(SETTINGS_RANGES[key].min));
+    assert.equal(control.input.value, String(value)); assert.equal(control.input.min, String(key === 'idleCloseMs' ? 0 : SETTINGS_RANGES[key].min));
     assert.equal(control.input.max, String(SETTINGS_RANGES[key].max));
     assert.equal(control.input.step, String(SETTINGS_RANGES[key].step ?? 1));
     assert.match(control.hint.textContent, /default/);
@@ -717,4 +717,69 @@ test('Settings saves the alert notice switch as a boolean', async () => {
   input.checked = false; input.listeners.input();
   await vm.runInContext('saveSettings()', b.context);
   assert.deepEqual(posts, [{ alertNoticesEnabled: false }]);
+});
+
+test('idle timeout copy survives status polling and a data-channel close arriving first', async () => {
+  for (const viaEvent of [false, true]) {
+    const b = await browserFixture();
+    b.context.fetch = async () => new Response(JSON.stringify({ state: 'ended', closed: true, reason: 'idle_timeout', idleCloseMs: 600000 }));
+    vm.runInContext(`
+      call = { nodes: [], closedWaiters: new Set(), startedWaiters: new Set(), started: true, sessionId: 'live_idle',
+        captions: { input: new Map(), output: new Map() }, mic: { getTracks: () => [], getAudioTracks: () => [] },
+        pc: { close() {} }, dc: { readyState: 'open', close() {}, send() {} } };
+      setPhase('connected', 'Connected');
+    `, b.context);
+    if (viaEvent) {
+      vm.runInContext(`onEvent(call, { type: 'session.closed', reason: 'close_requested' });`, b.context);
+      await new Promise(setImmediate);
+    } else await vm.runInContext('pollServerStatus(call)', b.context);
+    assert.equal(b.get('status').textContent, 'Disconnected after 10 min idle');
+    assert.match(b.get('notice').textContent, /connect again/i);
+  }
+});
+
+test('dashboard reports the actual latch flag separately from held PTT', async () => {
+  const b = await browserFixture({ desktop: true });
+  const reports = [];
+  b.context.fetch = async (url, init) => { reports.push({ url, body: JSON.parse(init.body) }); return new Response('{}'); };
+  vm.runInContext(`
+    call = { sessionId: 'live_mic', started: true, muted: true, nodes: [],
+      mic: { getAudioTracks: () => [] }, dc: { readyState: 'open', send() {} } };
+    setPhase('connected', 'Connected');
+    setMicMuted(false, true, false);
+    setMicMuted(false, false, true);
+    setMicMuted(true);
+  `, b.context);
+  await new Promise(setImmediate);
+  assert.deepEqual(reports, [false, true, false].map(latched => ({ url: '/api/session/live_mic/mic-state', body: { latched } })));
+});
+
+test('Settings can disable idle close while rejecting the gap below thirty seconds', async () => {
+  const b = await browserFixture(), posts = [];
+  b.context.fetch = async (_url, init) => {
+    const patch = JSON.parse(init.body); posts.push(patch);
+    return new Response(JSON.stringify({ values: { ...DEFAULT_SETTINGS, ...patch }, defaults: DEFAULT_SETTINGS, ranges: SETTINGS_RANGES }));
+  };
+  changeSetting(b, 'idleCloseMs', '29999'); await vm.runInContext('saveSettings()', b.context);
+  assert.equal(posts.length, 0); assert.match(setting(b, 'idleCloseMs').error.textContent, /30000/);
+  changeSetting(b, 'idleCloseMs', '0'); await vm.runInContext('saveSettings()', b.context);
+  assert.deepEqual(posts, [{ idleCloseMs: 0 }]); assert.equal(setting(b, 'idleCloseMs').error.textContent, '');
+});
+
+test('late idle-close status responses cannot overwrite a newly connected call', async () => {
+  const b = await browserFixture();
+  let respond;
+  b.context.fetch = () => new Promise(resolve => { respond = resolve; });
+  const pending = vm.runInContext(`refreshIdleCloseStatus({ sessionId: 'old_call' })`, b.context);
+  vm.runInContext(`call = { sessionId: 'new_call' }; setPhase('connected', 'Connected');`, b.context);
+  respond(new Response(JSON.stringify({ reason: 'idle_timeout', idleCloseMs: 600000 })));
+  await pending; assert.equal(b.get('status').textContent, 'Connected');
+});
+
+test('failed mic state reports do not block later PTT state reports', async () => {
+  const b = await browserFixture({ desktop: true });
+  const reports = [];
+  b.context.fetch = async (_url, init) => { reports.push(JSON.parse(init.body)); if (reports.length === 1) throw new Error('fake offline'); return new Response('{}'); };
+  vm.runInContext(`call = { sessionId: 'live_mic_retry', started: true, muted: true, nodes: [], mic: { getAudioTracks: () => [] }, dc: { readyState: 'open', send() {} } }; setPhase('connected', 'Connected'); setMicMuted(false, true); setMicMuted(true);`, b.context);
+  await new Promise(setImmediate); assert.deepEqual(reports, [{ latched: false }, { latched: false }]);
 });

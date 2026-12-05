@@ -546,7 +546,8 @@ test('session.closed logs upstream active usage once with the configured minute 
   const usage = f.logs.filter(entry => entry.event === 'session.usage');
   assert.equal(usage.length, 1);
   assert.deepEqual({ ...usage[0], ts: undefined }, { ts: undefined, event: 'session.usage', sessionId: 'live_test1',
-    reason: 'session_limit', usageSeconds: 90, estUsd: 0.18 });
+    reason: 'session_limit', usageSeconds: 90, estUsd: 0.18, usage_seconds: 90, cost_usd: 0.18,
+    latched_seconds: 0, standby_seconds: 0, idle_seconds: 0, input_mode: 'hands_free', close_reason: 'session_limit' });
 });
 
 test('shutdown without session.closed records previously known usage once without estimating active time', async t => {
@@ -558,9 +559,11 @@ test('shutdown without session.closed records previously known usage once withou
   assert.equal(usage[0].usageSeconds, 24); assert.equal(usage[0].estUsd, 0.02);
 });
 
-test('an unconfirmed end with no upstream usage does not invent billable usage', async t => {
+test('an unconfirmed end with no upstream usage records measured wall time as an estimate', async t => {
   const f = await fixture(t, { autoClose: false }); await f.create(); await f.server.shutdown();
-  assert.equal(f.logs.filter(entry => entry.event === 'session.usage').length, 0);
+  const usage = f.logs.filter(entry => entry.event === 'session.usage');
+  assert.equal(usage.length, 1); assert.ok(usage[0].usageSeconds >= 0);
+  assert.equal(usage[0].close_reason, 'server_shutdown'); assert.ok(Number.isFinite(usage[0].estUsd));
 });
 
 
@@ -961,7 +964,7 @@ test('hook idle delivery requires Stop, no newer prompt/tool, settle window, sta
 test('file reload in a live session applies to the next request and preserves the active snapshot', async t => {
   const f = await fixture(t); await f.create(); const first = await f.delegate();
   assert.equal(first.settings.requestTimeoutMs, 45000); assert.equal(first.settings.pendingTtlMs, 900000);
-  const changed = { alertNoticesEnabled: true, voiceAnswersEnabled: false, voiceAnswerWindowMs: 75000, orchTransport: 'hc', presendMs: 8000, sendMs: 20000, ackWaitMs: 10000, settleMs: 3000,
+  const changed = { alertNoticesEnabled: true, voiceAnswersEnabled: false, voiceAnswerWindowMs: 75000, idleCloseMs: 600000, orchTransport: 'hc', presendMs: 8000, sendMs: 20000, ackWaitMs: 10000, settleMs: 3000,
     stabilityGapMs: 2000, requestTimeoutMs: 60000, answerTimeoutMs: 180000, pendingTtlMs: 1200000,
     transcriptWindowMs: 900000, transcriptCapChars: 1000,
     userHoldOffMs: 1200, pttUserHoldOffMs: 400, assistantHoldOffMs: 600,

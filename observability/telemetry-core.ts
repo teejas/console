@@ -168,6 +168,7 @@ const attributionEnums: Record<string, ReadonlySet<string>> = {
   'voice.turn.role': new Set(['user', 'assistant']),
   floor_blocked_reason: new Set(['pending_delegation', 'user_audio', 'user_transcript', 'assistant_audio', 'assistant_transcript', 'idle']),
   input_mode: new Set(['ptt', 'hands_free']),
+  close_reason: new Set(['none', 'closed', 'close_requested', 'remote_hangup', 'server_shutdown', 'idle_timeout', 'session_limit', 'expired', 'content', 'connection_lost', 'sideband_lost', 'setup_failed']),
   'console.role': new Set(['orchestrator', 'planning', 'implementation', 'pr-review', 'pr-watch', 'research', 'subagent', 'secretary', 'manager', 'other']),
   'task.role': new Set(['planning', 'implementation', 'pr-review', 'pr-watch', 'research', 'subagent']),
   'worker.harness': new Set(['claude', 'codex', 'opencode', 'subagent', 'shell']),
@@ -185,8 +186,8 @@ const attributionEnums: Record<string, ReadonlySet<string>> = {
   'client.source': new Set(['desktop_main', 'desktop_renderer', 'browser']),
   'typed.outcome': new Set(['accepted', 'duplicate', 'disabled', 'tailnet_disabled', 'fetch_metadata_rejected', 'unsupported_media_type', 'invalid_input', 'rate_limited', 'wrong_target', 'wrong_mode', 'shutting_down']),
 };
-const attributionNumbers = new Set(['outbox_depth', 'ms_since_draining', 'orch_handback_ms', 'orch_work_ms', 'secretary_return_ms', 'worker.turn_index', 'worker.review_round', 'task.work_ms', 'task.blocked_ms', 'task.handoff_wait_ms', 'escalation_dispatch_ms', 'escalation_e2e_ms']);
-const attributionBooleans = new Set(['voice.telemetry_enabled', 'voice.tailnet_tls_enabled', 'voice.session_active']);
+const attributionNumbers = new Set(['latched_seconds', 'standby_seconds', 'idle_seconds', 'outbox_depth', 'ms_since_draining', 'orch_handback_ms', 'orch_work_ms', 'secretary_return_ms', 'worker.turn_index', 'worker.review_round', 'task.work_ms', 'task.blocked_ms', 'task.handoff_wait_ms', 'escalation_dispatch_ms', 'escalation_e2e_ms']);
+const attributionBooleans = new Set(['latched', 'muted', 'voice.telemetry_enabled', 'voice.tailnet_tls_enabled', 'voice.session_active']);
 const attributionIntegers = new Map<string, { min: number; max: number }>([
   ['voice.max_session_ms', { min: 0, max: Number.MAX_SAFE_INTEGER }],
   ['reply.attempt', { min: 1, max: 10 }],

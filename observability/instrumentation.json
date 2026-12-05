@@ -2438,6 +2438,39 @@
         "type": "log",
         "name": "server.log"
       }
+    },
+    {
+      "id": "voice.session.voice.mic_state",
+      "component": "voice.session",
+      "kind": "session_transition",
+      "source": "voice/src/server.mjs",
+      "status": "covered",
+      "scenario": "voice-session-lifecycle",
+      "signal": {
+        "type": "log",
+        "name": "voice.mic_state",
+        "attributes": {
+          "muted": true,
+          "latched": false
+        }
+      }
+    },
+    {
+      "id": "voice.http.POST /api/session/:id/mic-state",
+      "component": "voice.http",
+      "kind": "route",
+      "source": "voice/src/server.mjs",
+      "status": "covered",
+      "scenario": "voice-session-lifecycle",
+      "signal": {
+        "type": "log",
+        "name": "http.request",
+        "attributes": {
+          "http.route": "/api/session/:id/mic-state",
+          "http.request.method": "POST",
+          "http.status_code": 409
+        }
+      }
     }
   ]
 }

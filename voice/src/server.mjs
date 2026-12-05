@@ -28,6 +28,7 @@ import { VoiceInbox, sameSession } from './inbox.mjs';
 import { InboxDelivery } from './inbox-delivery.mjs';
 import { VoiceBridge, spokenReply } from './bridge.mjs';
 import { sessionActivity } from './activity.mjs';
+import { SessionIdleTimer, SessionUsage } from './session-idle.ts';
 import { DashboardAssets } from './dashboard-assets.ts';
 import { CanvasStore, createCanvasHandler, ensureCanvasToken } from './canvas.mjs';
 import { createWatcherSpoolAdapter } from './canvas-actions.mjs';
@@ -90,6 +91,7 @@ function httpRouteTemplate(pathname) {
   if (STATIC_HTTP_ROUTES.has(pathname)) return pathname;
   if (/^\/api\/session\/[^/]+\/close$/.test(pathname)) return '/api/session/:id/close';
   if (/^\/api\/session\/[^/]+\/status$/.test(pathname)) return '/api/session/:id/status';
+  if (/^\/api\/session\/[^/]+\/mic-state$/.test(pathname)) return '/api/session/:id/mic-state';
   if (/^\/api\/canvas\/[^/]+\/action$/.test(pathname)) return '/api/canvas/:id/action';
   if (/^\/internal\/question\/q-[a-f0-9-]{36}\/wait$/.test(pathname)) return '/internal/question/:qid/wait';
   return 'unmatched';
@@ -156,7 +158,7 @@ export function loadTailnetTlsCredentials(config, { now = Date.now } = {}) {
 
 /**
  * @param {{ config: any, apiKey: string, fetchImpl?: typeof fetch, WebSocketImpl?: typeof WebSocket,
- *   transport?: any, typedTransport?: any, bridgeSetTimer?: any, bridgeClearTimer?: any, hcExecFileImpl?: any, deliverySetTimer?: any, deliveryClearTimer?: any, readTargetImpl?: any, socketTransport?: any, hookToken?: string, canvasToken?: string, canvasStore?: CanvasStore, canvasActionSink?: any, canvasSpoolEnv?: any,
+ *   transport?: any, typedTransport?: any, bridgeSetTimer?: any, bridgeClearTimer?: any, idleSetTimer?: typeof setTimeout, idleClearTimer?: typeof clearTimeout, hcExecFileImpl?: any, deliverySetTimer?: any, deliveryClearTimer?: any, readTargetImpl?: any, socketTransport?: any, hookToken?: string, canvasToken?: string, canvasStore?: CanvasStore, canvasActionSink?: any, canvasSpoolEnv?: any,
  *   todoitExecFileImpl?: any, dashboardAssets?: DashboardAssets, watcherHeartbeatPath?: string, stateDir?: string, now?: () => number,
  *   closeTimeoutMs?: number, closeRetryMs?: number, statusRetentionMs?: number, serverHeartbeatMs?: number, sessionHeartbeatMs?: number, hookIdleSettleMs?: any,
  *   screenStabilityMs?: any, readOrchestratorStatus?: any, readManagedTerminalsImpl?: any, log?: (entry: any) => void,
@@ -164,7 +166,7 @@ export function loadTailnetTlsCredentials(config, { now = Date.now } = {}) {
  *   allowLoopbackTlsForTest?: boolean, alertPollerFactory?: (options: any) => any }} options
  */
 export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketImpl = WebSocket,
-  transport, typedTransport, bridgeSetTimer, bridgeClearTimer, hcExecFileImpl, deliverySetTimer, deliveryClearTimer, readTargetImpl, socketTransport, hookToken, canvasToken, canvasStore, canvasActionSink, canvasSpoolEnv = process.env, todoitExecFileImpl, dashboardAssets = new DashboardAssets({ file: indexUrl }), watcherHeartbeatPath = process.env.ORCH_WATCH_HEARTBEAT_PATH, stateDir = config.stateDir, now = Date.now, closeTimeoutMs = 10_000,
+  transport, typedTransport, bridgeSetTimer, bridgeClearTimer, idleSetTimer, idleClearTimer, hcExecFileImpl, deliverySetTimer, deliveryClearTimer, readTargetImpl, socketTransport, hookToken, canvasToken, canvasStore, canvasActionSink, canvasSpoolEnv = process.env, todoitExecFileImpl, dashboardAssets = new DashboardAssets({ file: indexUrl }), watcherHeartbeatPath = process.env.ORCH_WATCH_HEARTBEAT_PATH, stateDir = config.stateDir, now = Date.now, closeTimeoutMs = 10_000,
   closeRetryMs = 10_000, statusRetentionMs = 30_000, serverHeartbeatMs = 60_000, sessionHeartbeatMs = 60_000, hookIdleSettleMs, screenStabilityMs, readOrchestratorStatus, readManagedTerminalsImpl,
   telemetry = createTelemetry(), log = createJsonlLogger(config, { telemetry }), tailnetWhois, allowLoopbackTlsForTest = false,
   alertPollerFactory = options => new AlertPoller(options) }) {
@@ -562,7 +564,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     delivery.onSocketRegistered(reg);
   }
 
-  const normalSessionCloseReasons = new Set(['closed', 'close_requested', 'remote_hangup', 'server_shutdown']);
+  const normalSessionCloseReasons = new Set(['closed', 'close_requested', 'remote_hangup', 'server_shutdown', 'idle_timeout']);
   const lastStopWithoutReplyAt = new Map();
 
   function checkStopWithoutReply(body, targetName = config.orchestratorTerminal) {
@@ -588,6 +590,27 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     return Number.isFinite(session.startedAtMs) ? Math.max(0, now() - session.startedAtMs) : 0;
   }
 
+  function activityForSession(session, snapshotAtMs = now()) {
+    const sentAtMs = new Map(sentEscalations(stateDir, snapshotAtMs, config.escalationUpdateTtlMs).map(record => [record.id, record.atMs]));
+    return sessionActivity(session.bridge,
+      inbox.snapshot().filter(entry => entry.sessionId === session.id && entry.targetName === config.orchestratorTerminal), sentAtMs, snapshotAtMs);
+  }
+
+  function sessionUsageAttributes(session) {
+    const usage = session.usage.snapshot();
+    const cost = ((usage.usage_seconds - usage.standby_seconds) * config.liveUsdPerMinute + usage.standby_seconds * 0.02) / 60;
+    return { ...usage, input_mode: session.inputMode, close_reason: session.reason || 'none', cost_usd: Math.round(cost * 1e8) / 1e8 };
+  }
+
+  function emitMicState(session) {
+    log({ ts: new Date().toISOString(), event: 'voice.mic_state', sessionId: session.id,
+      input_mode: session.inputMode, muted: session.usage.muted, latched: session.usage.latched });
+    telemetry.log('voice.mic_state', {
+      correlation_id: session.id, 'voice.session_id': session.id, input_mode: session.inputMode,
+      muted: session.usage.muted, latched: session.usage.latched,
+    });
+  }
+
   function emitSessionClose(session, confirmed, statusCode = confirmed ? 200 : 504) {
     if (confirmed && session.closeConfirmedLogged) return;
     if (!confirmed && session.closeUnconfirmedLogged) return;
@@ -599,26 +622,29 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
       duration_ms: sessionDurationMs(session),
       'session.close_confirmed': Boolean(confirmed),
       'http.status_code': statusCode,
+      close_reason: session.reason,
     });
   }
 
   function recordUsage(session) {
-    if (session.usageLogged || !Number.isFinite(session.usageSeconds) || session.usageSeconds < 0) return;
+    if (session.usageLogged) return;
     session.usageLogged = true;
     const reason = session.reason || 'closed';
-    const estUsd = Math.round(session.usageSeconds / 60 * config.liveUsdPerMinute * 1e8) / 1e8;
+    const usage = sessionUsageAttributes(session);
+    session.usageSeconds = usage.usage_seconds;
     log({ ts: new Date().toISOString(), event: 'session.usage', sessionId: session.id,
-      reason, usageSeconds: session.usageSeconds, estUsd });
+      reason, usageSeconds: usage.usage_seconds, estUsd: usage.cost_usd, ...usage });
     telemetry.log('session.usage', {
       correlation_id: session.id,
       'voice.session_id': session.id,
-      usage_seconds: session.usageSeconds,
-      cost_usd: estUsd,
+      ...usage,
+      'session.close_confirmed': Boolean(session.confirmed),
       ...(!normalSessionCloseReasons.has(reason) ? { error_class: reason } : {}),
     });
   }
 
   function forgetSession(session) {
+    session.idleTimer?.stop(); session.usage.finish();
     recordUsage(session);
     clearTimeout(session.capTimer); clearTimeout(session.retryTimer); clearTimeout(session.pruneTimer);
     clearInterval(session.heartbeatTimer); session.heartbeatTimer = null;
@@ -638,6 +664,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
   }
 
   function finishSession(session, confirmed) {
+    session.idleTimer?.stop(); session.usage.finish();
     clearTimeout(session.capTimer); clearTimeout(session.retryTimer); clearTimeout(session.pruneTimer);
     clearInterval(session.heartbeatTimer); session.heartbeatTimer = null;
     session.alerts?.stop();
@@ -668,7 +695,16 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
       },
       onEvent: event => {
         if (event.type === 'session.started') { session.started = true; session.alerts?.start(); queueMicrotask(() => surfacePriorSessionReplies({ includeSameSession: true })); }
-        if (Number.isFinite(event.usage?.seconds) && event.usage.seconds >= 0) session.usageSeconds = event.usage.seconds;
+        if (Number.isFinite(event.usage?.seconds) && event.usage.seconds >= 0) {
+          session.usageSeconds = event.usage.seconds;
+          session.usage.setUsageSeconds(event.usage.seconds);
+        }
+        if (event.type === 'session.paused') session.usage.setPaused(true);
+        if (event.type === 'session.resumed') session.usage.setPaused(false);
+        if (event.type === 'session.input_audio.muted' || event.type === 'session.input_audio.unmuted') {
+          session.usage.setMuted(event.type === 'session.input_audio.muted');
+          emitMicState(session);
+        }
         if (event.type === 'session.delegation.created' && event.delegation?.target === 'client') {
           session.alerts?.onTurn(event.delegation.id);
         }
@@ -715,6 +751,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     session.closePromise = (async () => {
       session.closeAttempts++;
       session.closing = true; session.reason ||= reason;
+      session.idleTimer?.stop(); session.usage.sample();
       clearTimeout(session.capTimer); clearTimeout(session.retryTimer);
       clearInterval(session.heartbeatTimer); session.heartbeatTimer = null;
       record('session.close_requested', session.id);
@@ -723,6 +760,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
         'voice.session_id': session.id,
         duration_ms: sessionDurationMs(session),
         'session.close_confirmed': false,
+        close_reason: session.reason,
       });
       session.bridge?.onSidebandEvent({ type: 'session.closed' });
       const attempt = (async () => {
@@ -755,6 +793,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     const session = { id, confirmed: false, closing: false, ended: false, started: false,
       startedAtMs: sessionStartMs, inputMode, closeConfirmedLogged: false, closeUnconfirmedLogged: false,
       heartbeatTimer: null, closeAttempts: 0, retryDeadlineMs: sessionStartMs + config.maxSessionMs };
+    session.usage = new SessionUsage({ startedAtMs: sessionStartMs, now, getFloor: () => session.bridge?.floor ?? null });
     session.whenClosed = new Promise(resolve => { session.resolveClosed = resolve; });
     session.bridge = new VoiceBridge({ sessionId: id, config: { ...config, sessionStartMs, inputMode }, getSettings, now,
       telemetry, requestAttributes,
@@ -826,6 +865,12 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
       throw new UpstreamError(502, 'Voice sideband connection failed',
         error?.errorClass ? { errorClass: error.errorClass } : {});
     }
+    session.idleTimer = new SessionIdleTimer({ startedAtMs: sessionStartMs, inputMode, now, getSettings,
+      getFloor: () => session.bridge.floor, getActivity: () => activityForSession(session),
+      onCheck: () => session.usage.sample(),
+      onIdle: idleCloseMs => { session.idleCloseMs = idleCloseMs; void closeSession(session, 'idle_timeout'); },
+      ...(idleSetTimer ? { setTimer: idleSetTimer } : {}), ...(idleClearTimer ? { clearTimer: idleClearTimer } : {}),
+    });
     telemetry.log('session.open', {
       correlation_id: session.id,
       'voice.session_id': session.id,
@@ -840,7 +885,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
         'voice.session_id': session.id,
         duration_ms: sessionDurationMs(session),
         'session.close_confirmed': false,
-        input_mode: session.inputMode,
+        ...sessionUsageAttributes(session),
       });
     }, sessionHeartbeatMs);
     session.heartbeatTimer.unref?.();
@@ -1309,11 +1354,11 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
         await canvasHandler.handleRequest(req, res, pathname);
         return;
       }
-      const closeMatch = pathname.match(/^\/api\/session\/([^/]+)\/(close|status)$/);
+      const closeMatch = pathname.match(/^\/api\/session\/([^/]+)\/(close|status|mic-state)$/);
       if (closeMatch) {
         const method = closeMatch[2] === 'status' ? 'GET' : 'POST';
         if (req.method !== method) { req.resume(); json(res, 405, { error: 'Method not allowed' }, { Allow: method }); return; }
-        req.resume();
+        if (closeMatch[2] !== 'mic-state') req.resume();
         if (!clientMode) { json(res, 409, { error: 'Sideband control requires client mode' }); return; }
         const session = sessions.get(closeMatch[1]);
         if (!session) { json(res, 404, { error: 'Session not found' }); return; }
@@ -1321,15 +1366,26 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
         if (method === 'GET') {
           quietStatusPoll = true;
           const snapshotAtMs = now();
-          const sentAtMs = new Map(sentEscalations(stateDir, snapshotAtMs, config.escalationUpdateTtlMs).map(record => [record.id, record.atMs]));
-          const activity = sessionActivity(session.bridge,
-            inbox.snapshot().filter(entry => entry.sessionId === session.id && entry.targetName === config.orchestratorTerminal), sentAtMs, snapshotAtMs);
+          const activity = activityForSession(session, snapshotAtMs);
           json(res, 200, { ok: true, activity,
             echoCaption: session.bridge?.echoCaption?.expiresAtMs > snapshotAtMs ? session.bridge.echoCaption : null,
             state: session.ended ? 'ended' : session.closing ? 'closing' : 'active',
-            closed: session.confirmed, reason: session.reason || null, usageSeconds: session.usageSeconds,
+            closed: session.confirmed, reason: session.reason || null, usageSeconds: session.usageSeconds, idleCloseMs: session.idleCloseMs ?? null,
             target: { terminal: config.orchestratorTerminal, state: primaryResolver.getState(), socketRegistered: socketRegistered(), circuitState: delivery.breaker.state },
             orchestrator: session.alerts?.snapshot() }); return;
+        }
+        if (closeMatch[2] === 'mic-state') {
+          const body = await readJson(req);
+          if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).length !== 1 || typeof body.latched !== 'boolean') {
+            throw new RequestError(400, 'Invalid microphone state');
+          }
+          if (session.ended || session.closing || session.inputMode !== 'ptt') {
+            throw new RequestError(409, 'No active push-to-talk session');
+          }
+          const wasLatched = session.usage.latched;
+          session.usage.setLatched(body.latched);
+          if (wasLatched !== session.usage.latched) emitMicState(session);
+          json(res, 200, { ok: true }); return;
         }
         const confirmed = await closeSession(session);
         json(res, confirmed ? 200 : 504, { ok: confirmed, closed: confirmed }); return;

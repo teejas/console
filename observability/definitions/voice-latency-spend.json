@@ -316,6 +316,81 @@
           },
           "htmlContent": "",
           "markdownContent": ""
+        },
+        {
+          "id": "Panel_console_4",
+          "type": "table",
+          "title": "Daily billed voice minutes, estimated spend and idle share",
+          "description": "Cumulative session snapshots are differenced before daily aggregation to avoid counting heartbeats twice. Idle seconds are connected seconds more than 10 seconds after floor activity. Estimates use active and observed standby rates; final upstream totals may revise estimates.",
+          "config": {
+            "show_legends": false,
+            "legends_position": null,
+            "decimals": 2,
+            "wrap_table_cells": false
+          },
+          "queryType": "sql",
+          "queries": [
+            {
+              "query": "SELECT histogram(_timestamp, '1 day') AS day, sum(usage_delta) / 60.0 AS billed_minutes, sum(cost_delta) AS estimated_usd, 100.0 * sum(idle_delta) / nullif(sum(usage_delta), 0) AS idle_share_pct FROM (SELECT _timestamp, greatest(usage_seconds - coalesce(lag(usage_seconds) OVER (PARTITION BY voice_session_id ORDER BY _timestamp), 0), 0) AS usage_delta, greatest(cost_usd - coalesce(lag(cost_usd) OVER (PARTITION BY voice_session_id ORDER BY _timestamp), 0), 0) AS cost_delta, greatest(idle_seconds - coalesce(lag(idle_seconds) OVER (PARTITION BY voice_session_id ORDER BY _timestamp), 0), 0) AS idle_delta FROM console WHERE service_name = 'console-voice' AND event_name IN ('session.heartbeat', 'session.usage')) GROUP BY day ORDER BY day",
+              "vrlFunctionQuery": "",
+              "customQuery": true,
+              "fields": {
+                "stream": "console",
+                "stream_type": "logs",
+                "x": [
+                  {
+                    "label": "day",
+                    "alias": "day",
+                    "column": "day",
+                    "color": null
+                  },
+                  {
+                    "label": "billed_minutes",
+                    "alias": "billed_minutes",
+                    "column": "billed_minutes",
+                    "color": null
+                  },
+                  {
+                    "label": "estimated_usd",
+                    "alias": "estimated_usd",
+                    "column": "estimated_usd",
+                    "color": null
+                  },
+                  {
+                    "label": "idle_share_pct",
+                    "alias": "idle_share_pct",
+                    "column": "idle_share_pct",
+                    "color": null
+                  }
+                ],
+                "y": [],
+                "z": [],
+                "breakdown": [],
+                "filter": {
+                  "filterType": "group",
+                  "logicalOperator": "AND",
+                  "conditions": []
+                }
+              },
+              "config": {
+                "promql_legend": "",
+                "layer_type": "scatter",
+                "weight_fixed": 1,
+                "limit": 0,
+                "min": 0,
+                "max": 100
+              }
+            }
+          ],
+          "layout": {
+            "x": 0,
+            "y": 24,
+            "w": 48,
+            "h": 12,
+            "i": 4
+          },
+          "htmlContent": "",
+          "markdownContent": ""
         }
       ]
     }

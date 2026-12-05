@@ -14,6 +14,7 @@ export const VOICE_SAFE_ATTRIBUTE_KEYS: readonly string[] = Object.freeze([
   'bash_command_class', 'error_class', 'http.status_code', 'event.name',
   'input_tokens', 'output_tokens', 'cache_read_tokens', 'total_tokens',
   'input_bytes', 'output_bytes', 'duration_ms', 'usage_seconds', 'cost_usd', 'queue.depth',
+  'close_reason', 'latched_seconds', 'standby_seconds', 'idle_seconds', 'latched', 'muted',
   'failure.count', 'spool.oldest_age_s', 'session.close_confirmed',
   'http.route', 'http.request.method',
   'notice.key', 'notice.priority', 'notice.outcome',

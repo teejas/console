@@ -230,3 +230,13 @@ test('pending lookup guidance reassures filler without delegating it and preserv
   assert.match(instructions, /brief reassurance and no new delegation/);
   assert.match(instructions, /work already accepted will finish first/);
 });
+
+test('standby remains absent from both payload modes after the standby spike fails', () => {
+  for (const mode of ['client', 'responses']) {
+    for (const standbyIdleS of [undefined, 0]) {
+      const payload = buildSessionPayload({ mode, sdp: offer, config: { ...config, standbyIdleS } });
+      assert.equal(Object.hasOwn(payload.session, 'wake_policy'), false);
+      assert.equal(Object.hasOwn(payload.session, 'idle_timeout_s'), false);
+    }
+  }
+});

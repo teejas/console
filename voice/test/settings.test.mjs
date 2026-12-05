@@ -50,7 +50,7 @@ test('missing file and missing keys use the approved defaults', t => {
   const f = fixture(t);
   assert.deepEqual(f.settings.describe(), { values: DEFAULT_SETTINGS, defaults: DEFAULT_SETTINGS, ranges: SETTINGS_RANGES });
   assert.deepEqual(validateSettings({}), DEFAULT_SETTINGS);
-  assert.deepEqual(DEFAULT_SETTINGS, { alertNoticesEnabled: true, voiceAnswersEnabled: false, voiceAnswerWindowMs: 75000, orchTransport: 'hc', presendMs: 5000, sendMs: 15000, ackWaitMs: 15000,
+  assert.deepEqual(DEFAULT_SETTINGS, { alertNoticesEnabled: true, idleCloseMs: 600000, voiceAnswersEnabled: false, voiceAnswerWindowMs: 75000, orchTransport: 'hc', presendMs: 5000, sendMs: 15000, ackWaitMs: 15000,
     settleMs: 2000, stabilityGapMs: 1000, requestTimeoutMs: 45000, answerTimeoutMs: 120000, pendingTtlMs: 900000,
     transcriptWindowMs: 600000, transcriptCapChars: 4000,
     userHoldOffMs: 1500, pttUserHoldOffMs: 500, assistantHoldOffMs: 800,
@@ -184,4 +184,10 @@ test('voice answers require an explicit boolean and a bounded window', () => {
 test('alert notices can be disabled with a validated live setting', () => {
   assert.equal(validateSettings({ alertNoticesEnabled: false }).alertNoticesEnabled, false);
   assert.throws(() => validateSettings({ alertNoticesEnabled: 'false' }), SettingsValidationError);
+});
+
+test('idle close is disabled only by zero and otherwise accepts 30 seconds through 30 minutes', () => {
+  assert.equal(DEFAULT_SETTINGS.idleCloseMs, 600000);
+  for (const value of [0, 30000, 600000, 1800000]) assert.equal(validateSettings({ idleCloseMs: value }).idleCloseMs, value);
+  for (const value of [-1, 1, 29999, 1800001, 30000.5, '0', null, true]) assert.throws(() => validateSettings({ idleCloseMs: value }), SettingsValidationError);
 });

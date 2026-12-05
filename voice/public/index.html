@@ -281,6 +281,7 @@ startAssetUpdates();
 const settingLabels = {
   alertNoticesEnabled: 'Speak monitoring alerts',
   orchTransport: 'Request transport',
+  idleCloseMs: 'Disconnect after idle',
   voiceAnswersEnabled: 'Answer questions by voice', voiceAnswerWindowMs: 'Voice question timeout',
   presendMs: 'Pre-send checks', sendMs: 'Send timeout', ackWaitMs: 'Hook acknowledgement',
   settleMs: 'Stop settle time', stabilityGapMs: 'Screen read gap', requestTimeoutMs: 'Request transport timeout', answerTimeoutMs: 'Answer timeout',
@@ -342,9 +343,9 @@ function renderSettings(schema) {
     const range = schema.ranges[key], { min, max } = range, isFloat = isFloatRange(range);
     const fmt = v => isFloat ? String(v) : v.toLocaleString();
     const unit = key === 'transcriptCapChars' ? 'characters' : isFloat ? 'RMS' : 'ms';
-    control.input.min = String(min); control.input.max = String(max); control.input.step = String(range.step ?? 1);
+    control.input.min = String(key === 'idleCloseMs' ? 0 : min); control.input.max = String(max); control.input.step = String(range.step ?? 1);
     control.input.value = String(schema.values[key]);
-    control.hint.textContent = `${fmt(min)}–${fmt(max)} ${unit} · default ${fmt(schema.defaults[key])}`;
+    control.hint.textContent = `${key === 'idleCloseMs' ? '0 = off · ' : ''}${fmt(min)}–${fmt(max)} ${unit} · default ${fmt(schema.defaults[key])}`;
   }
   settingsDirty = false; showSettingsErrors(); $('saveSettings').disabled = true;
 }
@@ -371,7 +372,7 @@ async function saveSettings(event) {
     if (key === 'voiceAnswersEnabled' || key === 'alertNoticesEnabled') { values[key] = input.checked; continue; }
     const value = input.value.trim() === '' ? NaN : Number(input.value);
     const range = settingsSchema.ranges[key], { min, max } = range, isFloat = isFloatRange(range);
-    const valid = isFloat ? Number.isFinite(value) && value >= min && value <= max : Number.isInteger(value) && value >= min && value <= max;
+    const valid = key === 'idleCloseMs' && value === 0 || (isFloat ? Number.isFinite(value) && value >= min && value <= max : Number.isInteger(value) && value >= min && value <= max);
     if (!valid) errors[key] = isFloat ? `Use a number from ${min} to ${max}.` : `Use a whole number from ${min} to ${max}.`;
     values[key] = value;
   }
@@ -1015,6 +1016,24 @@ function renderBlockedBanner(status) {
   $('blockedBanner').textContent = blocked
     ? `Heads up: I'm waiting on ${status.kind === 'question' ? 'a question' : 'a permission prompt'} in my terminal. Please clear it.` : '';
 }
+function idleCloseMessage(status) {
+  return status?.reason === 'idle_timeout' && Number.isFinite(status.idleCloseMs) && status.idleCloseMs > 0
+    ? `Disconnected after ${Number((status.idleCloseMs / 60000).toFixed(2))} min idle` : null;
+}
+async function refreshIdleCloseStatus(current) {
+  if (serverMode !== 'client' || !current.sessionId) return;
+  try {
+    const response = await fetch(`/api/session/${encodeURIComponent(current.sessionId)}/status`);
+    if (!response.ok) return;
+    const status = await response.json();
+    if (call && call !== current) return;
+    const message = idleCloseMessage(status);
+    if (message) {
+      setPhase('idle', message);
+      $('notice').textContent = 'You can connect again to resume voice.';
+    }
+  } catch {}
+}
 async function pollServerStatus(current) {
   if (serverMode !== 'client' || call !== current || !current.sessionId || current.serverEnded) return;
   try {
@@ -1032,8 +1051,9 @@ async function pollServerStatus(current) {
       current.cancelled = true;
       current.muted = true; current.pttActive = false; current.latched = false;
       for (const track of current.mic?.getAudioTracks?.() || []) track.enabled = false;
-      setPhase('closing', status.reason === 'session_limit' || status.reason === 'expired'
-        ? 'Disconnected · session limit reached' : 'Disconnected · server closing…');
+      current.serverCloseStatus = status;
+      setPhase('closing', idleCloseMessage(status) || (status.reason === 'session_limit' || status.reason === 'expired'
+        ? 'Disconnected · session limit reached' : 'Disconnected · server closing…'));
       $('notice').textContent = status.reason === 'sideband_lost'
         ? 'The server connection was lost. Closing this voice session…'
         : 'The server is closing this voice session. Waiting for closure confirmation.';
@@ -1048,7 +1068,7 @@ async function pollServerStatus(current) {
     }
     cleanup(current);
     if (Number.isFinite(status.usageSeconds)) updateUsage(status.usageSeconds);
-    setPhase('idle', status.closed ? 'Disconnected · server closure confirmed' : 'Disconnected · closure unconfirmed');
+    setPhase('idle', idleCloseMessage(status) || (status.closed ? 'Disconnected · server closure confirmed' : 'Disconnected · closure unconfirmed'));
     $('delegation').textContent = 'Closed';
     $('notice').textContent = status.closed ? 'The server ended this voice session. You can connect again.'
       : 'The server connection ended. You can connect again; billing closure is unconfirmed.';
@@ -1090,7 +1110,8 @@ function onEvent(current, event) {
     for (const resolve of current.closedWaiters) resolve(event);
     current.closedWaiters.clear();
     cleanup(current);
-    setPhase('idle', 'Disconnected · session.closed confirmed');
+    setPhase('idle', idleCloseMessage(current.serverCloseStatus) || 'Disconnected · session.closed confirmed');
+    void refreshIdleCloseStatus(current);
     $('notice').textContent = `Session closed: ${event.reason || 'unknown'}. Final usage: ${seconds ?? 'unknown'} seconds.`;
     $('delegation').textContent = 'Closed';
   }
@@ -1625,6 +1646,13 @@ function setMicMuted(muted, pttActive = false, latched = false) {
   sendEvent(call, muted ? 'session.input_audio.mute' : 'session.input_audio.unmute');
   $('mute').textContent = muted ? 'Unmute Mic' : latched ? 'Mute Mic (latched)' : 'Mute Mic';
   $('notice').textContent = muted ? 'Mic muted. Session usage continues until Disconnect.' : '';
+  if (serverMode === 'client' && desktop && call.sessionId) {
+    const current = call, state = { latched: call.latched };
+    current.micStateReport = Promise.resolve(current.micStateReport).catch(() => {}).then(() =>
+      fetch(`/api/session/${encodeURIComponent(current.sessionId)}/mic-state`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(state),
+      })).catch(() => {});
+  }
   reportDesktopState();
 }
 $('mute').addEventListener('click', () => {

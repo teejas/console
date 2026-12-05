@@ -588,3 +588,13 @@ test('transcripts redact before capping bytes; other strings export and invalid 
   assert.ok(bodies.every(body => Buffer.byteLength(body) <= TRANSCRIPT_BODY_MAX_BYTES));
   assert.ok(!JSON.stringify(records).includes('must-never-be-an-attribute'));
 });
+
+test('voice cost attributes accept only bounded metadata types', () => {
+  const valid = { close_reason: 'idle_timeout', latched: true, muted: false, latched_seconds: 12, standby_seconds: 20, idle_seconds: 30 };
+  assert.deepEqual(safeAttributes(valid), valid);
+  for (const key of ['latched_seconds', 'standby_seconds', 'idle_seconds']) {
+    for (const value of ['15', true, -1, NaN, Infinity, {}]) assert.deepEqual(safeAttributes({ [key]: value }), {});
+  }
+  for (const key of ['latched', 'muted']) for (const value of ['true', 1, {}]) assert.deepEqual(safeAttributes({ [key]: value }), {});
+  for (const value of ['PRIVATE_CLOSE_REASON', true, 15, {}]) assert.deepEqual(safeAttributes({ close_reason: value }), {});
+});

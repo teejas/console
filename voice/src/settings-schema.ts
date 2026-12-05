@@ -14,6 +14,7 @@ const RAW_RANGES = {
   answerTimeoutMs: [30000, 600000], pendingTtlMs: [60000, 3600000], transcriptWindowMs: [120000, 1800000],
   transcriptCapChars: [1000, 20000],
   voiceAnswerWindowMs: [5000, 75000],
+  idleCloseMs: [30000, 1800000],
   userHoldOffMs: [300, 5000], pttUserHoldOffMs: [100, 3000], assistantHoldOffMs: [200, 3000],
   userRmsThreshold: [0.001, 0.5, 0.001], assistantRmsThreshold: [0.001, 0.5, 0.001],
 } as const;
@@ -51,6 +52,7 @@ const voiceSettingsFields = {
   alertNoticesEnabled: z.boolean({ error: 'Use true or false.' }),
   voiceAnswersEnabled: z.boolean({ error: 'Use true or false.' }),
   voiceAnswerWindowMs: numericSettingSchema('voiceAnswerWindowMs'),
+  idleCloseMs: z.union([z.literal(0), numericSettingSchema('idleCloseMs')]),
   orchTransport: OrchTransportSchema,
   presendMs: numericSettingSchema('presendMs'),
   sendMs: numericSettingSchema('sendMs'),
@@ -86,7 +88,7 @@ export type VoiceSettingsPatch = z.infer<typeof VoiceSettingsPatchSchema>;
 
 export const DEFAULT_SETTINGS: Readonly<VoiceSettingsValues> = Object.freeze({
   alertNoticesEnabled: true,
-  voiceAnswersEnabled: false, voiceAnswerWindowMs: 75000,
+  voiceAnswersEnabled: false, voiceAnswerWindowMs: 75000, idleCloseMs: 600000,
   orchTransport: 'hc', presendMs: 5000, sendMs: 15000, ackWaitMs: 15000, settleMs: 2000, stabilityGapMs: 1000,
   requestTimeoutMs: 45000, answerTimeoutMs: 120000, pendingTtlMs: 900000, transcriptWindowMs: 600000, transcriptCapChars: 4000,
   userHoldOffMs: 1500, pttUserHoldOffMs: 500, assistantHoldOffMs: 800,
