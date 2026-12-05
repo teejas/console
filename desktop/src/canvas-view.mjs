@@ -320,6 +320,7 @@ export function createCanvasViewController({
   clearIntervalImpl = clearInterval,
 }) {
   const canvases = new Map();
+  const openedIds = new Set();
   const dismissedRevisions = new Map();
   const localPins = new Map();
   const subframeRecoveries = new Map();
@@ -737,6 +738,8 @@ export function createCanvasViewController({
     if (!isTrustedCanvasIpc(event, view?.webContents)) return;
     if (!isValidCanvasId(payload?.id) || !canvases.has(payload.id)) return;
     const record = canvases.get(payload.id);
+    openedIds.delete(record.id);
+    canvases.delete(record.id);
     dismissedRevisions.set(record.id, record.htmlRevision);
     if (activeId === record.id) activeId = null;
     publishSnapshot();
@@ -803,13 +806,16 @@ export function createCanvasViewController({
       canvases.clear();
       for (const raw of list) {
         const record = normalizeCanvasRecord(raw);
-        if (!record) continue;
+        if (!record || !openedIds.has(record.id)) continue;
         canvases.set(record.id, record);
         seen.add(record.id);
         const dismissedRev = dismissedRevisions.get(record.id);
         if (dismissedRev !== undefined && record.htmlRevision > dismissedRev) {
           dismissedRevisions.delete(record.id);
         }
+      }
+      for (const id of [...openedIds]) {
+        if (!seen.has(id)) openedIds.delete(id);
       }
       for (const id of [...dismissedRevisions.keys()]) {
         if (!seen.has(id)) dismissedRevisions.delete(id);
@@ -831,6 +837,7 @@ export function createCanvasViewController({
     applyRender(raw, evictedId = null) {
       if (destroyed) return;
       if (evictedId && isValidCanvasId(evictedId)) {
+        openedIds.delete(evictedId);
         canvases.delete(evictedId);
         dismissedRevisions.delete(evictedId);
         localPins.delete(evictedId);
@@ -838,11 +845,9 @@ export function createCanvasViewController({
       const record = normalizeCanvasRecord(raw);
       if (!record) return;
       const prev = canvases.get(record.id);
+      openedIds.add(record.id);
       canvases.set(record.id, record);
-      const dismissedRev = dismissedRevisions.get(record.id);
-      if (dismissedRev !== undefined && record.htmlRevision > dismissedRev) {
-        dismissedRevisions.delete(record.id);
-      }
+      dismissedRevisions.delete(record.id);
       if (!prev || record.htmlRevision > prev.htmlRevision) {
         activeId = record.id;
         collapsed = false;
@@ -869,6 +874,7 @@ export function createCanvasViewController({
     },
     applyClose(id) {
       if (destroyed || !isValidCanvasId(id)) return;
+      openedIds.delete(id);
       canvases.delete(id);
       dismissedRevisions.delete(id);
       localPins.delete(id);
@@ -878,6 +884,7 @@ export function createCanvasViewController({
     },
     applyMissing() {
       if (destroyed) return;
+      openedIds.clear();
       if (canvases.size === 0) {
         updateLayout();
         return;

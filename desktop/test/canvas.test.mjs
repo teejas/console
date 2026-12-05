@@ -1596,3 +1596,51 @@ test('canvas view controller retries failed state reports (429/timeout) and re-s
   assert.equal(attempts.length, 5);
   assert.deepEqual(attempts[4], { id: null, htmlRevision: null, page: null, navSeq: null, autoNarrate: false });
 });
+
+test('canvases open only on demand: load and reconnect snapshots never open unopened or user-closed canvases', async () => {
+  const { controller, send } = await layoutFixture();
+  const old1 = { id: 'old-1', title: 'Old One', html: '<p>1</p>', data: null, pinned: true, htmlRevision: 1, dataRevision: 0 };
+  const old2 = { id: 'old-2', title: 'Old Two', html: '<p>2</p>', data: null, pinned: false, htmlRevision: 1, dataRevision: 0 };
+
+  // Initial load snapshot with pre-existing (even pinned) canvases opens nothing
+  controller.applySnapshot([old1, old2]);
+  assert.equal(controller.getSnapshot().canvases.length, 0);
+  assert.equal(controller.getView().visible, false);
+  assert.equal(controller.getView().bounds.width, 0);
+
+  // set-data on an unopened canvas stays silent
+  controller.applySetData({ id: 'old-1', data: { n: 9 }, dataRevision: 1 });
+  assert.equal(controller.getSnapshot().canvases.length, 0);
+  assert.equal(controller.getView().visible, false);
+
+  // Live render while connected opens ONLY the newly rendered canvas
+  const live1 = { id: 'live-1', title: 'Live One', html: '<p>live</p>', data: { n: 1 }, pinned: false, htmlRevision: 1, dataRevision: 0 };
+  controller.applyRender(live1);
+  assert.deepEqual(controller.getSnapshot().canvases.map(c => c.id), ['live-1']);
+  assert.equal(controller.getView().visible, true);
+
+  // Reconnect snapshot refreshes only the already-open canvas and still never opens old-1/old-2
+  controller.applySnapshot([old1, old2, { ...live1, data: { n: 2 }, dataRevision: 1 }]);
+  assert.deepEqual(controller.getSnapshot().canvases.map(c => c.id), ['live-1']);
+  assert.deepEqual(controller.getSnapshot().canvases[0].data, { n: 2 });
+
+  // Closing the tab via UI x removes it; reconnect snapshot does not reopen it
+  send('canvas:close', { id: 'live-1' });
+  assert.equal(controller.getSnapshot().canvases.length, 0);
+  assert.equal(controller.getView().visible, false);
+  controller.applySnapshot([old1, old2, live1]);
+  assert.equal(controller.getSnapshot().canvases.length, 0);
+  assert.equal(controller.getView().visible, false);
+
+  // Explicitly rendering an older canvas on demand opens only that canvas
+  controller.applyRender({ ...old1, htmlRevision: 2 });
+  assert.deepEqual(controller.getSnapshot().canvases.map(c => c.id), ['old-1']);
+  assert.equal(controller.getView().visible, true);
+
+  // If the open canvas expired/closed on the server while disconnected, reconnect hides it
+  controller.applySnapshot([old2]);
+  assert.equal(controller.getSnapshot().canvases.length, 0);
+  assert.equal(controller.getView().visible, false);
+
+  controller.destroy();
+});

@@ -383,8 +383,9 @@ pin and close appear on the active tab. The sandbox and CSP are unchanged.
   Resize the window, check the scrim above 900 px, and relaunch to confirm the
   chosen width is restored.
   Verify the panel keeps the user's selected tab across snapshots,
-  and restores pinned canvases on reload from `GET /api/canvas` and SSE
-  `/api/canvas/events`. If the server does not yet expose `/api/canvas` (404),
+  does not auto-open previously stored canvases on load or reconnect, and opens
+  canvases only when rendered while connected (keeping already-open tabs synced
+  across reconnects). If the server does not yet expose `/api/canvas` (404),
   the canvas panel remains hidden (0 px) and quiet.
 
 ## Security and API details
