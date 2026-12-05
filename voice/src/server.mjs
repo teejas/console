@@ -1,4 +1,4 @@
-import { promisify } from 'node:util';
+import { inspect, promisify } from 'node:util';
 import { WatcherLiveness } from './orch-watch.mjs';
 import { todoitSink } from '../../orch-telemetry/src/sinks.mjs';
 import { wasEscalationSent, escalationHandbackTiming, recordEscalationHandback, sentEscalations } from './secretary-escalations.mjs';
@@ -1171,12 +1171,15 @@ export function main({ config = loadConfig(), apiKey = loadApiKey(config.keyPath
     })();
     return crashStopping;
   };
+  const writeCrashError = value => {
+    process.stderr.write(`${typeof value?.stack === 'string' ? value.stack : inspect(value)}\n`);
+  };
   const onUncaught = err => {
-    process.stderr.write(`${err?.stack ?? err}\n`);
+    writeCrashError(err);
     void stopForCrash('uncaught_exception');
   };
   const onUnhandled = reason => {
-    process.stderr.write(`${reason?.stack ?? reason}\n`);
+    writeCrashError(reason);
     void stopForCrash('unhandled_rejection');
   };
   process.once('SIGINT', stop); process.once('SIGTERM', stop);

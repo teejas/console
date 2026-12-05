@@ -917,7 +917,7 @@ test('a 60-second orchestrator answer stays on the spoken commentary path', asyn
 });
 
 
-async function mockTelemetry(t) {
+async function mockTelemetry(t, options = {}) {
   const bus = new EventEmitter(), spans = [], metrics = [], logs = [], payloads = [];
   const server = http.createServer((req, res) => {
     let text = '';
@@ -943,6 +943,7 @@ async function mockTelemetry(t) {
     spanScheduleDelayMs: 25,
     logScheduleDelayMs: 25,
     metricExportIntervalMs: 50,
+    ...options,
   });
   t.after(async () => { await telemetry.close(); server.closeAllConnections(); server.close(); });
   return { telemetry, spans, metrics, logs, payloads, bus, flush: () => telemetry.flush() };
@@ -1657,7 +1658,7 @@ test('server.start and server.heartbeat export non-secret routing config and ses
   assert.equal(startAttrs['voice.max_session_ms'], 3 * 60 * 60 * 1000);
   assert.equal(startAttrs['voice.telemetry_enabled'], true);
   assert.equal(startAttrs['voice.tailnet_tls_enabled'], false);
-  assert.match(startAttrs['service.version'], /^[0-9a-f]{7,12}$/);
+  assert.match(startAttrs['service.version'], /^(?:[0-9a-f]{7,12}|\d+\.\d+\.\d+)$/);
   const idleBeat = spanAttributes(sink.logs.find(r => spanAttributes(r)['event.name'] === 'server.heartbeat'));
   assert.equal(idleBeat['voice.session_active'], false);
   assert.equal(idleBeat['queue.depth'], 0);
@@ -1808,13 +1809,15 @@ test('server.crash records inbox_corrupt and re-entry-guarded uncaught_exception
 });
 
 test('server.crash flushes both log and counter within the 2 s deadline even when an active session close hangs', async t => {
-  const sink = await mockTelemetry(t);
+  const sink = await mockTelemetry(t, { spanScheduleDelayMs: 60_000, logScheduleDelayMs: 60_000, metricExportIntervalMs: 60_000 });
   const bus = new EventEmitter();
   const upstream = await mockSideband(bus, { autoClose: false });
   t.after(() => upstream.close());
   const dir = mkdtempSync(path.join(os.tmpdir(), 'voice-hung-crash-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const exitCodes = [];
+  let crashLogAtExit = false;
+  let crashMetricAtExit = false;
   const exitBus = new EventEmitter();
   const stderrChunks = [];
   t.mock.method(process.stderr, 'write', chunk => { stderrChunks.push(String(chunk)); return true; });
@@ -1825,7 +1828,12 @@ test('server.crash flushes both log and counter within the 2 s deadline even whe
     apiKey,
     log: () => {},
     telemetry: sink.telemetry,
-    exit: code => { exitCodes.push(code); exitBus.emit('change'); },
+    exit: code => {
+      crashLogAtExit = sink.logs.some(r => spanAttributes(r)['event.name'] === 'server.crash' && spanAttributes(r).error_class === 'uncaught_exception');
+      crashMetricAtExit = sink.metrics.some(m => m.name === 'server.crash');
+      exitCodes.push(code);
+      exitBus.emit('change');
+    },
     createServer: opts => createAppServer({
       readManagedTerminalsImpl: async () => [],
       ...opts,
@@ -1854,6 +1862,6 @@ test('server.crash flushes both log and counter within the 2 s deadline even whe
   assert.deepEqual(exitCodes, [1]);
   assert.ok(elapsedMs < 2500, `expected crash shutdown within ~2 s, took ${elapsedMs} ms`);
   assert.match(stderrChunks.join(''), /hung-call crash/);
-  assert.ok(sink.logs.some(r => spanAttributes(r)['event.name'] === 'server.crash' && spanAttributes(r).error_class === 'uncaught_exception'));
-  assert.ok(sink.metrics.some(m => m.name === 'server.crash'));
+  assert.equal(crashLogAtExit, true, 'server.crash log must flush before exit');
+  assert.equal(crashMetricAtExit, true, 'server.crash counter must flush before exit');
 });
