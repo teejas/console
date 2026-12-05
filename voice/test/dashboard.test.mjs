@@ -56,7 +56,8 @@ test('inbox API returns only 24-hour public entries, all states, newest first, a
   assert.equal(response.status, 200); assert.equal(response.headers['cache-control'], 'no-store');
   assert.deepEqual(response.body.entries.map(entry => entry.state), [...states].reverse());
   for (const entry of response.body.entries) {
-    assert.deepEqual(Object.keys(entry).sort(), ['id', 'sessionId', 'createdAtMs', 'escalated', 'escalationSentAtMs', 'transcript', 'state', 'replyText', 'replySpoken', 'replyState'].sort());
+    assert.deepEqual(Object.keys(entry).sort(), ['id', 'kind', 'sessionId', 'createdAtMs', 'escalated', 'escalationSentAtMs', 'transcript', 'state', 'replyText', 'replySpoken', 'replyState'].sort());
+    assert.equal(entry.kind, 'voice');
     assert.equal(entry.replyText, entry.state === 'answered' ? 'Public answer.' : null);
     assert.equal(entry.replySpoken, entry.state === 'answered' ? false : null);
     assert.equal(entry.sessionId, null); assert.equal(entry.escalated, false); assert.equal(entry.escalationSentAtMs, null);

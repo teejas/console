@@ -29,6 +29,7 @@ const attributionEnums = {
   'voice.alert_decision': new Set(['sent', 'deduped', 'excluded', 'dropped', 'cleared', 'poll_ok', 'poll_error']),
   'voice.reply_kind': new Set(['answer', 'receipt', 'update', 'notice']),
   'client.source': new Set(['desktop_main', 'desktop_renderer', 'browser']),
+  'typed.outcome': new Set(['accepted', 'duplicate', 'tailnet_disabled', 'fetch_metadata_rejected', 'unsupported_media_type', 'invalid_input', 'rate_limited', 'wrong_target', 'wrong_mode', 'shutting_down']),
 };
 const attributionNumbers = new Set(['outbox_depth', 'ms_since_draining', 'orch_handback_ms', 'orch_work_ms', 'secretary_return_ms', 'worker.turn_index', 'worker.review_round', 'task.work_ms', 'task.blocked_ms', 'task.handoff_wait_ms', 'escalation_dispatch_ms', 'escalation_e2e_ms']);
 const attributionBooleans = new Set(['voice.telemetry_enabled', 'voice.tailnet_tls_enabled', 'voice.session_active']);
@@ -59,7 +60,8 @@ const DROP_CLASSES = new Set([
 
 const opaquePatterns = new Map([['task.id', /^tsk_[a-f0-9]{8}$/], ['parent_task.id', /^tsk_[a-f0-9]{8}$/],
   ['branch.hash', /^br_[a-f0-9]{12}$/], ['worker.session_id', /^[A-Za-z0-9_.:-]{1,128}$/], ['tool_use_id', /^[A-Za-z0-9_-]{1,128}$/],
-  ['voice.delivery_target', /^[a-zA-Z0-9_.:-]{1,64}$/], ['voice.announcer_target', /^[a-zA-Z0-9_.:-]{1,64}$/]]);
+  ['voice.delivery_target', /^[a-zA-Z0-9_.:-]{1,64}$/], ['voice.announcer_target', /^[a-zA-Z0-9_.:-]{1,64}$/],
+  ['typed.request_id', /^t-[a-f0-9-]{8,64}$/]]);
 
 /** @param {string} key @param {unknown} value */
 function validInteger(key, value) {

@@ -40,6 +40,8 @@ export function loadConfig(env = process.env) {
   const allowedTailscaleLogin = (env.ALLOWED_TAILSCALE_LOGIN || '').toLowerCase();
   const tlsFlag = env.VOICE_TAILNET_TLS ?? '0';
   if (!['0', '1'].includes(tlsFlag)) throw new Error('VOICE_TAILNET_TLS must be 0 or 1');
+  const typedTailnetFlag = env.VOICE_TYPED_TAILNET ?? '0';
+  if (!['0', '1'].includes(typedTailnetFlag)) throw new Error('VOICE_TYPED_TAILNET must be 0 or 1');
   if ((env.ALLOW_TAILSCALE === '1' || tlsFlag === '1') && (!tailscaleHost || !allowedTailscaleLogin)) {
     throw new Error('TAILSCALE_HOST and ALLOWED_TAILSCALE_LOGIN are required for Tailscale access');
   }
@@ -89,6 +91,7 @@ export function loadConfig(env = process.env) {
     responsesModel: env.VOICE_RESPONSES_MODEL || 'gpt-6-luna',
     keyPath: env.OPENAI_KEY_FILE || path.join(os.homedir(), '.config/console-voice/openai-key'),
     allowTailscale: env.ALLOW_TAILSCALE === '1',
+    typedTailnet: typedTailnetFlag === '1',
     allowedTailscaleLogin,
     orchTransport, escalationUpdateTtlMs,
     socketTimeoutMs: positiveTimer(env.VOICE_SOCKET_TIMEOUT_MS, 5000),

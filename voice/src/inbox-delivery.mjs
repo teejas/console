@@ -243,9 +243,13 @@ export class InboxDelivery {
     try {
       const relation = entry.followUpTo ? `(Follow-up to ${entry.followUpTo}) `
         : entry.supersedesId ? `(Supersedes ${entry.supersedesId}) ` : '';
-      const preview = `${relation}${entry.transcript}`.slice(0, 300);
+      const tag = entry.kind === 'typed' ? 'typed' : 'voice';
+      const rawPreview = entry.kind === 'typed'
+        ? entry.transcript.replace(/\s+/gu, ' ').trim()
+        : entry.transcript;
+      const preview = `${relation}${rawPreview}`.slice(0, 300);
       const request = { requestId: entry.id,
-        text: `[voice:${entry.id}] ${preview}`, retry: false,
+        text: `[${tag}:${entry.id}] ${preview}`, retry: false,
         signal: controller.signal, preSendTimeoutMs: settings.presendMs, settings,
         traceparent: deliverySpan?.traceparent ?? entry.traceparent,
         deadlineMs: this.waiters.get(entry.id)?.request.deadlineMs,

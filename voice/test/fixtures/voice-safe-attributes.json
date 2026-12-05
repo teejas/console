@@ -67,5 +67,7 @@
   "reply.attempt",
   "escalation_dispatch_ms",
   "escalation_e2e_ms",
-  "client.source"
+  "client.source",
+  "typed.outcome",
+  "typed.request_id"
 ]

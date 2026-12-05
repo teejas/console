@@ -35,6 +35,7 @@ import { SettingsValidationError } from './settings-schema.ts';
 import { readTodoitQueue, TodoitError } from './todoit.ts';
 import { OrchestratorTransport } from './orchestrator-transport.mjs';
 import { attachSideband, buildSessionPayload, createLiveWebRTCSession, InvalidSessionInput, UpstreamError } from './openai-live.mjs';
+import { createTypedMessageHandler, truncateTypedReply } from './typed-messages.mjs';
 
 const indexUrl = new URL('../public/index.html', import.meta.url);
 const maxBodyBytes = 64 * 1024;
@@ -57,7 +58,7 @@ const voiceVersion = (() => {
 })();
 const STATIC_HTTP_ROUTES = new Set((
   '/ /api/health /api/history /api/inbox /api/todoit'
-  + ' /api/assets/version /api/assets/events /api/session /api/settings'
+  + ' /api/assets/version /api/assets/events /api/session /api/settings /api/orch/message'
   + ' /api/canvas /api/canvas/events /api/canvas/state /api/canvas/open'
   + ' /internal/notice /internal/escalation-result /internal/question'
   + ' /internal/hook/claim /internal/hook/ack /internal/hook/stop'
@@ -77,7 +78,7 @@ const QUIET_HTTP_ROUTES = new Set([
 ]);
 const HTTP_STATUS_ERROR_CLASSES = new Map([
   [400, 'bad_request'], [401, 'unauthorized'], [403, 'forbidden'], [404, 'not_found'],
-  [405, 'method_not_allowed'], [409, 'conflict'], [413, 'payload_too_large'],
+  [405, 'method_not_allowed'], [409, 'conflict'], [413, 'payload_too_large'], [415, 'unsupported_media_type'],
   [429, 'rate_limited'], [502, 'bad_gateway'], [503, 'service_unavailable'], [504, 'gateway_timeout'],
 ]);
 
@@ -310,6 +311,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     ...(deliverySetTimer ? { setTimer: deliverySetTimer } : {}), ...(deliveryClearTimer ? { clearTimer: deliveryClearTimer } : {}), readTarget: resolveTarget, queueWhenTargetDown: config.orchestratorTerminal === 'secretary',
     socketTransport: socketTransport ?? new SessionSocketTransport({ stateDir, timeoutMs: config.socketTimeoutMs, readTargetImpl: resolveTarget }),
     onNotice: (kind, entry) => {
+      if (entry?.kind === 'typed') return;
       const bridge = active?.bridge;
       if (!bridge) return;
       if (kind === 'offline') { if (active.offlineNoticeSent) return; active.offlineNoticeSent = true; }
@@ -331,6 +333,11 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     },
     onBlocked: kind => active?.alerts?.observe({ state: 'blocked', kind }),
   }) : null;
+  const typedMessageHandler = createTypedMessageHandler({
+    config, inbox, delivery, now, telemetry,
+    isClientMode: () => clientMode,
+    isStopping: () => stopping,
+  });
   const deliveryTimer = clientMode ? setInterval(() => { void delivery.poll(); }, 2000) : null;
   const retentionTimer = clientMode ? setInterval(() => inbox.compact(), 3_600_000) : null;
   deliveryTimer?.unref(); retentionTimer?.unref();
@@ -866,12 +873,13 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     try {
       const pathname = new URL(req.url, 'http://localhost').pathname;
       httpRoute = httpRouteTemplate(pathname);
+      let authResult = null;
       if (listener === 'tailnet') {
         if (/^\/internal(?:\/|$)/.test(pathname)) {
           recordTailnetAuthFailure({ kind: 'denied', reason: 'internal_route_blocked' });
           req.resume(); json(res, 403, { error: 'forbidden' }); return;
         }
-        const authResult = await authorizeRequest(req);
+        authResult = await authorizeRequest(req);
         if (!authResult.ok) {
           recordTailnetAuthFailure(authResult);
           req.resume(); json(res, 403, { error: 'forbidden' }); return;
@@ -989,6 +997,21 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
                   interactivePid: body.interactivePid, socketPath: body.socketPath }); } catch {}
               }
             }
+            if (body.hookEvent === 'UserPromptSubmit') {
+              inbox.expire();
+              const promptId = typeof body.promptId === 'string' && body.promptId.length > 0 && body.promptId.length <= 256 ? body.promptId : null;
+              let withdrew = false;
+              for (const entry of inbox.entries.values()) {
+                if (entry.kind !== 'typed' || inbox.state(entry) !== 'acked' || !sameSession(entry, body)) continue;
+                // Queued terminal input while the active turn is still running fires UserPromptSubmit
+                // with the active turn's prompt_id before Stop; only a different prompt_id (or untracked
+                // prompt) means the previous typed turn was interrupted.
+                if (entry.orchPromptId && promptId && entry.orchPromptId === promptId) continue;
+                inbox.withdraw(entry.id, 'interrupted');
+                withdrew = true;
+              }
+              if (withdrew) void delivery.poll();
+            }
             checkStopWithoutReply(body);
             const state = recordOrchEvent(body.hookEvent, { ...body, stopMs });
             json(res, 200, { ok: true, state }); return;
@@ -1023,6 +1046,13 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
           const entry = inbox.entries.get(body.id);
           if (body.update === true) return queueEscalationUpdate(body.id, body.message);
           if (entry?.state === 'answered') { return { status: 200, body: { accepted: false, duplicate: true } }; }
+          if (body.matchedBy === 'typed-binding') {
+            const promptId = typeof body.promptId === 'string' && body.promptId.length > 0 && body.promptId.length <= 256 ? body.promptId : null;
+            if (!entry || entry.kind !== 'typed' || inbox.state(entry) !== 'acked'
+                || !sameSession(entry, body) || (entry.orchPromptId && promptId && entry.orchPromptId !== promptId)) {
+              return { status: 409, body: { accepted: false, error: 'No matching active typed request' } };
+            }
+          }
           if (entry && ['delivered', 'acked'].includes(inbox.state(entry)) && entry.orchSessionId
               && body.terminalId === entry.terminalId && typeof body.sessionId === 'string' && !sameSession(entry, body)) {
             inbox.withdraw(entry.id, 'orch_session_changed');
@@ -1033,17 +1063,19 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
               error_class: 'orch_session_changed',
             }, { traceparent: entry.traceparent });
             telemetry.counter?.('request.lost', 1, { error_class: 'orch_session_changed' });
-            if (active?.bridge?.inFlight?.requestId === entry.id) {
-              active.bridge.retire('session_changed'); active.bridge.scheduleFollowUp();
-            }
-            if (active?.started && !active.closing && !active.ended) {
-              active.bridge?.enqueueNotice({
-                key: `voice_lost_${entry.id}`,
-                delegationId: null,
-                content: 'I lost track of that, please ask again.',
-                priority: 'urgent',
-                eventId: `voice_lost_${entry.id}`,
-              });
+            if (entry.kind !== 'typed') {
+              if (active?.bridge?.inFlight?.requestId === entry.id) {
+                active.bridge.retire('session_changed'); active.bridge.scheduleFollowUp();
+              }
+              if (active?.started && !active.closing && !active.ended) {
+                active.bridge?.enqueueNotice({
+                  key: `voice_lost_${entry.id}`,
+                  delegationId: null,
+                  content: 'I lost track of that, please ask again.',
+                  priority: 'urgent',
+                  eventId: `voice_lost_${entry.id}`,
+                });
+              }
             }
             void delivery.poll();
             return { status: 409, body: { accepted: false, reason: 'session_changed', error: 'Orchestrator session changed' } };
@@ -1055,6 +1087,20 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
           sessionId = entry.sessionId;
           if (orchSessionId && entry.orch_session_id !== orchSessionId) {
             inbox.transition(entry.id, entry.state, { orch_session_id: orchSessionId });
+          }
+          if (entry.kind === 'typed') {
+            const replyText = truncateTypedReply(body.message);
+            const result = inbox.answer(entry.id, {
+              replyText,
+              spokenText: null,
+              replyState: 'text_only',
+              replySpoken: false,
+              late: false,
+              failed: body.failed === true,
+              error: body.failed ? body.error || 'unknown' : null,
+            });
+            void delivery.poll();
+            return { status: 200, body: { ok: true, ...result } };
           }
           const spokenText = body.failed ? 'I hit an error — check chat for details.'
             : spokenReply(body.message, config.maxCommentaryChars);
@@ -1103,7 +1149,8 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
           const validItem = item => item && typeof item.id === 'string' && /^[A-Za-z0-9_-]+$/.test(item.id) && typeof item.message === 'string';
           if ((body.reply && !validItem(body.reply)) || body.updates.some(item => !validItem(item))) throw new RequestError(400, 'Invalid batched hook reply');
           const identity = { sessionId: body.sessionId, terminalId: body.terminalId, interactivePid: body.interactivePid,
-            hookEvent: body.hookEvent, orch_session_id: body.orch_session_id };
+            hookEvent: body.hookEvent, orch_session_id: body.orch_session_id,
+            ...(typeof body.promptId === 'string' ? { promptId: body.promptId } : {}) };
           const reply = body.reply ? processItem({ ...body.reply, ...identity, update: false }) : null;
           const updates = body.updates.map(item => processItem({ ...item, ...identity, update: true }));
           const accepted = [reply, ...updates].some(result => result?.body.accepted === true);
@@ -1118,8 +1165,11 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
         await canvasHandler.handleRequest(req, res, pathname);
         return;
       }
-      if (listener === 'loopback' && !(await authorizeRequest(req)).ok) {
-        req.resume(); json(res, 403, { error: 'forbidden' }); return;
+      if (listener === 'loopback') {
+        authResult = await authorizeRequest(req);
+        if (!authResult.ok) {
+          req.resume(); json(res, 403, { error: 'forbidden' }); return;
+        }
       }
       if (pathname === '/api/settings') {
         if (!['GET', 'POST'].includes(req.method)) {
@@ -1162,11 +1212,16 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
         json(res, confirmed ? 200 : 504, { ok: confirmed, closed: confirmed }); return;
       }
       const methods = { '/': 'GET', '/api/health': 'GET', '/api/history': 'GET', '/api/inbox': 'GET', '/api/todoit': 'GET',
-        '/api/assets/version': 'GET', '/api/assets/events': 'GET', '/api/session': 'POST' };
+        '/api/assets/version': 'GET', '/api/assets/events': 'GET', '/api/session': 'POST', '/api/orch/message': 'POST' };
       if (!Object.hasOwn(methods, pathname)) {
         req.resume(); json(res, 404, { error: 'Not found' });
       } else if (req.method !== methods[pathname]) {
         req.resume(); json(res, 405, { error: 'Method not allowed' }, { Allow: methods[pathname] });
+      } else if (pathname === '/api/orch/message') {
+        const result = await typedMessageHandler.handle(req, { listener, authResult, readJson });
+        if (result.requestId) requestId = result.requestId;
+        if (result.errorClass) httpErrorClass = result.errorClass;
+        json(res, result.status, result.body, result.headers);
       } else if (pathname === '/') {
         const html = dashboardAssets.html();
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': csp }); res.end(html);
@@ -1179,16 +1234,30 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
         dashboardAssets.subscribe(res);
       } else if (pathname === '/api/inbox') {
         quietStatusPoll = true;
+        const sinceParam = new URL(req.url, 'http://localhost').searchParams.get('since');
         const snapshotAtMs = now();
         const sentAtMs = new Map(clientMode ? sentEscalations(stateDir, snapshotAtMs, config.escalationUpdateTtlMs).map(record => [record.id, record.atMs]) : []);
-        const entries = (inbox?.snapshot() ?? []).map(entry => ({ id: entry.id, sessionId: entry.sessionId ?? null, createdAtMs: entry.createdAtMs,
+        let rawEntries, cursor = null, reset;
+        if (sinceParam !== null && inbox) {
+          inbox.expire();
+          const delta = inbox.changedSince(sinceParam);
+          rawEntries = delta.entries;
+          cursor = delta.cursor;
+          reset = delta.reset;
+        } else {
+          rawEntries = inbox?.snapshot() ?? [];
+          cursor = inbox?.cursor() ?? null;
+        }
+        const entries = rawEntries.map(entry => ({ id: entry.id, kind: entry.kind === 'typed' ? 'typed' : 'voice',
+          sessionId: entry.sessionId ?? null, createdAtMs: entry.createdAtMs,
           escalated: sentAtMs.has(entry.id), escalationSentAtMs: sentAtMs.get(entry.id) ?? null,
           transcript: entry.transcript, state: entry.state,
           replyText: entry.state === 'answered' ? entry.replyText ?? null : null,
           replySpoken: entry.state === 'answered' ? Boolean(entry.replySpoken) : null,
           replyState: entry.state === 'answered' ? entry.replyState ?? null : null,
+          ...(entry.state === 'withdrawn' && entry.reason ? { reason: entry.reason } : {}),
           ...(entry.updates?.length ? { updates: entry.updates } : {}) }));
-        json(res, 200, { entries });
+        json(res, 200, { entries, ...(cursor !== null ? { cursor } : {}), ...(sinceParam !== null ? { reset } : {}) });
       } else if (pathname === '/api/todoit') {
         quietStatusPoll = true;
         const rows = await readTodoitQueue({ bin: config.todoitBin, timeoutMs: config.todoitTimeoutMs, execFileImpl: todoitExecFileImpl });
@@ -1199,7 +1268,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
         if (!Number.isInteger(limit) || limit < 1 || limit > 200 || !Number.isFinite(since) || since < 0) {
           throw new RequestError(400, 'Invalid history query');
         }
-        const fields = ['id', 'seq', 'state', 'createdAtMs', 'deliveredAtMs', 'ackedAtMs', 'answeredAtMs',
+        const fields = ['id', 'kind', 'seq', 'state', 'createdAtMs', 'deliveredAtMs', 'ackedAtMs', 'answeredAtMs',
           'transcript', 'spokenText', 'replyText', 'replySpoken', 'replyState', 'replyPriority',
           'replyQueuedAtMs', 'replySpokenAtMs', 'late', 'lateSurfacedAtMs', 'failed', 'error', 'reason', 'updates'];
         const entries = (inbox?.history({ limit, since }) ?? []).map(entry =>

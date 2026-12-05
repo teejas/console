@@ -27,7 +27,7 @@ export const VOICE_SAFE_ATTRIBUTE_KEYS = Object.freeze([
   'voice.telemetry_enabled', 'voice.tailnet_tls_enabled', 'voice.session_active',
   'voice.alert_target_kind', 'voice.alert_decision',
   'voice.reply_kind', 'reply.attempt', 'escalation_dispatch_ms', 'escalation_e2e_ms',
-  'client.source',
+  'client.source', 'typed.outcome', 'typed.request_id',
 ]);
 export const ORCH_SAFE_ATTRIBUTE_KEYS = Object.freeze([
   ...COMMON_SAFE_ATTRIBUTE_KEYS,
@@ -53,5 +53,5 @@ export const METRIC_IDENTIFIER_KEYS = Object.freeze([
   'task.id', 'parent_task.id', 'prompt.id', 'tool_use_id', 'session.id',
   'branch.hash', 'hc.terminal', 'worker.session_id',
   'voice.request_id', 'correlation_id', 'voice.session_id',
-  'voice.delivery_target', 'voice.announcer_target',
+  'voice.delivery_target', 'voice.announcer_target', 'typed.request_id',
 ]);

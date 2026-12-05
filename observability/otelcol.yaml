@@ -210,6 +210,7 @@ processors:
           - delete_key(resource.attributes, "voice.session_id")
           - delete_key(resource.attributes, "voice.delivery_target")
           - delete_key(resource.attributes, "voice.announcer_target")
+          - delete_key(resource.attributes, "typed.request_id")
       - context: datapoint
         statements:
           - delete_key(datapoint.attributes, "task.id")
@@ -225,6 +226,7 @@ processors:
           - delete_key(datapoint.attributes, "voice.session_id")
           - delete_key(datapoint.attributes, "voice.delivery_target")
           - delete_key(datapoint.attributes, "voice.announcer_target")
+          - delete_key(datapoint.attributes, "typed.request_id")
       - context: scope
         statements:
           - set(scope.attributes, nil)
@@ -312,6 +314,8 @@ processors:
       - escalation_dispatch_ms
       - escalation_e2e_ms
       - client.source
+      - typed.outcome
+      - typed.request_id
       - hc.terminal
       - task.id
       - parent_task.id

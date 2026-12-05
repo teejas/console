@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { closeSync, constants, fchmodSync, fstatSync, openSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { loadPrivateFile } from './config.mjs';
@@ -8,7 +9,8 @@ export const RETENTION_MS = 86_400_000;
 export const PENDING_TTL_MS = DEFAULT_SETTINGS.pendingTtlMs;
 export const DELIVERED_TTL_MS = 1_800_000;
 const liveStates = new Set(['pending', 'delivered', 'acked']);
-const unsurfacedExcludedReplyStates = new Set(['spoken', 'withdrawn', 'superseded', 'stale', 'surfaced_silent']);
+const unsurfacedExcludedReplyStates = new Set(['spoken', 'withdrawn', 'superseded', 'stale', 'surfaced_silent', 'text_only']);
+const validPromptId = value => typeof value === 'string' && value.length > 0 && value.length <= 256;
 
 export function effectiveState(entry, now = Date.now(), { pendingTtlMs = PENDING_TTL_MS,
   deliveredTtlMs = DELIVERED_TTL_MS } = {}) {
@@ -30,7 +32,7 @@ export function readInbox(stateDir) {
   for (const line of lines) {
     if (!line) continue;
     const event = JSON.parse(line);
-    if (event.op === 'create') entries.set(event.id, { ...event });
+    if (event.op === 'create') entries.set(event.id, { ...event, kind: event.kind === 'typed' ? 'typed' : 'voice' });
     else if (event.op === 'transition' && entries.has(event.id)) Object.assign(entries.get(event.id), event);
     else throw new Error('Invalid inbox event');
   }
@@ -52,6 +54,10 @@ export class VoiceInbox {
     ensureStateDirectory(stateDir);
     this.file = path.join(stateDir, 'inbox.jsonl');
     this.flag = path.join(stateDir, 'pending.flag');
+    this.typedFlag = path.join(stateDir, 'typed-live.flag');
+    this.bootId = randomBytes(8).toString('hex');
+    this.changeSeq = 0;
+    this.entryChangeSeq = new Map();
     this.entries = new Map(); this.sequence = 0;
     if (initialize) this.initialize();
   }
@@ -66,6 +72,7 @@ export class VoiceInbox {
       this.entries = new Map();
     }
     this.sequence = Math.max(0, ...[...this.entries.values()].map(entry => entry.seq));
+    this.entryChangeSeq = new Map([...this.entries.keys()].map(id => [id, this.changeSeq]));
     this.compact(); // Also repairs a torn trailing append before any new writes.
   }
 
@@ -79,8 +86,9 @@ export class VoiceInbox {
       writeFileSync(fd, `${JSON.stringify(event)}\n`);
     } finally { closeSync(fd); }
     const prevState = event.op === 'create' ? null : this.entries.get(event.id)?.state ?? null;
-    if (event.op === 'create') this.entries.set(event.id, { ...event });
+    if (event.op === 'create') this.entries.set(event.id, { ...event, kind: event.kind === 'typed' ? 'typed' : 'voice' });
     else Object.assign(this.entries.get(event.id), event);
+    this.entryChangeSeq.set(event.id, ++this.changeSeq);
     this.syncFlag();
     const entry = this.entries.get(event.id);
     if (this.telemetry && entry && (event.op === 'create' || prevState !== event.state)) {
@@ -101,8 +109,27 @@ export class VoiceInbox {
   }
 
   syncFlag() {
-    if ([...this.entries.values()].some(entry => this.state(entry) === 'pending')) writePrivateText(this.flag, '');
+    const entries = [...this.entries.values()];
+    if (entries.some(entry => this.state(entry) === 'pending')) writePrivateText(this.flag, '');
     else { try { unlinkSync(this.flag); } catch (error) { if (error.code !== 'ENOENT') throw error; } }
+    if (entries.some(entry => entry.kind === 'typed' && liveStates.has(this.state(entry)))) writePrivateText(this.typedFlag, '');
+    else { try { unlinkSync(this.typedFlag); } catch (error) { if (error.code !== 'ENOENT') throw error; } }
+  }
+
+  cursor() { return `${this.bootId}:${this.changeSeq}`; }
+
+  changedSince(cursor) {
+    const match = typeof cursor === 'string' ? /^([a-f0-9]+):(\d+)$/.exec(cursor) : null;
+    const sinceSeq = match ? Number(match[2]) : NaN;
+    if (!match || match[1] !== this.bootId || !Number.isSafeInteger(sinceSeq) || sinceSeq < 0 || sinceSeq > this.changeSeq) {
+      return { reset: true, cursor: this.cursor(), entries: this.snapshot() };
+    }
+    const cutoff = this.now() - RETENTION_MS;
+    const entries = [...this.entries.values()]
+      .filter(entry => entry.createdAtMs > cutoff && (this.entryChangeSeq.get(entry.id) ?? 0) > sinceSeq)
+      .sort((a, b) => b.seq - a.seq)
+      .map(entry => ({ ...entry, state: this.state(entry) }));
+    return { reset: false, cursor: this.cursor(), entries };
   }
 
   state(entry) { return effectiveState(entry, this.now(), this); }
@@ -113,7 +140,7 @@ export class VoiceInbox {
     }
   }
 
-  create({ id, sessionId, transcript, supersedesId = null, followUpTo = null, settings = undefined, traceparent = undefined, correlation_id = undefined, targetName = undefined }) {
+  create({ id, kind = 'voice', sessionId, transcript, supersedesId = null, followUpTo = null, settings = undefined, traceparent = undefined, correlation_id = undefined, targetName = undefined }) {
     this.expire();
     if (this.entries.has(id)) throw new Error('Duplicate voice request');
     for (const entry of this.entries.values()) {
@@ -121,7 +148,8 @@ export class VoiceInbox {
         this.withdraw(entry.id, 'superseded');
       }
     }
-    return this.append({ op: 'create', id, seq: ++this.sequence, sessionId, createdAtMs: this.now(),
+    const normalizedKind = kind === 'typed' ? 'typed' : 'voice';
+    return this.append({ op: 'create', id, kind: normalizedKind, seq: ++this.sequence, sessionId, createdAtMs: this.now(),
       state: 'pending', targetName, updates: [], transcript, supersedesId, followUpTo, ...(settings ? { settings } : {}),
       ...(traceparent ? { traceparent, correlation_id } : {}), replyText: null, spokenText: null,
       replySpoken: false, replyState: null, replyPriority: null, replyQueuedAtMs: null, replySpokenAtMs: null,
@@ -158,7 +186,8 @@ export class VoiceInbox {
     if (previousState !== 'delivered') return { valid: false, state: previousState, reason: entry?.reason ?? null };
     if (entry.orchSessionId && !sameSession(entry, identity)) return { valid: false, state: previousState, reason: entry?.reason ?? null };
     this.transition(id, 'acked', { deliveredAtMs: entry.deliveredAtMs ?? this.now(), ackedAtMs: this.now(),
-      orchSessionId: identity.sessionId, terminalId: identity.terminalId, interactivePid: identity.interactivePid });
+      orchSessionId: identity.sessionId, terminalId: identity.terminalId, interactivePid: identity.interactivePid,
+      ...(validPromptId(identity.promptId) ? { orchPromptId: identity.promptId } : {}) });
     return { valid: true, state: previousState, reason: entry?.reason ?? null, entry };
   }
 
@@ -169,7 +198,8 @@ export class VoiceInbox {
         || !identity?.sessionId || entry.terminalId !== identity.terminalId
         || [...this.entries.values()].some(other => other.id !== id && ['delivered', 'acked'].includes(this.state(other)))) return false;
     this.transition(id, 'acked', { ackedAtMs: this.now(), reason: null,
-      orchSessionId: identity.sessionId, interactivePid: identity.interactivePid });
+      orchSessionId: identity.sessionId, interactivePid: identity.interactivePid,
+      ...(validPromptId(identity.promptId) ? { orchPromptId: identity.promptId } : {}) });
     return true;
   }
 
@@ -234,6 +264,7 @@ export class VoiceInbox {
   unspokenPriorReplies(sessionId, limit = 5) {
     return this.history({ limit: 200 })
       .filter(entry => entry.state === 'answered'
+        && entry.kind !== 'typed'
         && entry.replySpoken !== true
         && entry.lateSurfacedAtMs == null
         && (sessionId == null || entry.sessionId !== sessionId)
@@ -245,6 +276,7 @@ export class VoiceInbox {
 
   unspokenUpdates(sessionId, limit = 5) {
     return this.history({ limit: 200 }).filter(entry => entry.state === 'answered'
+      && entry.kind !== 'typed'
       && (sessionId == null || entry.sessionId !== sessionId))
       .flatMap(entry => (entry.updates ?? []).filter(update => update.replySpoken === false
         && update.surfacedAtMs == null && update.replyState !== 'surfaced_silent' && Boolean(update.spokenText))
@@ -255,6 +287,7 @@ export class VoiceInbox {
   queuedReplies(sessionId) {
     return this.history({ limit: 200 })
       .filter(entry => entry.state === 'answered'
+        && entry.kind !== 'typed'
         && entry.replySpoken !== true
         && (!sessionId || entry.sessionId === sessionId)
         && (entry.replyState == null || entry.replyState === 'queued' || entry.replyState === 'draining')
@@ -275,6 +308,9 @@ export class VoiceInbox {
 
   compact() {
     this.entries = new Map([...this.entries].filter(([, entry]) => entry.createdAtMs > this.now() - RETENTION_MS));
+    for (const id of this.entryChangeSeq.keys()) {
+      if (!this.entries.has(id)) this.entryChangeSeq.delete(id);
+    }
     const events = [...this.entries.values()].map(entry => ({ ...entry, op: 'create' }));
     writePrivateText(this.file, events.map(event => `${JSON.stringify(event)}\n`).join(''));
     this.expire(); this.syncFlag();

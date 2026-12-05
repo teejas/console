@@ -801,3 +801,29 @@ waits expire after 2.5 seconds; tab switches cancel them immediately so a
 non-acking frame cannot block upward page sync. The sequence counter persists
 across server restarts. Re-render, expiry and close
 invalidate pending delivery. Navigation adds no model call or speech authority.
+
+## Typed requests
+
+The dashboard includes a typed chat box (`#askForm` and `#typedThread` in the Conversation panel) that sends requests directly to the orchestrator (`POST /api/orch/message`) without starting a voice call.
+
+### Flow and queue semantics
+
+- Each accepted request is stored in `inbox.jsonl` with `kind: 'typed'`, id `t-<uuid>`, and `sessionId: null`. It shares the existing FIFO queue, hc/socket delivery, and hook acknowledgement binding.
+- Delivery tags the preview `[typed:<id>] <single-line preview>` (newlines and whitespace runs are collapsed before the 300-character slice so paste-collapse cannot hide the tag).
+- `UserPromptSubmit` (`inject-voice-inbox.mjs`) acknowledges the entry and injects the server-stored text under `AUTHORITATIVE TYPED MESSAGE:` with authority-narrowing and no-laundering instructions (`voice/hooks/typed-reminder.mjs`). If acknowledgement fails for a `[typed:]` prompt, the hook blocks it rather than letting the bare preview through.
+- `Stop` (`stop-voice-reply.mjs`) reads the inbox only when `typed-live.flag` exists, there is no `[voice-reply:]` tag, and the event is not `StopFailure`. It matches only an `acked` (never `delivered`) typed entry bound to the same session and prompt, and posts the turn's final message with `matchedBy: 'typed-binding'`.
+- Typed replies are stored text-only (`replyState: 'text_only'`, `spokenText: null`, truncated at 32 KiB with a terminal pointer) and are never spoken or queued as spoken notices.
+- `GET /api/inbox?since=<bootId>:<seq>` supports cursor-based incremental polling; a `bootId` mismatch after a server restart returns a full `reset: true` snapshot so open dashboards recover without reloading. `inbox-check --recent` includes each entry's `kind`.
+
+### Trust boundary and limits
+
+- By default, `POST /api/orch/message` accepts only direct loopback requests authorized as `via: 'localhost'` with exact Host/Origin, `Content-Type: application/json`, and browser Fetch Metadata (`Sec-Fetch-Site: same-origin`, `Sec-Fetch-Mode: cors`, `Sec-Fetch-Dest: empty`). Requests over the tailnet TLS listener or proxied via `tailscale serve` (`ALLOW_TAILSCALE=1`) return `403 typed_tailnet_disabled` unless `VOICE_TYPED_TAILNET=1` is explicitly set in the server environment (it is deliberately not exposed in `/api/settings`).
+- The route requires `VOICE_MODE=client` and `VOICE_ORCH_TERMINAL=orch` (returns `409 typed_requires_orch_target` otherwise). Requests are rate-limited (burst 3, 6/min, `Retry-After` on 429), deduplicated by UUID v4 `clientNonce` for 10 minutes, NFC-normalized, capped at 4 000 characters, and reject control characters other than `\n` and `\t` (blocking ESC / bracketed-paste breakout).
+- **Real boundary:** loopback proves a local client reached the route, not that a human typed the text. Any process on the host can reach loopback (and any same-user process can already drive `orch` via `hc`). With `VOICE_TYPED_TAILNET=1`, any process on an allowed tailnet device can also reach it.
+- Because of that boundary, typed requests carry authority for ordinary work only. They never by themselves authorize pushes, merges, merge-queue adds, PR approvals, lgtm/ship-it relays, posting as the operator, answering permission prompts or a managed session's question dialog, prod/staging/infra actions, or any hard-to-undo or outward-facing actions; those require `AskUserQuestion` confirmation first. Typed requests also cannot launder authority: they never close `decide:` rows, never edit `CLAUDE.md`, memory, settings, hooks or permission rules, and any note or todoit change they cause is tagged `(typed, unconfirmed)`. The same limits apply to delegated work.
+- Canvas frames cannot create typed entries, and canvas actions containing `[typed:` or `AUTHORITATIVE TYPED MESSAGE` are rejected with 400.
+
+### Operational notes
+
+- **Interrupted turns:** when a typed turn is interrupted (for example, with Escape) and a subsequent untagged prompt starts a new turn (new `prompt_id`), the server withdraws the stale `acked` typed entry as `interrupted` so the queue unblocks and no later `Stop` can bind to it. If you type "continue" in the terminal after an Escape, the dashboard shows `interrupted, resend` and the orchestrator's eventual answer appears only in the terminal. Terminal input queued while a typed turn is still running carries the active turn's `prompt_id` and does not withdraw the live entry.
+- **Blocking Stop hooks:** if another `Stop` hook blocks a turn's stop, the first final message is recorded as the typed answer and any later stop message is dropped as a duplicate (matching the existing voice path behavior).

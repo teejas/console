@@ -19,6 +19,7 @@ test('configuration defaults and explicit overrides', () => {
   assert.equal(loadConfig({ VOICE_BLOCKED_TERMINAL: 'controller' }).blockedTerminal, 'controller');
   assert.equal(config.responsesModel, 'gpt-6-luna');
   assert.equal(config.allowTailscale, false);
+  assert.equal(config.typedTailnet, false);
   assert.equal(config.maxSessionMs, 10_800_000);
   assert.equal(config.settingsPath, path.join(os.homedir(), '.config/console-voice/settings.json'));
   assert.equal(loadConfig({ VOICE_SETTINGS_PATH: '/fake/settings.json' }).settingsPath, '/fake/settings.json');
@@ -26,7 +27,7 @@ test('configuration defaults and explicit overrides', () => {
     VOICE_RESPONSES_MODEL: 'test-model', OPENAI_KEY_FILE: '/fake/key', ALLOW_TAILSCALE: '1',
     ALLOWED_TAILSCALE_LOGIN: 'USER@EXAMPLE.COM', TAILSCALE_HOST: 'voice.example.test', VOICE_STATE_DIR: '/fake/state', VOICE_MAX_SESSION_MS: '60000' }), {
     host: '127.0.0.1', port: 0, mode: 'client', todoitBin: 'todoit', todoitTimeoutMs: 5000, voice: 'test-voice', responsesModel: 'test-model',
-    keyPath: '/fake/key', allowTailscale: true, allowedTailscaleLogin: 'user@example.com', escalationUpdateTtlMs: 14400000, orchTransport: 'hc', socketTimeoutMs: 5000, orchestratorTerminal: 'orch', blockedTerminal: 'orch', hcBin: 'hc',
+    keyPath: '/fake/key', allowTailscale: true, typedTailnet: false, allowedTailscaleLogin: 'user@example.com', escalationUpdateTtlMs: 14400000, orchTransport: 'hc', socketTimeoutMs: 5000, orchestratorTerminal: 'orch', blockedTerminal: 'orch', hcBin: 'hc',
     tailscaleHost: 'voice.example.test',
     tailnetTls: { enabled: false, bindHost: '', port: 4792, certPath: '/fake/state/tls/leaf.pem',
       keyPath: '/fake/state/tls/leaf.key', tailscaleBin: 'tailscale', whoisTimeoutMs: 2000, whoisCacheTtlMs: 30000 },

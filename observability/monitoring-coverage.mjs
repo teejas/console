@@ -1194,6 +1194,46 @@ async function blockedAlertsScenario(env) {
   return () => telemetry.close();
 }
 
+/** @param {NodeJS.ProcessEnv} env */
+async function typedMessageScenario(env) {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'console-monitoring-typed-'));
+  const token = 'fake-monitoring-typed-token';
+  writeFileSync(path.join(stateDir, 'hook-token'), token, { mode: 0o600 });
+  const telemetry = createTelemetry({ env });
+  const server = createAppServer({
+    readManagedTerminalsImpl: async () => [],
+    config: loadConfig({ PORT: '0', VOICE_MODE: 'client', VOICE_STATE_DIR: stateDir,
+      VOICE_SETTINGS_PATH: path.join(stateDir, 'settings.json'), VOICE_ORCH_TERMINAL: 'orch' }),
+    apiKey: 'fake-monitoring-api-key', hookToken: token, telemetry, log: () => {},
+    transport: { send: async () => ({ status: 'busy' }), close: () => {} },
+  });
+  const cleanup = async () => {
+    await server.shutdown();
+    await new Promise(resolve => { server.close(() => resolve(undefined)); server.closeAllConnections(); });
+    rmSync(stateDir, { recursive: true, force: true });
+  };
+  try {
+    server.listen(0, '127.0.0.1'); await once(server, 'listening');
+    const port = /** @type {import('node:net').AddressInfo} */ (server.address()).port;
+    const origin = `http://127.0.0.1:${port}`;
+    const response = await fetch(`${origin}/api/orch/message`, {
+      method: 'POST',
+      headers: {
+        Origin: origin,
+        'Content-Type': 'application/json',
+        'Sec-Fetch-Site': 'same-origin',
+        'Sec-Fetch-Mode': 'cors',
+        'Sec-Fetch-Dest': 'empty',
+      },
+      body: JSON.stringify({ text: 'Synthetic typed message text', clientNonce: randomUUID() }),
+    });
+    assert.equal(response.status, 202);
+    await response.json();
+    await telemetry.flush();
+    return cleanup;
+  } catch (error) { await cleanup(); throw error; }
+}
+
 // Each scenario drives real code with the given environment.
 /** @type {Record<string, (env: NodeJS.ProcessEnv) => void | (() => void | Promise<void>) | Promise<void | (() => void | Promise<void>)>>} */
 export const scenarios = {
@@ -1213,6 +1253,7 @@ export const scenarios = {
   'voice-bridge-events': env => bridgeEventsScenario(env),
   'voice-inbox-transport': env => inboxTransportScenario(env),
   'voice-settings-canvas-hooks': env => settingsCanvasHooksScenario(env),
+  'voice-typed-message': env => typedMessageScenario(env),
   'voice-tailnet-auth-denied': env => tailnetScenario(env, 'denied'),
   'voice-tailnet-whois-failed': env => tailnetScenario(env, 'failed'),
   'voice-tls-cert-expiring': env => tailnetScenario(env, 'expiring'),

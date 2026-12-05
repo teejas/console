@@ -19,7 +19,8 @@ export async function checkInbox(args, { env = process.env, now = Date.now } = {
         .sort((a, b) => b.seq - a.seq).slice(0, Math.min(requested, 20));
       const result = [];
       for (const entry of recent) {
-        const item = { id: entry.id, seq: entry.seq, state: effectiveState(entry, now(), ttl),
+        const item = { id: entry.id, seq: entry.seq, kind: entry.kind === 'typed' ? 'typed' : 'voice',
+          state: effectiveState(entry, now(), ttl),
           transcript: entry.transcript, replyText: entry.replyText };
         if (Buffer.byteLength(JSON.stringify([...result, item])) > 8192) break;
         result.push(item);

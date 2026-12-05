@@ -40,6 +40,8 @@
     #blockedBanner { margin: 16px 0; padding: 12px 16px; border: 1px solid rgba(169,77,85,var(--tint-alpha)); border-radius: 4px; background: rgba(58,31,34,var(--tint-alpha)); color: #ffd9d9; }
     #notice, #desktopNotice, #microphoneNotice { min-height: 22px; margin: 16px 0; color: #f19a9a; font-size: 14px; }
     .conversation-panel h2 { margin-bottom: 12px; } #conversation { display: flex; flex-direction: column; gap: 14px; min-height: 440px; max-height: 840px; overflow: auto; padding-right: 4px; }
+    #conversation:empty { min-height: 0; }
+    #conversation:empty + .typed-thread { margin-top: 4px; padding-top: 0; border-top: 0; }
     #conversationEmpty { color: var(--quiet); font-size: 14px; margin-bottom: 10px; }
     .message { display: flex; flex-direction: column; gap: 4px; align-items: flex-start; } .message.input { align-items: flex-end; }
     .bubble { max-width: min(80%, 640px); background: var(--assistant); border: 1px solid var(--border-soft); padding: 10px 14px; border-radius: 4px; white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -71,6 +73,17 @@
     .state-delivered { background: var(--highlight); color: var(--secondary); } .state-acked { background: var(--highlight); color: var(--heading); }
     .state-answered, .urgency-done { background: rgba(23,58,46,var(--tint-alpha)); color: #6ee7b7; } .urgency-overdue { background: rgba(58,31,34,var(--tint-alpha)); color: #ffd9d9; }
     .state-unread { background: var(--highlight); color: #ffd9a8; }
+    .state-typed { background: rgba(47,111,214,var(--tint-alpha)); color: #d8e9ff; }
+    .state-interrupted, .state-withdrawn, .state-expired { background: rgba(58,31,34,var(--tint-alpha)); color: #ffd9d9; }
+    .typed-thread { display: flex; flex-direction: column; gap: 12px; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border-soft); max-height: 480px; overflow: auto; }
+    .typed-turn { display: flex; flex-direction: column; gap: 8px; }
+    .typed-meta { display: inline-flex; align-items: center; gap: 8px; }
+    .ask-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border-soft); }
+    #askInput { flex: 1 1 260px; min-height: 44px; max-height: 180px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 4px; background: var(--control); color: var(--primary); font: inherit; resize: none; overflow-y: auto; line-height: 1.45; }
+    #askInput:focus-visible { outline: 2px solid #8fb8ff; outline-offset: 2px; }
+    #askSend { background: rgba(47,111,214,var(--tint-alpha)); border-color: rgba(125,180,255,var(--border-strong-alpha)); color: #ffffff; }
+    .ask-status { flex: 1 0 100%; min-height: 18px; font-size: 13px; color: var(--muted); }
+    .ask-status.panel-error { color: #f19a9a; }
     .queue-row.attention { margin: 5px 0; padding: 12px; border: 1px solid rgba(125,180,255,calc(var(--border-alpha) * 2 / 3)); border-left: 3px solid rgba(127,166,224,var(--tint-alpha)); border-radius: 4px; background: var(--highlight); }
     #todoitQueue .queue-row { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 8px; padding: 4px 6px; font-size: 13px; line-height: 1.35; }
     #todoitQueue .queue-row.attention { margin: 2px 0; }
@@ -116,6 +129,12 @@
       <section class="panel conversation-panel" aria-labelledby="conversationTitle">
         <h2 id="conversationTitle">Conversation</h2><p id="conversationEmpty">Your conversation will appear here.</p>
         <div id="conversation" role="log" aria-live="off" aria-label="Conversation thread"></div>
+        <div id="typedThread" class="typed-thread" role="log" aria-live="polite" aria-label="Typed requests" hidden></div>
+        <form id="askForm" class="ask-form" novalidate>
+          <textarea id="askInput" rows="1" maxlength="4000" placeholder="Ask your orchestrator… (Enter to send, Shift+Enter for newline)" aria-label="Ask your orchestrator"></textarea>
+          <button id="askSend" type="submit">Send</button>
+          <p id="askStatus" class="ask-status" role="status" aria-live="polite"></p>
+        </form>
         <p class="session-details" hidden>Session: <span id="session">—</span></p>
       </section>
       <details id="inboxPanel" class="panel dashboard-panel" open>
@@ -443,12 +462,17 @@ function renderInbox(entries) {
     if (rec.time.dateTime !== iso) rec.time.dateTime = iso;
     setText(rec.time, date.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }));
     setClass(rec.state, `state-pill state-${entry.state}`); setText(rec.state, entry.state);
+    if (entry.kind === 'typed') {
+      if (!rec.typed) { rec.typed = document.createElement('span'); rec.typed.className = 'state-pill state-typed';
+        rec.typed.textContent = 'typed'; rec.heading.append(rec.typed); }
+    } else if (rec.typed) { removeNode(rec.heading, rec.typed); rec.typed = null; }
     if (entry.escalated === true) {
       if (!rec.escalated) { rec.escalated = document.createElement('span'); rec.escalated.className = 'state-pill';
         rec.escalated.textContent = 'escalated'; rec.heading.append(rec.escalated); }
     } else if (rec.escalated) { removeNode(rec.heading, rec.escalated); rec.escalated = null; }
 
-    if (entry.state === 'answered' && (entry.replySpoken === false || entry.updates?.some(update => update.replyState === 'queued'))) {
+    if (entry.state === 'answered' && entry.kind !== 'typed' && entry.replyState !== 'text_only'
+        && (entry.replySpoken === false || entry.updates?.some(update => update.replyState === 'queued'))) {
       if (!rec.unread) {
         rec.unread = document.createElement('span'); rec.unread.className = 'state-pill state-unread';
         rec.unread.textContent = 'unread';
@@ -520,6 +544,223 @@ const dashboardPanels = {
   inbox: { url: '/api/inbox', field: 'entries', list: 'voiceInbox', status: 'inboxStatus', button: 'refreshInbox', render: renderInbox, cache: inboxRows },
   todoit: { url: '/api/todoit', field: 'rows', list: 'todoitQueue', status: 'todoitStatus', button: 'refreshTodoit', render: renderTodoit, cache: todoitRows },
 };
+const inboxEntriesById = new Map();
+let inboxCursor = null;
+const typedRows = new Map();
+const trackedTypedDeadlines = new Map();
+let askSending = false;
+let askPollTimer = null;
+const TYPED_FAST_POLL_MS = 1500;
+const TYPED_FAST_POLL_WINDOW_MS = 120_000;
+const TYPED_TERMINAL_STATES = new Set(['answered', 'expired', 'withdrawn']);
+
+function typedStateLabel(entry) {
+  if (entry.state === 'pending') return { pill: 'queued', cls: 'state-pending', note: '' };
+  if (entry.state === 'delivered') return { pill: 'sent', cls: 'state-delivered', note: '' };
+  if (entry.state === 'acked') return { pill: 'working', cls: 'state-acked', note: '' };
+  if (entry.state === 'answered') return { pill: 'answered', cls: 'state-answered', note: '' };
+  if (entry.state === 'expired') return { pill: 'expired', cls: 'state-expired', note: '' };
+  if (entry.state === 'withdrawn' && entry.reason === 'interrupted') {
+    return { pill: 'interrupted', cls: 'state-interrupted', note: 'interrupted, resend' };
+  }
+  if (entry.state === 'withdrawn' && entry.reason === 'orch_session_changed') {
+    return { pill: 'withdrawn', cls: 'state-withdrawn', note: 'lost, please resend' };
+  }
+  return { pill: 'withdrawn', cls: 'state-withdrawn', note: '' };
+}
+
+function renderTypedThread(entries) {
+  const container = $('typedThread');
+  if (!container) return;
+  const typed = entries
+    .filter(entry => entry && entry.kind === 'typed' && typeof entry.id === 'string')
+    .sort((a, b) => a.createdAtMs - b.createdAtMs || a.id.localeCompare(b.id))
+    .slice(-20);
+  container.hidden = typed.length === 0;
+  if (typed.length > 0 && $('conversationEmpty')) $('conversationEmpty').hidden = true;
+  const ordered = [];
+  for (const entry of typed) {
+    let rec = typedRows.get(entry.id);
+    if (!rec) {
+      const turn = document.createElement('div'); turn.className = 'typed-turn';
+      turn.setAttribute('data-id', entry.id);
+      const userMsg = document.createElement('div'); userMsg.className = 'message input';
+      const userBubble = document.createElement('div'); userBubble.className = 'bubble typed-prompt';
+      const meta = document.createElement('div'); meta.className = 'stamp typed-meta';
+      const pill = document.createElement('span');
+      const note = document.createElement('span'); note.className = 'typed-note';
+      meta.append(pill, note);
+      userMsg.append(userBubble, meta);
+      turn.append(userMsg);
+      rec = { turn, userBubble, pill, note, replyMsg: null, replyBubble: null };
+      typedRows.set(entry.id, rec);
+    }
+    setText(rec.userBubble, entry.transcript);
+    const label = typedStateLabel(entry);
+    setClass(rec.pill, `state-pill ${label.cls}`);
+    setText(rec.pill, label.pill);
+    setText(rec.note, label.note);
+    if (entry.state === 'answered') {
+      if (!rec.replyMsg) {
+        const replyMsg = document.createElement('div'); replyMsg.className = 'message output';
+        const replyBubble = document.createElement('div'); replyBubble.className = 'bubble typed-reply';
+        const stamp = document.createElement('span'); stamp.className = 'stamp'; stamp.textContent = 'Orch';
+        replyMsg.append(replyBubble, stamp);
+        rec.turn.append(replyMsg);
+        rec.replyMsg = replyMsg; rec.replyBubble = replyBubble;
+      }
+      setText(rec.replyBubble, typeof entry.replyText === 'string' && entry.replyText ? entry.replyText : 'No reply text recorded.');
+    } else if (rec.replyMsg) {
+      removeNode(rec.turn, rec.replyMsg); rec.replyMsg = null; rec.replyBubble = null;
+    }
+    ordered.push([entry.id, rec.turn]);
+  }
+  const keepIds = new Set(ordered.map(([id]) => id));
+  for (const id of typedRows.keys()) if (!keepIds.has(id)) typedRows.delete(id);
+  reconcileList(container, ordered.map(([, node]) => node));
+}
+
+function syncTypedFastPoll(entries) {
+  const nowMs = Date.now();
+  const byId = new Map(entries.filter(entry => entry && typeof entry.id === 'string').map(entry => [entry.id, entry]));
+  for (const [id, deadline] of [...trackedTypedDeadlines]) {
+    const entry = byId.get(id);
+    if (nowMs >= deadline || (entry && TYPED_TERMINAL_STATES.has(entry.state))) {
+      trackedTypedDeadlines.delete(id);
+    }
+  }
+  if (trackedTypedDeadlines.size > 0 && askPollTimer === null) {
+    askPollTimer = setInterval(() => {
+      if (trackedTypedDeadlines.size === 0) { clearInterval(askPollTimer); askPollTimer = null; return; }
+      void loadInbox();
+    }, TYPED_FAST_POLL_MS);
+  } else if (trackedTypedDeadlines.size === 0 && askPollTimer !== null) {
+    clearInterval(askPollTimer); askPollTimer = null;
+  }
+}
+
+async function loadInbox({ manual = false } = {}) {
+  const panel = dashboardPanels.inbox;
+  if (panel.loading) return;
+  panel.loading = true;
+  if (manual) $(panel.button).disabled = true;
+  try {
+    const useSince = !manual && typeof inboxCursor === 'string' && inboxCursor.length > 0;
+    const url = useSince ? `${panel.url}?since=${encodeURIComponent(inboxCursor)}` : panel.url;
+    const response = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(8000) });
+    if (!response.ok) throw new Error();
+    const payload = await response.json();
+    const data = payload[panel.field];
+    if (!Array.isArray(data)) throw new Error();
+    const nextCursor = typeof payload.cursor === 'string' ? payload.cursor : null;
+    const isReset = !useSince || payload.reset === true || nextCursor === null;
+    if (isReset) {
+      inboxEntriesById.clear();
+      for (let i = 0; i < data.length; i++) {
+        const entry = data[i];
+        const key = typeof entry?.id === 'string' && entry.id ? entry.id : `idx:${i}`;
+        inboxEntriesById.set(key, entry);
+      }
+    } else if (data.length > 0) {
+      const cutoff = Date.now() - 86_400_000;
+      for (const entry of data) {
+        if (entry && typeof entry.id === 'string' && entry.id) inboxEntriesById.set(entry.id, entry);
+      }
+      for (const [id, entry] of inboxEntriesById) {
+        if (Number.isFinite(entry?.createdAtMs) && entry.createdAtMs <= cutoff) inboxEntriesById.delete(id);
+      }
+    }
+    inboxCursor = nextCursor;
+    const allEntries = [...inboxEntriesById.values()];
+    if (isReset || data.length > 0) {
+      const snapshot = JSON.stringify(allEntries);
+      if (snapshot !== panel.last) {
+        panel.render(allEntries);
+        renderTypedThread(allEntries);
+        panel.last = snapshot;
+      }
+    }
+    syncTypedFastPoll(allEntries);
+    setClass($(panel.status), 'explanation');
+  } catch {
+    panel.cache.clear(); reconcileList($(panel.list), []); panel.last = null; inboxCursor = null; inboxEntriesById.clear();
+    setText($(panel.status), 'Voice inbox is unavailable. Try Refresh.');
+    setClass($(panel.status), 'explanation panel-error');
+  } finally {
+    panel.loading = false;
+    if (manual) $(panel.button).disabled = false;
+  }
+}
+
+function randomUuidV4() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+  const hex = () => Math.floor(Math.random() * 0x10000).toString(16).padStart(4, '0');
+  const v = ((Math.floor(Math.random() * 4) + 8).toString(16)) + hex().slice(1);
+  return `${hex()}${hex()}-${hex()}-4${hex().slice(1)}-${v}-${hex()}${hex()}${hex()}`;
+}
+
+function resizeAskInput() {
+  const input = $('askInput');
+  if (!input || !input.style) return;
+  input.style.height = 'auto';
+  if (Number.isFinite(input.scrollHeight) && input.scrollHeight > 0) {
+    input.style.height = `${Math.min(input.scrollHeight, 180)}px`;
+  }
+}
+
+async function submitAskForm(event) {
+  event?.preventDefault?.();
+  if (askSending) return;
+  const input = $('askInput'), sendBtn = $('askSend'), status = $('askStatus');
+  if (!input || !sendBtn || !status) return;
+  const text = typeof input.value === 'string' ? input.value : '';
+  if (!text.trim()) { setText(status, 'Type a message first.'); setClass(status, 'ask-status panel-error'); return; }
+  askSending = true; sendBtn.disabled = true;
+  setText(status, 'Sending…'); setClass(status, 'ask-status');
+  try {
+    const clientNonce = randomUuidV4();
+    const response = await fetch('/api/orch/message', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text, clientNonce }),
+      signal: AbortSignal.timeout(8000),
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      let message = 'Could not send message.';
+      if (result.error === 'typed_tailnet_disabled') message = 'Typed requests over tailnet are disabled (VOICE_TYPED_TAILNET=1 required).';
+      else if (result.error === 'typed_requires_orch_target') message = 'Typed requests require VOICE_ORCH_TERMINAL=orch.';
+      else if (response.status === 429) {
+        const retry = Number(response.headers?.get?.('Retry-After') || result.retryAfterSec);
+        message = Number.isFinite(retry) && retry > 0 ? `Rate limit reached. Try again in ${retry} s.` : 'Rate limit reached. Try again shortly.';
+      } else if (typeof result.error === 'string' && result.error) message = result.error;
+      setText(status, message); setClass(status, 'ask-status panel-error');
+      return;
+    }
+    input.value = '';
+    resizeAskInput();
+    setText(status, ''); setClass(status, 'ask-status');
+    if (typeof result.id === 'string' && result.id) {
+      trackedTypedDeadlines.set(result.id, Date.now() + TYPED_FAST_POLL_WINDOW_MS);
+      syncTypedFastPoll([...inboxEntriesById.values()]);
+    }
+    void loadInbox();
+  } catch {
+    setText(status, 'Could not send message. Try again.'); setClass(status, 'ask-status panel-error');
+  } finally {
+    askSending = false; sendBtn.disabled = false;
+  }
+}
+
+$('askForm')?.addEventListener('submit', event => { void submitAskForm(event); });
+$('askInput')?.addEventListener('input', resizeAskInput);
+$('askInput')?.addEventListener('keydown', event => {
+  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    void submitAskForm(event);
+  }
+});
+
 async function loadPanel(name, { manual = false } = {}) {
   const panel = dashboardPanels[name];
   if (panel.loading) return;
@@ -542,7 +783,6 @@ async function loadPanel(name, { manual = false } = {}) {
     if (manual) $(panel.button).disabled = false;
   }
 }
-function loadInbox(options) { return loadPanel('inbox', options); }
 function loadTodoit(options) { return loadPanel('todoit', options); }
 $('refreshInbox').addEventListener('click', () => { void loadInbox({ manual: true }); });
 $('refreshTodoit').addEventListener('click', () => { void loadTodoit({ manual: true }); });
@@ -1250,7 +1490,7 @@ window.addEventListener('pointerdown', () => {
 });
 window.addEventListener('pagehide', () => {
   microphoneCapture.dispose();
-  assetEvents?.close(); clearInterval(assetPollTimer); clearTimeout(dashboardReloadTimer);
+  assetEvents?.close(); clearInterval(assetPollTimer); clearTimeout(dashboardReloadTimer); clearInterval(askPollTimer); askPollTimer = null;
   if (!call) return;
   const current = call;
   sendEvent(current, 'session.close');

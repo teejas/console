@@ -3,10 +3,16 @@ import { emitHookError } from '../src/hook-telemetry.ts';
 import { voiceEnv } from '../src/config.mjs';
 import { pathToFileURL } from 'node:url';
 import { hookIdentity, hookPost, pendingFlag, readHookInput, reminder, hookSignal, withinDeadline, isTopLevelHook } from './hook-client.mjs';
+import { typedReminder } from './typed-reminder.mjs';
+
+function entryReminder(entry, hookEvent) {
+  return entry?.kind === 'typed' ? typedReminder(entry, hookEvent) : reminder(entry, hookEvent);
+}
 
 async function injectVoiceOnly({ input, env = process.env, identityImpl = hookIdentity, signal = hookSignal(), now = Date.now, telemetry = null, ...options }) {
   let identity = null;
   let lastRequestId = null;
+  let blockOnError = false;
   try {
     env = voiceEnv(env);
     if (!isTopLevelHook(input)) return null;
@@ -14,35 +20,48 @@ async function injectVoiceOnly({ input, env = process.env, identityImpl = hookId
     if (!['UserPromptSubmit', 'PostToolUse', 'PostToolUseFailure', 'Stop'].includes(hookEvent)) return null;
     identity = await withinDeadline(() => identityImpl({ input, env, ...options, signal }), signal);
     if (!identity) return null;
+    const promptField = typeof input.prompt_id === 'string' && input.prompt_id ? { promptId: input.prompt_id } : {};
     if (hookEvent === 'UserPromptSubmit') {
       const prompt = typeof input.prompt === 'string'
         ? input.prompt.replace(/^\s*(?:<pasted_content\b[^>]*>\s*)?/, '') : '';
-      const match = prompt.match(/^\[voice:([A-Za-z0-9_-]+)\](?:\s|$)/);
+      const match = prompt.match(/^\[(voice|typed):([A-Za-z0-9_-]+)\](?:\s|$)/);
       if (!match) {
-        await hookPost('state', { ...identity, hookEvent, ...(env.CLAUDE_CODE_MESSAGING_SOCKET ? { socketPath: env.CLAUDE_CODE_MESSAGING_SOCKET } : {}) }, { env, ...options, signal });
+        await hookPost('state', { ...identity, ...promptField, hookEvent, ...(env.CLAUDE_CODE_MESSAGING_SOCKET ? { socketPath: env.CLAUDE_CODE_MESSAGING_SOCKET } : {}) }, { env, ...options, signal });
         return null;
       }
-      lastRequestId = match[1];
-      const result = await hookPost('ack', { ...identity, hookEvent, id: match[1] }, { env, ...options, signal });
+      const [, tagKind, requestId] = match;
+      lastRequestId = requestId;
+      blockOnError = tagKind === 'typed';
+      const result = await hookPost('ack', { ...identity, ...promptField, hookEvent, id: requestId }, { env, ...options, signal });
       if (!result.valid && result.state === 'withdrawn' && result.reason === 'socket_unacked') {
         return { decision: 'block', reason: 'Voice request was already withdrawn; do not execute it.' };
       }
       if (!result.ok) {
         await emitHookError({ errorClass: 'ack_post_failed', identity, requestId: lastRequestId, env, telemetry, now });
       }
-      return result.ok && result.valid ? reminder(result.entry, hookEvent) : null;
+      if (tagKind === 'typed') {
+        if (!result.ok || !result.valid) {
+          return { decision: 'block', reason: 'Typed request could not be acknowledged; do not execute it.' };
+        }
+        if (result.entry?.kind !== 'typed') {
+          return { decision: 'block', reason: 'Typed tag does not match a typed request; do not execute it.' };
+        }
+        return typedReminder(result.entry, hookEvent);
+      }
+      return result.ok && result.valid ? entryReminder(result.entry, hookEvent) : null;
     }
     if ((hookEvent === 'Stop' && input.stop_hook_active) || !pendingFlag(env)) {
-      await hookPost('state', { ...identity, hookEvent, ...(env.CLAUDE_CODE_MESSAGING_SOCKET ? { socketPath: env.CLAUDE_CODE_MESSAGING_SOCKET } : {}) }, { env, ...options, signal });
+      await hookPost('state', { ...identity, ...promptField, hookEvent, ...(env.CLAUDE_CODE_MESSAGING_SOCKET ? { socketPath: env.CLAUDE_CODE_MESSAGING_SOCKET } : {}) }, { env, ...options, signal });
       return null;
     }
-    const result = await hookPost('claim', { ...identity, hookEvent, ...(env.CLAUDE_CODE_MESSAGING_SOCKET ? { socketPath: env.CLAUDE_CODE_MESSAGING_SOCKET } : {}) }, { env, ...options, signal });
+    const result = await hookPost('claim', { ...identity, ...promptField, hookEvent, ...(env.CLAUDE_CODE_MESSAGING_SOCKET ? { socketPath: env.CLAUDE_CODE_MESSAGING_SOCKET } : {}) }, { env, ...options, signal });
     if (!result.ok) {
       await emitHookError({ errorClass: 'claim_post_failed', identity, env, telemetry, now });
     }
-    return result.ok ? reminder(result.entry, hookEvent) : null;
+    return result.ok ? entryReminder(result.entry, hookEvent) : null;
   } catch {
     if (identity) await emitHookError({ errorClass: 'inject_hook_error', identity, requestId: lastRequestId, env, telemetry, now });
+    if (blockOnError) return { decision: 'block', reason: 'Typed request could not be acknowledged; do not execute it.' };
     return null;
   }
 }

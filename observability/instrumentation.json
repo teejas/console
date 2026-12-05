@@ -246,6 +246,23 @@
       }
     },
     {
+      "id": "voice.http.POST /api/orch/message",
+      "component": "voice.http",
+      "kind": "route",
+      "source": "voice/src/server.mjs",
+      "status": "covered",
+      "scenario": "voice-typed-message",
+      "signal": {
+        "type": "log",
+        "name": "http.request",
+        "attributes": {
+          "http.request.method": "POST",
+          "http.route": "/api/orch/message",
+          "http.status_code": 202
+        }
+      }
+    },
+    {
       "id": "voice.http.POST /internal/hook/claim",
       "component": "voice.http",
       "kind": "route",
