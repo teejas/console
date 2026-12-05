@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { test } from 'node:test';
-import { authorizeClientRequest } from '../src/auth.mjs';
+import { authorizeClientRequest } from '../src/auth.ts';
 import { loadConfig } from '../src/config.mjs';
 import { createAppServer } from '../src/server.mjs';
 import {

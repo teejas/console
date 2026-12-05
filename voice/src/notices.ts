@@ -12,20 +12,75 @@ export const noticeSchema = z.object({
 }).strict().refine(notice => !notice.key.startsWith('prog-')
   || (progressKey.test(notice.key) && notice.priority === 'normal'));
 
+export type Notice = z.infer<typeof noticeSchema>;
+
+export interface EnqueuedNoticeInput {
+  key: string;
+  content: string;
+  priority: Notice['priority'];
+  requestId?: string;
+  progress?: boolean;
+  staleMs?: number;
+}
+
+export interface NoticeBridgeLike {
+  closed?: boolean;
+  enqueueNotice?: (notice: EnqueuedNoticeInput) => boolean;
+  dropNoticesForRequest?: (requestId: string) => void;
+}
+
+export interface NoticeSessionLike {
+  id?: string;
+  started?: boolean;
+  closing?: boolean;
+  ended?: boolean;
+  bridge?: NoticeBridgeLike | null;
+}
+
+export interface NoticeTelemetryLike {
+  log: (name: string, attributes?: Record<string, string | number | boolean>) => void;
+}
+
+export interface VoiceNoticesOptions {
+  getSession: () => NoticeSessionLike | null | undefined;
+  now?: () => number;
+  telemetry?: NoticeTelemetryLike | null;
+  isEscalationActive?: (id: string) => boolean;
+}
+
+export interface NoticeRouteResult {
+  status: number;
+  retryAfterSeconds?: number;
+  body: {
+    ok: boolean;
+    outcome: string;
+    error?: 'no_session';
+  };
+}
+
 // Ephemeral, bounded admission state. No notice text is persisted or exported.
 export class VoiceNotices {
-  constructor({ getSession, now = Date.now, telemetry, isEscalationActive = (_id) => false }) {
+  getSession: () => NoticeSessionLike | null | undefined;
+  now: () => number;
+  telemetry?: NoticeTelemetryLike | null;
+  keys: Map<string, number>;
+  accepted: number[];
+  isEscalationActive: (id: string) => boolean;
+  progress: Map<string, { count: number; atMs: number }>;
+  progressSessionId: string | null | undefined;
+
+  constructor({ getSession, now = Date.now, telemetry, isEscalationActive = (_id) => false }: VoiceNoticesOptions) {
     this.getSession = getSession; this.now = now; this.telemetry = telemetry;
     this.keys = new Map(); this.accepted = [];
     this.isEscalationActive = isEscalationActive; this.progress = new Map(); this.progressSessionId = null;
   }
-  route(notice) {
+  route(notice: Notice): NoticeRouteResult {
     const ts = this.now(), session = this.getSession();
-    const finish = (status, outcome, retryAfterSeconds = null) => {
+    const finish = (status: number, outcome: string, retryAfterSeconds: number | null = null): NoticeRouteResult => {
       this.telemetry?.log('voice.notice', { 'notice.key': notice.key, 'notice.priority': notice.priority, 'notice.outcome': outcome });
       return { status, ...(retryAfterSeconds === null ? {} : { retryAfterSeconds }), body: { ok: status === 200, outcome, ...(status === 409 ? { error: 'no_session' } : {}) } };
     };
-    if (!session?.started || session.closing || session.ended || !session.bridge || session.bridge.closed) return finish(409, 'no_session');
+    if (!session?.started || session.closing || session.ended || !session.bridge || session.bridge.closed || !session.bridge.enqueueNotice) return finish(409, 'no_session');
     if (this.progressSessionId !== session.id) { this.progress.clear(); this.progressSessionId = session.id; }
     const progressId = notice.key.startsWith('prog-') ? notice.key.match(progressKey)?.[1] : null;
     if (notice.key.startsWith('prog-') && (!progressId || notice.priority !== 'normal')) return finish(400, 'invalid_progress');
@@ -46,8 +101,8 @@ export class VoiceNotices {
     this.keys.set(notice.key, ts); this.accepted.push(ts);
     return finish(200, 'queued');
   }
-  complete(requestId) {
+  complete(requestId: string): void {
     this.progress.delete(requestId);
-    this.getSession()?.bridge?.dropNoticesForRequest(requestId);
+    this.getSession()?.bridge?.dropNoticesForRequest?.(requestId);
   }
 }

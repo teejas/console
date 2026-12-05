@@ -2,7 +2,7 @@ import { lstatSync, watch } from 'node:fs';
 import path from 'node:path';
 import { loadPrivateFile } from './config.mjs';
 import { ensureStateDirectory, writePrivateJson } from './private-state.ts';
-import { DEFAULT_SETTINGS, SETTINGS_RANGES, SettingsValidationError, validateSettings } from './settings-schema.mjs';
+import { DEFAULT_SETTINGS, SETTINGS_RANGES, SettingsValidationError, validateSettings } from './settings-schema.ts';
 
 // One-shot readers use defaults on missing/invalid files. A running store can
 // retain its last good snapshot and report why a reload was rejected.

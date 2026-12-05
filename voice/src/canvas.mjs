@@ -1,7 +1,7 @@
 import { lstatSync } from 'node:fs';
 import { randomBytes, randomUUID } from 'node:crypto';
 import path from 'node:path';
-import { authorizeInternalHook } from './auth.mjs';
+import { authorizeInternalHook } from './auth.ts';
 import { createCanvasActions } from './canvas-actions.mjs';
 import { loadPrivateFile } from './config.mjs';
 import { ensureStateDirectory, PrivateStateError, writePrivateJson, writePrivateText } from './private-state.ts';

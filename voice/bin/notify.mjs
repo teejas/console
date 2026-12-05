@@ -3,7 +3,7 @@ import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { loadHookToken, voiceEnv, voiceStateDir } from '../src/config.mjs';
-import { noticeSchema } from '../src/notices.mjs';
+import { noticeSchema } from '../src/notices.ts';
 
 export async function notify(args, { env = process.env, fetchImpl = fetch, loadToken = loadHookToken } = {}) {
   try {

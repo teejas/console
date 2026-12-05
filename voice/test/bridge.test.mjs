@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { matchSpokenAnswer, VoiceBridge } from '../src/bridge.mjs';
 import { createTelemetry, parseTraceparent } from '../src/telemetry.mjs';
-import { DEFAULT_SETTINGS, validateSettings } from '../src/settings-schema.mjs';
+import { DEFAULT_SETTINGS, validateSettings } from '../src/settings-schema.ts';
 
 function clock() {
   let time = 0, seq = 0;

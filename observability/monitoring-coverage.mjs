@@ -27,7 +27,7 @@ import { createTelemetry } from '../voice/src/telemetry.mjs';
 import { VoiceBridge } from '../voice/src/bridge.mjs';
 import { createAppServer } from '../voice/src/server.mjs';
 import { loadConfig } from '../voice/src/config.mjs';
-import { DEFAULT_SETTINGS } from '../voice/src/settings-schema.mjs';
+import { DEFAULT_SETTINGS } from '../voice/src/settings-schema.ts';
 import { VoiceInbox, readInbox } from '../voice/src/inbox.mjs';
 import { OrchestratorTransport } from '../voice/src/orchestrator-transport.mjs';
 import { CanvasStore, createCanvasHandler } from '../voice/src/canvas.mjs';

@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
 import { test } from 'node:test';
-import { DEFAULT_SETTINGS, SETTINGS_RANGES, SettingsValidationError, validateSettings } from '../src/settings-schema.mjs';
+import { DEFAULT_SETTINGS, SETTINGS_RANGES, SettingsValidationError, validateSettings } from '../src/settings-schema.ts';
 import { VoiceSettings } from '../src/settings.mjs';
 
 function fixture(t, initial) {

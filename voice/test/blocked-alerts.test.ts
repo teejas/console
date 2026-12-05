@@ -1,15 +1,27 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { BlockedAlerts, summarizeOrchestratorStatus } from '../src/blocked-alerts.mjs';
+import {
+  BlockedAlerts,
+  summarizeOrchestratorStatus,
+  type ManagedExecFile,
+  type ManagedTerminalRow,
+  type OrchestratorStatus,
+} from '../src/blocked-alerts.ts';
 
-function fixture(initial = { state: 'blocked', kind: 'permission' }) {
-  let time = 0, seq = 0, state = initial;
-  const timers = new Map(), spoken = [], logs = [], reads = [];
-  const alerts = new BlockedAlerts({ readStatus: async options => { reads.push(options); return state; },
-    speak: (text, kind, delegationId) => { spoken.push({ text, kind, delegationId }); return true; }, log: entry => logs.push(entry),
-    setTimer: (fn, ms) => { timers.set(++seq, { fn, at: time + ms }); return seq; }, clearTimer: id => timers.delete(id),
+function fixture(initial: OrchestratorStatus & Record<string, unknown> = { state: 'blocked', kind: 'permission' }) {
+  let time = 0, seq = 0, state: OrchestratorStatus = initial;
+  const timers = new Map<number, { fn: () => void; at: number }>();
+  const spoken: Array<{ text: string; kind: string; delegationId: string | null }> = [];
+  const logs: Array<Record<string, unknown>> = [];
+  const reads: Array<{ signal: AbortSignal }> = [];
+  const alerts = new BlockedAlerts({
+    readStatus: async options => { reads.push(options); return state; },
+    speak: (text, kind, delegationId) => { spoken.push({ text, kind, delegationId }); return true; },
+    log: entry => logs.push(entry),
+    setTimer: (fn, ms) => { timers.set(++seq, { fn, at: time + ms }); return seq; },
+    clearTimer: id => { if (typeof id === 'number') timers.delete(id); },
   });
-  const advance = ms => {
+  const advance = (ms: number): void => {
     const target = time + ms;
     while (true) {
       const next = [...timers].filter(([, value]) => value.at <= target).sort((a, b) => a[1].at - b[1].at)[0];
@@ -18,9 +30,9 @@ function fixture(initial = { state: 'blocked', kind: 'permission' }) {
     }
     time = target;
   };
-  return { alerts, spoken, logs, reads, advance, timers, setState: value => { state = value; } };
+  return { alerts, spoken, logs, reads, advance, timers, setState: (value: OrchestratorStatus) => { state = value; } };
 }
-async function flush() { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); }
+async function flush(): Promise<void> { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); }
 
 test('blocked announces once, never repeats on a timer, and clears once', async () => {
   const f = fixture(); f.alerts.start(); await flush();
@@ -29,7 +41,7 @@ test('blocked announces once, never repeats on a timer, and clears once', async 
   assert.equal(f.spoken.length, 1); assert.equal(f.timers.size, 1); // status poll only.
   assert.equal(f.logs.filter(entry => entry.event === 'orchestrator.blocked_repeat').length, 0);
   f.setState({ state: 'idle' }); f.alerts.observe({ state: 'idle' }); f.alerts.observe({ state: 'done' });
-  assert.equal(f.spoken.at(-1).text, "It's clear now.");
+  assert.equal(f.spoken.at(-1)?.text, "It's clear now.");
   assert.equal(f.logs.filter(entry => entry.event === 'orchestrator.unblocked').length, 1);
   f.alerts.stop(); f.advance(90000); await flush();
   assert.equal(f.spoken.length, 2); assert.equal(f.timers.size, 0); assert.ok(f.reads[0].signal.aborted);
@@ -49,8 +61,8 @@ test('each new conversational delegation gets one reminder while blocked, with r
 test('duplicate and kind-changing observations never repeat or expose dialog contents', async () => {
   const secret = 'never read this dialog body aloud';
   const f = fixture({ state: 'blocked', kind: 'question', message: secret }); f.alerts.start(); await flush();
-  f.alerts.observe({ state: 'blocked', kind: 'question', contents: secret });
-  f.alerts.observe({ state: 'blocked', kind: 'permission', contents: secret });
+  f.alerts.observe({ state: 'blocked', kind: 'question', contents: secret } as OrchestratorStatus);
+  f.alerts.observe({ state: 'blocked', kind: 'permission', contents: secret } as OrchestratorStatus);
   assert.equal(f.spoken.length, 1); assert.match(f.spoken[0].text, /a question/);
   assert.deepEqual(f.alerts.snapshot(), { state: 'blocked', kind: 'permission' });
   assert.ok(!JSON.stringify([f.spoken, f.logs, f.alerts.snapshot()]).includes(secret));
@@ -58,7 +70,7 @@ test('duplicate and kind-changing observations never repeat or expose dialog con
 });
 
 test('status projection accepts only Claude Code states and permission/question enums', () => {
-  assert.deepEqual(summarizeOrchestratorStatus({ state: 'live', status: { app: 'claude-code', state: 'blocked', kind: 'question', text: 'hidden' } }), { state: 'blocked', kind: 'question' });
+  assert.deepEqual(summarizeOrchestratorStatus({ state: 'live', status: { app: 'claude-code', state: 'blocked', kind: 'question', text: 'hidden' } as { app: string; state: string; kind: string } }), { state: 'blocked', kind: 'question' });
   assert.deepEqual(summarizeOrchestratorStatus({ state: 'live', status: { app: 'claude-code', state: 'blocked', kind: 'arbitrary dialog text' } }), { state: 'blocked', kind: 'permission' });
   for (const value of [null, { state: 'finished' }, { state: 'live', status: { app: 'shell', state: 'blocked' } }]) {
     assert.deepEqual(summarizeOrchestratorStatus(value), { state: 'unavailable' });
@@ -66,29 +78,33 @@ test('status projection accepts only Claude Code states and permission/question 
 });
 
 test('managed workers announce once per blocked episode without prompt contents or target duplicates', () => {
-  const spoken = [], cancelled = [];
+  const spoken: Array<{ text: string; id: string }> = [], cancelled: string[] = [];
   const a = new BlockedAlerts({ readStatus: async () => null, speak: () => {},
     speakWorker: (text, id) => { spoken.push({ text, id }); return true; }, cancelWorker: id => cancelled.push(id), excludeWorkers: () => ['target'] });
   a.running = true;
-  const worker = (address, patch = {}) => ({ address, name: 'Review task', state: 'live', labels: { role: 'implementation' }, status: { state: 'blocked', command: 'private shell command' }, ...patch });
+  const worker = (address: string, patch: Partial<ManagedTerminalRow> = {}): ManagedTerminalRow => ({
+    address, name: 'Review task', state: 'live', labels: { role: 'implementation' },
+    status: { state: 'blocked', command: 'private shell command' } as { state: string }, ...patch,
+  });
   const snapshot = [worker('worker'), worker('orch'), worker('secretary'), worker('target'), worker('other', { labels: { role: 'orchestrator' } })];
   a.observeWorkers(snapshot); a.observeWorkers(snapshot); a.onTurn('d1'); a.observeWorkers(null);
   assert.deepEqual(spoken, [{ text: 'Review task is waiting on a permission prompt', id: 'worker' }]);
   a.observeWorkers([worker('worker', { status: { state: 'working' } })]); assert.deepEqual(cancelled, ['worker']);
   a.observeWorkers(snapshot); assert.equal(spoken.length, 2);
   a.observeWorkers([]); a.observeWorkers([worker('worker', { name: 'ghp_' + 'a'.repeat(30) })]);
-  assert.equal(spoken.at(-1).text, 'A managed task is waiting on a permission prompt');
+  assert.equal(spoken.at(-1)?.text, 'A managed task is waiting on a permission prompt');
   a.stop(); a.observeWorkers([worker('new')]); assert.equal(spoken.length, 3);
 });
 test('managed status reader uses role filters because ls omits labels, and projects no dialog contents', async () => {
-  const { readManagedTerminals } = await import('../src/blocked-alerts.mjs');
-  const calls = [], execFileImpl = (_bin, args, options, done) => {
+  const { readManagedTerminals } = await import('../src/blocked-alerts.ts');
+  const calls: Array<readonly string[]> = [];
+  const execFileImpl: ManagedExecFile = (_bin, args, options, done) => {
     calls.push(args); assert.equal(options.shell, false); assert.equal(options.timeout, 1000);
     done(null, JSON.stringify({ terminals: [{ address: 'worker', name: 'Task', state: 'live', status: { state: 'blocked', command: 'private prompt contents' } }] }));
   };
   const rows = await readManagedTerminals({ execFileImpl }); assert.equal(rows.length, 4);
   assert.deepEqual(calls.map(args => args[3]), ['role=implementation', 'role=pr-review', 'role=pr-watch', 'role=planning']);
   assert.ok(!JSON.stringify(rows).includes('private prompt contents'));
-  await assert.rejects(readManagedTerminals({ execFileImpl: (_bin, _args, _opts, done) => done(new Error('private')) }), /managed_status_unavailable/);
+  await assert.rejects(readManagedTerminals({ execFileImpl: (_bin, _args, _opts, done) => done(new Error('private'), '') }), /managed_status_unavailable/);
   await assert.rejects(readManagedTerminals({ execFileImpl: (_bin, _args, _opts, done) => done(null, '{}') }), /managed_status_unavailable/);
 });

@@ -2,7 +2,7 @@ import { closeSync, constants, fchmodSync, fstatSync, openSync, unlinkSync, writ
 import path from 'node:path';
 import { loadPrivateFile } from './config.mjs';
 import { ensureStateDirectory, writePrivateText } from './private-state.ts';
-import { DEFAULT_SETTINGS } from './settings-schema.mjs';
+import { DEFAULT_SETTINGS } from './settings-schema.ts';
 
 export const RETENTION_MS = 86_400_000;
 export const PENDING_TTL_MS = DEFAULT_SETTINGS.pendingTtlMs;

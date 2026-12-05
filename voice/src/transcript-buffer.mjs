@@ -1,4 +1,4 @@
-import { DEFAULT_SETTINGS } from './settings-schema.mjs';
+import { DEFAULT_SETTINGS } from './settings-schema.ts';
 
 export const DEFAULT_FUTURE_MARGIN_MS = 120_000;
 

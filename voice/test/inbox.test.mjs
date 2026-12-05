@@ -9,7 +9,7 @@ import { VoiceBridge } from '../src/bridge.mjs';
 import { OrchestratorTransport } from '../src/orchestrator-transport.mjs';
 import { InboxDelivery } from '../src/inbox-delivery.mjs';
 import { checkInbox } from '../bin/inbox-check.mjs';
-import { DEFAULT_SETTINGS, validateSettings } from '../src/settings-schema.mjs';
+import { DEFAULT_SETTINGS, validateSettings } from '../src/settings-schema.ts';
 
 const identity = { sessionId: 'fake-orch-session', terminalId: 'fake-terminal', interactivePid: 42 };
 function fixture(t, config = {}) {

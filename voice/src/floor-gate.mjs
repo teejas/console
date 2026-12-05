@@ -1,4 +1,4 @@
-import { DEFAULT_SETTINGS } from './settings-schema.mjs';
+import { DEFAULT_SETTINGS } from './settings-schema.ts';
 
 const base64Pattern = /^[A-Za-z0-9+/]+={0,2}$/;
 

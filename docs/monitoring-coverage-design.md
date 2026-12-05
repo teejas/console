@@ -30,7 +30,7 @@ The runner derives the list from code, not from the manifest:
 | `voice.http` | `voice/src/server.mjs`, `voice/src/canvas.mjs` | Method maps, hook allowlist, single/multiple method guards (including GET/POST settings), expanded session regex, and delegated canvas operation/read routes |
 | `voice.delivery` | `voice/src/bridge.mjs` | String literals in `record(...)` first arguments: dispatch, sent, busy, blocked, delivery_failed, hook_accepted/rejected, timeout, withdrawn, follow-up and transcript events |
 | `voice.session` | `voice/src/server.mjs` | `record(...)` literals, including both ternary branches, and `event:` properties |
-| `voice.alerts` | `voice/src/blocked-alerts.mjs` | `event:` properties |
+| `voice.alerts` | `voice/src/blocked-alerts.ts` | `event:` properties |
 | `voice.hook` | `voice/hooks/stop-voice-reply.mjs`, `voice/hooks/inject-voice-inbox.mjs` | Exported hook entry points |
 | `voice.inbox.state` | `voice/src/inbox.mjs` | Create-state literal and transition destinations |
 | `voice.inbox.delivery` | `voice/src/inbox-delivery.mjs` | Structured `event:` properties |

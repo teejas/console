@@ -6,7 +6,7 @@ import http from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { authorizeClientRequest, authorizeTailnetRequest } from '../src/auth.mjs';
+import { authorizeClientRequest, authorizeTailnetRequest } from '../src/auth.ts';
 import { createCanvasHandler, CanvasStore, measureJsonDepth } from '../src/canvas.mjs';
 import { ACTION_NONCE_TTL_MS, createCanvasActions, validateCanvasAction } from '../src/canvas-actions.mjs';
 import { VoiceInbox } from '../src/inbox.mjs';

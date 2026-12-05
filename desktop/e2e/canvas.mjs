@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { _electron as electron } from 'playwright';
-import { authorizeClientRequest } from '../../voice/src/auth.mjs';
+import { authorizeClientRequest } from '../../voice/src/auth.ts';
 import { CanvasStore, createCanvasHandler, ensureCanvasToken } from '../../voice/src/canvas.mjs';
 
 const require = createRequire(import.meta.url);

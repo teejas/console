@@ -7,7 +7,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { loadConfig } from '../src/config.mjs';
 import { createAppServer } from '../src/server.mjs';
-import { DEFAULT_SETTINGS, SETTINGS_RANGES } from '../src/settings-schema.mjs';
+import { DEFAULT_SETTINGS, SETTINGS_RANGES } from '../src/settings-schema.ts';
 
 async function fixture(t, { tailscale = false, content, mode = 0o600, env = {} } = {}) {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'voice-settings-api-'));

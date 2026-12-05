@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { test } from 'node:test';
 import { loadApiKey, loadConfig } from '../src/config.mjs';
-import { authorizeClientRequest, authorizeInternalHook } from '../src/auth.mjs';
+import { authorizeClientRequest, authorizeInternalHook } from '../src/auth.ts';
 
 const fakeKey = 'obviously-fake-test-key-not-a-credential';
 
@@ -169,4 +169,30 @@ test('tailnet TLS configuration is default-off and validates bind, identity, por
   assert.deepEqual(config.tailnetTls, { enabled: true, bindHost: '100.64.0.1', port: 0, certPath: '/fake/cert', keyPath: '/fake/key',
     tailscaleBin: '/fake/tailscale', whoisTimeoutMs: 200, whoisCacheTtlMs: 60000 });
   assert.equal(config.allowTailscale, false);
+});
+
+test('forwarded header is rejected by both internal hook and client authorization', () => {
+  const token = 'obviously-fake-internal-hook-token';
+  for (const headerName of ['forwarded', 'Forwarded']) {
+    assert.equal(authorizeInternalHook(
+      { socket: { remoteAddress: '127.0.0.1' }, headers: { authorization: `Bearer ${token}`, [headerName]: 'for=192.0.2.1' } },
+      token,
+    ).ok, false);
+    assert.equal(authorizeClientRequest(
+      { method: 'GET', socket: { remoteAddress: '127.0.0.1' }, headers: { host: 'localhost:4791', [headerName]: 'for=192.0.2.1' } },
+      config,
+    ).ok, false);
+    assert.equal(authorizeClientRequest(
+      { method: 'GET', socket: { remoteAddress: '127.0.0.1' }, headers: { host: tailHost, 'tailscale-user-login': 'user@example.com', [headerName]: 'for=192.0.2.1' } },
+      config,
+    ).ok, false);
+  }
+});
+
+test('voice package dependencies use exact semver pins', () => {
+  const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  assert.ok(pkg.dependencies && typeof pkg.dependencies === 'object');
+  for (const [name, version] of Object.entries(pkg.dependencies)) {
+    assert.match(version, /^\d+\.\d+\.\d+$/, `${name} must use an exact semver pin`);
+  }
 });

@@ -1,6 +1,6 @@
 import http from 'node:http';
 import { SpoolError } from './canvas-spool.mjs';
-import { authorizeInternalHook } from '../../voice/src/auth.mjs';
+import { authorizeInternalHook } from '../../voice/src/auth.ts';
 
 export function createWatcherServer({ watcher, token }) {
   const server = http.createServer(async (req, res) => {

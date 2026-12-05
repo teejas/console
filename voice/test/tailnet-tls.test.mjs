@@ -9,7 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { normalizeIp, isTailscaleIpv4, isTailscaleIp, formatAddrPort, createTailnetWhois } from '../src/tailnet-whois.ts';
-import { authorizeTailnetRequest } from '../src/auth.mjs';
+import { authorizeTailnetRequest } from '../src/auth.ts';
 import { loadConfig } from '../src/config.mjs';
 import { createAppServer, loadTailnetTlsCredentials, main } from '../src/server.mjs';
 import { VoiceInbox } from '../src/inbox.mjs';

@@ -894,7 +894,7 @@
       "id": "voice.alerts.orchestrator.blocked",
       "component": "voice.alerts",
       "kind": "alert_transition",
-      "source": "voice/src/blocked-alerts.mjs",
+      "source": "voice/src/blocked-alerts.ts",
       "status": "pending",
       "reason": "Application lifecycle point has no OTLP span or log; producer wiring is pending."
     },
@@ -902,7 +902,7 @@
       "id": "voice.alerts.orchestrator.blocked_turn",
       "component": "voice.alerts",
       "kind": "alert_transition",
-      "source": "voice/src/blocked-alerts.mjs",
+      "source": "voice/src/blocked-alerts.ts",
       "status": "pending",
       "reason": "Application lifecycle point has no OTLP span or log; producer wiring is pending."
     },
@@ -910,7 +910,7 @@
       "id": "voice.alerts.orchestrator.status_unavailable",
       "component": "voice.alerts",
       "kind": "alert_transition",
-      "source": "voice/src/blocked-alerts.mjs",
+      "source": "voice/src/blocked-alerts.ts",
       "status": "pending",
       "reason": "Application lifecycle point has no OTLP span or log; producer wiring is pending."
     },
@@ -918,7 +918,7 @@
       "id": "voice.alerts.orchestrator.unblocked",
       "component": "voice.alerts",
       "kind": "alert_transition",
-      "source": "voice/src/blocked-alerts.mjs",
+      "source": "voice/src/blocked-alerts.ts",
       "status": "pending",
       "reason": "Application lifecycle point has no OTLP span or log; producer wiring is pending."
     },
@@ -1789,7 +1789,7 @@
       "id": "voice.question.question.completed",
       "component": "voice.question",
       "kind": "question_transition",
-      "source": "voice/src/question-session.mjs",
+      "source": "voice/src/question-session.ts",
       "status": "covered",
       "scenario": "voice-bridge-events",
       "signal": {

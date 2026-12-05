@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { blockedNotice } from './blocked-alerts.mjs';
+import { blockedNotice } from './blocked-alerts.ts';
 import { FloorGate } from './floor-gate.mjs';
 import { TranscriptBuffer } from './transcript-buffer.mjs';
-import { QuestionSession } from './question-session.mjs';
-import { DEFAULT_SETTINGS } from './settings-schema.mjs';
+import { QuestionSession } from './question-session.ts';
+import { DEFAULT_SETTINGS } from './settings-schema.ts';
 
 const withdrawal = /^(?:(?:actually|okay|ok|oh)[,\s]+)*(?:never\s*mind(?:\s+that)?|cancel\s+that|forget\s+it|scratch\s+that)\b(.*)$/is;
 const clippedSuffix = ' Check chat for the full details.';

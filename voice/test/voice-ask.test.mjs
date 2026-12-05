@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { questionsHash } from '../src/question-session.mjs';
+import { questionsHash } from '../src/question-session.ts';
 import { voiceAsk } from '../hooks/voice-ask.mjs';
 
 const hookPath = fileURLToPath(new URL('../hooks/voice-ask.mjs', import.meta.url));

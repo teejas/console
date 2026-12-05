@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { VoiceInbox, readInbox } from '../src/inbox.mjs';
 import { InboxDelivery, SocketCircuitBreaker } from '../src/inbox-delivery.mjs';
-import { DEFAULT_SETTINGS, validateSettings } from '../src/settings-schema.mjs';
+import { DEFAULT_SETTINGS, validateSettings } from '../src/settings-schema.ts';
 import { loadConfig } from '../src/config.mjs';
 import { reserveEscalation, finishEscalation } from '../src/secretary-escalations.mjs';
 import { gateSecretarySendMessage } from '../hooks/gate-secretary-send-message.mjs';

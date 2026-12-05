@@ -1,4 +1,4 @@
-import { DEFAULT_SETTINGS } from './settings-schema.mjs';
+import { DEFAULT_SETTINGS } from './settings-schema.ts';
 
 export class SocketCircuitBreaker {
   /** @param {any} options */

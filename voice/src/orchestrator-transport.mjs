@@ -1,7 +1,7 @@
 import { redactSecrets } from './secret-redaction.ts';
 import { execFile } from 'node:child_process';
-import { summarizeOrchestratorStatus } from './blocked-alerts.mjs';
-import { DEFAULT_SETTINGS } from './settings-schema.mjs';
+import { summarizeOrchestratorStatus } from './blocked-alerts.ts';
+import { DEFAULT_SETTINGS } from './settings-schema.ts';
 
 export function sanitizeHcStderr(stderr, redactValues = [], { firstLine = false } = {}) {
   let text = typeof stderr === 'string' ? stderr : '';

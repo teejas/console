@@ -1,14 +1,22 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
-import { VoiceNotices, noticeSchema } from '../src/notices.mjs';
+import {
+  VoiceNotices,
+  noticeSchema,
+  type EnqueuedNoticeInput,
+  type Notice,
+  type NoticeSessionLike,
+} from '../src/notices.ts';
 import { notify } from '../bin/notify.mjs';
 import { createTelemetry } from '../src/telemetry.mjs';
 import { startReceiver } from '../../observability/monitoring-coverage.mjs';
 
-const notice = { key: 'task-review', text: 'A task needs a decision.', priority: 'normal' };
+const notice: Notice = { key: 'task-review', text: 'A task needs a decision.', priority: 'normal' };
 test('notice admission dedupes for two minutes, limits six per rolling minute, and never charges failed sessions', () => {
-  let ts = 0, current = null; const calls = [];
+  let ts = 0;
+  let current: NoticeSessionLike | null = null;
+  const calls: EnqueuedNoticeInput[] = [];
   const n = new VoiceNotices({ getSession: () => current, now: () => ts });
   assert.equal(n.route(notice).status, 409);
   current = { started: true, bridge: { enqueueNotice: value => { calls.push(value); return true; } } };
@@ -18,7 +26,7 @@ test('notice admission dedupes for two minutes, limits six per rolling minute, a
   ts = 60000; assert.equal(n.route(notice).body.outcome, 'duplicate'); assert.equal(n.route({ ...notice, key: 'seventh' }).status, 200);
   ts = 120000; assert.equal(n.route(notice).body.outcome, 'queued');
   for (const state of [{ closing: true }, { ended: true }, { started: false }, { bridge: { closed: true } }, { bridge: { enqueueNotice: () => false } }]) {
-    const previous = current; current = { ...current, ...state };
+    const previous: NoticeSessionLike = current; current = { ...current, ...state };
     assert.equal(n.route({ ...notice, key: 'failed' }).status, 409); current = previous;
   }
   assert.equal(n.route({ ...notice, key: 'failed' }).status, 200);
@@ -33,11 +41,12 @@ test('notice schema rejects unknown fields, unsafe keys, orch-dialog nagging, co
 test('notify uses only loopback, private hook token, bounded fetch and fixed exit outcomes', async () => {
   for (const [status, code] of [[200, 0], [409, 3], [429, 1], [401, 1], [500, 1]]) {
     const result = await notify(['--key', notice.key, '--urgent', notice.text], { env: { PORT: '12345', VOICE_STATE_DIR: '/fixture/state' },
-      loadToken: file => { assert.equal(file, '/fixture/state/hook-token'); return 'fixture-token'; },
-      fetchImpl: async (url, init) => {
-        assert.equal(url, 'http://127.0.0.1:12345/internal/notice'); assert.equal(init.redirect, 'error'); assert.ok(init.signal);
-        assert.equal(init.headers.Authorization, 'Bearer fixture-token');
-        assert.deepEqual(JSON.parse(init.body), { ...notice, priority: 'urgent' }); return new Response('private upstream body', { status });
+      loadToken: (file: string) => { assert.equal(file, '/fixture/state/hook-token'); return 'fixture-token'; },
+      fetchImpl: async (url: string | URL | Request, init?: RequestInit) => {
+        const headers = init?.headers as Record<string, string>;
+        assert.equal(url, 'http://127.0.0.1:12345/internal/notice'); assert.equal(init?.redirect, 'error'); assert.ok(init?.signal);
+        assert.equal(headers.Authorization, 'Bearer fixture-token');
+        assert.deepEqual(JSON.parse(String(init?.body)), { ...notice, priority: 'urgent' }); return new Response('private upstream body', { status });
       } });
     assert.equal(result.code, code); assert.doesNotMatch(result.output, /private|fixture-token/);
   }
@@ -56,8 +65,8 @@ test('notice telemetry exports only allowed metadata and never notice text', asy
     n.route({ ...notice, text: 'private commentary words never exported' });
     n.route({ key: 'prog-v-private-1', text: 'private progress words never exported', priority: 'normal' });
     await telemetry.flush();
-    const record = receiver.received.find(item => item.name === 'voice.notice'); assert.ok(record);
-    const keys = record.record.attributes.map(item => item.key);
+    const record = receiver.received.find((item: { name?: string }) => item.name === 'voice.notice'); assert.ok(record);
+    const keys = (record.record as { attributes: Array<{ key: string }> }).attributes.map(item => item.key);
     assert.deepEqual(keys.sort(), ['event.name', 'notice.key', 'notice.outcome', 'notice.priority']);
     assert.ok(!JSON.stringify(receiver.received).includes('private commentary words'));
     assert.ok(!JSON.stringify(receiver.received).includes('private progress words'));
@@ -65,13 +74,14 @@ test('notice telemetry exports only allowed metadata and never notice text', asy
 });
 
 test('progress notices require an active escalation, cool down for 12 seconds and cap at three beyond dedupe expiry', () => {
-  let ts = 0, active = true; const calls = [], dropped = [];
-  const current = { id: 'live-progress', started: true, bridge: {
+  let ts = 0, active = true;
+  const calls: EnqueuedNoticeInput[] = [], dropped: string[] = [];
+  const current: NoticeSessionLike = { id: 'live-progress', started: true, bridge: {
     enqueueNotice: value => { calls.push(value); return true; }, dropNoticesForRequest: id => dropped.push(id),
   } };
   const n = new VoiceNotices({ getSession: () => current, now: () => ts,
     isEscalationActive: id => active && id === 'v-progress' });
-  const progress = index => ({ key: `prog-v-progress-${index}`, text: 'Codex started reviewing the synthetic branch.', priority: 'normal' });
+  const progress = (index: number): Notice => ({ key: `prog-v-progress-${index}`, text: 'Codex started reviewing the synthetic branch.', priority: 'normal' });
   assert.equal(n.route({ ...progress(1), key: 'prog-v-unknown-1' }).status, 400);
   assert.equal(n.route(progress(1)).body.outcome, 'queued');
   assert.equal(n.route(progress(1)).body.outcome, 'duplicate');
@@ -94,7 +104,7 @@ test('progress cannot be urgent or use an unbounded stage key, and failed queue 
   let enqueue = false;
   const n = new VoiceNotices({ getSession: () => ({ id: 'live-progress', started: true, bridge: { enqueueNotice: () => enqueue } }),
     now: () => 0, isEscalationActive: () => true });
-  const progress = { key: 'prog-v-test-1', text: 'Synthetic progress.', priority: 'normal' };
+  const progress: Notice = { key: 'prog-v-test-1', text: 'Synthetic progress.', priority: 'normal' };
   assert.equal(n.route(progress).status, 409); enqueue = true;
   assert.equal(n.route(progress).body.outcome, 'queued');
 });

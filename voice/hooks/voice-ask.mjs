@@ -1,6 +1,6 @@
 import { pathToFileURL } from 'node:url';
 import { voiceEnv } from '../src/config.mjs';
-import { QUESTION_MAX_WINDOW_MS, questionsHash, validQuestions } from '../src/question-session.mjs';
+import { QUESTION_MAX_WINDOW_MS, questionsHash, validQuestions } from '../src/question-session.ts';
 import { hookIdentity, hookPost, isTopLevelHook, readHookInput, withinDeadline } from './hook-client.mjs';
 
 const questionHookSignal = () => AbortSignal.timeout(QUESTION_MAX_WINDOW_MS + 5000);

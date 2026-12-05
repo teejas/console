@@ -8,9 +8,9 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { test } from 'node:test';
 import { loadConfig } from '../src/config.mjs';
-import { DashboardAssets } from '../src/dashboard-assets.mjs';
+import { DashboardAssets } from '../src/dashboard-assets.ts';
 import { createAppServer } from '../src/server.mjs';
-import { DEFAULT_SETTINGS, SETTINGS_RANGES } from '../src/settings-schema.mjs';
+import { DEFAULT_SETTINGS, SETTINGS_RANGES } from '../src/settings-schema.ts';
 
 const fakeKey = 'fake-dashboard-api-key', fakeToken = 'fake-dashboard-hook-token';
 const secretPath = '/fake/private/configuration';
@@ -679,4 +679,46 @@ test('Settings saves the voice answer toggle as a boolean', async () => {
   input.checked = true; input.listeners.input();
   await vm.runInContext('saveSettings()', b.context);
   assert.deepEqual(posts, [{ voiceAnswersEnabled: true }]);
+});
+
+test('DashboardAssets.render computes atomic SHA-256 script hash and subscribe enforces nosniff and maxSseClients cap', async t => {
+  const { createHash } = await import('node:crypto');
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'voice-assets-render-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'index.html');
+  const scriptBody = '\nconst answer = 42;\n';
+  writeFileSync(file, `<!doctype html><html><head></head><body><script>${scriptBody}</script></body></html>`);
+  const assets = new DashboardAssets({ file, maxSseClients: 2 });
+  t.after(() => assets.close());
+  assert.equal(new DashboardAssets({ file }).maxSseClients, 32);
+  const rendered = assets.render();
+  assert.match(rendered.html, new RegExp(`content="${rendered.hash}"`));
+  assert.equal(rendered.scriptSha256, createHash('sha256').update(scriptBody, 'utf8').digest('base64'));
+  writeFileSync(file, '<!doctype html><html><head></head><body>plain</body></html>');
+  assert.equal(assets.render().scriptSha256, null);
+
+  const makeRes = () => {
+    const res = Object.assign(new EventEmitter(), {
+      status: 0, headers: {}, chunks: [], destroyed: false, writableEnded: false,
+      writeHead(code, headers) { this.status = code; this.headers = headers; },
+      flushHeaders() {},
+      write(chunk) { this.chunks.push(chunk); },
+      end(chunk) { if (chunk) this.chunks.push(chunk); this.writableEnded = true; this.emit('close'); },
+    });
+    return res;
+  };
+  const r1 = makeRes(), r2 = makeRes(), r3 = makeRes();
+  assets.subscribe(r1);
+  assets.subscribe(r2);
+  assert.equal(r1.status, 200);
+  assert.equal(r1.headers['X-Content-Type-Options'], 'nosniff');
+  assert.equal(r1.headers['Cache-Control'], 'no-store');
+  assets.subscribe(r3);
+  assert.equal(r3.status, 503);
+  assert.equal(r3.headers['X-Content-Type-Options'], 'nosniff');
+  assert.deepEqual(JSON.parse(r3.chunks.join('')), { error: 'Too many asset event streams' });
+  r1.emit('close');
+  const r4 = makeRes();
+  assets.subscribe(r4);
+  assert.equal(r4.status, 200);
 });

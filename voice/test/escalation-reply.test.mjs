@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 import { escalationReply } from '../bin/escalation-reply.mjs';
-import { escalationResultSchema } from '../src/escalation-result.mjs';
+import { escalationResultSchema } from '../src/escalation-result.ts';
 
 const result = { id: 'v-fixture', message: 'Synthetic work completed.' };
 
