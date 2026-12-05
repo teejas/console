@@ -7,10 +7,12 @@ import json
 import os
 from pathlib import Path
 import shlex
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 from executors.cloud_protocol import FAILURE
@@ -67,6 +69,53 @@ class WorkerTests(unittest.TestCase):
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True); self.thread.start(); self.addCleanup(self.close)
         code, data = self.request('POST', '/invocations', {'task': self.task.to_dict(), 'repo_url': 'https://github.com/fixture/poc.git'})
         self.assertEqual(code, 200); self.assertEqual(json.loads(data[6:].strip()), FAILURE)
+
+    def test_stalled_request_body_times_out_without_holding_lock(self):
+        self.assertEqual(self.server.RequestHandlerClass.timeout, 30)
+        self.close(); self._cleanups.pop()
+        def execute(task, repo, emit):
+            self.seen.append((task, repo))
+            emit(final_event(self.value))
+        self.server = self.server_module.make_server(
+            ('127.0.0.1', 0), allowed_repo=CONFIG.public_repo, executor=execute, request_timeout=0.2)
+        self.assertEqual(self.server.RequestHandlerClass.timeout, 0.2)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True); self.thread.start(); self.addCleanup(self.close)
+        started = time.monotonic()
+        with socket.create_connection(self.server.server_address, timeout=2) as sock:
+            sock.sendall(b'POST /invocations HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n')
+            data = sock.recv(1024)
+        elapsed = time.monotonic() - started
+        self.assertEqual(data, b'')
+        self.assertLess(elapsed, 1.5)
+        self.assertEqual(self.seen, [])
+        code, body = self.request('POST', '/invocations', {'task': self.task.to_dict(), 'repo_url': 'https://github.com/fixture/poc.git'})
+        self.assertEqual(code, 200)
+        self.assertEqual(len(self.seen), 1)
+        self.assertIn(self.task.run_id.encode(), body)
+
+    def test_streaming_timeout_releases_lock_without_error_frame(self):
+        self.close(); self._cleanups.pop()
+        calls = 0
+        def execute(task, repo, emit):
+            nonlocal calls
+            calls += 1
+            emit({'event_type': 'init'})
+            if calls == 1:
+                raise TimeoutError('stalled client socket')
+            emit(final_event(self.value))
+        self.server = self.server_module.make_server(
+            ('127.0.0.1', 0), allowed_repo=CONFIG.public_repo, executor=execute, request_timeout=0.2)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True); self.thread.start(); self.addCleanup(self.close)
+        payload = {'task': self.task.to_dict(), 'repo_url': 'https://github.com/fixture/poc.git'}
+        code1, data1 = self.request('POST', '/invocations', payload)
+        self.assertEqual(code1, 200)
+        events1 = [json.loads(frame[6:]) for frame in data1.split(b'\n\n') if frame]
+        self.assertEqual(events1, [{'event_type': 'init'}])
+        code2, data2 = self.request('POST', '/invocations', payload)
+        self.assertEqual(code2, 200)
+        events2 = [json.loads(frame[6:]) for frame in data2.split(b'\n\n') if frame]
+        self.assertEqual(events2[-1]['result']['run_id'], self.task.run_id)
+        self.assertEqual(calls, 2)
 
     def test_progress_writer_never_passes_model_text_or_arguments(self):
         emitted = []; writer = self.server_module.ProgressWriter(emitted.append)

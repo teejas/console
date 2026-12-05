@@ -61,10 +61,11 @@ def execute(task, repo_url, emit, *, runner_factory=Runner, command=subprocess.r
               'report_b64': base64.b64encode(report).decode(), 'patch_b64': base64.b64encode(patch).decode()})
 
 
-def make_server(address=('0.0.0.0', 8080), *, allowed_repo=None, executor=execute):
+def make_server(address=('0.0.0.0', 8080), *, allowed_repo=None, executor=execute, request_timeout: float = 30):
     allowed_repo = allowed_repo or os.environ.get('POC_PUBLIC_REPO')
     lock = threading.Lock()
     class Handler(BaseHTTPRequestHandler):
+        timeout = request_timeout
         def log_message(self, *_): pass
         def json_response(self, code, value):
             data = json.dumps(value).encode(); self.send_response(code)
@@ -99,7 +100,7 @@ def make_server(address=('0.0.0.0', 8080), *, allowed_repo=None, executor=execut
                     if len(frame) > MAX_FRAME: raise ExecutorError('FRAME_TOO_LARGE')
                     self.wfile.write(frame); self.wfile.flush()
                 try: executor(task, payload['repo_url'], emit)
-                except (BrokenPipeError, ConnectionResetError): pass
+                except (BrokenPipeError, ConnectionResetError, TimeoutError): pass
                 except Exception: emit({'event_type': 'error'})
             finally: lock.release()
     return ThreadingHTTPServer(address, Handler)
