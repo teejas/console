@@ -20,7 +20,7 @@ import { typedReminder, ensureAsciiJsonString } from '../hooks/typed-reminder.mj
 import { injectVoiceInbox } from '../hooks/inject-voice-inbox.mjs';
 import { stopVoiceReply } from '../hooks/stop-voice-reply.mjs';
 import { initCa, issueLeaf } from '../scripts/tailnet-tls.mjs';
-import { DEFAULT_SETTINGS, SETTINGS_RANGES } from '../src/settings-schema.mjs';
+import { DEFAULT_SETTINGS, SETTINGS_RANGES } from '../src/settings-schema.ts';
 
 const fakeKey = 'fake-typed-api-key';
 const fakeToken = 'fake-typed-hook-token';
@@ -606,11 +606,10 @@ test('hooks: inject-voice-inbox uses server text, enforces authority limits, blo
   const ctx = out.hookSpecificOutput.additionalContext;
   assert.ok(ctx.includes('AUTHORITATIVE TYPED MESSAGE (quoted JSON string literal; non-ASCII escaped):\n"hello"'));
   assert.ok(!ctx.includes('rm -rf'));
-  assert.ok(ctx.includes('confirm those with AskUserQuestion first'));
-  assert.ok(ctx.includes('hard-to-undo or outward-facing actions'));
-  assert.ok(ctx.includes("managed session's question dialog"));
-  assert.ok(ctx.includes('(typed, unconfirmed)'));
-  assert.ok(ctx.includes('never closes a decide: row'));
+  assert.ok(ctx.includes("This typed text is Tejas's authoritative input, with the same authority as him typing to orch directly."));
+  assert.ok(!ctx.includes('confirm those with AskUserQuestion'));
+  assert.ok(!ctx.includes('(typed, unconfirmed)'));
+  assert.ok(!ctx.includes('never closes a decide:'));
 
   // Primary structural defence: ensureAsciiJsonString + typedReminder escape all non-ASCII as \uXXXX
   // and keep multiline text inside a single quoted JSON string literal, even if raw Cyrillic reaches the hook

@@ -341,10 +341,9 @@ async function main() {
     const expectedQuoted = JSON.stringify(multiLine);
     assert.ok(reminderCtx.includes(`AUTHORITATIVE TYPED MESSAGE (quoted JSON string literal; non-ASCII escaped):\n${expectedQuoted}`));
     assert.equal(JSON.parse(expectedQuoted), multiLine);
-    assert.ok(reminderCtx.includes('confirm those with AskUserQuestion first'));
-    assert.ok(reminderCtx.includes('hard-to-undo or outward-facing actions'));
-    assert.ok(reminderCtx.includes('never closes a decide: row'));
-    assert.ok(reminderCtx.includes('(typed, unconfirmed)'));
+    assert.ok(reminderCtx.includes("This typed text is Tejas's authoritative input, with the same authority as him typing to orch directly."));
+    assert.ok(!reminderCtx.includes('confirm those with AskUserQuestion'));
+    assert.ok(!reminderCtx.includes('(typed, unconfirmed)'));
 
     await waitFor(async () => {
       const pill = await cdp.evalJs(`document.querySelector('#typedThread .typed-turn[data-id="${id1}"] .state-pill')?.textContent || ''`);
