@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from executors.exec_runner import ExecutorError
 from executors.transports import Repository
@@ -149,6 +149,31 @@ class WorktreeTransportTests(HcTransportFixture, unittest.TestCase):
             self.assertTrue(transport.store.read(spec.run_id)['worktree_created'])
             self.assertFalse(any(argv[1] == 'run' for argv, _ in fake.calls))
 
+    def test_wt_preflight_failure_can_be_cleaned_without_a_worktree(self):
+        transport, fake, spec = self.prepare('wt', 'workstation')
+        fake.remote_ancestor = False
+        self.error('UNTRUSTED_REF', transport.start, spec)
+        state = transport.store.read(spec.run_id)
+        self.assertFalse(state['worktree_unverified']); self.assertFalse(state['worktree_created'])
+        before = len(fake.calls)
+        transport.cleanup(transport.store.handle(spec.run_id), dismiss_failed=True)
+        self.assertEqual(len(fake.calls), before)
+        self.assertTrue(transport.store.read(spec.run_id)['cleaned'])
+
+    def test_wt_unverified_flag_is_durable_immediately_before_the_tool_runs(self):
+        transport, fake, spec = self.prepare('wt')
+        original = transport.exec
+        seen = []
+        def observe(*argv, **kwargs):
+            if '/opt/tools/wt' in argv:
+                state = transport.store.read(spec.run_id)
+                seen.append((state['state'], state['worktree_unverified']))
+            return original(*argv, **kwargs)
+        transport.exec = observe
+        handle = transport.start(spec)
+        self.assertEqual(seen, [('starting', True)])
+        self.assertFalse(transport.store.read(handle.run_id)['worktree_unverified'])
+
     def test_remove_preserves_errors_and_never_deletes_a_branch_after_failed_removal(self):
         transport = Mock(); manager = WorktreeManager(transport); branch = task().branch
         for stderr, expected in ((b'worktree is dirty', 'DIRTY_WORKTREE'), (b'other failure', 'GIT_FAILED')):
@@ -203,6 +228,8 @@ class WorktreePathTests(unittest.TestCase):
 
 class IncludeCopyTests(unittest.TestCase):
     def setUp(self):
+        ignored = patch('subprocess.run', return_value=completed([], 0))
+        self.git_ignore = ignored.start(); self.addCleanup(ignored.stop)
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name).resolve()
         self.repo = self.root / 'repo'; self.repo.mkdir()
@@ -245,4 +272,26 @@ class IncludeCopyTests(unittest.TestCase):
         many = self.repo / 'many'; many.mkdir()
         for i in range(257): (many / str(i)).write_text('fixture')
         with self.assertRaises(ValueError): copy_worktree_includes(str(self.repo), str(self.worktree), ['many'])
+        self.assertEqual(list(self.worktree.iterdir()), [])
+
+    def test_every_copied_leaf_must_be_gitignored_in_the_destination(self):
+        (self.repo / 'config/plain.txt').write_text('not an ignored secret fixture\n')
+        self.git_ignore.side_effect = [completed([], 0), completed([], 1)]
+        with self.assertRaisesRegex(ValueError, 'not gitignored'):
+            copy_worktree_includes(str(self.repo), str(self.worktree), ['config'])
+        self.assertEqual(list(self.worktree.iterdir()), [])
+        for call in self.git_ignore.call_args_list:
+            command = call.args[0]
+            self.assertEqual(command[command.index('-C') + 1], str(self.worktree))
+            self.assertEqual(command[-4:-1], ['check-ignore', '-q', '--'])
+            self.assertIn('core.hooksPath=/dev/null', command)
+
+    def test_ignore_check_failures_refuse_copy_without_writes(self):
+        self.git_ignore.return_value = completed([], 128)
+        with self.assertRaisesRegex(ValueError, 'not gitignored'):
+            copy_worktree_includes(str(self.repo), str(self.worktree), ['config/local.env'])
+        self.assertEqual(list(self.worktree.iterdir()), [])
+        self.git_ignore.side_effect = OSError('git unavailable')
+        with self.assertRaisesRegex(ValueError, 'Cannot verify'):
+            copy_worktree_includes(str(self.repo), str(self.worktree), ['config/local.env'])
         self.assertEqual(list(self.worktree.iterdir()), [])

@@ -477,7 +477,7 @@ class HcTransport(InteractiveTransport):
         try:
             self.store.update(task.run_id, 'starting', expected='queued',
                               worktree=worktree, repo_path=repo, out=out, name=name, worktree_mode=repository.worktree.mode,
-                              worktree_unverified=repository.worktree.mode == 'wt',
+                              worktree_unverified=False,
                               harness_bin=binary, started_at=iso_now(), turn_advanced=False,
                               reported=False, worktree_created=False, out_created=False,
                               agent_status=None, primed=False, prime_error=None, send_disabled=False,

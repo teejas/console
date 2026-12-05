@@ -77,6 +77,7 @@ def checked_worktree_path(anchor, relative_root, path, expected=None):
 def copy_worktree_includes(repo, worktree, names):
     """Copy only bounded literal includes; reject links, escapes and overwrites."""
     import os
+    import subprocess
     from pathlib import Path, PurePosixPath
     source_root = Path(repo).resolve(strict=True)
     target_root = Path(worktree).resolve(strict=True)
@@ -121,6 +122,15 @@ def copy_worktree_includes(repo, worktree, names):
             if relative in seen:
                 continue
             seen.add(relative)
+            try:
+                ignored = subprocess.run(['git', '--no-pager', '-c', 'core.hooksPath=/dev/null',
+                    '-c', 'core.fsmonitor=', '-c', 'diff.external=', '-c', 'core.attributesFile=/dev/null',
+                    '-C', str(target_root), 'check-ignore', '-q', '--', relative.as_posix()],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=15)
+            except (OSError, subprocess.SubprocessError):
+                raise ValueError('Cannot verify include ignore status') from None
+            if ignored.returncode != 0:
+                raise ValueError('Include is not gitignored in the worktree')
             total += path.stat().st_size
             pairs.append((path, target))
             if total > 5 * 1024 * 1024 or len(pairs) > 256:
@@ -197,6 +207,8 @@ class WorktreeManager:
             for i, entry in enumerate(config):
                 key, value = entry.split('=', 1)
                 env += [f'GIT_CONFIG_KEY_{i}={key}', f'GIT_CONFIG_VALUE_{i}={value}']
+            # Persist only at the mutation boundary; failed trust checks create nothing.
+            self.transport.store.update(task.run_id, worktree_unverified=True)
             response = self.transport.exec(*env, binary, 'new', task.branch, '--base', task.base_sha,
                                            '--cwd', repo, cwd=repo, check=False)
             if response.returncode:
