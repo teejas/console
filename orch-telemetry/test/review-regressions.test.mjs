@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { execFileSync, spawn } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, readdirSync, statSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, readdirSync, statSync, symlinkSync, chmodSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { hcReport } from '../bin/hc-report.mjs';
@@ -112,4 +112,46 @@ test('pruning archives only old closed tasks and preserves history and parent tr
   assert.ok(!store.list().some(task => task.id === closed.id));
   const review = store.create({ terminal: 't4', role: 'pr-review', harness: 'claude', reportPath: path.join(dir, 'review.md'), parentTaskId: closed.id });
   assert.equal(review.traceId, closed.traceId); assert.deepEqual(store.prune(), { archived: 0 });
+});
+
+
+for (const failures of [1, 2]) test(`receipt retries a task-lock clash once before quarantine: failures=${failures}`, t => {
+  const dir = fixture(t), store = new TaskStore(dir), task = store.create({ terminal: 't1', role: 'implementation', harness: 'codex', reportPath: path.join(dir, 'report.md') });
+  queueReceipt({ taskId: task.id, source: 't1', delivered: true }, { env: { ORCH_WATCH_STATE_DIR: dir } });
+  let attempts = 0; const events = [];
+  const result = drainReceipts({ store, ack: () => {
+    if (++attempts <= failures) throw Object.assign(new Error('private task-lock detail'), { code: 'LOCK_BUSY' });
+  } }, { log: event => events.push(event) });
+  assert.equal(attempts, 2);
+  assert.equal(result.processed, failures === 1 ? 1 : 0);
+  assert.equal(result.quarantined, failures === 2 ? 1 : 0);
+  assert.deepEqual(events, failures === 2 ? [{ event: 'receipt.quarantined', reason: 'task_lock_busy' }] : []);
+});
+
+for (const mode of [0o755, 0o300]) test(`inbox setup/list failure preserves reconciliation and heartbeat, mode=${mode.toString(8)}`, async t => {
+  const dir = fixture(t), store = new TaskStore(dir); let clock = Date.now(), reconciled = 0;
+  queueReceipt({ taskId: 'tsk_1234abcd', source: 't1', message: 'not read while inbox unavailable' }, { env: { ORCH_WATCH_STATE_DIR: dir } });
+  const inbox = path.join(dir, 'report-inbox'), events = [];
+  const watcher = new HcWatcher({ store, now: () => clock, receiptLog: event => events.push(event), router: { reconcile: async () => reconciled++ } });
+  try {
+    chmodSync(inbox, mode);
+    for (let i = 0; i < 2; i++) { watcher.observeLiveness(); await watcher.tick(); clock += 60_000; }
+    assert.equal(reconciled, 2);
+    assert.equal(readPrivateJson(path.join(dir, 'watcher-heartbeat.json')).updated_at_ms, clock - 60_000);
+    assert.deepEqual(events.map(event => event.event), ['receipt.inbox_unavailable', 'receipt.inbox_unavailable']);
+    assert.deepEqual(new Set(events.map(event => event.reason)), new Set([mode === 0o755 ? 'insecure_directory' : 'io_error']));
+  } finally { chmodSync(inbox, 0o700); }
+});
+
+test('each quarantine logs only a fixed reason, including unexpected errors with private messages', t => {
+  const dir = fixture(t), store = new TaskStore(dir), task = store.create({ terminal: 't1', role: 'implementation', harness: 'codex', reportPath: path.join(dir, 'report.md') });
+  const receipt = { taskId: task.id, source: 't1', message: 'private receipt contents' };
+  queueReceipt({ ...receipt, message: '' }, { env: { ORCH_WATCH_STATE_DIR: dir } });
+  queueReceipt(receipt, { env: { ORCH_WATCH_STATE_DIR: dir } });
+  const events = [];
+  const result = drainReceipts({ store, enqueue: () => { throw new Error('private filesystem path and contents'); } }, { log: event => events.push(event) });
+  assert.equal(result.quarantined, 2);
+  assert.deepEqual(new Set(events.map(event => event.reason)), new Set(['invalid_receipt', 'io_error']));
+  assert.ok(events.every(event => event.event === 'receipt.quarantined' && Object.keys(event).length === 2));
+  assert.ok(!JSON.stringify(events).includes('private')); assert.ok(!JSON.stringify(events).includes(dir));
 });

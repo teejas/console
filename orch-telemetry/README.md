@@ -44,7 +44,10 @@ including messages over 16 KiB of UTF-8, before any send or receipt write. If th
 watcher is down, the wrapper writes a private receipt for ingestion after restart. Report bodies and
 raw send messages are never printed by the wrapper. Inbox files are bounded to
 128 KiB and processed independently: corrupt, insecure, oversized, or rejected
-receipts move to the private `report-quarantine/` directory. Later receipts, alert
+receipts move to the private `report-quarantine/` directory after one retry for a
+task-lock clash. Each quarantine writes a fixed event and closed-enum reason to
+stderr, with no receipt content, task IDs, or paths. Inbox setup/read failures
+also produce a fixed diagnostic and leave other watcher work running. Later receipts, alert
 evaluation, and heartbeat writes continue. Inspect quarantined receipts locally
 before correcting and requeueing them; their contents never enter diagnostics.
 

@@ -36,11 +36,11 @@ export function localCommandTokens(command) {
 }
 
 export class HcWatcher {
-  constructor({ store, router, now = Date.now, readScreen = async () => '', telemetry = noopTelemetry,
+  constructor({ store, router, now = Date.now, readScreen = async () => '', telemetry = noopTelemetry, receiptLog = undefined,
     // Safe NB1 default until a harness has passed the trusted no-prompt probe.
     startupWithoutTask = [], retryMode = 'B', sendIdle = null, readOrch = null, modeAValidated = false, modeAStillValid = () => modeAValidated }) {
     if (retryMode === 'A' && (!modeAValidated || !sendIdle || !readOrch)) throw new Error('mode_a_requires_probe');
-    Object.assign(this, { store, router, now, readScreen, telemetry, startupWithoutTask, retryMode, sendIdle, readOrch, modeAStillValid });
+    Object.assign(this, { store, router, now, readScreen, telemetry, receiptLog, startupWithoutTask, retryMode, sendIdle, readOrch, modeAStillValid });
     this.file = path.join(store.dir, 'watcher-state.json');
     this.saved = readPrivateJson(this.file, { spool: [], activeOrchBlockedIncident: null, blockedPendingSince: null, episodes: {} });
     this.saved.episodes ??= {};
@@ -228,7 +228,7 @@ export class HcWatcher {
     }
   }
   async tick() {
-    drainReceipts(this);
+    drainReceipts(this, { log: this.receiptLog });
     this.saved.spool = this.saved.spool.filter(item => {
       const task = this.store.get(item.taskId);
       return task && !task.closed && !(task.ackedAtMs >= item.createdAtMs && task.pendingSinceMs == null);
