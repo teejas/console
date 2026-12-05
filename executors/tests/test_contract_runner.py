@@ -559,7 +559,7 @@ class ExtensionContractTests(unittest.TestCase):
     def test_transport_contract_keeps_core_lifecycle_and_interactive_abstract_methods(self):
         core = {'start', 'stream', 'status', 'cancel', 'collect', 'cleanup'}
         self.assertEqual(ExecutorTransport.__abstractmethods__, core)
-        self.assertEqual(InteractiveTransport.__abstractmethods__, core | {'send', 'blocked_prompt', 'mark_reported', 'attach_target'})
+        self.assertEqual(InteractiveTransport.__abstractmethods__, core | {'send', 'blocked_prompt', 'mark_reported', 'attach_target', 'prime'})
         self.assertEqual(InteractiveTransport.capabilities, {'interactive', 'send', 'attach', 'labels'})
         with self.assertRaises(TypeError):
             InteractiveTransport()

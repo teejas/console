@@ -2,6 +2,10 @@
 from __future__ import annotations
 
 import dataclasses
+import fcntl
+import hashlib
+import logging
+import math
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -111,6 +115,67 @@ def detect_screen_prompt(screen: str) -> str | None:
     return None
 
 
+OPENCODE_DIALOG_RE = re.compile(r'(?im)^[ \t│┃║╭╮╰╯┌┐└┘─━⚠△◆◇]*Permission required[ \t│┃║─━]*$')
+OPENCODE_QUESTION_RE = re.compile(r'(?im)^[ \t│┃║╭╮╰╯┌┐└┘─━]*Questions?(?:\s+\(?\d+/\d+\)?)?[ \t│┃║─━]*$')
+OPENCODE_READY_FOOTER_RE = re.compile(r'ctrl\+p\s+commands', re.IGNORECASE)
+OPENCODE_BUSY_FOOTER_RE = re.compile(r'esc\s+interrupt|[⬝⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]', re.IGNORECASE)
+
+
+def detect_opencode_dialog(screen: str) -> str | None:
+    screen = clean_report(screen)
+    if TRUST_PROMPT_RE.search(screen):
+        return 'trust'
+    if OPENCODE_DIALOG_RE.search(screen) and all(re.search(r'\b' + text + r'\b', screen, re.IGNORECASE)
+                                               for text in ('Allow once', 'Allow always', 'Reject')):
+        return 'permission'
+    if OPENCODE_QUESTION_RE.search(screen):
+        return 'question'
+    return None
+
+
+def opencode_ready(screen: str) -> bool:
+    footer = '\n'.join(clean_report(screen).splitlines()[-4:])
+    return bool(OPENCODE_READY_FOOTER_RE.search(footer) and not OPENCODE_BUSY_FOOTER_RE.search(footer))
+
+
+def opencode_body(screen: str) -> str:
+    lines = clean_report(screen).splitlines()
+    return '\n'.join(line for i, line in enumerate(lines)
+                     if i < len(lines) - 4 or not (OPENCODE_READY_FOOTER_RE.search(line)
+                                                  or OPENCODE_BUSY_FOOTER_RE.search(line))).strip()
+
+
+def opencode_permission_rules(screen: str, agent: str) -> list[dict]:
+    # Native agent list output is an agent heading followed by a JSON rule array.
+    screen = clean_report(screen)
+    headings = list(re.finditer(r'(?m)^([A-Za-z0-9][A-Za-z0-9_-]{0,63}) \((?:all|primary|subagent)\)\s*$', screen))
+    if not headings:
+        raise ExecutorError('OPENCODE_PERMISSIONS_UNAVAILABLE')
+    matches = [i for i, match in enumerate(headings) if match.group(1) == agent]
+    if not matches:
+        raise ExecutorError('OPENCODE_AGENT_NOT_FOUND')
+    if len(matches) != 1:
+        raise ExecutorError('OPENCODE_PERMISSIONS_UNAVAILABLE')
+    i = matches[0]
+    text = screen[headings[i].end():headings[i + 1].start() if i + 1 < len(headings) else len(screen)].strip()
+    try:
+        rules = json.loads(text)
+    except ValueError:
+        raise ExecutorError('OPENCODE_PERMISSIONS_UNAVAILABLE') from None
+    if not isinstance(rules, list) or any(not isinstance(rule, dict)
+            or rule.get('action') not in ('ask', 'allow', 'deny')
+            or not isinstance(rule.get('permission'), str) or not rule['permission']
+            or not isinstance(rule.get('pattern'), str) or not rule['pattern'] for rule in rules):
+        raise ExecutorError('OPENCODE_PERMISSIONS_UNAVAILABLE')
+    return rules
+
+
+def prime_timeout(value):
+    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+        raise ExecutorError('INVALID_PRIME_TIMEOUT')
+    return float(value)
+
+
 def terminal_turn(terminal: dict) -> int | None:
     turn = terminal.get('turn')
     if type(turn) is not int:
@@ -139,24 +204,31 @@ def first_message(task: TaskSpec, run_dir: str, orch_address: str) -> str:
     )
 
 
-def interactive_harness_argv(task: TaskSpec, run_dir: str, orch_address: str, *, binary: str | None = None) -> list[str]:
-    message = first_message(task, run_dir, orch_address)
-    if task.harness not in ('claude', 'codex'):
+def interactive_harness_argv(task: TaskSpec, home: str, *, binary: str | None = None,
+                             default_opencode_agent: str | None = None,
+                             claude_additional_dirs: list[str] | None = None) -> list[str]:
+    if task.harness not in ('claude', 'codex', 'opencode'):
         raise ExecutorError('HARNESS_NOT_SUPPORTED')
-    if binary is None or binary == task.harness:
-        bin_path = task.harness
-    else:
-        bin_path = validate_harness_bins({task.harness: binary})[task.harness]
+    bin_path = task.harness if binary is None or binary == task.harness else validate_harness_bins({task.harness: binary})[task.harness]
     if task.harness == 'claude':
-        return [bin_path, '--model', task.model, message]
-    return [bin_path, '--no-daemon', '-c', 'features.computer_use=false',
-            '-c', 'features.browser_use=false', '-m', task.model, message]
+        settings: dict = {'promptSuggestionEnabled': False}
+        dirs = [absolute_remote(home, directory) for directory in (claude_additional_dirs or [])]
+        if dirs:
+            settings['permissions'] = {'additionalDirectories': dirs}
+        return [bin_path, '--model', task.model, '--settings', json.dumps(settings, separators=(',', ':'))]
+    if task.harness == 'codex':
+        return [bin_path, '--no-daemon', '-m', task.model, '-c', 'features.computer_use=false', '-c', 'features.browser_use=false']
+    agent = task.agent or default_opencode_agent
+    if not agent:
+        raise ExecutorError('AGENT_REQUIRED')
+    return [bin_path, '--agent', agent, '-m', task.model]
 
 
 class HcTransport(InteractiveTransport):
     def __init__(self, repositories, *, target=None, orch_address=None, hc_bin='hc', settings=None,
                  state_root=None, handoff_root=None, command=subprocess.run, exec_timeout_s=600,
-                 environ=None, sleep=time.sleep, harness_bins=None):
+                 environ=None, sleep=time.sleep, harness_bins=None, auto_prime=True, prime_timeout_s=30.0,
+                 monotonic=time.monotonic, wall_clock=time.time):
         if not 1 <= exec_timeout_s <= 600:
             raise ExecutorError('INVALID_EXEC_TIMEOUT')
         self.settings = validate_executor_settings(settings) if settings is not None else load_executor_settings()
@@ -187,6 +259,16 @@ class HcTransport(InteractiveTransport):
         self.command = command
         self.exec_timeout_s = exec_timeout_s
         self.sleep = sleep
+        if type(auto_prime) is not bool:
+            raise ExecutorError('INVALID_AUTO_PRIME')
+        self.auto_prime = auto_prime
+        self.prime_timeout_s = prime_timeout(prime_timeout_s)
+        self.monotonic = monotonic
+        self.wall_clock = wall_clock
+        stale_after = self.settings.get('stale_after_s', 900)
+        if type(stale_after) not in (int, float) or not math.isfinite(stale_after) or stale_after < 0:
+            raise ExecutorError('EXECUTOR_CONFIG_INVALID')
+        self.stale_after_s = stale_after
         self.store = StateStore(state_root or Path.home() / '.local/state/executors/runs')
         self.handoff = Path(handoff_root or Path.home() / 'handoff/executors')
         self.home = None
@@ -233,10 +315,10 @@ class HcTransport(InteractiveTransport):
         if transport != 'hc' or target != self.target:
             raise ExecutorError('RUN_TARGET_MISMATCH')
 
-    def hc(self, *args, input=None, check=True):
+    def hc(self, *args, input=None, check=True, timeout=None):
         try:
             result = self.command([self.hc_bin, *map(str, args)], input=input, stdout=subprocess.PIPE,
-                                  stderr=subprocess.PIPE, timeout=self.exec_timeout_s + 10, check=False)
+                                  stderr=subprocess.PIPE, timeout=self.exec_timeout_s + 10 if timeout is None else timeout, check=False)
         except (OSError, subprocess.SubprocessError):
             raise ExecutorError('TRANSPORT_UNAVAILABLE') from None
         if check and result.returncode:
@@ -298,6 +380,8 @@ class HcTransport(InteractiveTransport):
         self.hc('file', 'write', *self.on_args, exclude, input=(prefix + '/.exec/\n').encode('utf-8'))
 
     def verify_main_checkout_trusted(self, harness: str, main_checkout: str):
+        if harness == 'opencode':
+            return
         home = self.resolve_home()
         target = str(PurePosixPath(main_checkout))
         if harness == 'claude':
@@ -358,10 +442,12 @@ class HcTransport(InteractiveTransport):
             return
         raise ExecutorError('HARNESS_NOT_SUPPORTED')
 
-    def start(self, task):
+    def start(self, task, *, auto_prime=None, prime_timeout_s=None):
         task = TaskSpec.from_dict(task.to_dict())
-        if task.harness not in ('claude', 'codex'):
-            raise ExecutorError('HARNESS_NOT_SUPPORTED')
+        should_prime = self.auto_prime if auto_prime is None else auto_prime
+        if type(should_prime) is not bool:
+            raise ExecutorError('INVALID_AUTO_PRIME')
+        timeout_s = self.prime_timeout_s if prime_timeout_s is None else prime_timeout(prime_timeout_s)
         if task.target is not None and task.target != self.target:
             raise ExecutorError('RUN_TARGET_MISMATCH')
         if task.repo not in self.repositories:
@@ -389,7 +475,8 @@ class HcTransport(InteractiveTransport):
                               worktree=worktree, repo_path=repo, out=out, name=name,
                               harness_bin=binary, started_at=iso_now(), turn_advanced=False,
                               reported=False, worktree_created=False, out_created=False,
-                              agent_status=None)
+                              agent_status=None, primed=False, prime_error=None, send_disabled=False,
+                              send_disabled_reason=None)
         except ExecutorError as error:
             if error.code == 'STATE_CONFLICT':
                 return self.store.handle(task.run_id, settings=self.settings)
@@ -421,7 +508,12 @@ class HcTransport(InteractiveTransport):
             if self.store.read(task.run_id)['cancel_requested']:
                 self.store.update(task.run_id, 'cancelled')
                 return self.store.handle(task.run_id, settings=self.settings)
-            harness_cmd = interactive_harness_argv(task, out, self.orch_address, binary=binary)
+            if task.harness == 'opencode':
+                disabled, reason = self.opencode_permissions(task, worktree)
+                self.store.update(task.run_id, send_disabled=disabled, send_disabled_reason=reason)
+            harness_cmd = interactive_harness_argv(task, self.resolve_home(), binary=binary,
+                claude_additional_dirs=self.settings.get('claude_additional_dirs', []),
+                default_opencode_agent=self.settings.get('harness_defaults', {}).get('opencode', {}).get('agent'))
             telemetry_env = local_telemetry_environment(self.environ)
             if valid_traceparent(task.traceparent):
                 telemetry_env['TRACEPARENT'] = task.traceparent
@@ -452,13 +544,210 @@ class HcTransport(InteractiveTransport):
         except ExecutorError as error:
             if error.code == 'HARNESS_NOT_FOUND':
                 raise
-            if error.code in {'UNTRUSTED_REF', 'DIRTY_WORKTREE', 'HARNESS_NOT_SUPPORTED'}:
+            if error.code in {'UNTRUSTED_REF', 'DIRTY_WORKTREE', 'HARNESS_NOT_SUPPORTED',
+                              'OPENCODE_ASK_PERMISSIONS', 'OPENCODE_PERMISSIONS_UNAVAILABLE', 'OPENCODE_AGENT_NOT_FOUND'}:
                 self.store.update(task.run_id, 'failed', error_code=error.code)
                 raise
             self.store.update(task.run_id, 'outcome_unknown')
         except (ValueError, KeyError):
             self.store.update(task.run_id, 'outcome_unknown')
+        handle = self.store.handle(task.run_id, settings=self.settings)
+        if should_prime and self.store.read(task.run_id)['state'] == 'running':
+            self.prime(handle, timeout_s=timeout_s)
         return self.store.handle(task.run_id, settings=self.settings)
+
+    def opencode_permissions(self, task, cwd):
+        response = self.exec(self.harness_bin('opencode'), 'agent', 'list', cwd=cwd, check=False)
+        rules = None
+        if response.returncode == 0 and len(response.stdout) <= MAX_REPORT:
+            try:
+                rules = opencode_permission_rules(response.stdout.decode('utf-8', 'replace'), task.agent)
+            except ExecutorError as error:
+                if error.code == 'OPENCODE_AGENT_NOT_FOUND':
+                    raise
+        elif SPAWN_NOT_FOUND_RE.search(response.stderr.decode('utf-8', 'replace')):
+            raise ExecutorError('HARNESS_NOT_FOUND')
+        if rules is None:
+            # Config files cannot prove the built-in effective policy has no asks.
+            # A readable configured agent may start, but steering stays disabled.
+            found = False
+            for path in (absolute_remote(self.resolve_home(), '.config/opencode/opencode.json'), cwd + '/opencode.json'):
+                config = self.hc('file', 'read', *self.on_args, path, check=False)
+                if config.returncode == 3:
+                    continue
+                if config.returncode != 0 or len(config.stdout) > MAX_REPORT:
+                    raise ExecutorError('OPENCODE_PERMISSIONS_UNAVAILABLE')
+                try:
+                    value = json.loads(config.stdout)
+                except (ValueError, UnicodeDecodeError):
+                    raise ExecutorError('OPENCODE_PERMISSIONS_UNAVAILABLE') from None
+                if not isinstance(value, dict) or not isinstance(value.get('agent', {}), dict):
+                    raise ExecutorError('OPENCODE_PERMISSIONS_UNAVAILABLE')
+                agents = value.get('agent', {})
+                if task.agent in agents:
+                    if not isinstance(agents[task.agent], dict):
+                        raise ExecutorError('OPENCODE_PERMISSIONS_UNAVAILABLE')
+                    found = True
+            if not found or self.settings.get('opencode_require_no_ask') is True:
+                raise ExecutorError('OPENCODE_PERMISSIONS_UNAVAILABLE')
+            return True, 'opencode_permissions_unverified'
+        asks = any(rule['action'] == 'ask' for rule in rules)
+        covers_default = any(rule['permission'] == '*' and rule['pattern'] == '*'
+                             and rule['action'] in ('allow', 'deny') for rule in rules)
+        if self.settings.get('opencode_require_no_ask') is True:
+            if asks:
+                raise ExecutorError('OPENCODE_ASK_PERMISSIONS')
+            if not covers_default:
+                raise ExecutorError('OPENCODE_PERMISSIONS_UNAVAILABLE')
+        reason = 'opencode_ask_permissions' if asks else 'opencode_permissions_unverified' if not covers_default else None
+        return reason is not None, reason
+
+    def _send_text(self, terminal, text, *, idle=False, timeout=None):
+        return self.hc('send', *(['--if', 'idle'] if idle else []), '--', terminal, text,
+                       check=False, timeout=timeout)
+
+    def prime(self, handle: RunHandle, *, timeout_s: float = 30.0) -> RunState:
+        state = self.store.read(handle.run_id)
+        self.require_run_target(state)
+        # Legacy runs received their positional brief before this field existed.
+        if state.get('primed', True):
+            raise ExecutorError('ALREADY_PRIMED')
+        timeout_s = prime_timeout(timeout_s)
+        lock_path = self.store.root / handle.run_id / '.prime.lock'
+        with lock_path.open('a') as lock:
+            os.chmod(lock_path, 0o600)
+            try:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ExecutorError('PRIME_IN_PROGRESS') from None
+            try:
+                return self._prime_locked(handle, timeout_s)
+            finally:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+    def _prime_locked(self, handle, timeout_s):
+        state = self.store.read(handle.run_id)
+        self.require_run_target(state)
+        if state.get('primed', True):
+            raise ExecutorError('ALREADY_PRIMED')
+        if state['state'] in TERMINAL or state.get('cleaned'):
+            raise ExecutorError('RUN_NOT_RUNNING')
+        terminal = self.address(state['terminal'])
+        deadline = self.monotonic() + timeout_s
+        ready_since = None
+        backoff = .5
+        task = TaskSpec.from_dict(state['task'])
+        def control(*args, check=True):
+            return self.hc(*args, check=check, timeout=min(5.0, max(.05, deadline - self.monotonic())))
+        while self.monotonic() < deadline:
+            if self.store.read(handle.run_id)['cancel_requested']:
+                raise ExecutorError('CANCEL_REQUESTED')
+            try:
+                info = json.loads(control('get', terminal, '--json').stdout)
+                if not isinstance(info, dict):
+                    raise ExecutorError('HC_FAILED')
+                if info.get('state') == 'finished':
+                    missing = info.get('exit_code') == 127 or SPAWN_NOT_FOUND_RE.search(str(info.get('error') or ''))
+                    code = 'HARNESS_NOT_FOUND' if missing else 'HARNESS_FAILED'
+                    self.store.update(handle.run_id, 'failed', primed=False, error_code=code,
+                                      outcome='harness_not_found' if missing else None,
+                                      error_detail=f"Harness binary '{state.get('harness_bin') or task.harness}' not found on {self.target}" if missing else None)
+                    return RunState.FAILED
+                if info.get('state') != 'live':
+                    raise ExecutorError('HC_FAILED')
+                status = info.get('status')
+                if not isinstance(status, dict):
+                    status = {}
+                if status.get('state') == 'blocked':
+                    try:
+                        response = control('read', '--lines', '0', terminal, check=False)
+                        screen = response.stdout.decode('utf-8', 'replace') if response.returncode == 0 else ''
+                    except ExecutorError:
+                        screen = ''
+                    self.record_blocked(handle, terminal, info, screen=screen)
+                    return RunState.BLOCKED
+                screen = control('read', '--lines', '0', terminal).stdout.decode('utf-8', 'replace')
+                if SPAWN_NOT_FOUND_RE.search(screen):
+                    self.store.update(handle.run_id, 'failed', primed=False, error_code='HARNESS_NOT_FOUND',
+                                      outcome='harness_not_found', error_detail=f"Harness binary '{state.get('harness_bin') or task.harness}' not found on {self.target}")
+                    return RunState.FAILED
+                kind = detect_opencode_dialog(screen) if task.harness == 'opencode' else detect_screen_prompt(screen)
+                if kind is not None:
+                    self.record_blocked(handle, terminal, info, screen=screen, kind=kind)
+                    return RunState.BLOCKED
+                ready = status.get('state') in ('idle', 'done')
+                if task.harness == 'opencode':
+                    if not opencode_ready(screen):
+                        ready_since = None
+                        ready = False
+                    elif ready_since is None:
+                        ready_since = self.monotonic()
+                        ready = False
+                    else:
+                        ready = self.monotonic() - ready_since >= 1.0
+                if ready and self.monotonic() < deadline:
+                    if self.store.read(handle.run_id)['cancel_requested']:
+                        raise ExecutorError('CANCEL_REQUESTED')
+                    response = self._send_text(terminal, first_message(task, state['out'], self.orch_address),
+                        idle=task.harness != 'opencode' and status.get('state') == 'idle',
+                        timeout=min(5.0, max(.05, deadline - self.monotonic())))
+                    if response.returncode == 9:
+                        try:
+                            blocked = control('read', '--lines', '0', terminal, check=False)
+                            screen = blocked.stdout.decode('utf-8', 'replace') if blocked.returncode == 0 else ''
+                        except ExecutorError:
+                            screen = ''
+                        self.record_blocked(handle, terminal, info, screen=screen)
+                        return RunState.BLOCKED
+                    if response.returncode == 0:
+                        self.store.update(handle.run_id, 'running', primed=True, primed_at=iso_now(), prime_error=None,
+                                          blocked_kind=None, blocked_screen=None)
+                        return RunState.RUNNING
+                    if response.returncode != 10:
+                        self.store.update(handle.run_id, 'outcome_unknown', prime_error='PRIME_DELIVERY_UNKNOWN')
+                        return RunState.OUTCOME_UNKNOWN
+                    ready_since = None
+            except ExecutorError as error:
+                if error.code == 'CANCEL_REQUESTED':
+                    raise
+                self.store.update(handle.run_id, 'outcome_unknown', prime_error=error.code)
+                return RunState.OUTCOME_UNKNOWN
+            except (ValueError, KeyError, TypeError):
+                self.store.update(handle.run_id, 'outcome_unknown', prime_error='HC_FAILED')
+                return RunState.OUTCOME_UNKNOWN
+            remaining = deadline - self.monotonic()
+            if remaining <= 0:
+                break
+            self.sleep(min(backoff, remaining))
+            backoff = min(2.0, backoff * 2)
+        self.store.update(handle.run_id, 'running', primed=False, prime_error='PRIME_TIMEOUT', blocked_kind=None, blocked_screen=None)
+        return RunState.RUNNING
+
+    def opencode_status(self, handle, state, address, terminal):
+        screen = self.hc('read', '--lines', '0', address).stdout.decode('utf-8', 'replace')
+        if not state.get('primed', True) and SPAWN_NOT_FOUND_RE.search(screen):
+            self.store.update(handle.run_id, 'failed', error_code='HARNESS_NOT_FOUND')
+            return RunState.FAILED
+        kind = detect_opencode_dialog(screen)
+        if kind is not None:
+            self.record_blocked(handle, address, terminal, screen=screen, kind=kind)
+            return RunState.BLOCKED
+        now = self.wall_clock()
+        digest = hashlib.sha256(opencode_body(screen).encode('utf-8')).hexdigest()
+        changed_at = state.get('last_screen_changed_at')
+        if (digest != state.get('last_screen_hash') or type(changed_at) not in (int, float)
+                or not math.isfinite(changed_at)):
+            changed_at = now
+        elapsed = max(0.0, now - changed_at)
+        metadata = {'last_screen_hash': digest, 'last_screen_changed_at': changed_at,
+                    'stale': elapsed >= self.stale_after_s, 'stale_seconds': elapsed,
+                    'terminal': address, 'terminal_name': terminal.get('name') or state.get('name'),
+                    'blocked_kind': None, 'blocked_screen': None}
+        if state.get('primed', True) and state.get('reported') and self.report_exists(state['out']):
+            self.store.update(handle.run_id, 'succeeded', **metadata)
+            return RunState.SUCCEEDED
+        self.store.update(handle.run_id, 'running', **metadata)
+        return RunState.RUNNING
 
     def address(self, address):
         pattern = r't[0-9a-z]+' if self.machine == 'local' else r'(?:' + re.escape(self.machine) + r'/)?t[0-9a-z]+'
@@ -515,7 +804,7 @@ class HcTransport(InteractiveTransport):
             raise ExecutorError('RUN_BLOCKED')
         if state.get('send_disabled'):
             raise ExecutorError('SEND_DISABLED', state.get('send_disabled_reason') or '')
-        if state['task']['harness'] not in ('claude', 'codex'):
+        if state['task']['harness'] not in ('claude', 'codex', 'opencode'):
             raise ExecutorError('HARNESS_NOT_SUPPORTED')
         if not isinstance(text, str) or not text.strip():
             raise ExecutorError('INVALID_MESSAGE')
@@ -541,14 +830,14 @@ class HcTransport(InteractiveTransport):
             raise ExecutorError('SESSION_NOT_IDLE')
         # Trust/startup prompts may precede the first OSC status update.
         screen = self.hc('read', '--lines', '0', terminal).stdout.decode('utf-8', 'replace')
-        kind = detect_screen_prompt(screen)
+        kind = detect_opencode_dialog(screen) if state['task']['harness'] == 'opencode' else detect_screen_prompt(screen)
         if kind is not None:
             self.record_blocked(handle, terminal, info, screen=screen, kind=kind)
             raise ExecutorError('RUN_BLOCKED')
-        if status_state is None:
+        non_osc = state['task']['harness'] == 'opencode'
+        if (non_osc and not opencode_ready(screen)) or (not non_osc and status_state is None):
             raise ExecutorError('SESSION_NOT_IDLE')
-        args = ['send', *(['--if', 'idle'] if status_state == 'idle' else []), '--', terminal, text]
-        response = self.hc(*args, check=False)
+        response = self._send_text(terminal, text, idle=not non_osc and status_state == 'idle')
         if response.returncode == 9:
             self.record_blocked(handle, terminal, info)
             raise ExecutorError('RUN_BLOCKED')
@@ -604,6 +893,8 @@ class HcTransport(InteractiveTransport):
                     self.store.update(handle.run_id, 'blocked', terminal=address, terminal_name=term_name,
                                       agent_status='blocked', blocked_kind=kind, blocked_screen=screen_excerpt(screen))
                     return RunState.BLOCKED
+                if state['task']['harness'] == 'opencode':
+                    return self.opencode_status(handle, state, address, terminal)
                 if status_state == 'working':
                     self.store.update(handle.run_id, 'running', terminal=address, terminal_name=term_name,
                                       agent_status='working', turn_advanced=True,
@@ -634,7 +925,7 @@ class HcTransport(InteractiveTransport):
                                           agent_status=status_state, blocked_kind=prompt_kind, blocked_screen=screen_excerpt(screen))
                         return RunState.BLOCKED
                 if status_state in ('done', 'idle'):
-                    if advanced and self.report_exists(state['out']):
+                    if advanced and state.get('primed', True) and self.report_exists(state['out']):
                         self.store.update(handle.run_id, 'succeeded', terminal=address, terminal_name=term_name,
                                           agent_status=status_state, turn_advanced=True,
                                           blocked_kind=None, blocked_screen=None, error_code=None)
@@ -649,7 +940,7 @@ class HcTransport(InteractiveTransport):
                                       agent_status='error', blocked_kind=None, blocked_screen=None,
                                       agent_error=True, last_screen=screen_excerpt(screen))
                     return RunState.RUNNING
-                if state.get('reported') and self.report_exists(state['out']):
+                if state.get('reported') and state.get('primed', True) and self.report_exists(state['out']):
                     self.store.update(handle.run_id, 'succeeded', terminal=address, terminal_name=term_name,
                                       agent_status=status_state, blocked_kind=None, blocked_screen=None, error_code=None)
                     return RunState.SUCCEEDED
@@ -914,7 +1205,9 @@ class ExecutorRouter:
                     options = {'state_root': self.laptop.store.root, 'handoff_root': self.laptop.handoff,
                                'hc_bin': self.laptop.hc_bin, 'exec_timeout_s': self.laptop.exec_timeout_s,
                                'sleep': self.laptop.sleep, 'harness_bins': self.laptop.harness_bins,
-                               'command': self.laptop.command, 'environ': self.laptop.environ}
+                               'command': self.laptop.command, 'environ': self.laptop.environ,
+                               'auto_prime': self.laptop.auto_prime, 'prime_timeout_s': self.laptop.prime_timeout_s,
+                               'monotonic': self.laptop.monotonic, 'wall_clock': self.laptop.wall_clock}
                 transport = HcTransport(self.repositories, target=target, settings=self.settings, **options)
             self.hc_transports[target] = transport
         return self.hc_transports[target]
@@ -935,7 +1228,14 @@ class ExecutorRouter:
         except ExecutorError as error:
             if error.code not in {'UNTRUSTED_REF', 'DIRTY_WORKTREE'} or task.target is not None:
                 raise
-            return self.cloud.start(task)  # Only automatic routing may move untrusted work to cloud.
+            detail = ('Trusted controller checkout has uncommitted changes; automatic routing selected cloud.'
+                      if error.code == 'DIRTY_WORKTREE' else 'The reference failed the local trust check; automatic routing selected cloud.')
+            if error.code == 'DIRTY_WORKTREE':
+                logging.getLogger(__name__).warning('Run %s routed to cloud: DIRTY_WORKTREE. %s', task.run_id, detail)
+            handle = self.cloud.start(task)
+            if isinstance(self.cloud, CloudTransport):
+                self.cloud.store.update(handle.run_id, routing_reason=error.code, routing_detail=detail)
+            return handle
         target = task.target or self.settings.get('default_target') or self.settings.get('laptop_machine') or 'local'
         if target == 'cloud':
             return self.cloud.start(task)

@@ -1,14 +1,16 @@
 import json
+import fcntl
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from executors.contract import ExecutorTransport, InteractiveTransport, RunState, StateStore, infer_run_routing
 from executors.exec_runner import ExecutorError, MAX_REPORT, atomic_json
 from executors.transports import (ExecutorRouter, HcTransport, LaptopTransport, Repository,
-                                  absolute_remote, interactive_harness_argv, repositories_from_settings)
+                                  absolute_remote, first_message, interactive_harness_argv, repositories_from_settings,
+                                  detect_opencode_dialog, opencode_ready, opencode_permission_rules)
 from helpers import BASE, HEAD, FakeGit, SETTINGS, completed, task
 
 LAPTOP_HOME = '/Users/laptop-owner'
@@ -54,6 +56,11 @@ class FakeHC:
         self.run_handler = None
         self.label_rows = None
         self.send_handler = None
+        self.agent_list_code = 0
+        self.agent_list_text = None
+        self.opencode_agents = {'managed': [
+            {'permission': '*', 'pattern': '*', 'action': 'allow'},
+            {'permission': 'doom_loop', 'pattern': '*', 'action': 'ask'}]}
 
     def __call__(self, argv, **kwargs):
         if argv[0] == 'git':
@@ -68,6 +75,12 @@ class FakeHC:
             command = args[args.index('--') + 1:]
             if command == ['printenv', 'HOME']:
                 return completed(argv, stdout=self.remote_home.encode())
+            if command[-2:] == ['agent', 'list']:
+                text = self.agent_list_text
+                if text is None:
+                    text = ''.join(name + ' (primary)\n' + json.dumps(rules, indent=2) + '\n'
+                                   for name, rules in self.opencode_agents.items())
+                return completed(argv, self.agent_list_code, text.encode(), b'agent list unavailable' if self.agent_list_code else b'')
             if command[0] == 'git':
                 if 'merge-base' in command:
                     return completed(argv, 0 if self.remote_ancestor else 1)
@@ -109,6 +122,13 @@ class FakeHC:
                 raise subprocess.TimeoutExpired('hc', 10)
             if self.run_handler:
                 return self.run_handler(argv)
+            machine = args[args.index('--on') + 1] if '--on' in args else None
+            address = f'{machine}/t42' if machine else 't42'
+            labels = dict(args[i + 1].split('=', 1) for i, arg in enumerate(args) if arg == '--label')
+            harness = args[args.index('--') + 1:]
+            row = {'address': address, 'name': args[args.index('--name') + 1], 'state': 'live',
+                   'status': None if '--agent' in harness else {'state': 'idle'}, 'turn': 0, 'labels': labels}
+            self.rows = [row]; self.terminal_info[address] = dict(row)
             return completed(argv, stdout=b'{"address":"t42"}')
         if args[0] == 'ls':
             if '--all' not in args and not self.online:
@@ -248,8 +268,8 @@ class TransportTests(unittest.TestCase):
                 if harness == 'codex':
                     harness_index = command.index('codex')
                     self.assertEqual(command[harness_index:harness_index + 8], [
-                        'codex', '--no-daemon', '-c', 'features.computer_use=false',
-                        '-c', 'features.browser_use=false', '-m', model,
+                        'codex', '--no-daemon', '-m', model, '-c', 'features.computer_use=false',
+                        '-c', 'features.browser_use=false',
                     ])
                 forwarded = dict(part.split('=', 1) for part in command[1:command.index(harness)])
                 self.assertEqual(forwarded, {
@@ -314,12 +334,14 @@ class TransportTests(unittest.TestCase):
             cmd = launch[launch.index('--') + 1:]
             run_dir = f'{LAPTOP_HOME}/.worktrees/{spec.repo}/{spec.branch}/.exec'
             if spec.harness == 'claude':
-                self.assertEqual(cmd[:3], ['claude', '--model', spec.model])
-                prompt = cmd[3]
+                self.assertEqual(cmd[:4], ['claude', '--model', spec.model, '--settings'])
+                self.assertEqual(json.loads(cmd[4]), {'promptSuggestionEnabled': False})
+                self.assertEqual(len(cmd), 5)
             else:
-                self.assertEqual(cmd[:8], ['codex', '--no-daemon', '-c', 'features.computer_use=false',
-                                           '-c', 'features.browser_use=false', '-m', spec.model])
-                prompt = cmd[8]
+                self.assertEqual(cmd, ['codex', '--no-daemon', '-m', spec.model, '-c', 'features.computer_use=false',
+                                       '-c', 'features.browser_use=false'])
+            prime_send = next(argv for argv in calls if argv[1] == 'send' and spec.run_id[:8] in argv[-1])
+            prompt = prime_send[-1]
             self.assertIn(f'{run_dir}/brief.md', prompt)
             self.assertIn(f'{run_dir}/report.md', prompt)
             self.assertIn('.exec/', prompt)
@@ -377,6 +399,7 @@ class TransportTests(unittest.TestCase):
     def test_blocked_surfaces_non_scrolling_screen_never_sends_force_and_resumes_when_cleared(self):
         spec = task()
         handle = self.transport.start(spec)
+        self.fake.calls.clear()
         self.fake.screen = b'Allow command?\x1b[33m [y/n]\n'
         self.set_terminal(spec, state='live', agent_state='blocked', kind='permission')
         self.assertEqual(self.transport.status(handle), RunState.BLOCKED)
@@ -436,6 +459,7 @@ class TransportTests(unittest.TestCase):
                 else:
                     launch['turn'] = 3
                     launch['status']['turn'] = 99
+                self.fake.terminal_info['laptop-fixture/t42'] = {**launch, 'address': 'laptop-fixture/t42'}
                 self.fake.run_handler = lambda argv: completed(argv, stdout=json.dumps(launch).encode())
                 handle = self.transport.start(spec)
                 stored = self.transport.store.read(spec.run_id)
@@ -809,14 +833,16 @@ class TransportTests(unittest.TestCase):
             LaptopTransport(self.repos, orch_address='orch', settings=bad_settings, command=self.fake)
         # Explicit orch_address works.
         transport = LaptopTransport(self.repos, orch_address='mini-fixture/t7', settings=bad_settings, command=self.fake)
-        cmd = interactive_harness_argv(task(), '/Users/x/wt/.exec', transport.orch_address)
+        spec = task()
+        cmd = interactive_harness_argv(spec, '/Users/x')
         self.assertNotIn('--add-dir', cmd)
-        self.assertIn('hc send mini-fixture/t7', cmd[-1])
+        self.assertIn('hc send mini-fixture/t7', first_message(spec, '/Users/x/wt/.exec', transport.orch_address))
 
     def test_status_null_or_pre_turn_idle_with_dialog_surfaces_blocked_and_never_answers(self):
         # Pre-first-turn trust dialog while hc get reports status: null.
         spec = task()
         handle = self.transport.start(spec)
+        self.fake.calls.clear()
         self.fake.screen = b'Adding a new directory\nIs this a directory you trust?\n1. Yes, proceed\n2. No, exit\n'
         self.set_terminal(spec, state='live', agent_state=None)
         self.assertEqual(self.transport.status(handle), RunState.BLOCKED)
@@ -914,8 +940,8 @@ class TransportTests(unittest.TestCase):
         transport.start(task(harness='codex', model='gpt-5.3-codex'))
         launches = [argv[argv.index('--') + 1:] for argv, _ in self.fake.calls if argv[1] == 'run']
         self.assertEqual(launches[0][0], '/opt/local/bin/claude')
-        self.assertEqual(launches[1][:6], [
-            '/Users/laptop-owner/.nvm/versions/node/v22.0.0/bin/codex', '--no-daemon',
+        self.assertEqual(launches[1], [
+            '/Users/laptop-owner/.nvm/versions/node/v22.0.0/bin/codex', '--no-daemon', '-m', 'gpt-5.3-codex',
             '-c', 'features.computer_use=false', '-c', 'features.browser_use=false',
         ])
         with self.assertRaisesRegex(ExecutorError, 'EXECUTOR_CONFIG_INVALID'):
@@ -960,6 +986,7 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(self.transport.store.read(spec3.run_id)['error_code'], 'HARNESS_NOT_FOUND')
 
         # (d) Finished terminal with exit code 127 -> failed with harness_not_found.
+        self.fake.screen = b'Ready\n'
         spec4 = task(harness='codex', model='gpt-5.3-codex')
         handle4 = self.transport.start(spec4)
         self.fake.screen = b'exec: codex: not found\n'
@@ -1064,7 +1091,7 @@ class HcTransportTests(HcTransportFixture, unittest.TestCase):
         self.assertFalse(any(argv[1] == 'exec' and 'fetch' in argv for argv, _ in fake.calls))
         self.assertIn(['hc', 'ls', '--json'], [argv for argv, _ in fake.calls])
         run = next(argv for argv, _ in fake.calls if argv[1] == 'run')
-        self.assertIn('hc send orch', run[-1])
+        self.assertIn('hc send orch', next(argv[-1] for argv, _ in fake.calls if argv[1] == 'send'))
         self.assertEqual(fake.files[stored['out'] + '/brief.md'], spec.brief.encode())
         self.assertIn(b'/.exec/', fake.files['/srv/local/console/.git/info/exclude'])
         self.assertTrue(any('chmod' in argv and '0600' in argv for argv, _ in fake.calls))
@@ -1146,19 +1173,12 @@ class HcTransportTests(HcTransportFixture, unittest.TestCase):
         self.assertEqual(handle.target, 'local')
         self.assertEqual([argv for argv, _ in fake.calls], [['hc', 'ls', '--json']])
 
-    def test_untrusted_local_ref_and_unsupported_opencode_fail_before_mutation(self):
+    def test_untrusted_local_ref_fails_before_mutation(self):
         transport, fake = self.transport(); fake.git.ancestor = False
         with self.assertRaises(ExecutorError) as failure:
             transport.start(task())
         self.assertEqual(failure.exception.code, 'UNTRUSTED_REF')
         self.assertEqual(fake.calls, [])
-        for target in ('local', 'workstation', SETTINGS['laptop_machine']):
-            transport, fake = self.transport(target)
-            spec = task(harness='opencode', model='provider/model-1', agent='managed')
-            with self.subTest(target=target), self.assertRaisesRegex(ExecutorError, 'HARNESS_NOT_SUPPORTED'):
-                transport.start(spec)
-            self.assertEqual(fake.calls, []); self.assertEqual(fake.git.calls, [])
-            self.assertFalse((transport.store.root / spec.run_id / 'state.json').exists())
 
     def test_failed_or_dirty_git_status_stops_before_terminal_and_worktree_mutation(self):
         for target in ('local', 'workstation'):
@@ -1321,6 +1341,7 @@ class InteractiveTransportTests(HcTransportFixture, unittest.TestCase):
                 labels = {'exec.run_id': spec.run_id, 'task': 'human phrase'} if i == 0 else {'task': spec.run_id}
                 row = {'address': address, 'state': 'live', 'status': {'state': 'working'}, 'labels': labels}
                 rows.append(row); fake.terminal_info[address] = row
+            fake.terminal_info.update({row['address']: row for row in rows})
             snapshot = {'terminals': rows}; machines = {'machines': [{'name': target, 'state': 'connected'}]}
             before = len(fake.calls)
             for handle in handles:
@@ -1422,12 +1443,6 @@ class InteractiveTransportTests(HcTransportFixture, unittest.TestCase):
         transport.store.update(handle.run_id, cleaned=False)
         for message in ('', '   ', None):
             self.assert_error('INVALID_MESSAGE', transport.send, handle, message)
-        raw = task(harness='opencode', model='provider/model-1', agent='managed').to_dict()
-        raw['run_id'] = spec.run_id; raw['branch'] = spec.branch
-        transport.store.update(handle.run_id, task=raw)
-        before = len(fake.calls)
-        self.assert_error('HARNESS_NOT_SUPPORTED', transport.send, handle, 'next task')
-        self.assertEqual(len(fake.calls), before)
 
     def test_malformed_live_state_and_unreadable_screens_never_receive_text(self):
         for payload in (b'{bad json', b'[]'):
@@ -1450,8 +1465,9 @@ class InteractiveTransportTests(HcTransportFixture, unittest.TestCase):
                     return completed(args, 1)
                 return original(*args, **kwargs)
             transport.hc = unreadable
+            before = len(fake.calls)
             self.assert_error(expected, transport.send, handle, 'next task')
-            self.assertFalse(any(argv[1] == 'send' for argv, _ in fake.calls))
+            self.assertFalse(any(argv[1] == 'send' for argv, _ in fake.calls[before:]))
             if status == 'blocked':
                 self.assertEqual(transport.store.read(handle.run_id)['blocked_screen'], '')
 
@@ -1576,3 +1592,301 @@ class TargetRouterTests(unittest.TestCase):
                 router.start(task())
         with self.assertRaisesRegex(ExecutorError, 'INVALID_TARGET'):
             self.router.hc_transport([])
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 1000.0; self.sleeps = []
+    def __call__(self):
+        return self.now
+    def sleep(self, seconds):
+        self.sleeps.append(seconds); self.now += seconds
+
+
+class PrimingTests(HcTransportFixture, unittest.TestCase):
+    def prepare(self, harness='claude', *, target='local', screen=None, settings=None):
+        transport, fake = self.transport(target, settings=settings)
+        clock = FakeClock(); transport.monotonic = clock; transport.wall_clock = clock
+        transport.sleep = clock.sleep; transport.auto_prime = False
+        fake.screen = (b'Build agent\nctrl+p commands\n' if harness == 'opencode' else b'Ready\n') if screen is None else screen
+        options = {'harness': harness, 'model': {'claude': 'claude-sonnet-5-5', 'codex': 'gpt-5.4', 'opencode': 'provider/model-1'}[harness]}
+        if harness == 'opencode': options['agent'] = 'managed'
+        return transport, fake, clock, task(**options)
+
+    def error(self, code, operation, *args, **kwargs):
+        with self.assertRaises(ExecutorError) as failure:
+            operation(*args, **kwargs)
+        self.assertEqual(failure.exception.code, code)
+
+    def test_bare_harness_flags_and_claude_settings_have_no_positional_brief(self):
+        for harness in ('claude', 'codex', 'opencode'):
+            _, _, _, spec = self.prepare(harness)
+            argv = interactive_harness_argv(spec, '/srv/agent', binary='/opt/bin/' + harness,
+                                           claude_additional_dirs=['handoff', '/srv/reports'])
+            self.assertEqual(argv[0], '/opt/bin/' + harness)
+            self.assertFalse(set(argv) & {'--auto', '--add-dir', '--permission-mode', '--dangerously-skip-permissions'})
+            self.assertNotIn(spec.brief, argv)
+            if harness == 'claude':
+                self.assertEqual(json.loads(argv[-1]), {'promptSuggestionEnabled': False,
+                                                       'permissions': {'additionalDirectories': ['/srv/agent/handoff', '/srv/reports']}})
+                self.assertEqual(json.loads(interactive_harness_argv(spec, '/srv/agent')[-1]), {'promptSuggestionEnabled': False})
+            elif harness == 'codex':
+                self.assertEqual(argv[1:], ['--no-daemon', '-m', spec.model, '-c', 'features.computer_use=false', '-c', 'features.browser_use=false'])
+            else:
+                self.assertEqual(argv[1:], ['--agent', 'managed', '-m', spec.model])
+        from types import SimpleNamespace
+        value = SimpleNamespace(harness='opencode', model='provider/model-1', agent=None)
+        self.error('AGENT_REQUIRED', interactive_harness_argv, value, '/srv/agent')
+        self.assertEqual(interactive_harness_argv(value, '/srv/agent', default_opencode_agent='managed')[2], 'managed')
+
+    def test_two_phase_start_and_explicit_no_prime_write_the_brief_before_delivery(self):
+        for harness in ('claude', 'codex'):
+            transport, fake, clock, spec = self.prepare(harness)
+            handle = transport.start(spec, auto_prime=False)
+            state = transport.store.read(spec.run_id)
+            self.assertFalse(state['primed']); self.assertFalse(any(argv[1] == 'send' for argv, _ in fake.calls))
+            self.assertEqual(fake.files[state['out'] + '/brief.md'], spec.brief.encode())
+            self.assertEqual(transport.prime(handle), RunState.RUNNING)
+            state = transport.store.read(spec.run_id)
+            self.assertTrue(state['primed']); self.assertIn('primed_at', state)
+            send = next(argv for argv, _ in fake.calls if argv[1] == 'send')
+            self.assertEqual(send[-1], first_message(spec, state['out'], transport.orch_address))
+            self.assertEqual(send[1:5], ['send', '--if', 'idle', '--'])
+            self.assertEqual(clock.sleeps, [])
+            commands = [argv for argv, _ in fake.calls]
+            self.assertLess(next(i for i, argv in enumerate(commands) if argv[1:3] == ['file', 'write'] and argv[-1].endswith('/brief.md')),
+                            next(i for i, argv in enumerate(commands) if argv[1] == 'send'))
+
+    def test_each_harness_starts_blocked_on_trust_without_any_input_then_can_prime_after_clear(self):
+        for harness in ('claude', 'codex', 'opencode'):
+            transport, fake, _, spec = self.prepare(harness, screen=b'Is this a directory you trust?\n')
+            handle = transport.start(spec, auto_prime=True)
+            state = transport.store.read(spec.run_id)
+            self.assertEqual(state['state'], 'blocked'); self.assertFalse(state['primed'])
+            self.assertEqual(transport.blocked_prompt(handle)['kind'], 'trust')
+            self.assertFalse(any(argv[1] in ('send', 'keys') for argv, _ in fake.calls))
+            fake.screen = b'ctrl+p commands\n' if harness == 'opencode' else b'Ready\n'
+            self.assertEqual(transport.prime(handle), RunState.RUNNING)
+            self.assertTrue(transport.store.read(spec.run_id)['primed'])
+            before = len(fake.calls)
+            self.error('ALREADY_PRIMED', transport.prime, handle)
+            self.assertEqual(len(fake.calls), before)
+
+    def test_opencode_permission_and_question_chrome_are_blocked_but_prose_is_ignored(self):
+        screens = [(b'Permission required\nRun command?\nAllow once  Allow always  Reject\n', 'permission'),
+                   (b'Question\nChoose an answer\nenter select\n', 'question')]
+        for screen, kind in screens:
+            transport, fake, _, spec = self.prepare('opencode', screen=screen)
+            handle = transport.start(spec, auto_prime=True)
+            self.assertEqual(transport.blocked_prompt(handle)['kind'], kind)
+            self.assertFalse(transport.store.read(handle.run_id)['primed'])
+            self.assertFalse(any(argv[1] in ('send', 'keys') for argv, _ in fake.calls))
+        prose = b'The plan discusses reject and allow once, and the Question tool.\nctrl+p commands\n'
+        self.assertIsNone(detect_opencode_dialog(prose.decode()))
+        transport, fake, clock, spec = self.prepare('opencode', screen=prose)
+        handle = transport.start(spec, auto_prime=True)
+        self.assertTrue(transport.store.read(handle.run_id)['primed'])
+        self.assertEqual(clock.sleeps, [.5, 1.0])
+        self.assertEqual(sum(argv[1] == 'send' for argv, _ in fake.calls), 1)
+
+    def test_opencode_ask_rules_disable_steering_after_the_one_safe_initial_prime(self):
+        transport, fake, clock, spec = self.prepare('opencode')
+        handle = transport.start(spec, auto_prime=True); state = transport.store.read(handle.run_id)
+        self.assertTrue(state['send_disabled']); self.assertEqual(state['send_disabled_reason'], 'opencode_ask_permissions')
+        self.assertTrue(state['primed']); self.assertEqual(clock.sleeps, [.5, 1.0])
+        probe = next(argv for argv, _ in fake.calls if argv[-2:] == ['agent', 'list'])
+        self.assertEqual(probe[probe.index('--cwd') + 1], state['worktree'])
+        self.assertFalse(any(argv[1:3] == ['file', 'write'] and argv[-1].endswith(('opencode.json', '.claude.json', 'config.toml')) for argv, _ in fake.calls))
+        before = len(fake.calls)
+        self.error('SEND_DISABLED', transport.send, handle, 'another milestone')
+        self.error('ALREADY_PRIMED', transport.prime, handle)
+        self.assertEqual(len(fake.calls), before)
+
+    def test_opencode_no_ask_requirement_refuses_before_launch(self):
+        transport, fake, _, spec = self.prepare('opencode', settings={**self.settings, 'opencode_require_no_ask': True})
+        self.error('OPENCODE_ASK_PERMISSIONS', transport.start, spec)
+        state = transport.store.read(spec.run_id)
+        self.assertEqual(state['state'], 'failed'); self.assertTrue(state['worktree_created'])
+        self.assertFalse(any(argv[1] == 'run' for argv, _ in fake.calls))
+
+    def test_non_osc_steering_requires_a_fresh_idle_footer_and_dialog_free_screen(self):
+        transport, fake, _, spec = self.prepare('opencode')
+        fake.opencode_agents['managed'] = [{'permission': '*', 'pattern': '*', 'action': 'allow'}]
+        handle = transport.start(spec, auto_prime=True)
+        self.assertFalse(transport.store.read(handle.run_id)['send_disabled'])
+        before = len(fake.calls); transport.send(handle, '-h')
+        self.assertEqual([argv[1] for argv, _ in fake.calls[before:]], ['get', 'read', 'send'])
+        self.assertEqual(fake.calls[-1][0], ['hc', 'send', '--', 't42', '-h'])
+        fake.screen = b'Same body\nctrl+p commands  esc interrupt\n'
+        before = len(fake.calls); self.error('SESSION_NOT_IDLE', transport.send, handle, 'next')
+        self.assertFalse(any(argv[1] == 'send' for argv, _ in fake.calls[before:]))
+        fake.screen = b'Question\nenter select\n'
+        self.error('RUN_BLOCKED', transport.send, handle, 'next')
+        self.error('ALREADY_PRIMED', transport.prime, handle)
+
+    def test_unknown_dialog_blank_or_busy_non_osc_screens_time_out_without_sending(self):
+        for screen in (b'Unrecognized stable confirmation\nContinue?\n', b'', 'ctrl+p commands\n⬝⬝ esc interrupt\n'.encode()):
+            transport, fake, clock, spec = self.prepare('opencode', screen=screen)
+            handle = transport.start(spec, auto_prime=True, prime_timeout_s=3)
+            state = transport.store.read(handle.run_id)
+            self.assertEqual(state['state'], 'running'); self.assertFalse(state['primed'])
+            self.assertEqual(state['prime_error'], 'PRIME_TIMEOUT'); self.assertEqual(clock.now, 1003)
+            self.assertFalse(any(argv[1] in ('send', 'keys') for argv, _ in fake.calls))
+
+    def test_non_osc_readiness_restarts_after_a_busy_poll(self):
+        transport, fake, clock, spec = self.prepare('opencode')
+        screens = iter((b'esc interrupt\n', b'ctrl+p commands\n', b'ctrl+p commands\n'))
+        def sleep(seconds):
+            clock.sleep(seconds); fake.screen = next(screens)
+        transport.sleep = sleep
+        handle = transport.start(spec, auto_prime=True)
+        self.assertTrue(transport.store.read(handle.run_id)['primed'])
+        self.assertEqual(clock.sleeps, [.5, 1.0, 2.0])
+
+    def test_spinner_animation_does_not_hide_staleness_or_auto_complete_a_run(self):
+        transport, fake, clock, spec = self.prepare('opencode', settings={**self.settings, 'stale_after_s': 2})
+        handle = transport.start(spec, auto_prime=True)
+        state = transport.store.read(handle.run_id); fake.files[state['out'] + '/report.md'] = b'written before completion\n'
+        fake.screen = 'Unchanged body\n⬝⬝  esc interrupt\n'.encode()
+        self.assertEqual(transport.status(handle), RunState.RUNNING)
+        first = transport.store.read(handle.run_id)
+        clock.now += 3; fake.screen = 'Unchanged body\n⠙  esc interrupt\n'.encode()
+        self.assertEqual(transport.status(handle), RunState.RUNNING)
+        second = transport.store.read(handle.run_id)
+        self.assertEqual(first['last_screen_hash'], second['last_screen_hash'])
+        self.assertTrue(second['stale']); self.assertEqual(second['stale_seconds'], 3)
+        fake.screen = 'Changed body\n⠹  esc interrupt\n'.encode()
+        transport.status(handle); self.assertFalse(transport.store.read(handle.run_id)['stale'])
+        transport.mark_reported(handle)
+        self.assertEqual(transport.status(handle), RunState.SUCCEEDED)
+
+    def test_priming_lock_and_legacy_guard_prevent_duplicate_delivery(self):
+        transport, fake, _, spec = self.prepare(); handle = transport.start(spec)
+        path = transport.store.root / handle.run_id / '.prime.lock'
+        with path.open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            before = len(fake.calls); self.error('PRIME_IN_PROGRESS', transport.prime, handle)
+            self.assertEqual(len(fake.calls), before)
+        transport.prime(handle); before = len(fake.calls)
+        self.error('ALREADY_PRIMED', transport.prime, handle); self.assertEqual(len(fake.calls), before)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        state = transport.store.read(handle.run_id); state.pop('primed')
+        atomic_json(transport.store.root / handle.run_id / 'state.json', state)
+        self.error('ALREADY_PRIMED', transport.prime, handle)
+        self.assertEqual(len(fake.calls), before)
+
+    def test_finished_or_missing_harness_before_priming_is_failed(self):
+        for exit_code, code in ((127, 'HARNESS_NOT_FOUND'), (1, 'HARNESS_FAILED')):
+            transport, fake, _, spec = self.prepare(); handle = transport.start(spec)
+            fake.terminal_info['t42'].update(state='finished', exit_code=exit_code)
+            self.assertEqual(transport.prime(handle), RunState.FAILED)
+            self.assertEqual(transport.store.read(handle.run_id)['error_code'], code)
+            self.assertFalse(any(argv[1] == 'send' for argv, _ in fake.calls))
+        transport, fake, _, spec = self.prepare(screen=b'zsh: command not found: claude\n')
+        handle = transport.start(spec, auto_prime=True)
+        state = transport.store.read(handle.run_id)
+        self.assertEqual((state['state'], state['error_code'], state['outcome']), ('failed', 'HARNESS_NOT_FOUND', 'harness_not_found'))
+
+    def test_prime_blocked_race_status_mismatch_and_unknown_delivery_are_safe(self):
+        for code, expected in ((9, RunState.BLOCKED), (10, RunState.RUNNING), (1, RunState.OUTCOME_UNKNOWN)):
+            transport, fake, _, spec = self.prepare(); handle = transport.start(spec)
+            responses = iter((code, 0))
+            def send(argv):
+                result = next(responses)
+                if result == 9: fake.screen = b'Approve command? [y/n]\n'
+                return completed(argv, result)
+            fake.send_handler = send
+            self.assertEqual(transport.prime(handle), expected)
+            calls = [argv for argv, _ in fake.calls if argv[1] == 'send']
+            self.assertEqual(len(calls), 2 if code == 10 else 1)
+            self.assertFalse(any('--force' in argv[1:argv.index('--')] for argv in calls))
+            self.assertEqual(transport.store.read(handle.run_id)['primed'], code == 10)
+
+    def test_unreadable_observation_and_cancellation_never_send(self):
+        for payload in (b'[]', b'not json'):
+            transport, fake, _, spec = self.prepare(); handle = transport.start(spec)
+            original = transport.hc
+            def broken(*args, **kwargs):
+                return completed(args, stdout=payload) if args[0] == 'get' else original(*args, **kwargs)
+            transport.hc = broken
+            self.assertEqual(transport.prime(handle), RunState.OUTCOME_UNKNOWN)
+            self.assertFalse(any(argv[1] == 'send' for argv, _ in fake.calls))
+        transport, fake, _, spec = self.prepare(); handle = transport.start(spec)
+        fake.terminal_info['t42']['status'] = {'state': 'blocked', 'kind': 'permission'}
+        original = transport.hc
+        def unreadable_blocked(*args, **kwargs):
+            if args[0] == 'read': raise ExecutorError('HC_FAILED')
+            return original(*args, **kwargs)
+        transport.hc = unreadable_blocked
+        self.assertEqual(transport.prime(handle), RunState.BLOCKED)
+        self.assertEqual(transport.store.read(handle.run_id)['blocked_screen'], '')
+        self.assertFalse(any(argv[1] == 'send' for argv, _ in fake.calls))
+        transport, fake, _, spec = self.prepare(); handle = transport.start(spec)
+        transport.store.update(handle.run_id, cancel_requested=True)
+        self.error('CANCEL_REQUESTED', transport.prime, handle)
+        self.assertFalse(any(argv[1] == 'send' for argv, _ in fake.calls))
+
+    def test_status_completion_is_gated_until_primed_and_legacy_records_remain_compatible(self):
+        for legacy in (False, True):
+            transport, fake, _, spec = self.prepare(); handle = transport.start(spec)
+            state = transport.store.read(handle.run_id); fake.files[state['out'] + '/report.md'] = b'done\n'
+            self.terminal(transport, fake, spec, status='done')
+            if legacy:
+                state.pop('primed'); atomic_json(transport.store.root / handle.run_id / 'state.json', state)
+            else:
+                self.assertEqual(transport.status(handle), RunState.RUNNING)
+                transport.prime(handle)
+            self.assertEqual(transport.status(handle), RunState.SUCCEEDED)
+
+    def test_native_permission_lists_and_fallbacks_fail_closed(self):
+        rules = [{'permission': '*', 'pattern': '*', 'action': 'allow'}]
+        native = 'build (primary)\n[]\nmanaged (primary)\n' + json.dumps(rules) + '\n'
+        self.assertEqual(opencode_permission_rules(native, 'managed'), rules)
+        self.error('OPENCODE_AGENT_NOT_FOUND', opencode_permission_rules, native, 'missing')
+        for value in ('not a listing', 'managed (primary)\nnot json',
+                      'managed (primary)\n{}', 'managed (primary)\n[{"action":"unknown"}]',
+                      'managed (primary)\n[]\nmanaged (primary)\n[]'):
+            self.error('OPENCODE_PERMISSIONS_UNAVAILABLE', opencode_permission_rules, value, 'managed')
+        for config in (None, b'not json', b'{}'):
+            transport, fake, _, spec = self.prepare('opencode'); fake.agent_list_code = 1
+            if config is not None: fake.files[LAPTOP_HOME + '/.config/opencode/opencode.json'] = config
+            self.error('OPENCODE_PERMISSIONS_UNAVAILABLE', transport.start, spec)
+            self.assertFalse(any(argv[1] == 'run' for argv, _ in fake.calls))
+        transport, fake, _, spec = self.prepare('opencode'); fake.agent_list_code = 1
+        fake.files[LAPTOP_HOME + '/.config/opencode/opencode.json'] = b'{"agent":{"managed":{}}}'
+        handle = transport.start(spec)
+        self.assertEqual(transport.store.read(handle.run_id)['send_disabled_reason'], 'opencode_permissions_unverified')
+        before = len(fake.calls); self.error('SEND_DISABLED', transport.send, handle, 'next')
+        self.assertEqual(len(fake.calls), before)
+
+    def test_incomplete_permissions_missing_agent_and_invalid_timeouts_are_refused_safely(self):
+        transport, fake, _, spec = self.prepare('opencode'); fake.opencode_agents = {}
+        self.error('OPENCODE_PERMISSIONS_UNAVAILABLE', transport.start, spec)
+        transport, fake, _, spec = self.prepare('opencode'); fake.opencode_agents = {'build': []}
+        self.error('OPENCODE_AGENT_NOT_FOUND', transport.start, spec)
+        transport, fake, _, spec = self.prepare('opencode'); fake.opencode_agents['managed'] = []
+        handle = transport.start(spec); self.assertTrue(transport.store.read(handle.run_id)['send_disabled'])
+        transport, fake, _, spec = self.prepare(); handle = transport.start(spec)
+        for value in (-1, True, float('inf'), 'later'):
+            self.error('INVALID_PRIME_TIMEOUT', transport.prime, handle, timeout_s=value)
+        self.assertEqual(transport.prime(handle, timeout_s=0), RunState.RUNNING)
+        self.assertEqual(transport.store.read(handle.run_id)['prime_error'], 'PRIME_TIMEOUT')
+        self.error('INVALID_AUTO_PRIME', transport.start, task(), auto_prime='yes')
+        with self.assertRaisesRegex(ExecutorError, 'EXECUTOR_CONFIG_INVALID'):
+            self.transport(settings={**self.settings, 'stale_after_s': 'later'})
+
+    def test_dirty_controller_reroute_reason_is_logged_and_persisted(self):
+        from test_cloud import CONFIG, FakeLocal, spec as cloud_spec
+        from executors.cloud_transport import CloudTransport
+        spec = cloud_spec(); git = FakeGit(); git.origin = ('https://github.com/' + spec.repo + '.git').encode(); git.dirty = True
+        cloud = CloudTransport(CONFIG, command=FakeLocal(), state_root=self.root / 'cloud-runs',
+                               repo_root=self.root / 'cloud-repos', handoff_root=self.root / 'cloud-handoff')
+        router = ExecutorRouter({spec.repo: Repository(Path('/srv/controller/repo'), 'repos/repo')}, cloud=cloud,
+            command=git, settings={'trusted_repositories': {spec.repo: spec.repo}, 'git_hosts': ['github.com']}, environ={})
+        with self.assertLogs('executors.transports', level='WARNING') as output:
+            handle = router.start(spec)
+        state = cloud.store.read(handle.run_id)
+        self.assertEqual(state['routing_reason'], 'DIRTY_WORKTREE')
+        self.assertIn('uncommitted changes', state['routing_detail'])
+        self.assertIn('DIRTY_WORKTREE', output.output[0]); self.assertNotIn('/srv/controller', output.output[0])
+        with self.assertRaises(ExecutorError): task(labels={'cwd': '/srv/misleading'})
