@@ -550,6 +550,8 @@ const typedRows = new Map();
 const trackedTypedDeadlines = new Map();
 let askSending = false;
 let askPollTimer = null;
+let pendingAskNonce = null;
+let pendingAskText = null;
 const TYPED_FAST_POLL_MS = 1500;
 const TYPED_FAST_POLL_WINDOW_MS = 120_000;
 const TYPED_TERMINAL_STATES = new Set(['answered', 'expired', 'withdrawn']);
@@ -718,7 +720,11 @@ async function submitAskForm(event) {
   askSending = true; sendBtn.disabled = true;
   setText(status, 'Sending…'); setClass(status, 'ask-status');
   try {
-    const clientNonce = randomUuidV4();
+    if (!pendingAskNonce || pendingAskText !== text) {
+      pendingAskNonce = randomUuidV4();
+      pendingAskText = text;
+    }
+    const clientNonce = pendingAskNonce;
     const response = await fetch('/api/orch/message', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -727,6 +733,12 @@ async function submitAskForm(event) {
     });
     const result = await response.json().catch(() => ({}));
     if (!response.ok) {
+      // Clear the nonce on definitive client rejections, but keep it across
+      // timeouts/429/5xx so a retry deduplicates on the server.
+      if (response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429) {
+        pendingAskNonce = null;
+        pendingAskText = null;
+      }
       let message = 'Could not send message.';
       if (result.error === 'typed_tailnet_disabled') message = 'Typed requests over tailnet are disabled (VOICE_TYPED_TAILNET=1 required).';
       else if (result.error === 'typed_requires_orch_target') message = 'Typed requests require VOICE_ORCH_TERMINAL=orch.';
@@ -737,6 +749,8 @@ async function submitAskForm(event) {
       setText(status, message); setClass(status, 'ask-status panel-error');
       return;
     }
+    pendingAskNonce = null;
+    pendingAskText = null;
     input.value = '';
     resizeAskInput();
     setText(status, ''); setClass(status, 'ask-status');

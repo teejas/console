@@ -7,7 +7,7 @@ export const ACTION_NONCE_TTL_MS = 30 * 60 * 1000;
 export const MAX_ACTION_NONCES = 500;
 export const CANVAS_ACTION_ID_RE = /^ca_[a-f0-9-]{8,64}$/;
 const NONCE_RE = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
-const FORBIDDEN_MARKER = /\[voice:|\[typed:|\[canvas:|AUTHORITATIVE TRANSCRIPT|AUTHORITATIVE TYPED MESSAGE|UNTRUSTED CANVAS DATA/i;
+export const FORBIDDEN_MARKER = /\[voice:|\[voice-reply:|\[voice-update:|\[typed:|\[canvas:|AUTHORITATIVE TRANSCRIPT|AUTHORITATIVE TYPED MESSAGE|UNTRUSTED CANVAS DATA/i;
 const FORBIDDEN_CHARACTER = /[\x00-\x1f\x7f\u0085\u2028\u2029\p{Cf}]/u;
 const TERMINAL_STATUSES = new Set(['delivered', 'superseded', 'expired']);
 
