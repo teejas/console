@@ -18,7 +18,7 @@ export const CANVAS_DRAG_TIMEOUT_MS = 10_000;
 export const CANVAS_NAVIGATION_TIMEOUT_MS = 2500;
 const SCRIM_CSS = 'html::after { content: ""; position: fixed; inset: 0; z-index: 2147483647; background: rgba(0, 0, 0, 0.12); pointer-events: none; }';
 
-export { COLLAPSED_WIDTH, MIN_PANEL_WIDTH, MAX_PANEL_WIDTH, computePanelLayout } from './canvas-layout.mjs';
+export { COLLAPSED_WIDTH, DETACHED_RAIL_WIDTH, MIN_PANEL_WIDTH, MAX_PANEL_WIDTH, computePanelLayout } from './canvas-layout.mjs';
 
 export function computeCanvasBounds({ width, height, openCount, collapsed }) {
   const { canvasVisible, canvasBounds } = computePanelLayout({ width, height, openCount, collapsed });
@@ -335,8 +335,10 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
   const localPins = new Map();
   const listeners = new Set();
   const hosts = new Map();
-  const channels = ['collapse', 'resize', 'pin', 'close', 'state'];
+  const placementChannels = new Set(['detach', 'reattach', 'focus', 'transfer-ready']);
+  const channels = ['collapse', 'resize', 'pin', 'close', 'state', ...placementChannels];
   const ipcListeners = new Map();
+  let placementHandlers = null;
   let hostAssets = new Map();
   let initPromise;
   let destroyed = false;
@@ -361,10 +363,40 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
     return !!host && host.contents === contents && presentation?.ownerHostId === contents.id
       && presentation.ownerGeneration === host.generation;
   }
+  function isTransferTarget(contents, id, rev = null) {
+    const presentation = presentations.get(id), record = canvases.get(id), host = hosts.get(contents?.id);
+    const transfer = presentation?.transfer;
+    if (!host || host.contents !== contents || host.contents.isDestroyed?.() || !record || !transfer) return false;
+    if (transfer.phase !== 'preparing' || transfer.targetHostId !== contents.id
+        || transfer.targetGeneration !== host.generation) return false;
+    if (transfer.instanceId !== record.instanceId || transfer.htmlRevision !== record.htmlRevision) return false;
+    return rev === null || record.htmlRevision === rev;
+  }
+  function canLoadFrame(contents, id, rev = null) {
+    const record = presentations.has(id) ? canvases.get(id) : undefined;
+    if (!record || (rev !== null && record.htmlRevision !== rev)) return false;
+    return isOwner(contents, id) || isTransferTarget(contents, id, rev);
+  }
   function visibleCanvases(contents = null) {
-    return [...presentations.keys()].filter(id => !contents || isOwner(contents, id))
-      .map(id => canvases.get(id))
-      .map(record => ({ ...record, pinned: localPins.get(record.id) ?? record.pinned }))
+    return [...presentations.entries()].filter(([id]) => !contents || isOwner(contents, id))
+      .map(([id, presentation]) => {
+        const record = canvases.get(id);
+        return { ...record, pinned: localPins.get(id) ?? record.pinned, moving: Boolean(presentation.transfer) };
+      })
+      .sort((a, b) => Number(b.pinned) - Number(a.pinned));
+  }
+  function detachedCanvases() {
+    return [...presentations.entries()].filter(([, presentation]) => presentation.placement === 'detached')
+      .map(([id, presentation]) => {
+        const record = canvases.get(id);
+        return {
+          id,
+          instanceId: record.instanceId,
+          title: record.title,
+          pinned: localPins.get(id) ?? record.pinned,
+          moving: Boolean(presentation.transfer),
+        };
+      })
       .sort((a, b) => Number(b.pinned) - Number(a.pinned));
   }
   const manager = {
@@ -372,28 +404,115 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
     // Shared canonical cache; never sent to a renderer (HTML stays in the protocol).
     getRecord(id) { return presentations.has(id) ? canvases.get(id) : undefined; },
     isOwner,
-    getPresentation(id) { const item = presentations.get(id); return item ? { ...item } : null; },
+    isTransferTarget,
+    canLoadFrame,
+    getHostGeneration(contents) {
+      const host = hosts.get(contents?.id);
+      return host && host.contents === contents ? host.generation : null;
+    },
+    getAttachedHost() {
+      return attachedHost && !attachedHost.contents.isDestroyed?.()
+        ? { contents: attachedHost.contents, generation: attachedHost.generation } : null;
+    },
+    getPresentation(id) {
+      const item = presentations.get(id);
+      return item ? { ...item, transfer: item.transfer ? { ...item.transfer } : null } : null;
+    },
     visibleCanvases,
+    detachedCanvases,
     getOpenCanvases() { return visibleCanvases().map(({ id, htmlRevision }) => ({ id, htmlRevision })); },
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
-    registerHost(contents, handlers, { role = 'host' } = {}) {
+    setPlacementHandlers(handlers) { placementHandlers = handlers || null; },
+    notifyPrepareFailed(contents, id, reason) {
+      const host = hosts.get(contents?.id);
+      if (!host || host.contents !== contents) return;
+      placementHandlers?.prepareFailed?.(host, id, reason);
+    },
+    beginTransfer(id, { direction = '', targetHostId = null, targetGeneration = null, revealMain = false } = {}) {
+      if (destroyed) return null;
+      const presentation = presentations.get(id), record = canvases.get(id);
+      if (!presentation || !record || presentation.transfer) return null;
+      if (direction === 'detach' && presentation.placement !== 'attached') return null;
+      if (direction === 'reattach' && presentation.placement !== 'detached') return null;
+      if (direction !== 'detach' && direction !== 'reattach') return null;
+      const generation = ++nextPlacementGeneration;
+      presentation.transfer = {
+        generation,
+        direction,
+        targetHostId,
+        targetGeneration,
+        instanceId: record.instanceId,
+        htmlRevision: record.htmlRevision,
+        revealMain: Boolean(revealMain),
+        phase: 'preparing',
+      };
+      const copy = { ...presentation.transfer };
+      notify({ type: 'transfer-start', id, transfer: copy });
+      return copy;
+    },
+    setTransferTarget(id, generation, { targetHostId, targetGeneration }) {
+      const presentation = presentations.get(id);
+      if (destroyed || presentation?.transfer?.generation !== generation) return false;
+      presentation.transfer.targetHostId = targetHostId;
+      presentation.transfer.targetGeneration = targetGeneration;
+      return true;
+    },
+    commitTransfer(id, generation) {
+      if (destroyed) return { ok: false, reason: 'destroyed' };
+      const presentation = presentations.get(id), record = canvases.get(id);
+      const transfer = presentation?.transfer;
+      if (!presentation || !record || !transfer || transfer.generation !== generation) {
+        return { ok: false, reason: 'stale_transfer' };
+      }
+      if (record.instanceId !== transfer.instanceId || record.htmlRevision !== transfer.htmlRevision) {
+        return { ok: false, reason: 'content_changed' };
+      }
+      const targetHost = hosts.get(transfer.targetHostId);
+      if (!targetHost || targetHost.generation !== transfer.targetGeneration || targetHost.contents.isDestroyed?.()) {
+        return { ok: false, reason: 'target_unavailable' };
+      }
+      presentation.placement = transfer.direction === 'detach' ? 'detached' : 'attached';
+      presentation.ownerHostId = targetHost.contents.id;
+      presentation.ownerGeneration = targetHost.generation;
+      presentation.placementGeneration = transfer.generation;
+      presentation.transfer = null;
+      notify({
+        type: 'transfer-commit',
+        id,
+        direction: transfer.direction,
+        revealMain: transfer.revealMain,
+        record,
+      });
+      return { ok: true, direction: transfer.direction, revealMain: transfer.revealMain, record };
+    },
+    rollbackTransfer(id, generation, reason = 'failed') {
+      const presentation = presentations.get(id);
+      if (!presentation || presentation.transfer?.generation !== generation) return false;
+      const direction = presentation.transfer.direction;
+      presentation.transfer = null;
+      notify({ type: 'transfer-rollback', id, direction, reason });
+      return true;
+    },
+    registerHost(contents, handlers, { role = 'host', canvasId = null } = {}) {
       if (destroyed) throw new Error('Canvas manager is destroyed');
-      const host = { contents, handlers, role, generation: ++nextHostGeneration };
+      const host = { contents, handlers, role, canvasId, generation: ++nextHostGeneration };
       hosts.set(contents.id, host);
       if (role === 'attached') {
         if (attachedHost && attachedHost.contents.id !== contents.id) hosts.delete(attachedHost.contents.id);
         attachedHost = host;
         for (const presentation of presentations.values()) {
+          if (presentation.placement !== 'attached') continue;
           presentation.ownerHostId = contents.id;
           presentation.ownerGeneration = host.generation;
           presentation.placementGeneration = ++nextPlacementGeneration;
         }
-        notify({ type: 'host' });
+        notify({ type: 'host', role: 'attached', hostId: contents.id, generation: host.generation });
       }
       return () => {
         if (hosts.get(contents.id)?.generation !== host.generation) return;
         hosts.delete(contents.id);
         if (attachedHost === host) attachedHost = null;
+        notify({ type: 'host-removed', role: host.role, hostId: contents.id, generation: host.generation, canvasId: host.canvasId });
       };
     },
     init() {
@@ -408,8 +527,7 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
             if (!host || host.contents.isDestroyed()) return false;
             const frame = parseCanvasFrameUrl(details.url);
             if (!frame) return true; // Static host assets already pass the URL allowlist.
-            const record = manager.getRecord(frame.id);
-            return !!record && isOwner(host.contents, frame.id) && record.htmlRevision === frame.rev;
+            return canLoadFrame(host.contents, frame.id, frame.rev);
           },
         });
         if (destroyed) return;
@@ -426,7 +544,13 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
           return host.handlers.snapshot(event);
         });
         for (const channel of channels) {
-          const listener = (event, payload) => trustedHost(event)?.handlers[channel]?.(event, payload);
+          const isPlacement = placementChannels.has(channel);
+          const listener = (event, payload) => {
+            const host = trustedHost(event);
+            if (!host) return;
+            if (isPlacement) placementHandlers?.[channel]?.(host, payload);
+            else host.handlers[channel]?.(event, payload);
+          };
           ipcListeners.set(channel, listener);
           ipcMain.on(`canvas:${channel}`, listener);
         }
@@ -445,6 +569,9 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
         if (prev && prev.instanceId !== record.instanceId) {
           presentations.delete(record.id);
           localPins.delete(record.id);
+        } else if (prev && prev.instanceId === record.instanceId && record.htmlRevision > prev.htmlRevision) {
+          const presentation = presentations.get(record.id);
+          if (presentation?.transfer) presentation.transfer = null;
         }
         if (!prev || prev.instanceId !== record.instanceId || record.revision >= prev.revision) {
           canvases.set(record.id, record);
@@ -459,18 +586,34 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
       if (!record) return;
       const prev = canvases.get(record.id);
       if (prev?.instanceId === record.instanceId && record.revision <= prev.revision) return;
-      if (evictedId && isValidCanvasId(evictedId)) remove(evictedId);
+      const evicted = evictedId && isValidCanvasId(evictedId) && canvases.has(evictedId) ? evictedId : null;
+      if (evicted) remove(evicted);
+      let abortedTransfer = null;
       if (prev && prev.instanceId !== record.instanceId) {
+        const prevPresentation = presentations.get(record.id);
+        if (prevPresentation?.transfer) abortedTransfer = { ...prevPresentation.transfer };
         localPins.delete(record.id);
         presentations.delete(record.id);
+      } else if (prev && prev.instanceId === record.instanceId && record.htmlRevision > prev.htmlRevision) {
+        const currentPresentation = presentations.get(record.id);
+        if (currentPresentation?.transfer) {
+          abortedTransfer = { ...currentPresentation.transfer };
+          currentPresentation.transfer = null;
+        }
       }
       canvases.set(record.id, record);
       if (!presentations.has(record.id) || prev?.instanceId !== record.instanceId) {
-        presentations.set(record.id, { canvasId: record.id, instanceId: record.instanceId, placement: 'attached',
-          ownerHostId: attachedHost?.contents.id ?? null, ownerGeneration: attachedHost?.generation ?? null,
-          placementGeneration: ++nextPlacementGeneration });
+        presentations.set(record.id, {
+          canvasId: record.id,
+          instanceId: record.instanceId,
+          placement: 'attached',
+          ownerHostId: attachedHost?.contents.id ?? null,
+          ownerGeneration: attachedHost?.generation ?? null,
+          placementGeneration: ++nextPlacementGeneration,
+          transfer: null,
+        });
       }
-      notify({ type: 'render', record, prev });
+      notify({ type: 'render', record, prev, evictedId: evicted, abortedTransfer });
     },
     applySetData(payload) {
       if (destroyed || !isValidCanvasId(payload?.id)) return;
@@ -504,7 +647,7 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
       const record = manager.getRecord(id);
       if (!record || destroyed) return;
       localPins.set(id, !(localPins.get(id) ?? record.pinned));
-      notify({ type: 'pin' });
+      notify({ type: 'pin', id });
     },
     async reloadAssets() {
       const assets = await loadHostAssets();
@@ -513,6 +656,7 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
     destroy() {
       if (destroyed) return;
       destroyed = true;
+      placementHandlers = null;
       hosts.clear(); listeners.clear(); canvases.clear(); presentations.clear(); localPins.clear();
       if (ipcListeners.size) {
         ipcMain.removeHandler?.('canvas:snapshot');
@@ -571,6 +715,7 @@ export function createCanvasViewController({
   let scrimGeneration = 0;
   let collapsed = false;
   let activeId = null;
+  let forceSelectId = null;
   let destroyed = false;
   let initialized = false;
   let recoveryTimer;
@@ -670,14 +815,25 @@ export function createCanvasViewController({
 
   function snapshotPayload() {
     const list = visibleCanvases();
+    const detached = manager.detachedCanvases();
     if (pendingNavigation && now() >= navigationDeadlineMs) clearPendingNavigation();
     if (!list.some(item => item.id === activeId)) {
       activeId = list.length > 0 ? list[0].id : null;
     }
     if (pendingNavigation && !list.some(item => item.id === pendingNavigation.id
         && item.htmlRevision === pendingNavigation.htmlRevision)) clearPendingNavigation();
-    return { type: 'snapshot', canvases: list, activeId, collapsed, ...layoutPayload(),
-      ...(pendingNavigation ? { navigation: { type: 'navigate', ...pendingNavigation } } : {}) };
+    const selectActive = forceSelectId !== null && forceSelectId === activeId;
+    return {
+      type: 'snapshot',
+      hostRole: 'attached',
+      canvases: list,
+      detached,
+      activeId,
+      ...(selectActive ? { selectActive: true } : {}),
+      collapsed,
+      ...layoutPayload(),
+      ...(pendingNavigation ? { navigation: { type: 'navigate', ...pendingNavigation } } : {}),
+    };
   }
 
   function getContentDimensions() {
@@ -758,9 +914,10 @@ export function createCanvasViewController({
   function updateLayout({ closing = false } = {}) {
     if ((destroyed && !closing) || !parentWindow || parentWindow.isDestroyed?.()) return;
     const openCount = closing ? 0 : visibleCanvases().length;
+    const detachedCount = closing ? 0 : manager.detachedCanvases().length;
     if (!openCount || collapsed) clearDrag(true);
     // Resizing changes display bounds only, never the preference or mode.
-    windowLayout.update({ openCount, collapsed, panelWidth: displayedWidth() });
+    windowLayout.update({ openCount, detachedCount, collapsed, panelWidth: displayedWidth() });
     sendToHost({ type: 'layout', ...layoutPayload() });
     reconcileSubframeMonitor(openCount);
   }
@@ -838,8 +995,9 @@ export function createCanvasViewController({
 
   function publishSnapshot() {
     updateLayout();
-    sendToHost(snapshotPayload());
-    onOpenChange(visibleCanvases().map(({ id, htmlRevision }) => ({ id, htmlRevision })));
+    const sent = sendToHost(snapshotPayload());
+    if (sent && forceSelectId && forceSelectId === activeId) forceSelectId = null;
+    onOpenChange(manager.getOpenCanvases());
   }
 
   function detachView() {
@@ -875,7 +1033,7 @@ export function createCanvasViewController({
     });
     const wc = nextView.webContents;
     nextView.setBackgroundColor?.('#00000000');
-    installCanvasViewGuards(wc, { hasCanvasId: id => canvases.has(id) });
+    installCanvasViewGuards(wc, { hasCanvasId: id => manager.canLoadFrame(wc, id) });
     wc.on('did-finish-load', () => {
       if (view !== nextView || destroyed) return;
       clearDrag(true);
@@ -885,7 +1043,10 @@ export function createCanvasViewController({
     wc.on('did-fail-load', (_event, code, _description, validatedURL, isMainFrame) => {
       if (view !== nextView || destroyed || isMainFrame || code === -3) return;
       const parsed = parseCanvasFrameUrl(validatedURL);
-      if (parsed) requestSubframeRecovery(parsed.id, `did_fail_load_${code}`);
+      if (parsed) {
+        if (manager.isTransferTarget(wc, parsed.id)) manager.notifyPrepareFailed(wc, parsed.id, `did_fail_load_${code}`);
+        else requestSubframeRecovery(parsed.id, `did_fail_load_${code}`);
+      }
     });
     wc.on('render-process-gone', (_event, details) => {
       if (view !== nextView || destroyed) return;
@@ -1019,11 +1180,26 @@ export function createCanvasViewController({
       if (destroyed) return;
       containerView = parentWindow.contentView;
       unsubscribeManager = manager.subscribe(change => {
+        if (change.type === 'host-removed') return;
         if (change.type === 'render' && change.prev?.instanceId !== change.record.instanceId) clearPendingNavigation();
         if (change.type === 'render' && (!change.prev || change.prev.instanceId !== change.record.instanceId
             || change.record.htmlRevision > change.prev.htmlRevision)) {
-          activeId = change.record.id;
-          collapsed = false;
+          if (manager.isOwner(view?.webContents, change.record.id)) {
+            activeId = change.record.id;
+            collapsed = false;
+          }
+        }
+        if (change.type === 'transfer-commit' && change.direction === 'reattach') {
+          activeId = change.id;
+          forceSelectId = change.id;
+          if (change.revealMain) {
+            collapsed = false;
+            if (parentWindow && !parentWindow.isDestroyed?.()) {
+              if (parentWindow.isMinimized?.()) parentWindow.restore?.();
+              parentWindow.show?.();
+              parentWindow.focus?.();
+            }
+          }
         }
         if (change.type === 'set-data') {
           const record = change.record;
@@ -1039,7 +1215,9 @@ export function createCanvasViewController({
           stateRetryCount = 0;
           if (isCurrentStateStillValid()) emitState(currentState, { force: true });
           else if (currentState) { currentState = null; clearStateIfEmpty(); }
-        } else if (change.type !== 'host') clearStateIfEmpty();
+        } else if (change.type !== 'host' && change.type !== 'transfer-start' && change.type !== 'transfer-rollback') {
+          clearStateIfEmpty();
+        }
       });
       parentWindow.on('blur', cancelDrag);
       voiceView.webContents.on('did-finish-load', onVoiceLoad);
@@ -1079,10 +1257,23 @@ export function createCanvasViewController({
       if (wc && !wc.isDestroyed?.()) { cancelDrag(); wc.reloadIgnoringCache?.(); }
     },
     checkSubframeHealth,
+    revealCanvas(id) {
+      if (destroyed || !canvases.has(id)) return false;
+      activeId = id;
+      forceSelectId = id;
+      collapsed = false;
+      if (parentWindow && !parentWindow.isDestroyed?.()) {
+        if (parentWindow.isMinimized?.()) parentWindow.restore?.();
+        parentWindow.show?.();
+        parentWindow.focus?.();
+      }
+      publishSnapshot();
+      return true;
+    },
     getView() { return view; },
     getVoiceView() { return voiceView; },
     getSnapshot() { return snapshotPayload(); },
-    getOpenCanvases() { return visibleCanvases().map(({ id, htmlRevision }) => ({ id, htmlRevision })); },
+    getOpenCanvases() { return manager.getOpenCanvases(); },
     destroy() {
       if (destroyed) return;
       destroyed = true;

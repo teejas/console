@@ -16,17 +16,22 @@
   const panelEl = document.getElementById('panel');
   const railEl = document.getElementById('collapsedRail');
   const railCountEl = document.getElementById('railCount');
-  const reloadBtn = document.getElementById('reloadButton');
+  const reloadBtn = /** @type {HTMLButtonElement | null} */ (document.getElementById('reloadButton'));
+  const detachBtn = /** @type {HTMLButtonElement | null} */ (document.getElementById('detachButton'));
+  const reattachBtn = /** @type {HTMLButtonElement | null} */ (document.getElementById('reattachButton'));
   const collapseBtn = document.getElementById('collapseButton');
   const expandBtn = document.getElementById('expandButton');
   const tabBarEl = document.getElementById('tabBar');
+  const detachedListEl = document.getElementById('detachedList');
   const stageEl = document.getElementById('stage');
   const resizeHandle = document.getElementById('resizeHandle');
   let captureEl = null;
   const fullScreenBtn = document.getElementById('fullScreenButton');
   const fullScreenIcon = document.getElementById('fullScreenIcon');
 
+  let hostRole = 'attached';
   let canvases = [];
+  let detached = [];
   let selectedId = null;
   let collapsed = false;
   let panelWidth = window.innerWidth;
@@ -34,6 +39,7 @@
   let drag = null;
   let nextDragId = 0;
   let mountedFrame = null;
+  const preparedFrames = new Map();
   let pingTimer = null;
   let pingSeq = 0;
   let pendingPingSeq = null;
@@ -80,8 +86,10 @@
   }
 
   function reportActiveState() {
+    if (hostRole === 'detached') return;
     expirePendingNavigation();
     const active = findCanvas(selectedId);
+    if (active?.preparing) return;
     if (collapsed || !active) {
       clearPendingPageReport();
       sendStateReport({ id: null, htmlRevision: null, page: null, navSeq: null, autoNarrate: false });
@@ -184,10 +192,100 @@
     iframe.contentWindow.postMessage({ type: 'canvas:set-data', data }, '*');
   }
 
+  function setFrameBlocked(iframe, { moving = false, preparing = false } = {}) {
+    const blocked = Boolean(moving || preparing);
+    iframe.inert = blocked;
+    if (blocked) iframe.setAttribute('inert', '');
+    else iframe.removeAttribute?.('inert');
+    if (moving) iframe.setAttribute('data-moving', 'true');
+    else iframe.removeAttribute?.('data-moving');
+    if (preparing) {
+      iframe.setAttribute('data-preparing', 'true');
+      iframe.setAttribute('aria-hidden', 'true');
+    } else {
+      iframe.removeAttribute?.('data-preparing');
+      iframe.removeAttribute?.('aria-hidden');
+    }
+    iframe.className = preparing ? 'canvas-frame preparing' : 'canvas-frame';
+  }
+
+  function removeIframe(iframe) {
+    if (!iframe) return;
+    if (typeof iframe.remove === 'function') {
+      iframe.remove();
+    } else if (Array.isArray(stageEl.children)) {
+      stageEl.replaceChildren(...stageEl.children.filter(node => node !== iframe));
+    }
+  }
+
+  function createCanvasIframe(canvas, { moving = false, preparing = false } = {}) {
+    const iframe = document.createElement('iframe');
+    iframe.setAttribute('sandbox', 'allow-scripts');
+    iframe.setAttribute('referrerpolicy', 'no-referrer');
+    iframe.setAttribute('allow', '');
+    iframe.setAttribute('title', canvas.title);
+    setFrameBlocked(iframe, { moving, preparing });
+    iframe.src = `app://canvas-frame/${canvas.id}?rev=${canvas.htmlRevision}`;
+    return iframe;
+  }
+
+  function maybeReportDetachedReady(entry, active) {
+    if (!entry?.loaded || !active?.preparing || !active.transferGeneration) return;
+    if (entry.reportedTransferGeneration === active.transferGeneration) return;
+    entry.reportedTransferGeneration = active.transferGeneration;
+    api.reportTransferReady?.({
+      id: entry.id,
+      instanceId: entry.instanceId ?? null,
+      htmlRevision: entry.htmlRevision,
+      transferGeneration: active.transferGeneration,
+    });
+  }
+
+  function handleCancelPrepare(id, transferGeneration = undefined) {
+    const entry = preparedFrames.get(id);
+    if (!entry) return;
+    if (transferGeneration !== undefined && entry.transferGeneration !== transferGeneration) return;
+    preparedFrames.delete(id);
+    removeIframe(entry.iframe);
+  }
+
+  function handlePrepareAttach(canvas, transferGeneration) {
+    if (hostRole !== 'attached' || !canvas) return;
+    if (preparedFrames.has(canvas.id)) handleCancelPrepare(canvas.id);
+    const iframe = createCanvasIframe(canvas, { preparing: true });
+    const entry = {
+      id: canvas.id,
+      instanceId: canvas.instanceId ?? null,
+      htmlRevision: canvas.htmlRevision,
+      dataRevision: -1,
+      transferGeneration,
+      loaded: false,
+      moving: false,
+      preparing: true,
+      iframe,
+    };
+    preparedFrames.set(canvas.id, entry);
+    iframe.addEventListener('load', () => {
+      if (preparedFrames.get(canvas.id) !== entry) return;
+      entry.loaded = true;
+      if (canvas.data !== null || canvas.dataRevision > 0) {
+        entry.dataRevision = canvas.dataRevision;
+        postDataToFrame(iframe, canvas.data);
+      }
+      api.reportTransferReady?.({
+        id: entry.id,
+        instanceId: entry.instanceId,
+        htmlRevision: entry.htmlRevision,
+        transferGeneration: entry.transferGeneration,
+      });
+    });
+    stageEl.append(iframe);
+  }
+
   function remountFrame({ manual = false } = {}) {
     if (pendingNavigation) pendingNavigation.sent = false;
     const active = findCanvas(selectedId);
-    if (!active || collapsed) return;
+    if (!active || collapsed || active.moving || active.preparing) return;
     const key = recoveryKey(active);
     if (manual) {
       recoveryCounts.set(key, 0);
@@ -197,15 +295,16 @@
       recoveryCounts.set(key, count + 1);
     }
     stopHeartbeat();
+    if (mountedFrame && preparedFrames.size > 0) removeIframe(mountedFrame.iframe);
     mountedFrame = null;
     syncFrame();
   }
 
   function startHeartbeat() {
     stopHeartbeat();
-    if (!mountedFrame || !mountedFrame.loaded || collapsed) return;
+    if (!mountedFrame || !mountedFrame.loaded || collapsed || mountedFrame.moving || mountedFrame.preparing) return;
     pingTimer = setInterval(() => {
-      if (!mountedFrame || !mountedFrame.loaded || collapsed) {
+      if (!mountedFrame || !mountedFrame.loaded || collapsed || mountedFrame.moving || mountedFrame.preparing) {
         stopHeartbeat();
         return;
       }
@@ -235,31 +334,64 @@
     if (!active || collapsed) {
       stopHeartbeat();
       if (!active && mountedFrame) {
-        stageEl.replaceChildren();
+        if (preparedFrames.size === 0) stageEl.replaceChildren();
+        else removeIframe(mountedFrame.iframe);
         mountedFrame = null;
+      }
+      if (collapsed && active && preparedFrames.has(active.id)) {
+        handleCancelPrepare(active.id);
       }
       return;
     }
     if (mountedFrame && mountedFrame.id === active.id && mountedFrame.instanceId === active.instanceId && mountedFrame.htmlRevision === active.htmlRevision) {
+      mountedFrame.moving = Boolean(active.moving);
+      mountedFrame.preparing = Boolean(active.preparing);
       if (mountedFrame.loaded && mountedFrame.dataRevision !== active.dataRevision) {
         mountedFrame.dataRevision = active.dataRevision;
         postDataToFrame(mountedFrame.iframe, active.data);
       }
-      if (mountedFrame.loaded && pingTimer === null) startHeartbeat();
-      postPendingNavigation();
+      setFrameBlocked(mountedFrame.iframe, { moving: active.moving, preparing: active.preparing });
+      if (active.preparing) {
+        stopHeartbeat();
+        maybeReportDetachedReady(mountedFrame, active);
+      } else if (active.moving) {
+        stopHeartbeat();
+      } else {
+        if (mountedFrame.loaded && pingTimer === null) startHeartbeat();
+        postPendingNavigation();
+      }
       return;
     }
+
+    const prepared = preparedFrames.get(active.id);
+    if (prepared && prepared.instanceId === (active.instanceId ?? null) && prepared.htmlRevision === active.htmlRevision) {
+      stopHeartbeat();
+      clearPendingPageReport();
+      if (mountedFrame && mountedFrame.instanceId !== active.instanceId) clearPendingNavigation();
+      lastReportedStateKey = null;
+      if (mountedFrame) removeIframe(mountedFrame.iframe);
+      preparedFrames.delete(active.id);
+      prepared.moving = Boolean(active.moving);
+      prepared.preparing = Boolean(active.preparing);
+      mountedFrame = prepared;
+      if (prepared.loaded && prepared.dataRevision !== active.dataRevision && (active.data !== null || active.dataRevision > 0)) {
+        prepared.dataRevision = active.dataRevision;
+        postDataToFrame(prepared.iframe, active.data);
+      }
+      setFrameBlocked(prepared.iframe, { moving: active.moving, preparing: active.preparing });
+      if (prepared.loaded && !active.moving && !active.preparing) {
+        startHeartbeat();
+        postPendingNavigation();
+      }
+      return;
+    }
+
     stopHeartbeat();
     clearPendingPageReport();
     if (mountedFrame && mountedFrame.instanceId !== active.instanceId) clearPendingNavigation();
     lastReportedStateKey = null;
-    const iframe = document.createElement('iframe');
-    iframe.className = 'canvas-frame';
-    iframe.setAttribute('sandbox', 'allow-scripts');
-    iframe.setAttribute('referrerpolicy', 'no-referrer');
-    iframe.setAttribute('allow', '');
-    iframe.setAttribute('title', active.title);
-    iframe.src = `app://canvas-frame/${active.id}?rev=${active.htmlRevision}`;
+    const previousIframe = mountedFrame?.iframe || null;
+    const iframe = createCanvasIframe(active, { moving: active.moving, preparing: active.preparing });
 
     const entry = {
       id: active.id,
@@ -267,6 +399,9 @@
       htmlRevision: active.htmlRevision,
       dataRevision: -1,
       loaded: false,
+      moving: Boolean(active.moving),
+      preparing: Boolean(active.preparing),
+      reportedTransferGeneration: null,
       iframe,
     };
     mountedFrame = entry;
@@ -278,10 +413,19 @@
         entry.dataRevision = latest.dataRevision;
         postDataToFrame(iframe, latest.data);
       }
-      startHeartbeat();
-      postPendingNavigation();
+      if (latest?.preparing) {
+        maybeReportDetachedReady(entry, latest);
+      } else if (!latest?.moving) {
+        startHeartbeat();
+        postPendingNavigation();
+      }
     });
-    stageEl.replaceChildren(iframe);
+    if (preparedFrames.size === 0) {
+      stageEl.replaceChildren(iframe);
+    } else {
+      if (previousIframe) removeIframe(previousIframe);
+      stageEl.append(iframe);
+    }
   }
 
   function renderTabs() {
@@ -304,6 +448,7 @@
         selectedId = item.id;
         renderTabs();
         syncFrame();
+        renderChrome();
         reportActiveState();
       });
 
@@ -330,14 +475,101 @@
     }
   }
 
+  function renderDetachedList() {
+    if (!detachedListEl) return;
+    if (hostRole !== 'attached' || detached.length === 0) {
+      detachedListEl.hidden = true;
+      detachedListEl.replaceChildren();
+      return;
+    }
+    detachedListEl.hidden = false;
+    detachedListEl.replaceChildren();
+    for (const item of detached) {
+      const row = document.createElement('div');
+      row.className = 'detached-item';
+      row.setAttribute('data-canvas-id', item.id);
+
+      const selectBtn = document.createElement('button');
+      selectBtn.type = 'button';
+      selectBtn.className = 'detached-select';
+      selectBtn.textContent = `${item.title} ↗ · Open in another window`;
+      selectBtn.title = `Bring ${item.title} forward`;
+      selectBtn.addEventListener('click', () => api.focusCanvas?.(item.id));
+
+      const actions = document.createElement('div');
+      actions.className = 'detached-actions';
+
+      const bringBtn = document.createElement('button');
+      bringBtn.type = 'button';
+      bringBtn.className = 'detached-action';
+      bringBtn.textContent = 'Bring forward';
+      bringBtn.setAttribute('aria-label', `Bring forward ${item.title}`);
+      bringBtn.addEventListener('click', () => api.focusCanvas?.(item.id));
+
+      const returnBtn = document.createElement('button');
+      returnBtn.type = 'button';
+      returnBtn.className = 'detached-action';
+      returnBtn.textContent = 'Reattach';
+      returnBtn.setAttribute('aria-label', `Reattach ${item.title}`);
+      returnBtn.disabled = Boolean(item.moving);
+      returnBtn.addEventListener('click', () => api.reattachCanvas?.(item.id));
+
+      actions.append(bringBtn, returnBtn);
+      row.append(selectBtn, actions);
+      detachedListEl.append(row);
+    }
+  }
+
+  function renderChrome() {
+    const active = findCanvas(selectedId);
+    const isDetachedHost = hostRole === 'detached';
+    const detachedOnly = !isDetachedHost && canvases.length === 0 && detached.length > 0;
+    panelEl.setAttribute('data-host-role', hostRole);
+    panelEl.setAttribute('data-detached-only', String(detachedOnly));
+    if (isDetachedHost) {
+      railEl.hidden = true;
+      panelEl.hidden = false;
+      panelEl.style.width = '';
+      resizeHandle.hidden = true;
+      fullScreenBtn.hidden = true;
+      collapseBtn.hidden = true;
+      if (detachBtn) detachBtn.hidden = true;
+      if (reattachBtn) {
+        reattachBtn.hidden = false;
+        reattachBtn.disabled = !active || Boolean(active.moving || active.preparing);
+      }
+      if (reloadBtn) {
+        reloadBtn.hidden = false;
+        reloadBtn.disabled = !active || Boolean(active.moving || active.preparing);
+      }
+    } else {
+      railCountEl.textContent = String(canvases.length + detached.length);
+      panelEl.hidden = collapsed;
+      railEl.hidden = !collapsed;
+      if (detachedOnly) panelEl.style.width = '';
+      else if (Number.isFinite(panelWidth)) panelEl.style.width = `${panelWidth}px`;
+      resizeHandle.hidden = detachedOnly;
+      fullScreenBtn.hidden = detachedOnly;
+      collapseBtn.hidden = false;
+      if (reloadBtn) {
+        reloadBtn.hidden = detachedOnly;
+        reloadBtn.disabled = !active || Boolean(active.moving);
+      }
+      if (detachBtn) {
+        detachBtn.hidden = detachedOnly;
+        detachBtn.disabled = !active || Boolean(active.moving);
+      }
+      if (reattachBtn) reattachBtn.hidden = true;
+    }
+  }
+
   function render() {
-    railCountEl.textContent = String(canvases.length);
-    panelEl.hidden = collapsed;
-    railEl.hidden = !collapsed;
     if (!findCanvas(selectedId)) {
       selectedId = canvases.length > 0 ? canvases[0].id : null;
     }
+    renderChrome();
     renderTabs();
+    renderDetachedList();
     syncFrame();
     const active = findCanvas(selectedId);
     if (!pendingPageReport || collapsed || !active
@@ -350,7 +582,11 @@
     if (!Number.isFinite(update.panelWidth)) return;
     panelWidth = update.panelWidth;
     fullScreen = update.fullScreen;
-    panelEl.style.width = `${panelWidth}px`;
+    if (hostRole === 'attached' && !(canvases.length === 0 && detached.length > 0)) {
+      panelEl.style.width = `${panelWidth}px`;
+    } else {
+      panelEl.style.width = '';
+    }
     fullScreenBtn.setAttribute('aria-label', fullScreen ? 'Exit full screen' : 'Full screen');
     fullScreenBtn.title = fullScreen ? 'Exit full screen' : 'Full screen';
     fullScreenBtn.setAttribute('aria-pressed', String(fullScreen));
@@ -371,6 +607,14 @@
     }
     if (update.type === 'layout') {
       applyLayout(update);
+      return;
+    }
+    if (update.type === 'prepare-attach') {
+      handlePrepareAttach(update.canvas, update.transferGeneration);
+      return;
+    }
+    if (update.type === 'cancel-prepare') {
+      handleCancelPrepare(update.id, update.transferGeneration);
       return;
     }
     if (update.type === 'navigate') {
@@ -394,14 +638,18 @@
       return;
     }
     if (update.type === 'snapshot') {
-      applyLayout(update);
+      hostRole = update.hostRole === 'detached' ? 'detached' : 'attached';
       canvases = [...update.canvases];
-      collapsed = update.collapsed;
+      detached = Array.isArray(update.detached) ? [...update.detached] : [];
+      collapsed = hostRole === 'detached' ? false : update.collapsed;
+      applyLayout(update);
       if (pendingNavigation && (collapsed || !canvases.some(item => item.id === pendingNavigation.id
           && item.htmlRevision === pendingNavigation.htmlRevision))) clearPendingNavigation();
       if (collapsed || canvases.length === 0) stopDrag();
-      // Preserve the user's selected tab unless it is unset or was closed/evicted.
-      if (!selectedId || !findCanvas(selectedId)) {
+      // Preserve the user's selected tab unless explicit selection was requested or it was closed/evicted.
+      if (update.selectActive && update.activeId && findCanvas(update.activeId)) {
+        selectedId = update.activeId;
+      } else if (!selectedId || !findCanvas(selectedId)) {
         selectedId = (update.activeId && findCanvas(update.activeId))
           ? update.activeId
           : (canvases.length > 0 ? canvases[0].id : null);
@@ -431,7 +679,7 @@
   }
 
   window.addEventListener('message', event => {
-    if (!mountedFrame || event.source !== mountedFrame.iframe?.contentWindow) return;
+    if (!mountedFrame || mountedFrame.moving || mountedFrame.preparing || event.source !== mountedFrame.iframe?.contentWindow) return;
     const msg = event.data;
     if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return;
     if (msg.type === 'canvas:pong' && msg.seq === pendingPingSeq) {
@@ -445,6 +693,14 @@
   });
 
   reloadBtn?.addEventListener('click', () => remountFrame({ manual: true }));
+  detachBtn?.addEventListener('click', () => {
+    const active = findCanvas(selectedId);
+    if (active && !active.moving) api.detachCanvas?.(active.id);
+  });
+  reattachBtn?.addEventListener('click', () => {
+    const active = findCanvas(selectedId);
+    if (active && !active.moving && !active.preparing) api.reattachCanvas?.(active.id);
+  });
   collapseBtn.addEventListener('click', () => api.setCollapsed(true));
   expandBtn.addEventListener('click', () => api.setCollapsed(false));
 

@@ -73,7 +73,66 @@ try {
   await until(() => application.evaluate(() => globalThis.canvasFixture.dataEvents >= 1), 'live data event');
   assert.equal(await host.locator('iframe').count(), 0, 'data preserves dismissal');
   assert.deepEqual(await application.evaluate(() => globalThis.canvasFixture.manager.getOpenCanvases()), []);
-  console.log('PASS: preseed -> zero frames; live render -> one sandboxed frame; local dismiss + reconnect snapshot + data -> zero frames');
+
+  // PR 2: Detach Chess while Notes stays attached; assert one enabled Chess frame, two native windows, main placeholder;
+  // live data updates detached Chess; reattach preserves canonical data and closes shell; destination failure rolls back.
+  await post('render', { id: 'notes', title: 'Notes', html: '<p data-bind="note"></p>', data: { note: 'Attached note' } });
+  await post('render', { id: 'chess', title: 'Chess', html: '<p data-bind="position"></p>', data: { position: 'startpos' } });
+  await host.getByRole('tab', { name: 'Chess', exact: true }).waitFor({ state: 'attached' });
+  await host.getByRole('tab', { name: 'Chess', exact: true }).dispatchEvent('click');
+  await until(async () => (await host.frameLocator('iframe[src^="app://canvas-frame/chess?"]').locator('[data-bind]').textContent()) === 'startpos', 'chess attached frame');
+  assert.equal(await application.evaluate(({ BaseWindow }) => BaseWindow.getAllWindows().length), 1);
+
+  await host.getByRole('button', { name: 'Detach canvas', exact: true }).dispatchEvent('click');
+  let detachedHost;
+  await until(async () => {
+    const count = await application.evaluate(({ BaseWindow }) => BaseWindow.getAllWindows().length);
+    const hostPages = application.context().pages().filter(page => page.url() === 'app://canvas-host/' && page !== host);
+    detachedHost = hostPages[0] || null;
+    return count === 2 && !!detachedHost;
+  }, 'detached native window and host');
+  detachedHost.setDefaultTimeout(5000);
+
+  await until(async () => (await detachedHost.frameLocator('iframe[src^="app://canvas-frame/chess?"]').locator('[data-bind]').textContent()) === 'startpos', 'detached chess frame data');
+  const detachedChessBlocked = await detachedHost.locator('iframe[src^="app://canvas-frame/chess?"]').evaluate(el => el.inert || el.hasAttribute('data-preparing') || el.hasAttribute('data-moving'));
+  assert.equal(detachedChessBlocked, false, 'detached chess frame is enabled after commit');
+  assert.equal(await host.locator('iframe[src^="app://canvas-frame/chess?"]').count(), 0, 'main host unmounted chess frame');
+  await until(async () => (await host.frameLocator('iframe[src^="app://canvas-frame/notes?"]').locator('[data-bind]').textContent()) === 'Attached note', 'notes remains attached');
+  const placeholderText = await host.locator('#detachedList').textContent();
+  assert.match(placeholderText || '', /Chess ↗ · Open in another window/);
+  assert.equal(await host.getByRole('button', { name: 'Bring forward Chess', exact: true }).count(), 1);
+  assert.equal(await host.getByRole('button', { name: 'Reattach Chess', exact: true }).count(), 1);
+  assert.equal(await application.evaluate(({ BaseWindow }) => BaseWindow.getAllWindows().length), 2);
+
+  // Live canonical data update while detached reaches the detached Chess frame
+  await post('set-data', { id: 'chess', data: { position: 'e2e4 e7e5' } });
+  await until(async () => (await detachedHost.frameLocator('iframe[src^="app://canvas-frame/chess?"]').locator('[data-bind]').textContent()) === 'e2e4 e7e5', 'detached chess live set-data');
+
+  // Reattach preserves canonical data and closes the detached shell
+  await detachedHost.getByRole('button', { name: 'Reattach canvas', exact: true }).dispatchEvent('click');
+  await until(async () => (await application.evaluate(({ BaseWindow }) => BaseWindow.getAllWindows().length)) === 1, 'detached shell closed on reattach');
+  await until(async () => (await host.frameLocator('iframe[src^="app://canvas-frame/chess?"]').locator('[data-bind]').textContent()) === 'e2e4 e7e5', 'reattached chess preserves canonical data');
+  const reattachedChessBlocked = await host.locator('iframe[src^="app://canvas-frame/chess?"]').evaluate(el => el.inert || el.hasAttribute('data-preparing') || el.hasAttribute('data-moving'));
+  assert.equal(reattachedChessBlocked, false, 'reattached chess frame is enabled');
+  assert.equal(await host.locator('#detachedList .detached-item').count(), 0, 'placeholder removed after reattach');
+  assert.deepEqual(await application.evaluate(() => globalThis.canvasFixture.windows.getDetachedIds()), []);
+
+  // Inject destination load failure and verify source recovers cleanly
+  await application.evaluate(() => { globalThis.canvasFixture.failNextDetachedLoad = true; });
+  await host.getByRole('button', { name: 'Detach canvas', exact: true }).dispatchEvent('click');
+  await until(() => application.evaluate(({ BaseWindow }) => {
+    const pres = globalThis.canvasFixture.manager.getPresentation('chess');
+    return globalThis.canvasFixture.failNextDetachedLoad === false
+      && pres?.placement === 'attached'
+      && pres?.transfer === null
+      && BaseWindow.getAllWindows().length === 1;
+  }), 'detach rollback after injected destination load failure');
+  const recoveredBlocked = await host.locator('iframe[src^="app://canvas-frame/chess?"]').evaluate(el => el.inert || el.hasAttribute('data-moving'));
+  assert.equal(recoveredBlocked, false, 'source frame re-enabled after rollback');
+  assert.equal(await host.frameLocator('iframe[src^="app://canvas-frame/chess?"]').locator('[data-bind]').textContent(), 'e2e4 e7e5');
+  assert.equal(await host.getByRole('button', { name: 'Detach canvas', exact: true }).isDisabled(), false);
+
+  console.log('PASS: PR 1 on-demand invariants + PR 2 detach/reattach with canonical data and destination-failure rollback');
 } catch (error) {
   if (application) {
     console.error('Fixture pages:', application.context().pages().map(page => page.url()));

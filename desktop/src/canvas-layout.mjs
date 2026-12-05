@@ -1,4 +1,5 @@
 export const COLLAPSED_WIDTH = 32;
+export const DETACHED_RAIL_WIDTH = 240;
 export const MIN_PANEL_WIDTH = 360;
 export const MAX_PANEL_WIDTH = Number.MAX_SAFE_INTEGER;
 export const DEFAULT_PANEL_WIDTH = 531;
@@ -11,16 +12,22 @@ export function normalizePanelWidth(width, windowWidth = MAX_PANEL_WIDTH, { snap
   return snap && maximum - clamped <= FULL_WIDTH_SNAP ? maximum : clamped;
 }
 
-export function computePanelLayout({ width, height, openCount, collapsed, panelWidth = DEFAULT_PANEL_WIDTH }) {
+export function computePanelLayout({ width, height, openCount, detachedCount = 0, collapsed, panelWidth = DEFAULT_PANEL_WIDTH }) {
   const safeWidth = Number.isFinite(width) ? Math.max(0, Math.floor(width)) : 0;
   const safeHeight = Number.isFinite(height) ? Math.max(0, Math.floor(height)) : 0;
-  const size = openCount > 0 && safeHeight > 0
-    ? (collapsed ? Math.min(COLLAPSED_WIDTH, safeWidth) : normalizePanelWidth(panelWidth, safeWidth, { snap: false })) : 0;
+  const hasAttached = openCount > 0;
+  const hasDetached = detachedCount > 0;
+  let size = 0;
+  if ((hasAttached || hasDetached) && safeHeight > 0) {
+    if (collapsed) size = Math.min(COLLAPSED_WIDTH, safeWidth);
+    else if (hasAttached) size = normalizePanelWidth(panelWidth, safeWidth, { snap: false });
+    else size = Math.min(DETACHED_RAIL_WIDTH, safeWidth);
+  }
   return {
     canvasVisible: size > 0,
     voiceBounds: { x: 0, y: 0, width: safeWidth, height: safeHeight },
     canvasBounds: { x: safeWidth - size, y: 0, width: size, height: safeHeight },
-    dimmed: !collapsed && size > 900 && size < safeWidth,
+    dimmed: hasAttached && !collapsed && size > 900 && size < safeWidth,
   };
 }
 

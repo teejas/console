@@ -9,6 +9,7 @@ import { createDevReloader, isDevReloadEnabled, loadWindowBounds, saveWindowBoun
 import { escapeHtml, installGuards, installSettingsSessionGuards, installSettingsWindowGuards, isAllowedUrl, isTrustedIpc, isTrustedSettingsIpc, OFFLINE_URL, SETTINGS_CSP, SETTINGS_URL } from './security.mjs';
 import { CANVAS_PARTITION } from './canvas-security.mjs';
 import { createCanvasClient, createCanvasManager, createCanvasViewController, MIN_PANEL_WIDTH } from './canvas-view.mjs';
+import { createCanvasWindowManager } from './canvas-windows.mjs';
 import { initialState, shortcutWarning, transition, trayState } from './state.mjs';
 import { createShutdown } from './shutdown.mjs';
 import { createAvailabilityCheck } from './availability.mjs';
@@ -43,6 +44,7 @@ let pttHintTimer;
 let updatePendingNotice = '';
 let devReloader;
 let canvasController;
+let canvasWindows;
 let canvasManager;
 let canvasClient;
 /** @type {Promise<unknown>} */
@@ -137,11 +139,13 @@ async function reloadLocalWindows() {
   const swc = settingsContents();
   if (swc && !swc.isDestroyed()) swc.reloadIgnoringCache();
   await canvasController?.reloadAssets();
+  canvasWindows?.reloadAssets();
 }
 function relaunchForDevUpdate() {
   clearPttHint({ publish: false });
   clearInterval(availabilityTimer);
   canvasClient?.stop();
+  canvasWindows?.destroy();
   canvasController?.destroy();
   canvasManager?.destroy();
   ptt?.handle('cancel');
@@ -343,6 +347,7 @@ function requestClose() {
 const shutdown = createShutdown({ disconnect: () => {
   devReloader?.stop();
   canvasClient?.stop();
+  canvasWindows?.destroy();
   canvasController?.destroy();
   canvasManager?.destroy();
   clearPttHint({ publish: false });
@@ -366,7 +371,7 @@ app.on('before-quit', event => {
     app.quit();
   });
 });
-app.on('will-quit', () => { devReloader?.stop(); canvasClient?.stop(); canvasController?.destroy(); canvasManager?.destroy(); clearTimeout(pttHintTimer); clearInterval(availabilityTimer); stopHelper?.(); globalShortcut.unregisterAll(); });
+app.on('will-quit', () => { devReloader?.stop(); canvasClient?.stop(); canvasWindows?.destroy(); canvasController?.destroy(); canvasManager?.destroy(); clearTimeout(pttHintTimer); clearInterval(availabilityTimer); stopHelper?.(); globalShortcut.unregisterAll(); });
 app.on('activate', () => { if (window) show(); });
 
 if (!app.requestSingleInstanceLock()) {
@@ -482,7 +487,17 @@ if (!app.requestSingleInstanceLock()) {
       ] },
       { role: 'editMenu' },
       ...(!app.isPackaged ? [{ label: 'View', submenu: [{ label: 'Toggle Developer Tools', click: () => contents()?.toggleDevTools() }] }] : []),
-      { label: 'Window', submenu: [{ label: 'Show Console Voice', click: show }, { role: 'minimize' }] },
+      { label: 'Canvas', submenu: [
+        { label: 'Detach Canvas', click: () => {
+          const id = canvasController?.getSnapshot().activeId;
+          if (id) void canvasWindows?.detach(id);
+        } },
+        { label: 'Reattach Canvas', click: () => {
+          const id = canvasWindows?.getFocusedCanvasId() || canvasWindows?.getDetachedIds()[0];
+          if (id) void canvasWindows?.reattach(id, { revealMain: true });
+        } },
+      ] },
+      { label: 'Window', submenu: [{ label: 'Show Console Voice', click: show }, { role: 'minimize' }, { role: 'close' }] },
     ]));
     tray = new Tray(nativeImage.createFromPath(fileURLToPath(new URL('../assets/mic-offTemplate.png', import.meta.url))));
     installPttController();
@@ -538,6 +553,16 @@ if (!app.requestSingleInstanceLock()) {
       onLog: entry => console.warn(`[canvas] ${entry}`),
     });
     await canvasController.init();
+    canvasWindows = createCanvasWindowManager({
+      manager: canvasManager,
+      parentWindow: window,
+      BaseWindowClass: BaseWindow,
+      WebContentsViewClass: WebContentsView,
+      screen,
+      preloadPath: fileURLToPath(new URL('./preload-canvas.cjs', import.meta.url)),
+      onRevealAttached: id => canvasController.revealCanvas(id),
+      onLog: entry => console.warn(`[canvas] ${entry}`),
+    });
     canvasClient = createCanvasClient({
       origin: config.allowedOrigin,
       fetchImpl: (...args) => voiceSession.fetch(...args),
