@@ -22,6 +22,10 @@ function sanitizePatch(patch) {
       ...(patch.ptt.doubleTapMs !== undefined ? { doubleTapMs: patch.ptt.doubleTapMs } : {}),
     };
   }
+  if (patch.microphone !== undefined) {
+    if (!patch.microphone || typeof patch.microphone !== 'object' || Array.isArray(patch.microphone)) throw new TypeError('Invalid microphone update.');
+    clean.microphone = { deviceId: patch.microphone.deviceId };
+  }
   if (patch.muteShortcut !== undefined) clean.muteShortcut = patch.muteShortcut;
   return clean;
 }
@@ -29,6 +33,15 @@ function sanitizePatch(patch) {
 contextBridge.exposeInMainWorld('consoleDesktopSettings', Object.freeze({
   load() { return ipcRenderer.invoke('settings:load'); },
   save(patch) { return ipcRenderer.invoke('settings:save', sanitizePatch(patch)); },
+  onMicrophones(callback) {
+    if (typeof callback !== 'function') throw new TypeError('Microphone callback required');
+    const listener = (_event, value) => {
+      if (!Array.isArray(value) || value.length > 64 || value.some(d => !d || typeof d.deviceId !== 'string' || !d.deviceId || d.deviceId.length > 1024 || typeof d.label !== 'string' || d.label.length > 200)) return;
+      try { callback(value.map(d => ({ deviceId: d.deviceId, label: d.label }))); } catch {}
+    };
+    ipcRenderer.on('settings:microphones', listener);
+    return () => ipcRenderer.removeListener('settings:microphones', listener);
+  },
   previewAppearance(translucency) {
     if (typeof translucency !== 'number' || !Number.isFinite(translucency) || translucency < 0 || translucency > 1) return;
     ipcRenderer.send('settings:preview-appearance', { translucency });

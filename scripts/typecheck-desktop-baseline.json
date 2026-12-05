@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "total": 50,
+  "total": 49,
   "diagnostics": [
     {
       "file": "desktop/scripts/helper-build.cjs",
@@ -43,12 +43,6 @@
       "rule": "TS2554",
       "message": "Expected 0 arguments, but got 1.",
       "count": 7
-    },
-    {
-      "file": "desktop/src/main.mjs",
-      "rule": "TS2322",
-      "message": "Type 'Promise<void | { appearance: { translucency: any; }; ptt: { modifier: any; holdDelayMs: any; doubleTapMs: any; maxHoldMs: any; }; muteShortcut: any; }>' is not assignable to type 'Promise<void>'.\n  Type 'void | { appearance: { translucency: any; }; ptt: { modifier: any; holdDelayMs: any; doubleTapMs: any; maxHoldMs: any; }; muteShortcut: any; }' is not assignable to type 'void'.\n    Type '{ appearance: { translucency: any; }; ptt: { modifier: any; holdDelayMs: any; doubleTapMs: any; maxHoldMs: any; }; muteShortcut: any; }' is not assignable to type 'void'.",
-      "count": 1
     },
     {
       "file": "desktop/src/main.mjs",

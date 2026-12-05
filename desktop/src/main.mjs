@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
+import { sanitizeMicrophones } from './microphone-devices.mjs';
 import { appearanceMetrics, defaultConfigPath, loadConfig, mergeSettings, saveConfig } from './config.mjs';
 import { createDevReloader, isDevReloadEnabled, loadWindowBounds, saveWindowBounds } from './dev-reload.mjs';
 import { escapeHtml, installGuards, installSettingsSessionGuards, installSettingsWindowGuards, isAllowedUrl, isTrustedIpc, isTrustedSettingsIpc, OFFLINE_URL, SETTINGS_CSP, SETTINGS_URL } from './security.mjs';
@@ -31,6 +32,7 @@ let availabilityTimer;
 let offlineLoading;
 let offlineHtml = '';
 let settingsAssets = new Map();
+let microphoneDevices = [];
 let ptt;
 let stopHelper;
 let helperReason = 'starting';
@@ -42,6 +44,7 @@ let updatePendingNotice = '';
 let devReloader;
 let canvasController;
 let canvasClient;
+/** @type {Promise<unknown>} */
 let saveQueue = Promise.resolve();
 
 function contents() { return window && !window.isDestroyed() ? voiceView.webContents : null; }
@@ -60,6 +63,8 @@ function settingsSnapshot() {
       maxHoldMs: config.ptt.maxHoldMs,
     },
     muteShortcut: config.muteShortcut,
+    microphone: config.microphone,
+    microphones: microphoneDevices,
   };
 }
 function applyAppearance(translucency = config.appearance.translucency) {
@@ -231,6 +236,7 @@ function startPttHelper({ restarted = false } = {}) {
 function applyLiveConfig(previous, next) {
   config = next;
   applyAppearance(config.appearance.translucency);
+  if (previous.microphone.deviceId !== next.microphone.deviceId) send('microphone', undefined, next.microphone);
   const pttChanged = previous.ptt.modifier !== next.ptt.modifier
     || previous.ptt.holdDelayMs !== next.ptt.holdDelayMs
     || previous.ptt.doubleTapMs !== next.ptt.doubleTapMs
@@ -253,6 +259,7 @@ function applyLiveConfig(previous, next) {
 }
 function openSettings() {
   if (state.quitting || !settingsSession) return;
+  send('refresh-microphones', undefined);
   if (settingsWindow && !settingsWindow.isDestroyed()) {
     settingsWindow.show();
     settingsWindow.focus();
@@ -424,6 +431,18 @@ if (!app.requestSingleInstanceLock()) {
     ipcMain.handle('voice:appearance', event => {
       if (!trusted(event)) throw new Error('Untrusted voice frame');
       return appearance();
+    });
+    ipcMain.handle('voice:microphone', event => {
+      if (!trusted(event)) throw new Error('Untrusted voice frame');
+      return config.microphone;
+    });
+    ipcMain.on('voice:microphones', (event, value) => {
+      if (!trusted(event)) return;
+      const devices = sanitizeMicrophones(value);
+      if (!devices) return;
+      microphoneDevices = devices;
+      const swc = settingsContents();
+      if (swc && !swc.isDestroyed()) swc.send('settings:microphones', devices);
     });
     ipcMain.on('voice:state', (event, value) => { if (trusted(event)) dispatch({ type: 'report', value }); });
     ipcMain.on('voice:command-result', (event, value) => {

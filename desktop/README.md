@@ -62,6 +62,43 @@ session and saved atomically (`0600`) to `~/.config/console-desktop/config.json`
 preserving `allowedOrigin` and `ptt.maxHoldMs`. The bundled offline page uses
 the same translucent backdrop and drag strip with a readable frosted card.
 
+## Microphone selection and recovery
+
+Open **Settings… → Microphone** to choose an audio input, then Save settings.
+**System default** is always first. Device labels come from the voice page's
+`enumerateDevices()` results; labels may be unavailable until the first Connect
+and microphone permission. The isolated Settings window receives only bounded
+local device data over the existing trusted-frame IPC and never requests media.
+The choice is stored as `microphone.deviceId` in the existing private config
+(default `"default"`), preserving the other settings. Device IDs and labels are
+not sent to the voice server or telemetry.
+
+An explicit input uses `deviceId: { exact: ... }`. If it disappears, capture falls
+back to System default with a visible note and keeps the saved preference so it
+can return when the device becomes available. While connected, `devicechange`
+refreshes the list and swaps the input with `RTCRtpSender.replaceTrack` if the
+active input disappears or the system default changes. The peer connection,
+call, data channel, speaker audio, and current mute/PTT state are preserved. Old
+tracks stop only after a successful swap; stale streams arriving after selection
+changes or disconnect are stopped.
+
+An ended track or a source `mute` lasting five continuous seconds while the mic
+is live triggers one automatic reacquisition. Intentional PTT muting does not
+count as a source failure. A device/selection change starts a new recovery budget;
+otherwise there is one automatic retry per call. Live capture and track-replacement
+operations each have a ten-second deadline; late captures are stopped. If recovery or replacement
+fails, a persistent **Mic lost** notice asks the user to select another input or
+reconnect. These checks rely on browser track/device events; they do not infer
+capture failure from ordinary quiet audio.
+
+Mock tests cover enumeration, hot-plug/default changes, disappearance and return,
+source failure, permission denial, PTT changes during a swap, competing events,
+late captures, config persistence, and the trusted IPC boundary. Bluetooth route
+changes and the reported CoreAudio failure still need an operator-supervised
+laptop check after deployment. This change does not restart the running app or
+voice server. Before rolling desktop code back to a version without this option,
+remove `microphone` from the persisted config; older builds reject unknown keys.
+
 ## Push-to-talk and Input Monitoring
 
 The `ptt` config object has these defaults (milliseconds):

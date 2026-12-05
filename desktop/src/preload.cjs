@@ -1,6 +1,6 @@
 'use strict';
 const { contextBridge, ipcRenderer } = require('electron');
-const commands = new Set(['toggle-mute', 'disconnect', 'set-mic', 'capabilities']);
+const commands = new Set(['toggle-mute', 'disconnect', 'set-mic', 'capabilities', 'microphone', 'refresh-microphones']);
 const unit = value => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1;
 
 function cleanAppearance(payload) {
@@ -29,6 +29,10 @@ contextBridge.exposeInMainWorld('consoleVoiceDesktop', Object.freeze({
             || (payload.muted && (payload.pttActive || payload.latched)) || (payload.pttActive && payload.latched)) return;
         detail = { muted: payload.muted, pttActive: payload.pttActive, latched: payload.latched };
       }
+      if (payload.command === 'microphone') {
+        if (typeof payload.deviceId !== 'string' || !payload.deviceId || payload.deviceId.length > 1024 || /[\u0000-\u001f\u007f]/.test(payload.deviceId) || payload.deviceId.trim() !== payload.deviceId) return;
+        detail = { deviceId: payload.deviceId };
+      }
       if (payload.command === 'capabilities') {
         if (typeof payload.pushToTalk !== 'boolean' || typeof payload.warning !== 'string' || payload.warning.length > 400) return;
         detail = { pushToTalk: payload.pushToTalk, warning: payload.warning };
@@ -46,6 +50,11 @@ contextBridge.exposeInMainWorld('consoleVoiceDesktop', Object.freeze({
         || (value.userAction !== undefined && value.userAction !== 'toggle-mute')) return;
     ipcRenderer.send('voice:state', { phase: value.phase, muted: value.muted, pttActive: value.pttActive,
       ...(value.userAction ? { userAction: value.userAction } : {}) });
+  },
+  getMicrophone() { return ipcRenderer.invoke('voice:microphone'); },
+  reportMicrophones(value) {
+    if (!Array.isArray(value) || value.length > 64 || value.some(d => !d || typeof d.deviceId !== 'string' || !d.deviceId || d.deviceId.length > 1024 || typeof d.label !== 'string' || d.label.length > 200)) return;
+    ipcRenderer.send('voice:microphones', value.map(d => ({ deviceId: d.deviceId, label: d.label })));
   },
   getCapabilities() { return ipcRenderer.invoke('voice:capabilities'); },
   getAppearance() { return ipcRenderer.invoke('voice:appearance').then(cleanAppearance); },

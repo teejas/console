@@ -6,6 +6,9 @@ import { DEFAULT_PANEL_WIDTH, MAX_PANEL_WIDTH, MIN_PANEL_WIDTH } from './canvas-
 
 export const DEFAULT_SHORTCUT = 'CommandOrControl+Alt+Shift+M';
 export const DEFAULT_PTT = Object.freeze({ modifier: 'either', holdDelayMs: 180, doubleTapMs: 300, maxHoldMs: 60000 });
+export const DEFAULT_MICROPHONE = Object.freeze({ deviceId: 'default' });
+export const validMicrophoneId = id => typeof id === 'string' && id.length > 0 && id.length <= 1024 && !/[\u0000-\u001f\u007f]/.test(id) && id.trim() === id;
+
 export const DEFAULT_APPEARANCE = Object.freeze({ translucency: 0.7 });
 
 export function defaultConfigPath(env = process.env) {
@@ -67,8 +70,8 @@ function validateMuteShortcut(muteShortcut) {
 
 export function parseConfig(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)
-      || Object.keys(value).some(key => !['allowedOrigin', 'muteShortcut', 'ptt', 'appearance', 'devReload', 'canvas'].includes(key))) {
-    throw new Error('Config must contain only allowedOrigin, muteShortcut, ptt, appearance, devReload and canvas.');
+      || Object.keys(value).some(key => !['allowedOrigin', 'muteShortcut', 'ptt', 'appearance', 'devReload', 'canvas', 'microphone'].includes(key))) {
+    throw new Error('Config must contain only allowedOrigin, muteShortcut, ptt, appearance, devReload, canvas and microphone.');
   }
   let url;
   try { url = new URL(value.allowedOrigin); } catch { throw new Error('allowedOrigin must be an exact HTTP(S) origin.'); }
@@ -97,6 +100,12 @@ export function parseConfig(value) {
   if (typeof rawTranslucency !== 'number' || !Number.isFinite(rawTranslucency) || rawTranslucency < 0 || rawTranslucency > 1) {
     throw new Error('appearance.translucency must be a number from 0 to 1.');
   }
+  const microphoneInput = value.microphone === undefined ? DEFAULT_MICROPHONE : value.microphone;
+  if (!microphoneInput || typeof microphoneInput !== 'object' || Array.isArray(microphoneInput)
+      || Object.keys(microphoneInput).some(key => key !== 'deviceId') || !validMicrophoneId(microphoneInput.deviceId)) {
+    throw new Error('Invalid microphone settings.');
+  }
+  const microphone = Object.freeze({ deviceId: microphoneInput.deviceId });
   const devReload = value.devReload === undefined ? false : value.devReload;
   if (typeof devReload !== 'boolean') throw new Error('devReload must be a boolean.');
   const appearance = Object.freeze({ translucency: Math.round(rawTranslucency * 100) / 100 });
@@ -116,14 +125,14 @@ export function parseConfig(value) {
   const fullScreen = canvasInput.fullScreen;
   if (fullScreen !== undefined && typeof fullScreen !== 'boolean') throw new Error('Invalid canvas full-screen mode.');
   const canvas = Object.freeze({ panelWidth, ...(fullScreen === undefined ? {} : { fullScreen }), ...(restoreWidth === undefined ? {} : { restoreWidth }) });
-  return Object.freeze({ allowedOrigin: url.origin, muteShortcut, ptt: Object.freeze(ptt), appearance, devReload, canvas });
+  return Object.freeze({ allowedOrigin: url.origin, muteShortcut, ptt: Object.freeze(ptt), appearance, devReload, canvas, microphone });
 }
 
 export function mergeSettings(current, patch) {
   const base = parseConfig(current);
   if (!patch || typeof patch !== 'object' || Array.isArray(patch)
-      || Object.keys(patch).some(key => !['muteShortcut', 'ptt', 'appearance'].includes(key))) {
-    throw new Error('Settings update may change only muteShortcut, ptt and appearance.');
+      || Object.keys(patch).some(key => !['muteShortcut', 'ptt', 'appearance', 'microphone'].includes(key))) {
+    throw new Error('Settings update may change only muteShortcut, ptt, appearance and microphone.');
   }
   let nextPtt = base.ptt;
   if (patch.ptt !== undefined) {
@@ -148,6 +157,7 @@ export function mergeSettings(current, patch) {
     appearance: nextAppearance,
     devReload: base.devReload,
     canvas: base.canvas,
+    microphone: patch.microphone === undefined ? base.microphone : patch.microphone,
   });
 }
 

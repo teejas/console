@@ -872,3 +872,33 @@ test('upstream closure immediately reports desktop disconnected without a status
   assert.equal(browser.run('call'), null);
   assert.equal(browser.run("flow.filter(x => x === 'broker:/api/session').length"), 1);
 });
+
+test('desktop microphone preference reaches getUserMedia and a live selection replaces its sender without reconnecting', async () => {
+  let command;
+  const browser = browserFixture({ onCommand: fn => { command = fn; }, reportState() {},
+    getCapabilities: async () => ({ pushToTalk: true, warning: '' }), getMicrophone: async () => ({ deviceId: 'usb' }) });
+  installWebRtcMocks(browser);
+  browser.run(`
+    var micRequests = [], deviceListeners = {}, activeDefault = 'builtin';
+    var usbTrack = { enabled:true, readyState:'live', stop(){this.readyState='ended';}, getSettings:()=>({deviceId:'usb',groupId:'group-usb'}) };
+    micTrack.readyState = 'live'; micTrack.getSettings=()=>({deviceId:'builtin',groupId:'group-builtin'});
+    micTrack.stop=()=>{micTrack.readyState='ended';stopped.push('mic');};
+    navigator.mediaDevices = {
+      addEventListener:(name,fn)=>{deviceListeners[name]=fn;}, removeEventListener:(name)=>{delete deviceListeners[name];},
+      enumerateDevices:async()=>[{kind:'audioinput',deviceId:'default',groupId:'group-'+activeDefault,label:'Default input'},
+        {kind:'audioinput',deviceId:'builtin',groupId:'group-builtin',label:'Built-in input'}, {kind:'audioinput',deviceId:'usb',groupId:'group-usb',label:'USB input'}],
+      getUserMedia:async options=>{micRequests.push(options);const track=(options.audio.deviceId?.exact || activeDefault)==='usb'?usbTrack:micTrack;
+        return {getTracks:()=>[track],getAudioTracks:()=>[track]};}
+    };
+    RTCPeerConnection.prototype.addTrack=function(track){this.sender={track,replaceTrack:async next=>{this.sender.track=next;flow.push('track.replaced');}};return this.sender;};
+  `);
+  await browser.run('connect()');
+  assert.equal(browser.run('micRequests[0].audio.deviceId.exact'), 'usb');
+  assert.equal(browser.run('call.micSender.track'), browser.run('usbTrack'));assert.equal(browser.run('usbTrack.enabled'), false);
+  const peer=browser.run('call.pc'), channel=browser.run('call.dc');
+  await command('microphone', { deviceId:'builtin' });
+  assert.equal(browser.run('call.pc'),peer);assert.equal(browser.run('call.dc'),channel);
+  assert.equal(browser.run('call.micSender.track'),browser.run('micTrack'));assert.equal(browser.run('usbTrack.readyState'),'ended');
+  assert.equal(browser.run('micTrack.enabled'),false);assert.equal(browser.run('flow.filter(x=>x.startsWith("broker:")).length'),1);
+  command('set-mic',{muted:false,pttActive:true,latched:false});assert.equal(browser.run('micTrack.enabled'),true);
+});

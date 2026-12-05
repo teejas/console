@@ -1,0 +1,189 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import vm from 'node:vm';
+
+const html = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
+const start = html.indexOf('class MicrophoneCapture {'), end = html.indexOf('\nconst microphoneCapture =', start);
+assert.ok(start > 0 && end > start);
+const context = vm.createContext({ setTimeout, clearTimeout });
+vm.runInContext(html.slice(start, end) + '\nglobalThis.Capture = MicrophoneCapture;', context);
+const Capture = context.Capture;
+const flush = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
+function deferred() { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; }
+function clock() {
+  let now = 0, seq = 0; const timers = new Map();
+  return { timers, setTimer(fn, ms) { timers.set(++seq, { at: now+ms, fn }); return seq; }, clearTimer(id) { timers.delete(id); },
+    advance(ms) { const target=now+ms;
+      for (;;) { const next=[...timers].filter(([,t])=>t.at<=target).sort((a,b)=>a[1].at-b[1].at || a[0]-b[0])[0];
+        if (!next) break; timers.delete(next[0]); now=next[1].at; next[1].fn(); }
+      now=target;
+    } };
+}
+class Track extends EventTarget {
+  kind = 'audio'; enabled = true; muted = false; readyState = 'live'; stops = 0;
+  constructor(id) { super(); this.id = id; }
+  getSettings() { return { deviceId: this.id, groupId: `group-${this.id}` }; }
+  stop() { this.stops++; this.readyState = 'ended'; }
+  end() { this.readyState='ended'; this.dispatchEvent(new Event('ended')); }
+  mute() { this.muted=true; this.dispatchEvent(new Event('mute')); }
+  unmute() { this.muted=false; this.dispatchEvent(new Event('unmute')); }
+}
+const stream = track => ({ getAudioTracks: () => [track], getTracks: () => [track] });
+const device = (id, label = id) => ({ kind: 'audioinput', deviceId: id, groupId: `group-${id}`, label });
+function fixture({ muted = false } = {}) {
+  const time=clock(), calls=[], notices=[], reports=[], replacements=[], created=[];
+  const current={ muted, mic: null, micSender: null, micRevision:0, cleaned:false, cancelled:false, pc:{}, dc:{} };
+  let active=current;
+  class Media extends EventTarget {
+    defaultId='builtin'; list=[{...device('default','Default input'),groupId:'group-builtin'},device('builtin','Built-in input'),device('usb','USB input')];
+    async enumerateDevices() { return this.list; }
+    async getUserMedia(constraints) {
+      calls.push(constraints);
+      if (this.next) { const next=this.next; this.next=null; return next(constraints); }
+      const id=constraints.audio.deviceId?.exact || this.defaultId;
+      if (!this.list.some(d=>d.kind==='audioinput' && d.deviceId===id)) throw Object.assign(new Error('fixture missing'),{name:'NotFoundError'});
+      const track=new Track(id);created.push(track);return stream(track);
+    }
+    change() { this.dispatchEvent(new Event('devicechange')); }
+  }
+  const media=new Media();
+  const capture=new Capture({ mediaDevices:()=>media,getCurrent:()=>active,isLive:c=>!c.muted,
+    onDevices:d=>reports.push(d),onNotice:n=>notices.push(n),...time });
+  const sender={ track:null, async replaceTrack(track) { replacements.push(track);if(this.next){const next=this.next;this.next=null;await next(track);}this.track=track; } };
+  const start=async()=>{if(!await capture.acquire(current))return;current.micSender=sender;sender.track=current.mic.getAudioTracks()[0];capture.syncHealth(current);};
+  const settle=async()=>{await flush();await capture.serial;await flush();};
+  const change=async()=>{media.change();time.advance(250);await settle();};
+  return {time,calls,notices,reports,replacements,created,current,media,capture,sender,start,settle,change,disconnect(){current.cancelled=true;capture.detach(current);active=null;}};
+}
+
+test('enumeration publishes only audio inputs, suppresses default and duplicate IDs, and never requests capture',async()=>{
+  const f=fixture();f.media.list.push(device('usb','Duplicate'),{kind:'videoinput',deviceId:'camera',label:'camera'},device('', 'hidden'));
+  await f.capture.refresh();assert.equal(f.calls.length,0);
+  assert.deepEqual(JSON.parse(JSON.stringify(f.reports[0])),[{deviceId:'builtin',label:'Built-in input'},{deviceId:'usb',label:'USB input'}]);
+});
+test('a saved microphone uses exact constraints while System default leaves deviceId unconstrained',async()=>{
+  const f=fixture();await f.capture.select('usb');await f.start();
+  assert.equal(f.calls[0].audio.deviceId.exact,'usb');assert.equal(f.current.mic.getAudioTracks()[0].id,'usb');
+  assert.equal(f.calls[0].audio.echoCancellation,true);
+  const g=fixture();await g.start();assert.equal(g.calls[0].audio.deviceId,undefined);
+});
+test('missing saved input falls back visibly without forgetting the preference, then returns when available',async()=>{
+  const f=fixture();await f.capture.select('returned');await f.start();
+  assert.equal(f.calls.length,2);assert.equal(f.current.micEffectiveId,'default');assert.equal(f.capture.selectedId,'returned');
+  assert.match(f.notices.at(-1),/unavailable.*System default/);
+  f.media.list.push(device('returned','Returned input'));await f.change();
+  assert.equal(f.sender.track.id,'returned');assert.equal(f.current.micFallback,false);
+});
+test('permission denial is not retried using the default device',async()=>{
+  const f=fixture();await f.capture.select('usb');f.media.next=async()=>{throw Object.assign(new Error('denied'),{name:'NotAllowedError'});};
+  await assert.rejects(f.start(),{name:'NotAllowedError'});assert.equal(f.calls.length,1);
+});
+test('devicechange follows a changed system default and replaces only the live sender track',async()=>{
+  const f=fixture({muted:true});await f.start();const old=f.sender.track,peer=f.current.pc,channel=f.current.dc;
+  f.media.defaultId='usb';f.media.list[0]={...device('default','New default'),groupId:'group-usb'};await f.change();
+  assert.equal(f.sender.track.id,'usb');assert.equal(f.sender.track.enabled,false);assert.equal(old.readyState,'ended');
+  assert.equal(f.current.pc,peer);assert.equal(f.current.dc,channel);assert.equal(f.replacements.length,1);assert.match(f.notices.at(-1),/default microphone changed/);
+});
+test('a named input stays selected when the system default changes, and falls back if that input disappears',async()=>{
+  const f=fixture();await f.capture.select('builtin');await f.start();
+  f.media.defaultId='usb';f.media.list[0]={...device('default'),groupId:'group-usb'};await f.change();assert.equal(f.replacements.length,0);
+  f.media.list=f.media.list.filter(d=>d.deviceId!=='builtin');await f.change();
+  assert.equal(f.sender.track.id,'usb');assert.equal(f.current.micFallback,true);assert.match(f.notices.at(-1),/unavailable/);
+});
+test('rapid devicechange events coalesce into one refresh/swap',async()=>{
+  const f=fixture();await f.start();f.media.defaultId='usb';f.media.list[0]={...device('default'),groupId:'group-usb'};
+  f.media.change();f.time.advance(100);f.media.change();f.time.advance(249);await flush();assert.equal(f.replacements.length,0);
+  f.time.advance(1);await f.settle();assert.equal(f.replacements.length,1);
+});
+test('ended capture recovers once, then reports mic lost without a retry loop',async()=>{
+  const f=fixture();await f.start();f.sender.track.end();await f.settle();assert.equal(f.calls.length,2);assert.match(f.notices.at(-1),/recovered/);
+  f.sender.track.end();await f.settle();assert.equal(f.calls.length,2);assert.match(f.notices.at(-1),/Mic lost/);
+});
+test('mute recovery waits five continuous live seconds, ignores PTT mute, and does not extend on repeated state reports',async()=>{
+  const f=fixture({muted:true});await f.start();f.sender.track.mute();f.time.advance(10000);await flush();assert.equal(f.calls.length,1);
+  f.current.muted=false;f.capture.syncEnabled(f.current);f.time.advance(4000);f.capture.syncHealth(f.current);f.time.advance(999);await flush();assert.equal(f.calls.length,1);
+  f.time.advance(1);await f.settle();assert.equal(f.calls.length,2);
+});
+test('source unmute cancels recovery, and a failed reacquisition is visible while the call remains connected',async()=>{
+  const f=fixture();await f.start();const peer=f.current.pc;
+  f.sender.track.mute();f.time.advance(4000);f.sender.track.unmute();f.time.advance(5000);await flush();assert.equal(f.calls.length,1);
+  f.media.next=async()=>{throw new Error('fixture capture failure');};f.sender.track.end();await f.settle();
+  assert.equal(f.calls.length,2);assert.match(f.notices.at(-1),/Mic lost/);assert.equal(f.current.pc,peer);
+});
+test('a device swap and simultaneous ended event share a single recovery attempt',async()=>{
+  const f=fixture();await f.start();const pending=deferred(),old=f.sender.track;
+  f.media.next=()=>pending.promise;const changing=f.capture.select('usb');await flush();old.end();await flush();
+  assert.equal(f.calls.length,2);pending.resolve(stream(new Track('usb')));await changing;await f.settle();assert.equal(f.calls.length,2);
+});
+test('mute changes during replaceTrack apply to both the candidate and adopted track',async()=>{
+  const f=fixture();await f.start();const pending=deferred();f.sender.next=()=>pending.promise;
+  const changing=f.capture.select('usb');await flush();const candidate=f.current.micCandidate.getAudioTracks()[0];assert.equal(candidate.enabled,true);
+  f.current.muted=true;f.capture.syncEnabled(f.current);assert.equal(candidate.enabled,false);assert.equal(f.current.mic.getAudioTracks()[0].enabled,false);
+  pending.resolve();await changing;assert.equal(f.sender.track.enabled,false);assert.equal(f.current.mic.getAudioTracks()[0],candidate);
+});
+test('a late stream after disconnect is stopped and cannot replace the session track',async()=>{
+  const f=fixture();await f.start();const pending=deferred(),late=new Track('usb');f.media.next=()=>pending.promise;
+  const changing=f.capture.select('usb');await flush();f.disconnect();pending.resolve(stream(late));await changing;
+  assert.equal(late.readyState,'ended');assert.equal(f.replacements.length,0);
+});
+test('newer selections invalidate stale captures and the latest selection wins',async()=>{
+  const f=fixture();await f.start();const pending=deferred(),stale=new Track('usb');f.media.next=()=>pending.promise;
+  const first=f.capture.select('usb');await flush();const last=f.capture.select('builtin');pending.resolve(stream(stale));
+  await Promise.all([first,last]);assert.equal(stale.readyState,'ended');assert.equal(f.replacements.length,1);assert.equal(f.sender.track.id,'builtin');
+});
+test('initial capture cancellation stops late audio and disposal removes the device listener',async()=>{
+  const f=fixture(),pending=deferred(),late=new Track('builtin');f.media.next=()=>pending.promise;
+  const starting=f.start();await flush();f.disconnect();pending.resolve(stream(late));await starting.catch(()=>{});
+  assert.equal(late.readyState,'ended');f.capture.dispose();const before=f.calls.length;f.media.change();f.time.advance(500);await flush();assert.equal(f.calls.length,before);
+});
+test('enumeration failures preserve the previous list and obsolete enumeration results cannot overwrite a newer list',async()=>{
+  const f=fixture();await f.capture.refresh();const first=deferred(),second=deferred();let count=0;
+  f.media.enumerateDevices=()=>++count===1?first.promise:second.promise;
+  const a=f.capture.refresh(),b=f.capture.refresh();second.resolve([device('usb')]);await b;first.resolve([device('builtin')]);await a;
+  assert.equal(f.capture.devices[0].deviceId,'usb');f.media.enumerateDevices=async()=>{throw new Error('fixture');};await f.capture.refresh();assert.equal(f.capture.devices[0].deviceId,'usb');
+});
+
+
+test('a changed default label is noticed even when a platform keeps the same default group identifier', async () => {
+  const f=fixture();await f.start();f.media.list[0]={...f.media.list[0],label:'Different default input'};
+  await f.change();assert.equal(f.replacements.length,1);
+});
+test('a rejected replaceTrack stops the candidate, preserves the peer and previous track, and shows a visible failure',async()=>{
+  const f=fixture();await f.start();const old=f.sender.track,peer=f.current.pc;
+  f.sender.next=async()=>{throw new Error('fixture renegotiation required');};
+  assert.equal(await f.capture.select('usb'),false);assert.equal(f.current.pc,peer);assert.equal(f.current.mic.getAudioTracks()[0],old);
+  assert.equal(old.readyState,'live');assert.equal(f.replacements[0].readyState,'ended');assert.match(f.notices.at(-1),/Mic lost/);
+});
+
+
+test('unchanged devicechange events do not repeatedly retry a failed route recovery',async()=>{
+  const f=fixture();await f.start();f.media.defaultId='missing';f.media.list=[];
+  await f.change();const attempts=f.calls.length;assert.match(f.notices.at(-1),/Mic lost/);
+  await f.change();assert.equal(f.calls.length,attempts);
+  f.media.defaultId='usb';f.media.list=[{...device('default'),groupId:'group-usb'},device('usb')];await f.change();
+  assert.equal(f.sender.track.id,'usb');
+});
+test('a missing-device rejection after disconnect cannot start a default capture',async()=>{
+  const f=fixture(),pending=deferred();await f.capture.select('usb');f.media.next=()=>pending.promise;
+  const starting=f.capture.acquire(f.current);await flush();f.disconnect();pending.reject(Object.assign(new Error('fixture gone'),{name:'NotFoundError'}));
+  assert.equal(await starting,null);assert.equal(f.calls.length,1);
+});
+test('a newer preference is honored if the previous initial capture rejects after selection changes',async()=>{
+  const f=fixture(),pending=deferred();await f.capture.select('usb');f.media.next=()=>pending.promise;
+  const starting=f.capture.acquire(f.current);await flush();await f.capture.select('builtin');pending.reject(Object.assign(new Error('fixture gone'),{name:'NotFoundError'}));
+  const acquired=await starting;assert.equal(acquired.getAudioTracks()[0].id,'builtin');assert.equal(f.calls.length,2);assert.equal(f.calls[1].audio.deviceId.exact,'builtin');
+});
+
+
+test('a hung live acquisition fails visibly after ten seconds and stops its eventual stream',async()=>{
+  const f=fixture();await f.start();const pending=deferred(),late=new Track('usb');f.media.next=()=>pending.promise;
+  const changing=f.capture.select('usb');await flush();f.time.advance(10000);await flush();assert.equal(await changing,false);assert.match(f.notices.at(-1),/Mic lost/);
+  pending.resolve(stream(late));await flush();assert.equal(late.readyState,'ended');assert.equal(f.replacements.length,0);
+});
+test('a hung replaceTrack is bounded, stops its candidate, and leaves the call open',async()=>{
+  const f=fixture();await f.start();const pending=deferred(),peer=f.current.pc;f.sender.next=()=>pending.promise;
+  const changing=f.capture.select('usb');await flush();const candidate=f.current.micCandidate.getAudioTracks()[0];
+  f.time.advance(10000);await flush();assert.equal(await changing,false);assert.equal(candidate.readyState,'ended');assert.equal(f.current.pc,peer);assert.match(f.notices.at(-1),/Mic lost/);
+  pending.resolve();await flush();
+});

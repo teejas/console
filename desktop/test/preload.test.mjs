@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 
 function fixture() {
@@ -18,7 +19,7 @@ function fixture() {
       assert.equal(name, 'electron');
       return { contextBridge: { exposeInMainWorld(name, value) { assert.equal(name, 'consoleVoiceDesktop'); bridge = value; } }, ipcRenderer: ipc };
     },
-  });
+  }, { filename: fileURLToPath(new URL('../src/preload.cjs', import.meta.url)) });
   return { bridge, ipc, sent };
 }
 function settingsFixture() {
@@ -34,14 +35,14 @@ function settingsFixture() {
       assert.equal(name, 'electron');
       return { contextBridge: { exposeInMainWorld(name, value) { assert.equal(name, 'consoleDesktopSettings'); bridge = value; } }, ipcRenderer: ipc };
     },
-  });
+  }, { filename: fileURLToPath(new URL('../src/settings-preload.cjs', import.meta.url)) });
   return { bridge, ipc, sent, invoked };
 }
 const plain = value => JSON.parse(JSON.stringify(value));
 
-test('preload exposes only five frozen methods and strips Electron IPC events', async () => {
+test('preload exposes only the bounded voice bridge methods and strips Electron IPC events', async () => {
   const { bridge, ipc, sent } = fixture();
-  assert.deepEqual(Object.keys(bridge).sort(), ['getAppearance', 'getCapabilities', 'onAppearance', 'onCommand', 'reportState']);
+  assert.deepEqual(Object.keys(bridge).sort(), ['getAppearance', 'getCapabilities', 'getMicrophone', 'onAppearance', 'onCommand', 'reportMicrophones', 'reportState']);
   assert.equal(Object.isFrozen(bridge), true);
   let received;
   const stop = bridge.onCommand((...args) => { received = args; return { closed: true }; });
@@ -72,9 +73,9 @@ test('voice appearance listener validates bounds, strips IPC events and unsubscr
   assert.equal(ipc.listenerCount('voice:appearance'), 0);
 });
 
-test('settings preload exposes only load, save and previewAppearance and strips disallowed fields', async () => {
+test('settings preload exposes only bounded settings methods and strips disallowed fields', async () => {
   const { bridge, sent, invoked } = settingsFixture();
-  assert.deepEqual(Object.keys(bridge).sort(), ['load', 'previewAppearance', 'save']);
+  assert.deepEqual(Object.keys(bridge).sort(), ['load', 'onMicrophones', 'previewAppearance', 'save']);
   assert.equal(Object.isFrozen(bridge), true);
   await bridge.load();
   await bridge.save({
@@ -134,4 +135,32 @@ test('PTT commands carry only mic booleans and UI reports can request only the m
   bridge.reportState({ phase: 'connected', muted: true, pttActive: false, userAction: 'toggle-mute' });
   bridge.reportState({ phase: 'connected', muted: true, pttActive: false, userAction: 'open-file' });
   assert.deepEqual(plain(sent), [['voice:state', { phase: 'connected', muted: true, pttActive: false, userAction: 'toggle-mute' }]]);
+});
+
+
+test('microphone commands and enumeration reports carry only bounded local device data', async () => {
+  const { bridge, ipc, sent } = fixture(); const received = [];
+  bridge.onCommand((...args) => received.push(plain(args)));
+  for (const deviceId of ['', {}, 'x'.repeat(1025), 'bad\nvalue']) ipc.emit('voice:command', {}, { command: 'microphone', deviceId });
+  ipc.emit('voice:command', { sender: 'private-event' }, { command: 'microphone', deviceId: 'fixture-mic', extra: 'drop' });
+  ipc.emit('voice:command', {}, { command: 'refresh-microphones' });
+  await Promise.resolve();
+  assert.deepEqual(received, [['microphone', { deviceId: 'fixture-mic' }], ['refresh-microphones']]);
+  bridge.reportMicrophones([{ deviceId: 'fixture-mic', label: '<b>Fixture input</b>', groupId: 'drop' }]);
+  bridge.reportMicrophones(null); bridge.reportMicrophones([{ deviceId: 42, label: 'bad' }]);
+  assert.deepEqual(plain(sent), [['voice:microphones', [{ deviceId: 'fixture-mic', label: '<b>Fixture input</b>' }]]]);
+  assert.equal((await bridge.getMicrophone()).channel, 'voice:microphone');
+});
+
+test('settings microphone updates strip IPC events and disallowed fields', async () => {
+  const { bridge, ipc, invoked } = settingsFixture(), updates = [];
+  const off = bridge.onMicrophones(value => updates.push(plain(value)));
+  ipc.emit('settings:microphones', { sender: 'private-event' }, [{ deviceId: 'fixture-mic', label: 'Fixture mic', groupId: 'drop' }]);
+  ipc.emit('settings:microphones', {}, [{ deviceId: '', label: 'bad' }]);
+  assert.deepEqual(updates, [[{ deviceId: 'fixture-mic', label: 'Fixture mic' }]]);
+  off(); assert.equal(ipc.listenerCount('settings:microphones'), 0);
+  assert.throws(() => bridge.onMicrophones(null), /callback/);
+  await bridge.save({ microphone: { deviceId: 'fixture-mic', arbitrary: true } });
+  assert.deepEqual(plain(invoked), [['settings:save', { microphone: { deviceId: 'fixture-mic' } }]]);
+  assert.throws(() => bridge.save({ microphone: null }), /microphone/);
 });

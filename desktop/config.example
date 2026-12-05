@@ -9,5 +9,8 @@
   },
   "appearance": {
     "translucency": 0.7
+  },
+  "microphone": {
+    "deviceId": "default"
   }
 }

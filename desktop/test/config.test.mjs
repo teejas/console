@@ -3,7 +3,7 @@ import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { appearanceMetrics, DEFAULT_APPEARANCE, DEFAULT_PTT, DEFAULT_SHORTCUT, loadConfig, mergeSettings, parseConfig, saveConfig } from '../src/config.mjs';
+import { appearanceMetrics, DEFAULT_APPEARANCE, DEFAULT_MICROPHONE, DEFAULT_PTT, DEFAULT_SHORTCUT, loadConfig, mergeSettings, parseConfig, saveConfig } from '../src/config.mjs';
 
 test('config is explicit, frozen and defaults muteShortcut, ptt, appearance and devReload', () => {
   const config = parseConfig({ allowedOrigin: 'https://voice.example' });
@@ -12,6 +12,7 @@ test('config is explicit, frozen and defaults muteShortcut, ptt, appearance and 
     muteShortcut: DEFAULT_SHORTCUT,
     ptt: DEFAULT_PTT,
     appearance: DEFAULT_APPEARANCE,
+    microphone: DEFAULT_MICROPHONE,
     devReload: false,
     canvas: { panelWidth: 531 },
   });
@@ -185,5 +186,22 @@ test('canvas full-screen mode is explicit, boolean and independent of width', ()
   }
   for (const fullScreen of [null, 1, 'true']) {
     assert.throws(() => parseConfig({ allowedOrigin: 'https://voice.example', canvas: { fullScreen } }));
+  }
+});
+
+
+test('microphone defaults and selection persist through unrelated settings updates and a disk round trip', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'microphone-config-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const base = parseConfig({ allowedOrigin: 'https://voice.example' });
+  assert.deepEqual(base.microphone, { deviceId: 'default' }); assert.equal(Object.isFrozen(base.microphone), true);
+  const selected = mergeSettings(base, { microphone: { deviceId: 'fixture-usb-mic' } });
+  const updated = mergeSettings(selected, { appearance: { translucency: 0.5 } });
+  assert.equal(updated.microphone.deviceId, 'fixture-usb-mic');
+  const file = join(dir, 'config.json'); saveConfig(file, updated); assert.equal(loadConfig(file).microphone.deviceId, 'fixture-usb-mic');
+  assert.equal(lstatSync(file).mode & 0o777, 0o600);
+  for (const microphone of [null, [], {}, { deviceId: '' }, { deviceId: 42 }, { deviceId: 'a'.repeat(1025) },
+    { deviceId: 'bad\nvalue' }, { deviceId: ' spaced' }, { deviceId: 'valid', extra: true }]) {
+    assert.throws(() => parseConfig({ ...base, microphone }));
+    assert.throws(() => mergeSettings(base, { microphone }));
   }
 });
