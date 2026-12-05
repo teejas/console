@@ -293,7 +293,7 @@ test('orch hooks fail closed with a logged reason and deliver nothing when zod f
     });
     assert.notEqual(result.status, 0);
     assert.equal(result.stdout, '');
-    assert.match(result.stderr, /zod/);
+    assert.match(result.stderr, /simulated missing zod package/);
   }
   assert.equal(requests.length, 0);
 });
@@ -342,7 +342,7 @@ test('orch hooks fail closed with a logged reason and deliver nothing when valid
 
   logs.length = 0;
   writeFileSync(path.join(f.dir, 'pending.flag'), '', { mode: 0o600 });
-  const badEntryFetch = async () => Response.json({ ok: true, valid: true, entry: { id: 'v-bad', state: 'pending', transcript: 123 } });
+  const badEntryFetch = async () => Response.json({ ok: true, valid: true, entry: { id: 'v-bad', state: 'acked', transcript: 123 } });
   assert.equal(await injectVoiceInbox({
     ...baseOptions,
     fetchImpl: badEntryFetch,
