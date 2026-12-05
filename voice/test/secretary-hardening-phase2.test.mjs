@@ -297,6 +297,102 @@ test('orch hooks fail closed with a logged reason and deliver nothing when zod f
   }
   assert.equal(requests.length, 0);
 });
+test('SendMessage gate fails closed with exit 2 and fixed deny reason when zod fails to import or validation fails', t => {
+  const f = fixture(t);
+  f.create();
+  const loaderPath = path.join(f.dir, 'block-zod-gate.mjs');
+  writeFileSync(loaderPath, `
+    import { registerHooks } from 'node:module';
+    registerHooks({
+      resolve(specifier, context, next) {
+        if (specifier === 'zod' || specifier.startsWith('zod/')) {
+          throw new Error('simulated missing zod package');
+        }
+        return next(specifier, context);
+      },
+    });
+  `, { mode: 0o600 });
+  const env = { ...process.env, ...f.env, OTEL_EXPORTER_OTLP_ENDPOINT: '' };
+  const validPayload = JSON.stringify(f.input());
+
+  const blockedPre = spawnSync(process.execPath, ['--import', loaderPath, 'voice/hooks/gate-secretary-send-message.mjs'], {
+    input: validPayload,
+    encoding: 'utf8',
+    env,
+  });
+  assert.equal(blockedPre.status, 2);
+  assert.deepEqual(JSON.parse(blockedPre.stdout), {
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'deny',
+      permissionDecisionReason: 'Voice message policy dependency failed to load.',
+    },
+  });
+  assert.equal(blockedPre.stderr, 'Voice message policy dependency failed to load.\n');
+  assert.equal(readEscalations(f.dir).records.length, 0);
+
+  for (const flag of ['--record-sent', '--clear-reserved']) {
+    const blockedPost = spawnSync(process.execPath, ['--import', loaderPath, 'voice/hooks/gate-secretary-send-message.mjs', flag], {
+      input: validPayload,
+      encoding: 'utf8',
+      env,
+    });
+    assert.equal(blockedPost.status, 2);
+    assert.equal(blockedPost.stdout, '');
+    assert.equal(blockedPost.stderr, 'Voice message policy dependency failed to load.\n');
+  }
+
+  const blockedLib = spawnSync(process.execPath, ['--import', loaderPath, '--input-type=module', '-e', `
+    import { gateSecretarySendMessage, recordSecretarySendMessage, clearSecretarySendMessage } from './voice/hooks/gate-secretary-send-message.mjs';
+    const input = ${validPayload};
+    const gate = await gateSecretarySendMessage({ input });
+    const recorded = await recordSecretarySendMessage({ input });
+    const cleared = await clearSecretarySendMessage({ input });
+    process.stdout.write(JSON.stringify({ gate, recorded, cleared }));
+  `], { encoding: 'utf8', env });
+  assert.equal(blockedLib.status, 0, blockedLib.stderr);
+  assert.deepEqual(JSON.parse(blockedLib.stdout), {
+    gate: {
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: 'Voice message policy dependency failed to load.',
+      },
+    },
+    recorded: false,
+    cleared: false,
+  });
+
+  const badJson = spawnSync(process.execPath, ['voice/hooks/gate-secretary-send-message.mjs'], {
+    input: '{bad-json',
+    encoding: 'utf8',
+    env,
+  });
+  assert.equal(badJson.status, 2);
+  assert.deepEqual(JSON.parse(badJson.stdout), {
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'deny',
+      permissionDecisionReason: 'Voice message policy check failed.',
+    },
+  });
+  assert.equal(badJson.stderr, 'Voice message policy check failed.\n');
+
+  const invalidPayload = spawnSync(process.execPath, ['voice/hooks/gate-secretary-send-message.mjs'], {
+    input: JSON.stringify({ ...f.input(), tool_input: { to: 'orch', message: '[voice-escalation:v-1] x', extra: 1 } }),
+    encoding: 'utf8',
+    env,
+  });
+  assert.equal(invalidPayload.status, 2);
+  assert.deepEqual(JSON.parse(invalidPayload.stdout), {
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'deny',
+      permissionDecisionReason: 'Voice secretary requires an active voice escalation to its configured orchestrator.',
+    },
+  });
+  assert.equal(readEscalations(f.dir).records.length, 0);
+});
 test('orch hooks fail closed with a logged reason and deliver nothing when validation fails', async t => {
   const f = fixture(t);
   const logs = [];
