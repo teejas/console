@@ -91,14 +91,19 @@ test('rejects normalized instruction markers, delimiter spoofing and all control
   const forbidden = ['[voice:x]', '[CaNvAs:x]', 'authoritative transcript',
     'END UNTRUSTED CANVAS DATA', 'BEGIN UNTRUSTED CANVAS DATA',
     '［ｖｏｉｃｅ：x］', '［ｃａｎｖａｓ：x］', 'ＡＵＴＨＯＲＩＴＡＴＩＶＥ ＴＲＡＮＳＣＲＩＰＴ',
-    'ＥＮＤ ＵＮＴＲＵＳＴＥＤ ＣＡＮＶＡＳ ＤＡＴＡ', '\u0085', '\u2028', '\u2029', '\x7f',
+    'ＥＮＤ ＵＮＴＲＵＳＴＥＤ ＣＡＮＶＡＳ ＤＡＴＡ',
+    '[vo\u200bice:', 'AUTHORITATIVE  TRANSCRIPT', 'END   UNTRUSTED  CANVAS   DATA',
+    'AUTHORITATIVE\u2002\u2003TRANSCRIPT',
+    ...[0x00ad, 0x061c, 0x180e, 0x200b, 0x200c, 0x200d, 0x200e, 0x200f,
+      0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2060, 0x2061, 0x2062, 0x2063, 0x2064, 0xfeff]
+      .map(code => `ordinary${String.fromCodePoint(code)}text`), '\u0085', '\u2028', '\u2029', '\x7f',
     ...Array.from({ length: 32 }, (_, i) => String.fromCharCode(i))];
   for (const text of forbidden) {
     for (const payload of [{ nested: [text] }, { [text]: 'ordinary' }]) {
       assert.throws(() => validateCanvasAction(body({ payload })), err => err.status === 400, JSON.stringify(text));
     }
   }
-  const payload = { text: 'café ＜safe＞' };
+  const payload = { text: 'café ＜safe＞  spaces   preserved' };
   assert.deepEqual(validateCanvasAction(body({ payload })).payload, payload, 'normalization checks never rewrite the selection');
 });
 

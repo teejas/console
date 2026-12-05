@@ -7,11 +7,13 @@ export const ACTION_NONCE_TTL_MS = 30 * 60 * 1000;
 export const MAX_ACTION_NONCES = 500;
 export const CANVAS_ACTION_ID_RE = /^ca_[a-f0-9-]{8,64}$/;
 const NONCE_RE = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
-const FORBIDDEN_TEXT = /\[voice:|\[canvas:|AUTHORITATIVE TRANSCRIPT|UNTRUSTED CANVAS DATA|[\x00-\x1f\x7f\u0085\u2028\u2029]/i;
+const FORBIDDEN_MARKER = /\[voice:|\[canvas:|AUTHORITATIVE TRANSCRIPT|UNTRUSTED CANVAS DATA/i;
+const FORBIDDEN_CHARACTER = /[\x00-\x1f\x7f\u0085\u2028\u2029\p{Cf}]/u;
 const TERMINAL_STATUSES = new Set(['delivered', 'superseded', 'expired']);
 
 function checkText(value) {
-  if (FORBIDDEN_TEXT.test(value.normalize('NFKC'))) {
+  const normalized = value.normalize('NFKC');
+  if (FORBIDDEN_CHARACTER.test(normalized) || FORBIDDEN_MARKER.test(normalized.replace(/\s+/gu, ' '))) {
     throw new CanvasError(400, 'Canvas action contains forbidden text');
   }
 }
