@@ -12,7 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { loadConfig } from '../src/config.mjs';
-import { createAppServer } from '../src/server.mjs';
+import { createAppServer, main } from '../src/server.mjs';
 import { writePrivateJson } from '../src/private-state.mjs';
 import { stopVoiceReply } from '../hooks/stop-voice-reply.mjs';
 import { injectVoiceInbox } from '../hooks/inject-voice-inbox.mjs';
@@ -117,6 +117,7 @@ async function fixture(t, options = {}) {
   const server = createAppServer({ readManagedTerminalsImpl: options.readManagedTerminalsImpl ?? (async () => []), config, apiKey, stateDir, now: options.now,
     closeTimeoutMs: 50, WebSocketImpl: options.WebSocketImpl || RecoveringWebSocket,
     closeRetryMs: options.closeRetryMs, statusRetentionMs: options.statusRetentionMs,
+    serverHeartbeatMs: options.serverHeartbeatMs,
     hookIdleSettleMs: options.hookIdleSettleMs, screenStabilityMs: options.screenStabilityMs,
     deliverySetTimer: options.deliverySetTimer, deliveryClearTimer: options.deliveryClearTimer,
     bridgeSetTimer: options.bridgeSetTimer, bridgeClearTimer: options.bridgeClearTimer,
@@ -126,11 +127,11 @@ async function fixture(t, options = {}) {
     hcExecFileImpl: options.hcExecFileImpl,
     transport: options.hcExecFileImpl ? undefined : { send: async request => { requests.push(request); bus.emit('change'); return options.sendResult || { status: 'sent' }; },
       close: () => { transportClosed = true; } },
-    fetchImpl: async (url, init) => {
+    fetchImpl: options.fetchImpl ?? (async (url, init) => {
       fetchCalls.push({ url, init }); bus.emit('change');
       if (options.fetchGate) await options.fetchGate;
       return new Response(JSON.stringify({ session: { id: `live_test${fetchCalls.length}` }, transport: { type: 'webrtc', sdp: answer } }), { status: 201 });
-    } });
+    }) });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   t.after(async () => {
     await server.shutdown();
@@ -1636,4 +1637,160 @@ test('activity and inbox escalation proof come from sent records, not intent or 
   entry = (await inbox()).find(row => row.id === request.requestId); assert.equal(entry.escalated, false);
   const closed = await fetch(`${f.url}/api/session/live_test1/close`, { method: 'POST', headers: { Origin: f.url } });
   assert.equal(closed.status, 200); assert.equal((await status()).phase, 'closed');
+});
+
+test('server.start and server.heartbeat export non-secret routing config and session activity via OTLP', async t => {
+  const sink = await mockTelemetry(t);
+  const f = await fixture(t, {
+    telemetry: sink.telemetry,
+    serverHeartbeatMs: 25,
+    env: { VOICE_ORCH_TERMINAL: 'secretary', VOICE_BLOCKED_TERMINAL: 'orch', VOICE_ORCH_TRANSPORT: 'auto' },
+  });
+  await until(sink.bus, () => sink.logs.some(r => spanAttributes(r)['event.name'] === 'server.heartbeat'));
+  const startRecord = sink.logs.find(r => spanAttributes(r)['event.name'] === 'server.start');
+  assert.ok(startRecord);
+  const startAttrs = spanAttributes(startRecord);
+  assert.equal(startAttrs['voice.mode'], 'client');
+  assert.equal(startAttrs['voice.delivery_target'], 'secretary');
+  assert.equal(startAttrs['voice.announcer_target'], 'orch');
+  assert.equal(startAttrs['executor.transport'], 'auto');
+  assert.equal(startAttrs['voice.max_session_ms'], 3 * 60 * 60 * 1000);
+  assert.equal(startAttrs['voice.telemetry_enabled'], true);
+  assert.equal(startAttrs['voice.tailnet_tls_enabled'], false);
+  assert.equal(typeof startAttrs['service.version'], 'string');
+  const idleBeat = spanAttributes(sink.logs.find(r => spanAttributes(r)['event.name'] === 'server.heartbeat'));
+  assert.equal(idleBeat['voice.session_active'], false);
+  assert.equal(idleBeat['queue.depth'], 0);
+  assert.equal(idleBeat['voice.delivery_target'], 'secretary');
+  assert.equal(idleBeat['voice.announcer_target'], 'orch');
+
+  assert.equal((await f.create()).status, 201);
+  await until(sink.bus, () => sink.logs.some(r => spanAttributes(r)['event.name'] === 'server.heartbeat'
+    && spanAttributes(r)['voice.session_active'] === true));
+  const wire = JSON.stringify(sink.payloads);
+  for (const secret of [apiKey, hookToken, f.stateDir]) assert.equal(wire.includes(secret), false, secret);
+});
+
+test('http.request exports static route templates, suppresses quiet 200s, and always emits non-200 errors', async t => {
+  const sink = await mockTelemetry(t);
+  let failUpstream = false;
+  const f = await fixture(t, {
+    telemetry: sink.telemetry,
+    env: { VOICE_ORCH_TERMINAL: 'secretary' },
+    fetchImpl: async () => {
+      if (failUpstream) throw new Error('upstream boom');
+      return new Response(JSON.stringify({ session: { id: 'live_http_test' }, transport: { type: 'webrtc', sdp: answer } }), { status: 201 });
+    },
+  });
+  assert.equal((await fetch(`${f.url}/api/health`)).status, 200);
+  assert.equal((await fetch(`${f.url}/`)).status, 200);
+  assert.equal((await fetch(`${f.url}/api/assets/version`)).status, 200);
+  assert.equal((await fetch(`${f.url}/api/inbox`)).status, 200);
+  assert.equal((await fetch(`${f.url}/internal/hook/state`, {
+    method: 'POST', headers: { Authorization: `Bearer ${hookToken}` },
+    body: JSON.stringify({ terminalId: 'fake-orch', sessionId: 'fake-orch-session', interactivePid: 42, hookEvent: 'Stop' }),
+  })).status, 200);
+  assert.equal((await fetch(`${f.url}/api/session/secret-missing-id/status`)).status, 404);
+  assert.equal((await fetch(`${f.url}/internal/hook/state`, { method: 'POST', body: '{}' })).status, 403);
+  assert.equal((await fetch(`${f.url}/unknown/private-segment`)).status, 404);
+  assert.equal((await fetch(`${f.url}/api/settings`, {
+    method: 'POST', headers: { Origin: f.url, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ answerTimeoutMs: -5 }),
+  })).status, 400);
+  assert.equal((await fetch(`${f.url}/api/canvas/canvas-99/action`, {
+    method: 'POST', headers: { Origin: f.url, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'noop' }),
+  })).status, 400);
+  failUpstream = true;
+  assert.equal((await f.create()).status, 502);
+  await sink.flush();
+
+  const httpLogs = sink.logs
+    .map(spanAttributes)
+    .filter(attrs => attrs['event.name'] === 'http.request');
+  const health = httpLogs.find(a => a['http.route'] === '/api/health' && a['http.status_code'] === 200);
+  assert.ok(health);
+  assert.equal(health['http.request.method'], 'GET');
+  assert.equal(health.error_class, undefined);
+  for (const quietRoute of ['/', '/api/assets/version', '/api/inbox', '/internal/hook/state']) {
+    assert.equal(httpLogs.some(a => a['http.route'] === quietRoute && a['http.status_code'] === 200), false, `quiet 200 emitted for ${quietRoute}`);
+  }
+  assert.ok(httpLogs.some(a => a['http.route'] === '/api/session/:id/status' && a['http.status_code'] === 404 && a.error_class === 'not_found'));
+  assert.ok(httpLogs.some(a => a['http.route'] === '/internal/hook/state' && a['http.status_code'] === 403 && a.error_class === 'forbidden'));
+  assert.ok(httpLogs.some(a => a['http.route'] === 'unmatched' && a['http.status_code'] === 404 && a.error_class === 'not_found'));
+  assert.ok(httpLogs.some(a => a['http.route'] === '/api/settings' && a['http.status_code'] === 400 && a.error_class === 'settings_validation'));
+  assert.ok(httpLogs.some(a => a['http.route'] === '/api/canvas/:id/action' && a['http.status_code'] === 400 && a.error_class === 'bad_request'));
+  assert.ok(httpLogs.some(a => a['http.route'] === '/api/session' && a['http.status_code'] === 502 && a.error_class === 'upstream_error'));
+  const wire = JSON.stringify(sink.payloads);
+  assert.equal(wire.includes('secret-missing-id'), false);
+  assert.equal(wire.includes('private-segment'), false);
+  assert.equal(wire.includes('canvas-99'), false);
+});
+
+test('server.crash records inbox_corrupt and re-entry-guarded uncaught_exception without emitting server.stop', async t => {
+  // 1. Corrupt inbox triggers inbox_corrupt crash log + counter and skips server.stop.
+  const sink1 = await mockTelemetry(t);
+  const corruptDir = mkdtempSync(path.join(os.tmpdir(), 'voice-corrupt-'));
+  t.after(() => rmSync(corruptDir, { recursive: true, force: true }));
+  writeFileSync(path.join(corruptDir, 'inbox.jsonl'), '{corrupt\n', { mode: 0o600 });
+  const corruptServer = createAppServer({
+    readManagedTerminalsImpl: async () => [],
+    config: loadConfig({ PORT: '0', VOICE_MODE: 'client', VOICE_STATE_DIR: corruptDir, VOICE_SETTINGS_PATH: path.join(corruptDir, 'settings.json') }),
+    apiKey, hookToken, telemetry: sink1.telemetry, log: () => {},
+    readTargetImpl: async () => ({ state: 'down' }),
+    transport: { send: async () => ({ status: 'sent' }) },
+  });
+  const errWait = new Promise(resolve => corruptServer.once('error', resolve));
+  corruptServer.listen(0, '127.0.0.1');
+  await errWait;
+  await corruptServer.shutdown();
+  const crashLogs1 = sink1.logs.map(spanAttributes).filter(a => a['event.name'] === 'server.crash');
+  assert.equal(crashLogs1.length, 1);
+  assert.equal(crashLogs1[0].error_class, 'inbox_corrupt');
+  assert.ok(sink1.metrics.some(m => m.name === 'server.crash'));
+  assert.equal(sink1.logs.some(r => spanAttributes(r)['event.name'] === 'server.stop'), false);
+
+  // 2. main() emits telemetryEnabled in server.listening and handles re-entrant uncaughtException via stopForCrash.
+  const sink2 = await mockTelemetry(t);
+  const mainDir = mkdtempSync(path.join(os.tmpdir(), 'voice-main-crash-'));
+  t.after(() => rmSync(mainDir, { recursive: true, force: true }));
+  const mainLogs = [];
+  const exitCodes = [];
+  const exitBus = new EventEmitter();
+  const prevExitCode = process.exitCode;
+  t.after(() => { process.exitCode = prevExitCode; });
+  const server = main({
+    config: loadConfig({ PORT: '0', VOICE_MODE: 'client', VOICE_STATE_DIR: mainDir, VOICE_SETTINGS_PATH: path.join(mainDir, 'settings.json'),
+      VOICE_ORCH_TERMINAL: 'secretary', VOICE_BLOCKED_TERMINAL: 'orch' }),
+    apiKey,
+    log: entry => mainLogs.push(entry),
+    telemetry: sink2.telemetry,
+    exit: code => { exitCodes.push(code); exitBus.emit('change'); },
+    createServer: opts => createAppServer({
+      readManagedTerminalsImpl: async () => [],
+      ...opts,
+      hookToken,
+      readTargetImpl: async () => ({ state: 'down' }),
+      transport: { send: async () => ({ status: 'sent' }) },
+    }),
+  });
+  await once(server, 'listening');
+  const listeningLog = mainLogs.find(e => e.event === 'server.listening');
+  assert.equal(listeningLog.telemetryEnabled, true);
+  assert.equal(listeningLog.deliveryTarget, 'secretary');
+  assert.equal(listeningLog.announcerTarget, 'orch');
+
+  const onUncaught = process.listeners('uncaughtException').at(-1);
+  const onUnhandled = process.listeners('unhandledRejection').at(-1);
+  assert.equal(typeof onUncaught, 'function');
+  assert.equal(typeof onUnhandled, 'function');
+  onUncaught(new Error('synthetic crash'));
+  onUnhandled(new Error('reentrant crash'));
+  await until(exitBus, () => exitCodes.length > 0);
+  await until(sink2.bus, () => sink2.logs.some(r => spanAttributes(r)['event.name'] === 'server.crash'));
+  assert.deepEqual(exitCodes, [1]);
+  const crashLogs2 = sink2.logs.map(spanAttributes).filter(a => a['event.name'] === 'server.crash');
+  assert.equal(crashLogs2.length, 1);
+  assert.equal(crashLogs2[0].error_class, 'uncaught_exception');
+  assert.equal(sink2.logs.some(r => spanAttributes(r)['event.name'] === 'server.stop'), false);
 });

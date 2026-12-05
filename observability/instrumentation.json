@@ -64,8 +64,17 @@
       "component": "voice.http",
       "kind": "route",
       "source": "voice/src/server.mjs",
-      "status": "pending",
-      "reason": "HTTP route has no OTLP span or log; telemetry producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-server-lifecycle",
+      "signal": {
+        "type": "log",
+        "name": "http.request",
+        "attributes": {
+          "http.request.method": "GET",
+          "http.route": "/api/health",
+          "http.status_code": 200
+        }
+      }
     },
     {
       "id": "voice.http.GET /api/history",
@@ -112,8 +121,17 @@
       "component": "voice.http",
       "kind": "route",
       "source": "voice/src/server.mjs",
-      "status": "pending",
-      "reason": "HTTP route has no OTLP span or log; telemetry producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-hook-join",
+      "signal": {
+        "type": "log",
+        "name": "http.request",
+        "attributes": {
+          "http.request.method": "POST",
+          "http.route": "/api/session",
+          "http.status_code": 201
+        }
+      }
     },
     {
       "id": "voice.http.POST /internal/hook/claim",
@@ -128,8 +146,17 @@
       "component": "voice.http",
       "kind": "route",
       "source": "voice/src/server.mjs",
-      "status": "pending",
-      "reason": "HTTP route has no OTLP span or log; telemetry producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-socket-delivered",
+      "signal": {
+        "type": "log",
+        "name": "http.request",
+        "attributes": {
+          "http.request.method": "POST",
+          "http.route": "/internal/hook/ack",
+          "http.status_code": 200
+        }
+      }
     },
     {
       "id": "voice.http.POST /internal/hook/stop",
@@ -478,16 +505,67 @@
       "component": "voice.session",
       "kind": "session_transition",
       "source": "voice/src/server.mjs",
-      "status": "pending",
-      "reason": "Application lifecycle point has no OTLP span or log; producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-server-lifecycle",
+      "signal": {
+        "type": "log",
+        "name": "http.request",
+        "attributes": {
+          "http.request.method": "GET",
+          "http.route": "/api/health",
+          "http.status_code": 200
+        }
+      }
+    },
+    {
+      "id": "voice.session.server.crash",
+      "component": "voice.session",
+      "kind": "session_transition",
+      "source": "voice/src/server.mjs",
+      "status": "covered",
+      "scenario": "voice-server-crash",
+      "signal": {
+        "type": "log",
+        "name": "server.crash",
+        "attributes": {
+          "error_class": "inbox_corrupt"
+        }
+      }
+    },
+    {
+      "id": "voice.session.server.heartbeat",
+      "component": "voice.session",
+      "kind": "session_transition",
+      "source": "voice/src/server.mjs",
+      "status": "covered",
+      "scenario": "voice-server-lifecycle",
+      "signal": {
+        "type": "log",
+        "name": "server.heartbeat",
+        "attributes": {
+          "voice.delivery_target": "secretary",
+          "voice.announcer_target": "orch",
+          "voice.session_active": false
+        }
+      }
     },
     {
       "id": "voice.session.server.listening",
       "component": "voice.session",
       "kind": "session_transition",
       "source": "voice/src/server.mjs",
-      "status": "pending",
-      "reason": "Application lifecycle point has no OTLP span or log; producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-server-lifecycle",
+      "signal": {
+        "type": "log",
+        "name": "server.start",
+        "attributes": {
+          "voice.mode": "client",
+          "voice.delivery_target": "secretary",
+          "voice.announcer_target": "orch",
+          "voice.telemetry_enabled": true
+        }
+      }
     },
     {
       "id": "voice.session.session.close_requested",
@@ -1033,8 +1111,15 @@
       "component": "voice.session",
       "kind": "session_transition",
       "source": "voice/src/server.mjs",
-      "status": "pending",
-      "reason": "Startup lifecycle log for tailnet HTTPS bind; mirrors server.listening without an OTLP signal."
+      "status": "covered",
+      "scenario": "voice-tls-cert-expiring",
+      "signal": {
+        "type": "log",
+        "name": "server.tailnet_listening",
+        "attributes": {
+          "voice.tailnet_tls_enabled": true
+        }
+      }
     },
     {
       "id": "voice.http.POST /internal/hook/register",

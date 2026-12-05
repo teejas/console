@@ -276,7 +276,7 @@ async function fixture(t, extra = {}) {
   const logs = [], events = [];
   const options = { config, apiKey: 'fake-offline-api-key', hookToken: token, canvasToken: token, allowLoopbackTlsForTest: true,
     tailnetWhois: { lookup: async () => { calls++; if (extra.throwWhois) throw new Error('private whois failure'); return extra.result ?? { ok: true, via: 'tailnet_whois' }; }, clearCache: () => { cleared++; } },
-    telemetry: { log: (...args) => events.push(args), close: () => {}, ...extra.telemetry },
+    telemetry: { log: (...args) => events.push(args), counter: () => {}, close: () => {}, ...extra.telemetry },
     log: entry => logs.push(entry), WebSocketImpl: FakeSideband, transport: { send: async () => ({ status: 'sent' }) },
     readOrchestratorStatus: async () => ({ state: 'idle' }),
     fetchImpl: async () => new Response(JSON.stringify({ session: { id: 'live_tls_test' }, transport: { type: 'webrtc', sdp: 'v=0\r\ns=fake-answer\r\n' } }), { status: 201 }), ...extra.options };
@@ -329,20 +329,20 @@ test('TLS prechecks reject spoofed headers, Host, Origin and every internal rout
   assert.equal(hook.status, 200); await hook.arrayBuffer();
   const canvas = await fetch(`${f.local}/internal/canvas`, { headers: { Authorization: `Bearer ${token}` } });
   assert.equal(canvas.status, 200); await canvas.arrayBuffer();
-  const count = f.events.length;
+  const authCount = f.events.filter(([name]) => name.startsWith('auth.')).length;
   await new Promise((resolve, reject) => {
     http.get(`${f.local}/api/health`, { headers: { Host: 'evil.example' } }, res => {
       assert.equal(res.statusCode, 403); res.resume(); res.once('end', resolve);
     }).once('error', reject);
   });
-  assert.equal(f.events.length, count);
+  assert.equal(f.events.filter(([name]) => name.startsWith('auth.')).length, authCount);
 });
 
 for (const [kind, reason, event] of [['denied', 'whois_login_mismatch', 'auth.denied'], ['whois_failed', 'whois_exec_error', 'auth.whois_failed']]) {
   test(`TLS fails closed and emits static telemetry for ${reason}`, async t => {
     const f = await fixture(t, { result: { ok: false, kind, reason } });
     assert.equal((await f.request()).status, 403);
-    assert.deepEqual(f.events, [[event, { error_class: reason, 'http.status_code': 403 }]]);
+    assert.deepEqual(f.events.filter(([name]) => name.startsWith('auth.')), [[event, { error_class: reason, 'http.status_code': 403 }]]);
     assert.ok(f.logs.some(row => row.event === event && row.errorClass === reason));
   });
 }

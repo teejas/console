@@ -66,7 +66,9 @@ function fixturePayloads() {
     metrics: { resourceMetrics: [{ resource: resource('claude-code'), scopeMetrics: [{ scope: scope('com.anthropic.claude_code'), metrics: [{
       name: 'claude_code.token.usage', description: 'PRIVATE_DESCRIPTION', unit: '1',
       sum: { aggregationTemporality: 1, isMonotonic: true, dataPoints: [{ startTimeUnixNano: '1700000000000000000', timeUnixNano: '1700000000001000000', asInt: '2',
-        attributes: attributes({ ...native, type: 'input', 'task.id': 'tsk_1234abcd', 'branch.hash': 'br_123456abcdef', 'hc.terminal': 't1' }),
+        attributes: attributes({ ...native, type: 'input', 'task.id': 'tsk_1234abcd', 'branch.hash': 'br_123456abcdef', 'hc.terminal': 't1',
+          'voice.request_id': 'v-fixture-1', correlation_id: 'v-fixture-1', 'voice.session_id': 'live_fixture',
+          'voice.delivery_target': 'secretary', 'voice.announcer_target': 'orch' }),
         exemplars: [{ timeUnixNano: '1700000000001000000', asInt: '2', filteredAttributes: attributes({ private_exemplar: 'PRIVATE_EXEMPLAR' }) }],
       }] },
     }] }] }] },

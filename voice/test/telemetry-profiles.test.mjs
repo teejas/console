@@ -126,3 +126,98 @@ test('transcript bodies require the canonical voice profile rather than a caller
   assert.deepEqual(records.map(record => record.body.stringValue), ['', '', '', '', '', '', '', 'Synthetic approved voice words.']);
   assert.ok(!JSON.stringify(sink.received).includes('PRIVATE_'));
 });
+
+test('new voice allowlist attributes enforce enums, booleans, integer bounds, and target privacy', () => {
+  const valid = {
+    'console.role': 'secretary',
+    'orch.state': 'blocked',
+    'orch.dialog_kind': 'permission',
+    'voice.mode': 'client',
+    'voice.delivery_target': 'secretary',
+    'voice.announcer_target': 'orch',
+    'voice.max_session_ms': 10_800_000,
+    'voice.telemetry_enabled': true,
+    'voice.tailnet_tls_enabled': false,
+    'voice.session_active': true,
+    'voice.alert_target_kind': 'primary',
+    'voice.alert_decision': 'sent',
+    'voice.reply_kind': 'receipt',
+    'reply.attempt': 2,
+    escalation_dispatch_ms: 420,
+    escalation_e2e_ms: 15_000,
+    'client.source': 'desktop_main',
+  };
+  assert.deepEqual(voiceAttributes(valid), valid);
+  for (const role of ['secretary', 'manager', 'other']) {
+    assert.deepEqual(voiceAttributes({ 'console.role': role }), { 'console.role': role });
+  }
+  const invalidCases = [
+    ['voice.mode', 'invalid'],
+    ['voice.delivery_target', 'laptop/t3'],
+    ['voice.delivery_target', 'x'.repeat(65)],
+    ['voice.delivery_target', 'sk-fakeSecret12345678'],
+    ['voice.announcer_target', 'host/t1'],
+    ['voice.max_session_ms', -1],
+    ['voice.max_session_ms', 1.5],
+    ['voice.max_session_ms', '100'],
+    ['voice.telemetry_enabled', 'true'],
+    ['voice.tailnet_tls_enabled', 1],
+    ['voice.session_active', 'yes'],
+    ['voice.alert_target_kind', 'other'],
+    ['voice.alert_decision', 'ignored'],
+    ['voice.reply_kind', 'status'],
+    ['reply.attempt', 0],
+    ['reply.attempt', 11],
+    ['reply.attempt', 1.5],
+    ['escalation_dispatch_ms', -5],
+    ['escalation_e2e_ms', '100'],
+    ['client.source', 'mobile'],
+  ];
+  for (const [key, value] of invalidCases) {
+    assert.deepEqual(voiceAttributes({ [key]: value }), {}, `${key}=${JSON.stringify(value)}`);
+  }
+});
+
+test('voice metrics strip high-cardinality identifiers while logs and spans retain them, and enabled reflects OTLP state', async t => {
+  const disabled = voiceTelemetry({ env: {} });
+  assert.equal(disabled.enabled, false);
+  await disabled.close();
+  const unavailable = voiceTelemetry({
+    env: { OTEL_EXPORTER_OTLP_ENDPOINT: 'http://127.0.0.1:4318' },
+    loadSdk: () => { throw new Error('missing sdk'); },
+  });
+  assert.equal(unavailable.enabled, false);
+  await unavailable.close();
+
+  const sink = await receiver(t);
+  const telemetry = voiceTelemetry({ env: { OTEL_EXPORTER_OTLP_ENDPOINT: sink.endpoint } });
+  t.after(() => telemetry.close());
+  assert.equal(telemetry.enabled, true);
+  const attrs = {
+    'voice.request_id': 'v-card-1',
+    correlation_id: 'v-card-1',
+    'voice.session_id': 'live_card_1',
+    'voice.delivery_target': 'secretary',
+    'voice.announcer_target': 'orch',
+    'voice.mode': 'client',
+    error_class: 'withdrawn',
+  };
+  const span = telemetry.startSpan('voice.request', { attributes: attrs });
+  span.end();
+  telemetry.log('server.start', attrs, span);
+  telemetry.counter('reply_outbox_enqueued', 1, attrs);
+  await telemetry.flush();
+
+  const byUrl = Object.fromEntries(sink.received.map(item => [item.url, item.body]));
+  const metricKeys = attrKeys(byUrl['/v1/metrics']);
+  for (const idKey of ['voice.request_id', 'correlation_id', 'voice.session_id', 'voice.delivery_target', 'voice.announcer_target']) {
+    assert.ok(METRIC_IDENTIFIER_KEYS.includes(idKey), idKey);
+    assert.equal(metricKeys.includes(idKey), false, `metric leaked ${idKey}`);
+  }
+  assert.ok(metricKeys.includes('voice.mode'));
+  assert.ok(metricKeys.includes('error_class'));
+  const logOut = decode(byUrl['/v1/logs'].resourceLogs[0].scopeLogs[0].logRecords[0].attributes);
+  assert.equal(logOut['voice.request_id'], 'v-card-1');
+  assert.equal(logOut['voice.delivery_target'], 'secretary');
+  assert.equal(logOut['voice.announcer_target'], 'orch');
+});

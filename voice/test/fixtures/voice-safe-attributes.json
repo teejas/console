@@ -50,5 +50,22 @@
   "ms_since_draining",
   "orch_handback_ms",
   "orch_work_ms",
-  "secretary_return_ms"
+  "secretary_return_ms",
+  "console.role",
+  "orch.state",
+  "orch.dialog_kind",
+  "voice.mode",
+  "voice.delivery_target",
+  "voice.announcer_target",
+  "voice.max_session_ms",
+  "voice.telemetry_enabled",
+  "voice.tailnet_tls_enabled",
+  "voice.session_active",
+  "voice.alert_target_kind",
+  "voice.alert_decision",
+  "voice.reply_kind",
+  "reply.attempt",
+  "escalation_dispatch_ms",
+  "escalation_e2e_ms",
+  "client.source"
 ]

@@ -4,6 +4,7 @@ export const COMMON_SAFE_ATTRIBUTE_KEYS = Object.freeze([
   'telemetry.sdk.name', 'telemetry.sdk.language', 'telemetry.sdk.version', 'host.arch', 'os.type',
   'event.name', 'duration_ms', 'error_class', 'orch.session_id', 'tool_name_safe',
   'failure.count', 'queue.depth', 'spool.oldest_age_s',
+  'console.role', 'orch.state', 'orch.dialog_kind',
 ]);
 // Preserve the existing voice contract, including newer floor/handback fields.
 export const VOICE_SAFE_ATTRIBUTE_KEYS = Object.freeze([
@@ -21,12 +22,18 @@ export const VOICE_SAFE_ATTRIBUTE_KEYS = Object.freeze([
   'speech_to_dispatch_ms', 'speech_to_first_audio_ms', 'speech_to_spoken_ms',
   'floor_blocked_reason', 'input_mode', 'outbox_depth', 'ms_since_draining',
   'orch_handback_ms', 'orch_work_ms', 'secretary_return_ms',
+  'console.role', 'orch.state', 'orch.dialog_kind',
+  'voice.mode', 'voice.delivery_target', 'voice.announcer_target', 'voice.max_session_ms',
+  'voice.telemetry_enabled', 'voice.tailnet_tls_enabled', 'voice.session_active',
+  'voice.alert_target_kind', 'voice.alert_decision',
+  'voice.reply_kind', 'reply.attempt', 'escalation_dispatch_ms', 'escalation_e2e_ms',
+  'client.source',
 ]);
 export const ORCH_SAFE_ATTRIBUTE_KEYS = Object.freeze([
   ...COMMON_SAFE_ATTRIBUTE_KEYS,
-  'console.role', 'hc.terminal', 'task.id', 'parent_task.id', 'task.role', 'task.outcome',
+  'hc.terminal', 'task.id', 'parent_task.id', 'task.role', 'task.outcome',
   'task.ack_source', 'worker.harness', 'worker.session_id', 'worker.turn_index', 'worker.review_round',
-  'branch.hash', 'orch.dialog_kind', 'orch.state', 'orch.classifier_rule', 'orch.compact_trigger',
+  'branch.hash', 'orch.classifier_rule', 'orch.compact_trigger',
   'orch.alert_kind', 'task.work_ms', 'task.blocked_ms', 'task.handoff_wait_ms',
   'tool_use_id',
 ]);
@@ -45,4 +52,6 @@ export const COLLECTOR_ALLOWED_KEYS = Object.freeze([...new Set([
 export const METRIC_IDENTIFIER_KEYS = Object.freeze([
   'task.id', 'parent_task.id', 'prompt.id', 'tool_use_id', 'session.id',
   'branch.hash', 'hc.terminal', 'worker.session_id',
+  'voice.request_id', 'correlation_id', 'voice.session_id',
+  'voice.delivery_target', 'voice.announcer_target',
 ]);

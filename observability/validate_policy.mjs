@@ -304,7 +304,7 @@ test('only voice transcript strings keep bodies, with all secret rules before an
 });
 
 test('scoped profiles preserve the shared core without allowing bare generic or content keys', () => {
-  assert.equal(COMMON_SAFE_ATTRIBUTE_KEYS.length, 17);
+  assert.equal(COMMON_SAFE_ATTRIBUTE_KEYS.length, 20);
   assert.equal(ORCH_SAFE_ATTRIBUTE_KEYS.length, 38);
   assert.equal(CLAUDE_SAFE_ATTRIBUTE_KEYS.length, 31);
   for (const key of COMMON_SAFE_ATTRIBUTE_KEYS) {

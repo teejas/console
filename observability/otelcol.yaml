@@ -205,6 +205,11 @@ processors:
           - delete_key(resource.attributes, "branch.hash")
           - delete_key(resource.attributes, "hc.terminal")
           - delete_key(resource.attributes, "worker.session_id")
+          - delete_key(resource.attributes, "voice.request_id")
+          - delete_key(resource.attributes, "correlation_id")
+          - delete_key(resource.attributes, "voice.session_id")
+          - delete_key(resource.attributes, "voice.delivery_target")
+          - delete_key(resource.attributes, "voice.announcer_target")
       - context: datapoint
         statements:
           - delete_key(datapoint.attributes, "task.id")
@@ -215,6 +220,11 @@ processors:
           - delete_key(datapoint.attributes, "branch.hash")
           - delete_key(datapoint.attributes, "hc.terminal")
           - delete_key(datapoint.attributes, "worker.session_id")
+          - delete_key(datapoint.attributes, "voice.request_id")
+          - delete_key(datapoint.attributes, "correlation_id")
+          - delete_key(datapoint.attributes, "voice.session_id")
+          - delete_key(datapoint.attributes, "voice.delivery_target")
+          - delete_key(datapoint.attributes, "voice.announcer_target")
       - context: scope
         statements:
           - set(scope.attributes, nil)
@@ -286,6 +296,22 @@ processors:
       - orch_work_ms
       - secretary_return_ms
       - console.role
+      - orch.state
+      - orch.dialog_kind
+      - voice.mode
+      - voice.delivery_target
+      - voice.announcer_target
+      - voice.max_session_ms
+      - voice.telemetry_enabled
+      - voice.tailnet_tls_enabled
+      - voice.session_active
+      - voice.alert_target_kind
+      - voice.alert_decision
+      - voice.reply_kind
+      - reply.attempt
+      - escalation_dispatch_ms
+      - escalation_e2e_ms
+      - client.source
       - hc.terminal
       - task.id
       - parent_task.id
@@ -297,8 +323,6 @@ processors:
       - worker.turn_index
       - worker.review_round
       - branch.hash
-      - orch.dialog_kind
-      - orch.state
       - orch.classifier_rule
       - orch.compact_trigger
       - orch.alert_kind

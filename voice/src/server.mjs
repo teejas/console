@@ -7,7 +7,7 @@ import { SessionSocketTransport, readTarget, registerSocket, loadSocketRegistrat
 import { summarizeOrchestratorStatus } from './blocked-alerts.mjs';
 import { DEFAULT_SETTINGS } from './settings-schema.mjs';
 import { questionsHash, validQuestions } from './question-session.mjs';
-import { unlinkSync } from 'node:fs';
+import { readFileSync, unlinkSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import { createSecureContext } from 'node:tls';
@@ -38,6 +38,49 @@ import { attachSideband, buildSessionPayload, createLiveWebRTCSession, InvalidSe
 const indexUrl = new URL('../public/index.html', import.meta.url);
 const maxBodyBytes = 64 * 1024;
 const csp = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; media-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+const voiceVersion = (() => {
+  try {
+    const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+    return typeof pkg.version === 'string' && pkg.version ? pkg.version : '0.0.0';
+  } catch { return '0.0.0'; }
+})();
+const STATIC_HTTP_ROUTES = new Set((
+  '/ /api/health /api/history /api/inbox /api/todoit'
+  + ' /api/assets/version /api/assets/events /api/session /api/settings'
+  + ' /api/canvas /api/canvas/events /api/canvas/state'
+  + ' /internal/notice /internal/escalation-result /internal/question'
+  + ' /internal/hook/claim /internal/hook/ack /internal/hook/stop'
+  + ' /internal/hook/state /internal/hook/register'
+  + ' /internal/canvas /internal/canvas/render /internal/canvas/set-data'
+  + ' /internal/canvas/close /internal/canvas/action-status'
+).split(' '));
+const QUIET_HTTP_ROUTES = new Set([
+  'GET /',
+  'GET /api/assets/version',
+  'GET /api/assets/events',
+  'GET /api/inbox',
+  'GET /api/session/:id/status',
+  'GET /api/canvas/events',
+  'POST /internal/hook/state',
+]);
+const HTTP_STATUS_ERROR_CLASSES = new Map([
+  [400, 'bad_request'], [401, 'unauthorized'], [403, 'forbidden'], [404, 'not_found'],
+  [405, 'method_not_allowed'], [409, 'conflict'], [413, 'payload_too_large'],
+  [429, 'rate_limited'], [502, 'bad_gateway'], [503, 'service_unavailable'], [504, 'gateway_timeout'],
+]);
+
+function httpRouteTemplate(pathname) {
+  if (STATIC_HTTP_ROUTES.has(pathname)) return pathname;
+  if (/^\/api\/session\/[^/]+\/close$/.test(pathname)) return '/api/session/:id/close';
+  if (/^\/api\/session\/[^/]+\/status$/.test(pathname)) return '/api/session/:id/status';
+  if (/^\/api\/canvas\/[^/]+\/action$/.test(pathname)) return '/api/canvas/:id/action';
+  if (/^\/internal\/question\/q-[a-f0-9-]{36}\/wait$/.test(pathname)) return '/internal/question/:qid/wait';
+  return 'unmatched';
+}
+
+function httpStatusErrorClass(statusCode) {
+  return HTTP_STATUS_ERROR_CLASSES.get(statusCode) ?? (statusCode >= 500 ? 'http_5xx' : 'http_4xx');
+}
 
 class RequestError extends Error {
   constructor(status, message) {
@@ -99,14 +142,14 @@ export function loadTailnetTlsCredentials(config, { now = Date.now } = {}) {
  * @param {{ config: any, apiKey: string, fetchImpl?: typeof fetch, WebSocketImpl?: typeof WebSocket,
  *   transport?: any, bridgeSetTimer?: any, bridgeClearTimer?: any, hcExecFileImpl?: any, deliverySetTimer?: any, deliveryClearTimer?: any, readTargetImpl?: any, socketTransport?: any, hookToken?: string, canvasToken?: string, canvasStore?: CanvasStore,
  *   todoitExecFileImpl?: any, dashboardAssets?: DashboardAssets, watcherHeartbeatPath?: string, stateDir?: string, now?: () => number,
- *   closeTimeoutMs?: number, closeRetryMs?: number, statusRetentionMs?: number, hookIdleSettleMs?: any,
+ *   closeTimeoutMs?: number, closeRetryMs?: number, statusRetentionMs?: number, serverHeartbeatMs?: number, hookIdleSettleMs?: any,
  *   screenStabilityMs?: any, readOrchestratorStatus?: any, readManagedTerminalsImpl?: any, log?: (entry: any) => void,
  *   telemetry?: ReturnType<typeof createTelemetry>, tailnetWhois?: import('./tailnet-whois.mjs').TailnetWhois,
  *   allowLoopbackTlsForTest?: boolean }} options
  */
 export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketImpl = WebSocket,
   transport, bridgeSetTimer, bridgeClearTimer, hcExecFileImpl, deliverySetTimer, deliveryClearTimer, readTargetImpl, socketTransport, hookToken, canvasToken, canvasStore, todoitExecFileImpl, dashboardAssets = new DashboardAssets({ file: indexUrl }), watcherHeartbeatPath = process.env.ORCH_WATCH_HEARTBEAT_PATH, stateDir = config.stateDir, now = Date.now, closeTimeoutMs = 10_000,
-  closeRetryMs = 10_000, statusRetentionMs = 30_000, hookIdleSettleMs, screenStabilityMs, readOrchestratorStatus, readManagedTerminalsImpl,
+  closeRetryMs = 10_000, statusRetentionMs = 30_000, serverHeartbeatMs = 60_000, hookIdleSettleMs, screenStabilityMs, readOrchestratorStatus, readManagedTerminalsImpl,
   log = createJsonlLogger(config), telemetry = createTelemetry(), tailnetWhois, allowLoopbackTlsForTest = false }) {
   if (config.host !== '127.0.0.1') throw new Error('Server must bind to 127.0.0.1');
   if (config.tailnetTls?.enabled && !isTailscaleIpv4(config.tailnetTls.bindHost)
@@ -526,11 +569,51 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
   }
 
   let unsubscribeCanvasState = null;
+  let heartbeatTimer = null;
+  let crashRecorded = false;
+
+  function routingTelemetryAttributes() {
+    return {
+      'voice.mode': config.mode,
+      'voice.delivery_target': config.orchestratorTerminal,
+      'voice.announcer_target': config.blockedTerminal || 'orch',
+      'executor.transport': getSettings().orchTransport,
+    };
+  }
+
+  function emitServerStart() {
+    telemetry.log('server.start', {
+      'service.version': voiceVersion,
+      ...routingTelemetryAttributes(),
+      'voice.max_session_ms': config.maxSessionMs,
+      'voice.telemetry_enabled': Boolean(telemetry.enabled),
+      'voice.tailnet_tls_enabled': Boolean(config.tailnetTls?.enabled),
+    });
+  }
+
+  function emitServerHeartbeat() {
+    const pending = inbox ? [...inbox.entries.values()].filter(entry => inbox.state(entry) === 'pending').length : 0;
+    telemetry.log('server.heartbeat', {
+      ...routingTelemetryAttributes(),
+      'voice.session_active': Boolean(active && !active.ended && !active.closing),
+      'queue.depth': pending,
+    });
+  }
+
+  function recordCrash(errorClass) {
+    if (crashRecorded) return false;
+    crashRecorded = true;
+    log({ ts: new Date().toISOString(), event: 'server.crash', sessionId: active?.id ?? null, status: 500, ms: 0, errorClass });
+    telemetry.log('server.crash', { error_class: errorClass });
+    telemetry.counter?.('server.crash', 1, { error_class: errorClass });
+    return true;
+  }
 
   function shutdown() {
     shutdownPromise ??= (async () => {
       stopping = true;
       clearInterval(expiryTimer);
+      clearInterval(heartbeatTimer); heartbeatTimer = null;
       whois?.clearCache();
       if (tlsServer?.listening) tlsServer.close();
       tlsServer?.closeAllConnections();
@@ -547,7 +630,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
       for (const session of tracked) forgetSession(session);
       orchestrator?.close?.();
       const confirmed = results.every(Boolean);
-      telemetry.log('server.stop', { 'session.close_confirmed': confirmed });
+      if (!crashRecorded) telemetry.log('server.stop', { 'session.close_confirmed': confirmed });
       await telemetry.close({ timeoutMs: 2000 });
       return confirmed;
     })();
@@ -574,15 +657,33 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     let sessionId = null, requestId = null;
     let upstreamDetails = {};
     let quietStatusPoll = false;
+    let httpRoute = 'unmatched';
+    let httpErrorClass = null;
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.once('finish', () => {
+      const durationMs = Math.max(0, Math.round(performance.now() - started));
+      if (!(res.statusCode === 200 && QUIET_HTTP_ROUTES.has(`${req.method} ${httpRoute}`))) {
+        const errorClass = httpErrorClass ?? (res.statusCode >= 400 ? httpStatusErrorClass(res.statusCode) : null);
+        const reqAttrs = requestId ? requestAttributes(requestId) : {};
+        telemetry.log('http.request', {
+          'http.request.method': req.method,
+          'http.route': httpRoute,
+          'http.status_code': res.statusCode,
+          duration_ms: durationMs,
+          ...reqAttrs,
+          ...(sessionId ? { 'voice.session_id': sessionId } : {}),
+          ...(!reqAttrs.correlation_id && sessionId ? { correlation_id: sessionId } : {}),
+          ...(errorClass ? { error_class: errorClass } : {}),
+        }, { traceparent: requestId ? inbox?.entries.get(requestId)?.traceparent : undefined });
+      }
       if (quietStatusPoll && res.statusCode === 200) return;
       requestLog({ event: 'request.completed', sessionId, ...(requestId ? { requestId } : {}),
-        status: res.statusCode, ms: Math.round(performance.now() - started), ...upstreamDetails });
+        status: res.statusCode, ms: durationMs, ...upstreamDetails });
     });
     try {
       const pathname = new URL(req.url, 'http://localhost').pathname;
+      httpRoute = httpRouteTemplate(pathname);
       if (listener === 'tailnet') {
         if (/^\/internal(?:\/|$)/.test(pathname)) {
           recordTailnetAuthFailure({ kind: 'denied', reason: 'internal_route_blocked' });
@@ -936,25 +1037,36 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     } catch (error) {
       if (res.destroyed || res.writableEnded) return;
       if (error instanceof SettingsValidationError) {
+        httpErrorClass = 'settings_validation';
         json(res, 400, { error: error.message, errors: error.errors });
       } else if (error instanceof TodoitError) {
+        httpErrorClass = 'todoit_error';
         json(res, error.status, { error: error.message });
       } else if (error instanceof RequestError || error instanceof InvalidSessionInput) {
-        json(res, error.status || 400, { error: error.message });
+        const status = error instanceof RequestError ? (error.status || 400) : 400;
+        httpErrorClass = error instanceof InvalidSessionInput ? 'invalid_session_input' : httpStatusErrorClass(status);
+        json(res, status, { error: error.message });
       } else if (error instanceof UpstreamError) {
+        httpErrorClass = error.status === 504 ? 'upstream_timeout' : 'upstream_error';
         upstreamDetails = Object.fromEntries(Object.entries({ upstreamStatus: error.upstreamStatus,
           upstreamCode: error.upstreamCode, type: error.type, requestId: error.requestId }).filter(([, value]) => value !== undefined));
         json(res, error.status === 504 ? 504 : 502, { error: error.message,
           upstreamStatus: error.upstreamStatus, upstreamCode: error.upstreamCode });
-      } else json(res, 500, { error: 'Internal server error' });
+      } else {
+        httpErrorClass = 'internal_error';
+        json(res, 500, { error: 'Internal server error' });
+      }
     }
   }
-  const server = Object.assign(http.createServer((req, res) => { void handleRequest(req, res, 'loopback'); }), { shutdown, tlsServer: null });
+  const server = Object.assign(http.createServer((req, res) => { void handleRequest(req, res, 'loopback'); }), { shutdown, tlsServer: null, recordCrash });
   const tlsServer = credentials ? https.createServer(credentials, (req, res) => { void handleRequest(req, res, 'tailnet'); }) : null;
   server.tlsServer = tlsServer;
   if (tlsServer) {
     tlsServer.requestTimeout = 30_000;
     tlsServer.headersTimeout = 15_000;
+    tlsServer.once('listening', () => {
+      telemetry.log('server.tailnet_listening', { 'voice.tailnet_tls_enabled': true });
+    });
     const checkCertExpiry = () => {
       const remaining = credentials.validToMs - now();
       if (remaining < 14 * 86_400_000) {
@@ -981,10 +1093,25 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
   server.requestTimeout = 30_000;
   server.headersTimeout = 15_000;
   server.once('listening', () => {
-    try { inbox?.initialize(); resolvedCanvasStore?.initialize(); inboxReady = true; syncOrchIdleFlag(false); void delivery?.poll(); }
-    catch (error) { server.close(); server.emit('error', error); }
+    let initStage = 'inbox';
+    try {
+      inbox?.initialize();
+      initStage = 'startup';
+      resolvedCanvasStore?.initialize();
+      inboxReady = true;
+      syncOrchIdleFlag(false);
+      void delivery?.poll();
+      emitServerStart();
+      heartbeatTimer = setInterval(emitServerHeartbeat, serverHeartbeatMs);
+      heartbeatTimer.unref?.();
+    } catch (error) {
+      recordCrash(initStage === 'inbox' ? 'inbox_corrupt' : 'startup_failed');
+      server.close();
+      server.emit('error', error);
+    }
   });
   const fatalError = () => {
+    recordCrash('startup_failed');
     server.close(); server.closeAllConnections();
     tlsServer?.close(); tlsServer?.closeAllConnections();
     void shutdown();
@@ -994,14 +1121,15 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
   return server;
 }
 
-/** @param {{ config?: any, apiKey?: string, log?: (entry: any) => void, createServer?: typeof createAppServer, exit?: ((code?: number) => void) | null }} [options] */
-export function main({ config = loadConfig(), apiKey = loadApiKey(config.keyPath), log = createJsonlLogger(config), createServer = createAppServer, exit = null } = {}) {
+/** @param {{ config?: any, apiKey?: string, log?: (entry: any) => void, createServer?: typeof createAppServer, exit?: ((code?: number) => void) | null, telemetry?: ReturnType<typeof createTelemetry> | null }} [options] */
+export function main({ config = loadConfig(), apiKey = loadApiKey(config.keyPath), log = createJsonlLogger(config), createServer = createAppServer, exit = null, telemetry = null } = {}) {
   const dropEvent = 'telemetry.dropped';
-  const telemetry = createTelemetry({
+  const resolvedTelemetry = telemetry ?? createTelemetry({
     onDrop: drop => log({ ts: new Date().toISOString(), event: dropEvent, ...drop }),
   });
-  const server = createServer({ config, apiKey, log, telemetry });
+  const server = createServer({ config, apiKey, log, telemetry: resolvedTelemetry });
   let shuttingDown = false;
+  let crashStopping = null;
   const stop = async () => {
     if (shuttingDown) return;
     shuttingDown = true;
@@ -1012,18 +1140,45 @@ export function main({ config = loadConfig(), apiKey = loadApiKey(config.keyPath
     if (exit) exit(code);
     else if (code) process.exitCode = code;
   };
+  const stopForCrash = errorClass => {
+    process.exitCode = 1;
+    if (crashStopping) return crashStopping;
+    crashStopping = (async () => {
+      server.recordCrash?.(errorClass);
+      shuttingDown = true;
+      server.close(); server.tlsServer?.close();
+      let timer;
+      await Promise.race([
+        server.shutdown(),
+        new Promise(resolve => { timer = setTimeout(resolve, 2000); timer.unref?.(); }),
+      ]).finally(() => { clearTimeout(timer); });
+      server.closeAllConnections(); server.tlsServer?.closeAllConnections();
+      if (exit) exit(1);
+    })();
+    return crashStopping;
+  };
+  const onUncaught = () => { void stopForCrash('uncaught_exception'); };
+  const onUnhandled = () => { void stopForCrash('unhandled_rejection'); };
   process.once('SIGINT', stop); process.once('SIGTERM', stop);
-  server.once('close', () => { process.removeListener('SIGINT', stop); process.removeListener('SIGTERM', stop); });
+  process.once('uncaughtException', onUncaught); process.once('unhandledRejection', onUnhandled);
+  server.once('close', () => {
+    process.removeListener('SIGINT', stop); process.removeListener('SIGTERM', stop);
+    process.removeListener('uncaughtException', onUncaught); process.removeListener('unhandledRejection', onUnhandled);
+  });
   const onError = () => {
     process.stderr.write('Voice server listener failed\n');
-    process.exitCode = 1;
-    void stop();
+    void stopForCrash('startup_failed');
   };
   server.on('error', onError); server.tlsServer?.on('error', onError);
   server.listen(config.port, config.host, () => {
     if (shuttingDown || !server.listening) return;
     log({ ts: new Date().toISOString(), event: 'server.listening',
-      sessionId: null, status: 200, ms: 0, host: config.host, port: server.address().port });
+      sessionId: null, status: 200, ms: 0, host: config.host, port: server.address().port,
+      telemetryEnabled: Boolean(resolvedTelemetry.enabled),
+      mode: config.mode,
+      deliveryTarget: config.orchestratorTerminal,
+      announcerTarget: config.blockedTerminal || 'orch',
+    });
     server.tlsServer?.listen(config.tailnetTls.port, config.tailnetTls.bindHost, () => {
       log({ ts: new Date().toISOString(), event: 'server.tailnet_listening', sessionId: null, status: 200, ms: 0,
         host: config.tailnetTls.bindHost, port: server.tlsServer.address().port });

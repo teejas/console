@@ -14,7 +14,7 @@ const attributionEnums = {
   'voice.turn.role': new Set(['user', 'assistant']),
   floor_blocked_reason: new Set(['pending_delegation', 'user_audio', 'user_transcript', 'assistant_audio', 'assistant_transcript', 'idle']),
   input_mode: new Set(['ptt', 'hands_free']),
-  'console.role': new Set(['orchestrator', 'planning', 'implementation', 'pr-review', 'pr-watch', 'research', 'subagent']),
+  'console.role': new Set(['orchestrator', 'planning', 'implementation', 'pr-review', 'pr-watch', 'research', 'subagent', 'secretary', 'manager', 'other']),
   'task.role': new Set(['planning', 'implementation', 'pr-review', 'pr-watch', 'research', 'subagent']),
   'worker.harness': new Set(['claude', 'codex', 'opencode', 'subagent', 'shell']),
   'orch.state': new Set(['working', 'blocked', 'idle', 'done', 'error', 'unknown']),
@@ -24,8 +24,18 @@ const attributionEnums = {
   'orch.alert_kind': new Set(['unacked_report', 'worker_blocked', 'orch_blocked_with_pending_work', 'hc_send_refused', 'stalled_run_no_output', 'watcher_stale']),
   'task.outcome': new Set(['shipped', 'merged', 'dropped', 'cancelled', 'done', 'error', 'unknown']),
   'task.ack_source': new Set(['hc_send_delivered', 'orch_turn_advanced', 'hook_read', 'explicit_or_followup', 'terminal_closed']),
+  'voice.mode': new Set(['responses', 'client']),
+  'voice.alert_target_kind': new Set(['primary', 'worker']),
+  'voice.alert_decision': new Set(['sent', 'deduped', 'excluded', 'dropped', 'cleared', 'poll_ok', 'poll_error']),
+  'voice.reply_kind': new Set(['answer', 'receipt', 'update', 'notice']),
+  'client.source': new Set(['desktop_main', 'desktop_renderer', 'browser']),
 };
-const attributionNumbers = new Set(['outbox_depth', 'ms_since_draining', 'orch_handback_ms', 'orch_work_ms', 'secretary_return_ms', 'worker.turn_index', 'worker.review_round', 'task.work_ms', 'task.blocked_ms', 'task.handoff_wait_ms']);
+const attributionNumbers = new Set(['outbox_depth', 'ms_since_draining', 'orch_handback_ms', 'orch_work_ms', 'secretary_return_ms', 'worker.turn_index', 'worker.review_round', 'task.work_ms', 'task.blocked_ms', 'task.handoff_wait_ms', 'escalation_dispatch_ms', 'escalation_e2e_ms']);
+const attributionBooleans = new Set(['voice.telemetry_enabled', 'voice.tailnet_tls_enabled', 'voice.session_active']);
+const attributionIntegers = new Map([
+  ['voice.max_session_ms', { min: 0, max: Number.MAX_SAFE_INTEGER }],
+  ['reply.attempt', { min: 1, max: 10 }],
+]);
 const identifier = /^[a-zA-Z0-9_.:/+-]{1,128}(?![\s\S])/;
 const signalName = /^[a-zA-Z][a-zA-Z0-9_.-]{0,63}(?![\s\S])/;
 export const TRANSCRIPT_BODY_MAX_BYTES = 8192;
@@ -48,7 +58,14 @@ const DROP_CLASSES = new Set([
 ]);
 
 const opaquePatterns = new Map([['task.id', /^tsk_[a-f0-9]{8}$/], ['parent_task.id', /^tsk_[a-f0-9]{8}$/],
-  ['branch.hash', /^br_[a-f0-9]{12}$/], ['worker.session_id', /^[A-Za-z0-9_.:-]{1,128}$/], ['tool_use_id', /^[A-Za-z0-9_-]{1,128}$/]]);
+  ['branch.hash', /^br_[a-f0-9]{12}$/], ['worker.session_id', /^[A-Za-z0-9_.:-]{1,128}$/], ['tool_use_id', /^[A-Za-z0-9_-]{1,128}$/],
+  ['voice.delivery_target', /^[a-zA-Z0-9_.:-]{1,64}$/], ['voice.announcer_target', /^[a-zA-Z0-9_.:-]{1,64}$/]]);
+
+/** @param {string} key @param {unknown} value */
+function validInteger(key, value) {
+  const bounds = attributionIntegers.get(key);
+  return !bounds || (typeof value === 'number' && Number.isInteger(value) && value >= bounds.min && value <= bounds.max);
+}
 
 /** @param {Record<string, any>} [attributes] @param {readonly string[] | ReadonlySet<string>} [allowedKeys] @returns {Record<string, string | number | boolean>} */
 export function safeAttributes(attributes = {}, allowedKeys = VOICE_SAFE_ATTRIBUTE_KEYS) {
@@ -56,6 +73,8 @@ export function safeAttributes(attributes = {}, allowedKeys = VOICE_SAFE_ATTRIBU
   return Object.fromEntries(Object.entries(attributes).filter(([key, value]) => allowed.has(key)
     && (!Object.hasOwn(attributionEnums, key) || attributionEnums[key].has(value))
     && (!attributionNumbers.has(key) || typeof value === 'number')
+    && (!attributionBooleans.has(key) || typeof value === 'boolean')
+    && validInteger(key, value)
     && (!opaquePatterns.has(key) || (typeof value === 'string' && opaquePatterns.get(key).test(value))) && (
     typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value) && value >= 0)
     || (typeof value === 'string' && identifier.test(value) && !containsSecret(value))
@@ -229,6 +248,7 @@ function buildTelemetry({
 
   if (!baseUrl || !sdk) {
     return Object.freeze({
+      enabled: false,
       startSpan(name, options = {}) { return noopSpan(name, options); },
       counter() { return false; },
       log() { return false; },
@@ -370,6 +390,7 @@ function buildTelemetry({
   const counters = new Map();
 
   return Object.freeze({
+    enabled: true,
     /** @param {string} name @param {{ parent?: string, attributes?: Record<string, any>, startTimeMs?: number }} [options] */
     startSpan(name, { parent, attributes: initial = {}, startTimeMs } = {}) {
       if (!signalName.test(name) || containsSecret(name)) throw new TypeError('Use a static span name');

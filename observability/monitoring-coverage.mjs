@@ -190,7 +190,7 @@ print(json.dumps({'states': [s.value for s in RunState], 'phases': sorted(Execut
 
 /** @returns {string[]} */
 export function telemetryPrimitives() {
-  return Object.keys(createTelemetry({ env: {} })).filter(name => !['close', 'flush'].includes(name)).sort();
+  return Object.keys(createTelemetry({ env: {} })).filter(name => !['close', 'flush', 'enabled'].includes(name)).sort();
 }
 
 /** @param {Record<string, string>} [sources] */
@@ -246,6 +246,9 @@ export function enumerateAll({ executor = enumerateExecutor(), sources = {} } = 
   }
   for (const e of group(enumerateEvents(src('voice/src/server.mjs')), 'server session events')) {
     add(`voice.session.${e}`, 'voice.session', 'session_transition', 'voice/src/server.mjs');
+  }
+  if (src('voice/src/server.mjs').includes("log('server.heartbeat'")) {
+    add('voice.session.server.heartbeat', 'voice.session', 'session_transition', 'voice/src/server.mjs');
   }
   if (src('voice/src/server.mjs').includes("startSpan('voice.reply.update'")) add('voice.reply.update', 'voice.reply', 'span', 'voice/src/server.mjs');
   for (const e of group(enumerateEvents(src('voice/src/blocked-alerts.mjs')), 'blocked-alert events')) {
@@ -758,12 +761,75 @@ async function secretaryStaleLockScenario(env) {
   } catch (error) { await telemetry.close(); rmSync(stateDir, { recursive: true, force: true }); throw error; }
 }
 
+/** @param {NodeJS.ProcessEnv} env */
+async function serverLifecycleScenario(env) {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'console-monitoring-lifecycle-'));
+  const telemetry = createTelemetry({ env });
+  const server = createAppServer({
+    readManagedTerminalsImpl: async () => [],
+    config: loadConfig({
+      PORT: '0', VOICE_MODE: 'client', VOICE_STATE_DIR: stateDir,
+      VOICE_SETTINGS_PATH: path.join(stateDir, 'settings.json'),
+      VOICE_ORCH_TERMINAL: 'secretary', VOICE_BLOCKED_TERMINAL: 'orch',
+    }),
+    apiKey: 'fake-monitoring-api-key', hookToken: 'fake-monitoring-hook-token',
+    telemetry, serverHeartbeatMs: 25, log: () => {},
+    readTargetImpl: async () => ({ state: 'down' }),
+    transport: { send: async () => ({ status: 'sent' }) },
+  });
+  const cleanup = async () => {
+    await server.shutdown();
+    await new Promise(resolve => { server.close(() => resolve(undefined)); server.closeAllConnections(); });
+    rmSync(stateDir, { recursive: true, force: true });
+  };
+  try {
+    server.listen(0, '127.0.0.1'); await once(server, 'listening');
+    const port = /** @type {import('node:net').AddressInfo} */ (server.address()).port;
+    const response = await fetch(`http://127.0.0.1:${port}/api/health`);
+    assert.equal(response.status, 200); await response.arrayBuffer();
+    await new Promise(resolve => setTimeout(resolve, 60));
+    await telemetry.flush();
+    return cleanup;
+  } catch (error) { await cleanup(); throw error; }
+}
+
+/** @param {NodeJS.ProcessEnv} env */
+async function serverCrashScenario(env) {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'console-monitoring-crash-'));
+  writeFileSync(path.join(stateDir, 'inbox.jsonl'), '{corrupt-json\n', { mode: 0o600 });
+  const telemetry = createTelemetry({ env });
+  const server = createAppServer({
+    readManagedTerminalsImpl: async () => [],
+    config: loadConfig({
+      PORT: '0', VOICE_MODE: 'client', VOICE_STATE_DIR: stateDir,
+      VOICE_SETTINGS_PATH: path.join(stateDir, 'settings.json'),
+    }),
+    apiKey: 'fake-monitoring-api-key', hookToken: 'fake-monitoring-hook-token',
+    telemetry, log: () => {},
+    readTargetImpl: async () => ({ state: 'down' }),
+    transport: { send: async () => ({ status: 'sent' }) },
+  });
+  try {
+    const failed = new Promise(resolve => server.once('error', resolve));
+    server.listen(0, '127.0.0.1');
+    await failed;
+    await server.shutdown();
+    return () => { rmSync(stateDir, { recursive: true, force: true }); };
+  } catch (error) {
+    await server.shutdown();
+    rmSync(stateDir, { recursive: true, force: true });
+    throw error;
+  }
+}
+
 // Each scenario drives real code with the given environment.
 /** @type {Record<string, (env: NodeJS.ProcessEnv) => void | (() => void | Promise<void>) | Promise<void | (() => void | Promise<void>)>>} */
 export const scenarios = {
   'orch-lifecycle': async env => (await orchLifecycleScenario(env)).cleanup,
   'orch-faults': env => orchFaultScenario(env),
   'watcher-stale': env => watcherStaleScenario(env),
+  'voice-server-lifecycle': env => serverLifecycleScenario(env),
+  'voice-server-crash': env => serverCrashScenario(env),
   'voice-tailnet-auth-denied': env => tailnetScenario(env, 'denied'),
   'voice-tailnet-whois-failed': env => tailnetScenario(env, 'failed'),
   'voice-tls-cert-expiring': env => tailnetScenario(env, 'expiring'),
