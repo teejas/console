@@ -7,13 +7,14 @@ import { SessionSocketTransport, readTarget, registerSocket, loadSocketRegistrat
 import { summarizeOrchestratorStatus } from './blocked-alerts.mjs';
 import { DEFAULT_SETTINGS } from './settings-schema.mjs';
 import { questionsHash, validQuestions } from './question-session.mjs';
+import { execFileSync } from 'node:child_process';
 import { readFileSync, unlinkSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import { createSecureContext } from 'node:tls';
 import { X509Certificate } from 'node:crypto';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { authorizeClientRequest, authorizeInternalHook, authorizeTailnetRequest } from './auth.mjs';
 import { ensureHookToken, loadApiKey, loadConfig, loadPrivateFile } from './config.mjs';
 import { BlockedAlerts, readManagedTerminals } from './blocked-alerts.mjs';
@@ -41,8 +42,18 @@ const csp = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 's
 const voiceVersion = (() => {
   try {
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-    return typeof pkg.version === 'string' && pkg.version ? pkg.version : '0.0.0';
-  } catch { return '0.0.0'; }
+    if (typeof pkg.version === 'string' && pkg.version) return pkg.version;
+  } catch {}
+  try {
+    const sha = execFileSync('git', ['rev-parse', '--short', 'HEAD'], {
+      cwd: fileURLToPath(new URL('..', import.meta.url)),
+      encoding: 'utf8',
+      timeout: 500,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    if (/^[0-9a-f]{7,12}$/.test(sha)) return sha;
+  } catch {}
+  return '0.0.0';
 })();
 const STATIC_HTTP_ROUTES = new Set((
   '/ /api/health /api/history /api/inbox /api/todoit'
@@ -56,6 +67,7 @@ const STATIC_HTTP_ROUTES = new Set((
 ).split(' '));
 const QUIET_HTTP_ROUTES = new Set([
   'GET /',
+  'GET /api/health',
   'GET /api/assets/version',
   'GET /api/assets/events',
   'GET /api/inbox',
@@ -1147,18 +1159,26 @@ export function main({ config = loadConfig(), apiKey = loadApiKey(config.keyPath
       server.recordCrash?.(errorClass);
       shuttingDown = true;
       server.close(); server.tlsServer?.close();
+      // Flush server.crash log + counter before session closes can consume the 2 s budget.
+      await resolvedTelemetry.flush({ timeoutMs: 1000 });
       let timer;
       await Promise.race([
         server.shutdown(),
-        new Promise(resolve => { timer = setTimeout(resolve, 2000); timer.unref?.(); }),
+        new Promise(resolve => { timer = setTimeout(resolve, 1000); timer.unref?.(); }),
       ]).finally(() => { clearTimeout(timer); });
       server.closeAllConnections(); server.tlsServer?.closeAllConnections();
       if (exit) exit(1);
     })();
     return crashStopping;
   };
-  const onUncaught = () => { void stopForCrash('uncaught_exception'); };
-  const onUnhandled = () => { void stopForCrash('unhandled_rejection'); };
+  const onUncaught = err => {
+    process.stderr.write(`${err?.stack ?? err}\n`);
+    void stopForCrash('uncaught_exception');
+  };
+  const onUnhandled = reason => {
+    process.stderr.write(`${reason?.stack ?? reason}\n`);
+    void stopForCrash('unhandled_rejection');
+  };
   process.once('SIGINT', stop); process.once('SIGTERM', stop);
   process.once('uncaughtException', onUncaught); process.once('unhandledRejection', onUnhandled);
   server.once('close', () => {

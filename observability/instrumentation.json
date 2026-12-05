@@ -72,7 +72,7 @@
         "attributes": {
           "http.request.method": "GET",
           "http.route": "/api/health",
-          "http.status_code": 200
+          "http.status_code": 403
         }
       }
     },
@@ -187,8 +187,17 @@
       "component": "voice.http",
       "kind": "route",
       "source": "voice/src/server.mjs",
-      "status": "pending",
-      "reason": "HTTP route has no OTLP span or log; telemetry producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-server-lifecycle",
+      "signal": {
+        "type": "log",
+        "name": "http.request",
+        "attributes": {
+          "http.request.method": "GET",
+          "http.route": "/api/settings",
+          "http.status_code": 200
+        }
+      }
     },
     {
       "id": "voice.http.POST /api/settings",
@@ -512,7 +521,7 @@
         "name": "http.request",
         "attributes": {
           "http.request.method": "GET",
-          "http.route": "/api/health",
+          "http.route": "/api/settings",
           "http.status_code": 200
         }
       }

@@ -785,8 +785,15 @@ async function serverLifecycleScenario(env) {
   try {
     server.listen(0, '127.0.0.1'); await once(server, 'listening');
     const port = /** @type {import('node:net').AddressInfo} */ (server.address()).port;
-    const response = await fetch(`http://127.0.0.1:${port}/api/health`);
+    const response = await fetch(`http://127.0.0.1:${port}/api/settings`);
     assert.equal(response.status, 200); await response.arrayBuffer();
+    await new Promise((resolve, reject) => {
+      const req = http.get({ host: '127.0.0.1', port, path: '/api/health', headers: { Host: 'evil.example' } }, res => {
+        res.resume();
+        res.once('end', () => { try { assert.equal(res.statusCode, 403); resolve(undefined); } catch (error) { reject(error); } });
+      });
+      req.once('error', reject);
+    });
     await new Promise(resolve => setTimeout(resolve, 60));
     await telemetry.flush();
     return cleanup;

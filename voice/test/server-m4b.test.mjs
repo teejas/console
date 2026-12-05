@@ -1657,7 +1657,7 @@ test('server.start and server.heartbeat export non-secret routing config and ses
   assert.equal(startAttrs['voice.max_session_ms'], 3 * 60 * 60 * 1000);
   assert.equal(startAttrs['voice.telemetry_enabled'], true);
   assert.equal(startAttrs['voice.tailnet_tls_enabled'], false);
-  assert.equal(typeof startAttrs['service.version'], 'string');
+  assert.match(startAttrs['service.version'], /^[0-9a-f]{7,12}$/);
   const idleBeat = spanAttributes(sink.logs.find(r => spanAttributes(r)['event.name'] === 'server.heartbeat'));
   assert.equal(idleBeat['voice.session_active'], false);
   assert.equal(idleBeat['queue.depth'], 0);
@@ -1682,7 +1682,9 @@ test('http.request exports static route templates, suppresses quiet 200s, and al
       return new Response(JSON.stringify({ session: { id: 'live_http_test' }, transport: { type: 'webrtc', sdp: answer } }), { status: 201 });
     },
   });
+  assert.equal((await fetch(`${f.url}/api/settings`)).status, 200);
   assert.equal((await fetch(`${f.url}/api/health`)).status, 200);
+  assert.equal((await fetch(`${f.url}/api/health`, { method: 'POST', headers: { Origin: f.url } })).status, 405);
   assert.equal((await fetch(`${f.url}/`)).status, 200);
   assert.equal((await fetch(`${f.url}/api/assets/version`)).status, 200);
   assert.equal((await fetch(`${f.url}/api/inbox`)).status, 200);
@@ -1708,13 +1710,14 @@ test('http.request exports static route templates, suppresses quiet 200s, and al
   const httpLogs = sink.logs
     .map(spanAttributes)
     .filter(attrs => attrs['event.name'] === 'http.request');
-  const health = httpLogs.find(a => a['http.route'] === '/api/health' && a['http.status_code'] === 200);
-  assert.ok(health);
-  assert.equal(health['http.request.method'], 'GET');
-  assert.equal(health.error_class, undefined);
-  for (const quietRoute of ['/', '/api/assets/version', '/api/inbox', '/internal/hook/state']) {
+  const settings = httpLogs.find(a => a['http.route'] === '/api/settings' && a['http.status_code'] === 200);
+  assert.ok(settings);
+  assert.equal(settings['http.request.method'], 'GET');
+  assert.equal(settings.error_class, undefined);
+  for (const quietRoute of ['/', '/api/health', '/api/assets/version', '/api/inbox', '/internal/hook/state']) {
     assert.equal(httpLogs.some(a => a['http.route'] === quietRoute && a['http.status_code'] === 200), false, `quiet 200 emitted for ${quietRoute}`);
   }
+  assert.ok(httpLogs.some(a => a['http.route'] === '/api/health' && a['http.request.method'] === 'POST' && a['http.status_code'] === 405 && a.error_class === 'method_not_allowed'));
   assert.ok(httpLogs.some(a => a['http.route'] === '/api/session/:id/status' && a['http.status_code'] === 404 && a.error_class === 'not_found'));
   assert.ok(httpLogs.some(a => a['http.route'] === '/internal/hook/state' && a['http.status_code'] === 403 && a.error_class === 'forbidden'));
   assert.ok(httpLogs.some(a => a['http.route'] === 'unmatched' && a['http.status_code'] === 404 && a.error_class === 'not_found'));
@@ -1780,17 +1783,77 @@ test('server.crash records inbox_corrupt and re-entry-guarded uncaught_exception
   assert.equal(listeningLog.deliveryTarget, 'secretary');
   assert.equal(listeningLog.announcerTarget, 'orch');
 
+  const stderrChunks = [];
+  t.mock.method(process.stderr, 'write', chunk => { stderrChunks.push(String(chunk)); return true; });
   const onUncaught = process.listeners('uncaughtException').at(-1);
   const onUnhandled = process.listeners('unhandledRejection').at(-1);
   assert.equal(typeof onUncaught, 'function');
   assert.equal(typeof onUnhandled, 'function');
-  onUncaught(new Error('synthetic crash'));
-  onUnhandled(new Error('reentrant crash'));
+  const uncaughtErr = new Error('synthetic uncaught boom');
+  const unhandledErr = new Error('synthetic unhandled rejection');
+  onUncaught(uncaughtErr);
+  onUnhandled(unhandledErr);
   await until(exitBus, () => exitCodes.length > 0);
   await until(sink2.bus, () => sink2.logs.some(r => spanAttributes(r)['event.name'] === 'server.crash'));
   assert.deepEqual(exitCodes, [1]);
+  const stderrText = stderrChunks.join('');
+  assert.match(stderrText, /synthetic uncaught boom/);
+  assert.match(stderrText, /synthetic unhandled rejection/);
+  assert.match(stderrText, /at /);
   const crashLogs2 = sink2.logs.map(spanAttributes).filter(a => a['event.name'] === 'server.crash');
   assert.equal(crashLogs2.length, 1);
   assert.equal(crashLogs2[0].error_class, 'uncaught_exception');
   assert.equal(sink2.logs.some(r => spanAttributes(r)['event.name'] === 'server.stop'), false);
+  assert.equal(JSON.stringify(sink2.payloads).includes('synthetic uncaught boom'), false);
+});
+
+test('server.crash flushes both log and counter within the 2 s deadline even when an active session close hangs', async t => {
+  const sink = await mockTelemetry(t);
+  const bus = new EventEmitter();
+  const upstream = await mockSideband(bus, { autoClose: false });
+  t.after(() => upstream.close());
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'voice-hung-crash-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const exitCodes = [];
+  const exitBus = new EventEmitter();
+  const stderrChunks = [];
+  t.mock.method(process.stderr, 'write', chunk => { stderrChunks.push(String(chunk)); return true; });
+  const prevExitCode = process.exitCode;
+  t.after(() => { process.exitCode = prevExitCode; });
+  const server = main({
+    config: loadConfig({ PORT: '0', VOICE_MODE: 'client', VOICE_STATE_DIR: dir, VOICE_SETTINGS_PATH: path.join(dir, 'settings.json') }),
+    apiKey,
+    log: () => {},
+    telemetry: sink.telemetry,
+    exit: code => { exitCodes.push(code); exitBus.emit('change'); },
+    createServer: opts => createAppServer({
+      readManagedTerminalsImpl: async () => [],
+      ...opts,
+      hookToken,
+      closeTimeoutMs: 3000,
+      WebSocketImpl: upstream.WebSocketImpl,
+      readTargetImpl: async () => ({ state: 'down' }),
+      transport: { send: async () => ({ status: 'sent' }) },
+      fetchImpl: async () => new Response(JSON.stringify({ session: { id: 'live_hung_crash' }, transport: { type: 'webrtc', sdp: answer } }), { status: 201 }),
+    }),
+  });
+  await once(server, 'listening');
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const created = await fetch(`${origin}/api/session`, {
+    method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sdp: offer }),
+  });
+  assert.equal(created.status, 201);
+  await created.arrayBuffer();
+
+  const onUncaught = process.listeners('uncaughtException').at(-1);
+  const started = performance.now();
+  onUncaught(new Error('hung-call crash'));
+  await until(exitBus, () => exitCodes.length > 0);
+  const elapsedMs = performance.now() - started;
+  assert.deepEqual(exitCodes, [1]);
+  assert.ok(elapsedMs < 2500, `expected crash shutdown within ~2 s, took ${elapsedMs} ms`);
+  assert.match(stderrChunks.join(''), /hung-call crash/);
+  assert.ok(sink.logs.some(r => spanAttributes(r)['event.name'] === 'server.crash' && spanAttributes(r).error_class === 'uncaught_exception'));
+  assert.ok(sink.metrics.some(m => m.name === 'server.crash'));
 });

@@ -329,6 +329,7 @@ test('TLS prechecks reject spoofed headers, Host, Origin and every internal rout
   assert.equal(hook.status, 200); await hook.arrayBuffer();
   const canvas = await fetch(`${f.local}/internal/canvas`, { headers: { Authorization: `Bearer ${token}` } });
   assert.equal(canvas.status, 200); await canvas.arrayBuffer();
+  // Loopback 403 emits http.request (non-200 HTTP telemetry), never tailnet auth.* events.
   const authCount = f.events.filter(([name]) => name.startsWith('auth.')).length;
   await new Promise((resolve, reject) => {
     http.get(`${f.local}/api/health`, { headers: { Host: 'evil.example' } }, res => {
