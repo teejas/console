@@ -85,6 +85,10 @@ export function createTypedMessageHandler({
 
   /** @param {import('node:http').IncomingMessage} req @param {{ listener: string, authResult: any, readJson: (req: any) => Promise<any> }} context */
   async function handle(req, { listener, authResult, readJson }) {
+    if (!config.typedBox) {
+      req.resume();
+      return reject(404, 'typed_box_disabled', 'typed_box_disabled', 'disabled');
+    }
     const isLocalhost = listener === 'loopback' && authResult?.ok === true && authResult.via === 'localhost';
     if (!isLocalhost && !config.typedTailnet) {
       req.resume();

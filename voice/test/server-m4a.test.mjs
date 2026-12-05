@@ -53,7 +53,7 @@ test('health and session routes return only public fields; logs omit all sensiti
   const { url, post, logs, calls } = await fixture(t);
   const health = await fetch(`${url}/api/health`);
   assert.equal(health.status, 200);
-  assert.deepEqual(await health.json(), { ok: true, mode: 'responses', voice: 'meridian', liveUsdPerMinute: 0.05, maxSessionMs: 10_800_000 });
+  assert.deepEqual(await health.json(), { ok: true, mode: 'responses', voice: 'meridian', liveUsdPerMinute: 0.05, maxSessionMs: 10_800_000, typedBox: false });
   const session = await post(JSON.stringify({ sdp: offer }));
   assert.equal(session.status, 201);
   assert.equal(session.headers.get('cache-control'), 'no-store');

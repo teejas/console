@@ -99,6 +99,7 @@ async function serverFixture(t, { env = {}, now, transport, typedTransport, sock
     VOICE_STATE_DIR: stateDir,
     VOICE_SETTINGS_PATH: path.join(stateDir, 'settings.json'),
     VOICE_ORCH_TERMINAL: 'orch',
+    VOICE_TYPED_BOX: 'on',
     TAILSCALE_HOST: 'voice.example.test',
     ALLOWED_TAILSCALE_LOGIN: 'owner@example.com',
     ...env,
@@ -258,6 +259,7 @@ test('tailnet TLS listener gets 403 typed_tailnet_disabled until VOICE_TYPED_TAI
     const config = loadConfig({
       PORT: '0', VOICE_MODE: 'client', VOICE_STATE_DIR: stateDir,
       VOICE_SETTINGS_PATH: path.join(stateDir, 'settings.json'), VOICE_ORCH_TERMINAL: 'orch',
+      VOICE_TYPED_BOX: 'on',
       TAILSCALE_HOST: 'voice.example.test', ALLOWED_TAILSCALE_LOGIN: 'owner@example.com',
       ...tlsEnv, ...extraEnv,
     });
@@ -859,7 +861,7 @@ test('typed message handler enforces 10-minute nonce TTL, 1000-nonce capacity ca
   const events = [];
   const inbox = new VoiceInbox({ stateDir: dir, now: () => clock });
   const handler = createTypedMessageHandler({
-    config: { typedTailnet: false },
+    config: { typedBox: true, typedTailnet: false },
     inbox,
     delivery: { poll: () => { polls += 1; } },
     now: () => clock,
@@ -933,7 +935,7 @@ test('typed message handler enforces 10-minute nonce TTL, 1000-nonce capacity ca
   t.after(() => rmSync(partialDir, { recursive: true, force: true }));
   let partialClock = 50_000;
   const partialHandler = createTypedMessageHandler({
-    config: { typedTailnet: false },
+    config: { typedBox: true, typedTailnet: false },
     inbox: new VoiceInbox({ stateDir: partialDir, now: () => partialClock }),
     delivery: { poll: () => {} },
     now: () => partialClock,
@@ -1064,7 +1066,7 @@ test('dashboard UI renders typedThread, typed badge, cursor polling with reset r
       }
       if (url === '/api/todoit') return new Response(JSON.stringify({ rows: [] }));
       if (url === '/api/settings') return new Response(JSON.stringify({ values: DEFAULT_SETTINGS, defaults: DEFAULT_SETTINGS, ranges: SETTINGS_RANGES }));
-      return new Response(JSON.stringify({ mode: 'client' }));
+      return new Response(JSON.stringify({ mode: 'client', typedBox: true }));
     },
     navigator: {}, AbortSignal, AbortController, performance: { now: () => 0 },
     setTimeout: fn => { fn; return 1; }, clearTimeout() {},
@@ -1162,7 +1164,7 @@ test('live voice call stays completely silent on typed answer and typed delivery
   const config = loadConfig({
     PORT: '0', VOICE_MODE: 'client', VOICE_STATE_DIR: stateDir,
     VOICE_SETTINGS_PATH: path.join(stateDir, 'settings.json'), VOICE_ORCH_TERMINAL: 'orch',
-    VOICE_ORCH_TRANSPORT: 'socket',
+    VOICE_ORCH_TRANSPORT: 'socket', VOICE_TYPED_BOX: 'on',
   });
   let clock = 10_000;
   let socketAttempt = 0;
@@ -1290,6 +1292,7 @@ test('secretary mode: typed requests deliver to orch via dedicated InboxDelivery
     VOICE_SETTINGS_PATH: path.join(stateDir, 'settings.json'),
     VOICE_ORCH_TERMINAL: 'secretary',
     VOICE_ORCH_TRANSPORT: 'auto',
+    VOICE_TYPED_BOX: 'on',
   });
   const server = createAppServer({
     config, apiKey: fakeKey, hookToken: fakeToken, now: () => clock, log: () => {},
@@ -1437,6 +1440,7 @@ test('secretary mode B1: live voice question survives orch UserPromptSubmit, Sto
     PORT: '0', VOICE_MODE: 'client', VOICE_STATE_DIR: stateDir,
     VOICE_SETTINGS_PATH: path.join(stateDir, 'settings.json'),
     VOICE_ORCH_TERMINAL: 'secretary',
+    VOICE_TYPED_BOX: 'on',
   });
   const server = createAppServer({
     config, apiKey: fakeKey, hookToken: fakeToken, closeTimeoutMs: 50, log: () => {},
@@ -1538,6 +1542,7 @@ test('secretary mode: StopFailure prefers orch acked typed entry over unacked se
     PORT: '0', VOICE_MODE: 'client', VOICE_STATE_DIR: stateDir,
     VOICE_SETTINGS_PATH: path.join(stateDir, 'settings.json'),
     VOICE_ORCH_TERMINAL: 'secretary',
+    VOICE_TYPED_BOX: 'on',
   });
   const server = createAppServer({
     config, apiKey: fakeKey, hookToken: fakeToken, now: () => nowMs, log: () => {},
@@ -1661,6 +1666,7 @@ test('secretary mode: orch Stop before first typed message and across server res
       PORT: '0', VOICE_MODE: 'client', VOICE_STATE_DIR: stateDir,
       VOICE_SETTINGS_PATH: path.join(stateDir, 'settings.json'),
       VOICE_ORCH_TERMINAL: 'secretary',
+      VOICE_TYPED_BOX: 'on',
     });
     const server = createAppServer({
       config, apiKey: fakeKey, hookToken: fakeToken, now: () => clock,
@@ -1774,6 +1780,7 @@ test('secretary mode: Stop answering a typed message does not block immediate St
     PORT: '0', VOICE_MODE: 'client', VOICE_STATE_DIR: stateDir,
     VOICE_SETTINGS_PATH: path.join(stateDir, 'settings.json'),
     VOICE_ORCH_TERMINAL: 'secretary',
+    VOICE_TYPED_BOX: 'on',
   });
   const server = createAppServer({
     config, apiKey: fakeKey, hookToken: fakeToken, now: () => clock, log: () => {},
@@ -1836,4 +1843,125 @@ test('secretary mode: Stop answering a typed message does not block immediate St
   assert.ok(stopResult.hookSpecificOutput.additionalContext.includes('"Second queued message for Stop claim"'));
   assert.equal(readInbox(stateDir).get(t2).state, 'acked');
   assert.equal(readInbox(stateDir).get(t2).deliveryMethod, 'hook-inject');
+});
+
+test('VOICE_TYPED_BOX defaults to off (hides dashboard typed box and rejects submits with 404) and enables when on', async t => {
+  assert.equal(loadConfig({}).typedBox, false);
+  assert.equal(loadConfig({ VOICE_TYPED_BOX: 'off' }).typedBox, false);
+  assert.equal(loadConfig({ VOICE_TYPED_BOX: '0' }).typedBox, false);
+  assert.equal(loadConfig({ VOICE_TYPED_BOX: 'on' }).typedBox, true);
+  assert.equal(loadConfig({ VOICE_TYPED_BOX: '1' }).typedBox, true);
+  assert.throws(() => loadConfig({ VOICE_TYPED_BOX: 'maybe' }), /VOICE_TYPED_BOX/);
+
+  const fOff = await serverFixture(t, { env: { VOICE_TYPED_BOX: undefined } });
+  const healthOff = await rawRequest(`${fOff.origin}/api/health`, { method: 'GET' });
+  assert.equal(healthOff.status, 200);
+  assert.equal(healthOff.body.typedBox, false);
+  const rejected = await fOff.postTyped({ text: 'Blocked while flag off', clientNonce: randomUUID() });
+  assert.equal(rejected.status, 404);
+  assert.equal(rejected.body.error, 'typed_box_disabled');
+  assert.equal(readInbox(fOff.stateDir).size, 0);
+  assert.ok(fOff.telemetryLogs.some(e => e.name === 'typed.message' && e.attrs['typed.outcome'] === 'disabled'));
+
+  const fOn = await serverFixture(t, { env: { VOICE_TYPED_BOX: 'on' } });
+  const healthOn = await rawRequest(`${fOn.origin}/api/health`, { method: 'GET' });
+  assert.equal(healthOn.status, 200);
+  assert.equal(healthOn.body.typedBox, true);
+  const accepted = await fOn.postTyped({ text: 'Allowed while flag on', clientNonce: randomUUID() });
+  assert.equal(accepted.status, 202);
+  assert.equal(readInbox(fOn.stateDir).size, 1);
+
+  const html = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
+  assert.match(html, /<form id="askForm"[^>]*\bhidden\b/);
+  const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+
+  class Element {
+    constructor(tag = 'div') {
+      this.tagName = tag; this.textContent = ''; this.children = []; this.listeners = {};
+      this.style = {}; this.disabled = false; this.parentNode = null; this.hidden = false;
+      this.value = ''; this.scrollHeight = 60;
+    }
+    set innerHTML(_v) { throw new Error('HTML interpolation is forbidden'); }
+    append(...children) {
+      for (const child of children) {
+        if (child.parentNode) child.remove();
+        child.parentNode = this;
+        this.children.push(child);
+      }
+    }
+    insertBefore(node, ref) {
+      if (node.parentNode) node.remove();
+      node.parentNode = this;
+      const idx = ref ? this.children.indexOf(ref) : -1;
+      if (idx >= 0) this.children.splice(idx, 0, node);
+      else this.children.push(node);
+      return node;
+    }
+    remove() {
+      const idx = this.parentNode?.children.indexOf(this) ?? -1;
+      if (idx >= 0) this.parentNode.children.splice(idx, 1);
+      this.parentNode = null;
+    }
+    replaceChildren(...children) {
+      for (const child of this.children) child.parentNode = null;
+      this.children = [];
+      this.append(...children);
+    }
+    addEventListener(type, fn) { this.listeners[type] = fn; }
+    setAttribute(name, value) { this[name] = value; }
+    play() { return Promise.resolve(); } pause() {}
+  }
+
+  const runUi = async typedBox => {
+    const elements = new Map(), fetchCalls = [];
+    const get = id => {
+      if (!elements.has(id)) {
+        const el = new Element();
+        if (id === 'askForm' || id === 'typedThread') el.hidden = true;
+        elements.set(id, el);
+      }
+      return elements.get(id);
+    };
+    const context = vm.createContext({
+      document: {
+        documentElement: { dataset: {}, classList: { add() {} }, style: { setProperty() {} } },
+        hidden: false, getElementById: get, createElement: tag => new Element(tag),
+      },
+      window: {
+        location: { reload() {} }, addEventListener() {},
+        matchMedia: () => ({ matches: false, addEventListener() {} }),
+      },
+      fetch: async (url, init) => {
+        fetchCalls.push({ url, init });
+        if (url === '/api/health') return new Response(JSON.stringify({ mode: 'client', typedBox }));
+        if (url.startsWith('/api/inbox')) {
+          return new Response(JSON.stringify({
+            cursor: 'b:1',
+            entries: [{ id: 't-1', kind: 'typed', createdAtMs: Date.now(), state: 'pending', transcript: 'Hidden typed' }],
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (url === '/api/todoit') return new Response(JSON.stringify({ rows: [] }));
+        if (url === '/api/settings') return new Response(JSON.stringify({ values: DEFAULT_SETTINGS, defaults: DEFAULT_SETTINGS, ranges: SETTINGS_RANGES }));
+        return new Response(JSON.stringify({ id: 't-2', state: 'pending', cursor: 'b:2' }), { status: 202 });
+      },
+      navigator: {}, AbortSignal, AbortController, performance: { now: () => 0 },
+      setTimeout: fn => { fn; return 1; }, clearTimeout() {},
+      setInterval: () => 1, clearInterval() {},
+    });
+    vm.runInContext(script, context);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    get('askInput').value = 'Try submit';
+    await context.submitAskForm({ preventDefault() {} });
+    return { get, fetchCalls };
+  };
+
+  const uiOff = await runUi(false);
+  assert.equal(uiOff.get('askForm').hidden, true);
+  assert.equal(uiOff.get('typedThread').hidden, true);
+  assert.equal(uiOff.fetchCalls.some(c => c.url === '/api/orch/message'), false);
+
+  const uiOn = await runUi(true);
+  assert.equal(uiOn.get('askForm').hidden, false);
+  assert.equal(uiOn.get('typedThread').hidden, false);
+  assert.equal(uiOn.fetchCalls.some(c => c.url === '/api/orch/message'), true);
 });

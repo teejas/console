@@ -1426,7 +1426,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
           Object.fromEntries(fields.filter(key => entry[key] !== undefined).map(key => [key, entry[key]])));
         json(res, 200, { entries });
       } else if (pathname === '/api/health') {
-        json(res, 200, { ok: true, mode: config.mode, voice: config.voice, liveUsdPerMinute: config.liveUsdPerMinute, maxSessionMs: config.maxSessionMs });
+        json(res, 200, { ok: true, mode: config.mode, voice: config.voice, liveUsdPerMinute: config.liveUsdPerMinute, maxSessionMs: config.maxSessionMs, typedBox: config.typedBox });
       } else {
         const { sdp, inputMode = 'hands_free' } = await readJson(req);
         if (!['ptt', 'hands_free'].includes(inputMode)) throw new RequestError(400, 'Invalid input mode');

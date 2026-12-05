@@ -1288,7 +1288,7 @@ async function typedMessageScenario(env) {
   const server = createAppServer({
     readManagedTerminalsImpl: async () => [],
     config: loadConfig({ PORT: '0', VOICE_MODE: 'client', VOICE_STATE_DIR: stateDir,
-      VOICE_SETTINGS_PATH: path.join(stateDir, 'settings.json'), VOICE_ORCH_TERMINAL: 'orch' }),
+      VOICE_SETTINGS_PATH: path.join(stateDir, 'settings.json'), VOICE_ORCH_TERMINAL: 'orch', VOICE_TYPED_BOX: 'on' }),
     apiKey: 'fake-monitoring-api-key', hookToken: token, telemetry, log: () => {},
     transport: { send: async () => ({ status: 'busy' }), close: () => {} },
   });

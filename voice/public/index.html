@@ -131,7 +131,7 @@
         <h2 id="conversationTitle">Conversation</h2><p id="conversationEmpty">Your conversation will appear here.</p>
         <div id="conversation" role="log" aria-live="off" aria-label="Conversation thread"></div>
         <div id="typedThread" class="typed-thread" role="log" aria-live="polite" aria-label="Typed requests" hidden></div>
-        <form id="askForm" class="ask-form" novalidate>
+        <form id="askForm" class="ask-form" novalidate hidden>
           <textarea id="askInput" rows="1" maxlength="4000" placeholder="Ask your orchestrator… (Enter to send, Shift+Enter for newline)" aria-label="Ask your orchestrator"></textarea>
           <button id="askSend" type="submit">Send</button>
           <p id="askStatus" class="ask-status" role="status" aria-live="polite"></p>
@@ -549,6 +549,7 @@ let inboxCursor = null;
 const typedRows = new Map();
 const trackedTypedDeadlines = new Map();
 let askSending = false;
+let typedBoxEnabled = false;
 let askPollTimer = null;
 let pendingAskNonce = null;
 let pendingAskText = null;
@@ -574,6 +575,7 @@ function typedStateLabel(entry) {
 function renderTypedThread(entries) {
   const container = $('typedThread');
   if (!container) return;
+  if (!typedBoxEnabled) { container.hidden = true; return; }
   const typed = entries
     .filter(entry => entry && entry.kind === 'typed' && typeof entry.id === 'string')
     .sort((a, b) => a.createdAtMs - b.createdAtMs || a.id.localeCompare(b.id))
@@ -712,7 +714,7 @@ function resizeAskInput() {
 
 async function submitAskForm(event) {
   event?.preventDefault?.();
-  if (askSending) return;
+  if (askSending || !typedBoxEnabled) return;
   const input = $('askInput'), sendBtn = $('askSend'), status = $('askStatus');
   if (!input || !sendBtn || !status) return;
   const text = typeof input.value === 'string' ? input.value : '';
@@ -739,7 +741,8 @@ async function submitAskForm(event) {
         pendingAskText = null;
       }
       let message = 'Could not send message.';
-      if (result.error === 'typed_tailnet_disabled') message = 'Typed requests over tailnet are disabled (VOICE_TYPED_TAILNET=1 required).';
+      if (result.error === 'typed_box_disabled') message = 'Typed requests are disabled (VOICE_TYPED_BOX=on required).';
+      else if (result.error === 'typed_tailnet_disabled') message = 'Typed requests over tailnet are disabled (VOICE_TYPED_TAILNET=1 required).';
       else if (response.status === 429) {
         const retry = Number(response.headers?.get?.('Retry-After') || result.retryAfterSec);
         message = Number.isFinite(retry) && retry > 0 ? `Rate limit reached. Try again in ${retry} s.` : 'Rate limit reached. Try again shortly.';
@@ -1694,6 +1697,10 @@ async function loadHealth() {
     if (Number.isFinite(health.maxSessionMs) && health.maxSessionMs > 0) $('sessionLimit').textContent = formatSeconds(health.maxSessionMs / 1000);
     updateUsage(Number($('usage').textContent) || 0);
     $('mode').textContent = serverMode === 'responses' ? 'M4a: Built-in' : 'M4b: Orchestrator';
+    typedBoxEnabled = health.typedBox === true;
+    const askForm = $('askForm');
+    if (askForm) askForm.hidden = !typedBoxEnabled;
+    renderTypedThread([...inboxEntriesById.values()]);
     healthReady = serverMode === 'responses' || serverMode === 'client';
     setPhase('idle', 'Disconnected');
   } catch { $('mode').textContent = 'Server unavailable'; $('notice').textContent = 'Could not read server health. Reload after starting the local server.'; }
