@@ -196,7 +196,7 @@ test('unconfirmed delivery reassures once without reachability failure while awa
   assert.ok(!f.logs.some(event => event.event === 'delivery_failed'));
   delivery.resolve({ status: 'sent', terminalState: 'idle' }); await flush();
   assert.equal(f.bridge.inFlight.sent, true);
-  assert.ok(!f.events.some(event => /couldn't reach/.test(event.content)));
+  assert.ok(!f.events.some(event => /couldn't send/.test(event.content)));
   f.bridge.onSidebandEvent({ type: 'session.closed' });
 });
 
@@ -248,7 +248,7 @@ test('StopFailure speaks a fixed notice and never forwards raw failure details',
   assert.equal(f.bridge.onHookReply({ id: request.requestId, hookEvent: 'StopFailure',
     message: 'do-not-forward', error: 'do-not-forward' }).accepted, true);
   f.time.advance(1500);
-  assert.match(f.events[0].content, /hit an error handling that request/);
+  assert.match(f.events[0].content, /I hit an error/);
   assert.ok(!JSON.stringify(f.events).includes('do-not-forward'));
 });
 
@@ -301,7 +301,7 @@ test('transport errors and pending-write failures clear state and send a safe re
     assert.equal(f.pending, null);
     f.time.advance(1500);
     assert.equal(f.time.timers.size, 0);
-    assert.match(f.events[0].content, /couldn't reach your orchestrator/);
+    assert.match(f.events[0].content, /couldn't send/);
     assert.ok(!JSON.stringify(f.events).includes('do-not-forward'));
   }
 });
@@ -323,7 +323,7 @@ test('async busy completion failures are handled once and a delayed busy result 
   assert.equal(f.events.length, 1);
   completion.reject(new Error('do-not-forward')); await flush();
   f.time.advance(800);
-  assert.equal(f.events.length, 2); assert.match(f.events[1].content, /couldn't reach/);
+  assert.equal(f.events.length, 2); assert.match(f.events[1].content, /couldn't send/);
   assert.equal(f.pending, null); assert.equal(f.time.timers.size, 0);
 });
 
@@ -514,7 +514,7 @@ test('live -7/-8/-9 sequence preserves the original 44-second answer and queues 
   assert.equal(f.requests.length, 1); assert.equal(f.bridge.followUps.length, 1);
   f.time.advance(3475); // 44,525 ms: original request is still inside its reply deadline.
   assert.deepEqual(f.bridge.onHookReply({ id: original.requestId, message: 'The brief is written and the planner is running.' }), { accepted: true });
-  assert.equal(f.events.at(-1).content, 'Regarding your earlier request: The brief is written and the planner is running.');
+  assert.equal(f.events.at(-1).content, 'Back on that: The brief is written and the planner is running.');
   assert.equal(f.requests.length, 1); f.time.advance(0);
   assert.equal(f.requests.length, 2); assert.match(f.requests[1].text, new RegExp(`Follow-up to ${original.requestId}`));
   assert.ok(!f.requests[1].text.includes('Supersedes'));
@@ -705,11 +705,11 @@ test('blocked delivery gets a prompt notice instead of generic busy feedback and
   const completion = deferred();
   const f = fixture({ transport: () => ({ status: 'blocked', kind: 'question', completion: completion.promise }) });
   const request = ask(f); f.time.advance(1500);
-  assert.equal(f.events.length, 1); assert.match(f.events[0].content, /a question in its terminal/);
+  assert.equal(f.events.length, 1); assert.match(f.events[0].content, /a question in my terminal/);
   f.time.advance(6000); assert.equal(f.events.length, 1);
   completion.resolve({ status: 'sent' }); await flush();
   assert.equal(f.bridge.onHookReply({ id: request.requestId, message: 'The answer after clearing the dialog.' }).accepted, true);
-  assert.ok(!f.events.some(event => /Sending your request|couldn't reach|another turn/.test(event.content)));
+  assert.ok(!f.events.some(event => /Sending your request|couldn't send|another turn/.test(event.content)));
 });
 
 
@@ -794,7 +794,7 @@ test('reply arriving mid-utterance waits until continuous 1500 ms floor hold-off
   assert.equal(f.events[0].type, 'session.commentary.append');
   assert.equal(f.events[0].delegation_id, 'd1');
   assert.equal(f.events[0].event_id, `ans_${q1.requestId}`);
-  assert.equal(f.events[0].content, 'Regarding your earlier request: Prod deploy succeeded on branch alpha.');
+  assert.equal(f.events[0].content, 'Back on that: Prod deploy succeeded on branch alpha.');
   assert.equal(f.events.filter(event => event.type === 'session.instructions.append').length, 0);
   assert.ok(!JSON.stringify(f.logs).includes('Prod deploy'));
 });
@@ -1048,7 +1048,7 @@ test('topic-anchored reply respects 480-weight cap and outbox rejects duplicates
   assert.equal(g.bridge.enqueueNotice({ content: '   ' }), false);
   assert.equal(g.bridge.dropOutboxReplyById('missing-id', 'superseded'), null);
   g.time.advance(1500);
-  assert.ok(g.events[0].content.startsWith('Regarding your earlier request: '));
+  assert.ok(g.events[0].content.startsWith('Back on that: '));
   assert.ok(g.events[0].content.length <= 80);
   // Direct drop of draining reply marks superseded and clears draining slot.
   assert.equal(g.bridge.dropOutboxReplyById(req.requestId, 'superseded'), req.requestId);
@@ -1506,7 +1506,7 @@ test('matchSpokenAnswer accepts GPT-Live opening paraphrases and rejects tail-on
   const answer = 'The build passed on branch alpha after three retries in CI.';
   // Realistic GPT-Live paraphrases keep >= 2 of the first 4 content tokens in order within 10 words.
   assert.ok(matchSpokenAnswer(answer, "Your build's done and passed on branch alpha after three retries in CI."));
-  assert.ok(matchSpokenAnswer(answer, 'Regarding your earlier request: it passed on branch alpha after three retries.'));
+  assert.ok(matchSpokenAnswer(answer, 'Back on that: it passed on branch alpha after three retries.'));
   // Widely separated opening words (> 10 words apart) or reversed opening words reject.
   let misses = 0;
   assert.equal(matchSpokenAnswer(
@@ -1702,4 +1702,44 @@ test('progress speech confirmation does not cancel an already queued forced work
   transcript(f, 'assistant', progress, 2000, 2300);
   f.bridge.onAudioActivity({ role: 'user', active: false }); f.time.advance(1500);
   assert.equal(f.events.filter(event => event.content === 'Still working on your last request.').length, 1);
+});
+
+test('a missing sent record warns once after ten seconds and the urgent warning still waits for the floor', () => {
+  const f = fixture(); f.bridge.onAudioActivity({ role: 'user', active: true });
+  f.bridge.enqueueNotice({ key: 'ordinary', content: 'An ordinary synthetic notice.' });
+  assert.equal(f.bridge.watchEscalation('v-watch', () => false), true);
+  assert.equal(f.bridge.watchEscalation('v-watch', () => false), false);
+  f.time.advance(9999); assert.equal(f.events.length, 0);
+  f.time.advance(1); assert.equal(f.events.length, 0);
+  f.bridge.onAudioActivity({ role: 'user', active: false }); f.time.advance(1500);
+  assert.match(f.events[0].content, /couldn't confirm that hand-off was recorded/);
+  f.time.advance(800); assert.equal(f.events[1].content, 'An ordinary synthetic notice.');
+  f.time.advance(10_000);
+  assert.equal(f.events.filter(event => event.content.includes('hand-off was recorded')).length, 1);
+});
+
+test('the watchdog checks the fresh sent record at the deadline rather than assuming a missing record stays missing', () => {
+  const f = fixture(); let sent = false;
+  f.bridge.watchEscalation('v-watch', () => sent); f.time.advance(9999); sent = true;
+  f.time.advance(1); assert.equal(f.events.length, 0);
+});
+
+test('session close and completed-request cleanup cancel pending escalation checks', () => {
+  const f = fixture();
+  f.bridge.watchEscalation('v-completed', () => false); f.bridge.dropNoticesForRequest('v-completed');
+  f.time.advance(10_000); assert.equal(f.events.length, 0);
+  f.bridge.watchEscalation('v-closed', () => false); f.bridge.onSidebandEvent({ type: 'session.closed' });
+  assert.equal(f.time.timers.size, 0); f.time.advance(10_000); assert.equal(f.events.length, 0);
+  assert.equal(f.bridge.watchEscalation('v-after-close', () => false), false);
+});
+
+test('queuing a delayed grounded receipt does not erase its already armed handoff check', () => {
+  const f = fixture(); const request = ask(f);
+  f.bridge.onAudioActivity({ role: 'user', active: true });
+  f.bridge.watchEscalation(request.requestId, () => false);
+  assert.equal(f.bridge.onHookReply({ id: request.requestId, message: 'Sent.' }).accepted, true);
+  f.time.advance(10_000);
+  assert.equal(f.events.length, 0);
+  f.bridge.onAudioActivity({ role: 'user', active: false }); f.time.advance(1500);
+  assert.match(f.events[0].content, /couldn't confirm that hand-off was recorded/);
 });

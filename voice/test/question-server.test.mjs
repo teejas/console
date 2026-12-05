@@ -95,7 +95,7 @@ test('real hook to HTTP to mocked voice completes only after read-back audio and
   const f=await fixture(t);await f.openVoiceTurn();
   const result=voiceAsk({input:{hook_event_name:'PreToolUse',tool_name:'AskUserQuestion',tool_use_id:body.toolUseId,session_id:identity.sessionId,tool_input:{questions}},
     env:{VOICE_STATE_DIR:f.dir,PORT:String(f.server.address().port)},identityImpl:async()=>identity});
-  await until(()=>f.socket.sent.some(e=>e.content?.includes('Question from your orchestrator')));
+  await until(()=>f.socket.sent.some(e=>e.content?.includes('I have a question.')));
   f.time.advance(1);f.transcript('user','two');f.time.advance(1500);
   assert.ok(f.socket.sent.at(-1).content.includes('Green'));
   const start=f.time.now()-10000;

@@ -3,7 +3,7 @@ import { containsSecret } from './secret-redaction.mjs';
 
 export function blockedNotice(kind) {
   const prompt = kind === 'question' ? 'a question' : 'a permission prompt';
-  return `Heads up: your orchestrator is waiting on ${prompt} in its terminal. Please clear it.`;
+  return `Heads up: I'm waiting on ${prompt} in my terminal. Please clear it.`;
 }
 
 export function summarizeOrchestratorStatus(terminal) {
@@ -91,7 +91,7 @@ export class BlockedAlerts {
     if (this.seenTurns.size > 2000) this.seenTurns.delete(this.seenTurns.values().next().value);
     if (this.state.state !== 'blocked') return;
     this.log({ event: 'orchestrator.blocked_turn', kind: this.state.kind });
-    this.speak('Your orchestrator is still waiting on a prompt in its terminal', 'reminder', delegationId);
+    this.speak("I'm still waiting on a prompt in my terminal", 'reminder', delegationId);
   }
 }
 

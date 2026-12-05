@@ -25,7 +25,7 @@ async function stopVoiceOnly({ input, env = process.env, fetchImpl = fetch, now 
       const entry = [...entries.values()].find(entry => ['delivered', 'acked'].includes(effectiveState(entry, now(), {
         deliveredTtlMs: Number(env.VOICE_INBOX_DELIVERED_TTL_MS || 1_800_000),
       })) && (!entry.orchSessionId || sameSession(entry, identity)));
-      if (entry) reply = { id: entry.id, message: 'The orchestrator turn failed. Check chat for details.',
+      if (entry) reply = { id: entry.id, message: 'I hit an error. Check chat for details.',
         matchedBy: 'inbox', failed: true, error: failureTypes.has(input.error) ? input.error : 'unknown' };
     } else if (typeof input.last_assistant_message === 'string') {
       const lines = input.last_assistant_message.split(/\r?\n/);
@@ -33,8 +33,12 @@ async function stopVoiceOnly({ input, env = process.env, fetchImpl = fetch, now 
       let first = 0;
       while (first < lines.length && updatePattern.test(lines[first])) first++;
       const match = lines[first]?.match(/^\[voice-reply:([A-Za-z0-9_-]+)\][ \t]*([\s\S]*)$/);
-      if (match) reply = { id: match[1], message: [match[2], ...lines.slice(first + 1)]
-        .filter(line => !/^\[voice-update:[^\n]*$/.test(line)).join('\n').trimEnd(), matchedBy: 'tag', failed: false, error: null };
+      if (match) {
+        const marker = lines[first + 1]?.match(/^\[voice-escalated:([A-Za-z0-9_-]+)\][ \t]*$/);
+        reply = { id: match[1], message: [match[2], ...lines.slice(first + 1)]
+          .filter(line => !/^\[voice-(?:update|escalated):[^\n]*$/.test(line)).join('\n').trimEnd(),
+          ...(marker?.[1] === match[1] ? { escalationIntended: true } : {}), matchedBy: 'tag', failed: false, error: null };
+      }
       for (const line of lines) {
         const update = line.match(updatePattern);
         if (update && updates.length < 5) updates.push({ id: update[1], message: update[2] });

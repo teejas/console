@@ -23,6 +23,28 @@ mentions a two-hour connected-call limit in its SIP calling description; that is
 not confirmation of the WebRTC ceiling. The local cap does not guarantee a
 three-hour upstream session.
 
+## Orch voice and handoff receipts
+
+The client-mode speaker uses first person as Orch. It delegates questions about
+work, system state, capabilities and its own behavior instead of guessing an
+answer while the backend prepares another one. Only greetings and purely social
+conversation are answered directly. Backend-confirmed work names its actual
+workers; a neutral initial receipt does not claim that an action completed.
+
+The secretary's escalation receipt is one short clause, without repeating the
+request or plan. Its first line is `[voice-reply:<id>] Sent.` after a successful
+send; `[voice-escalated:<id>]` is a standalone second-line intent marker. The
+Stop hook strips the marker before storing/speaking the reply and forwards only
+an `escalationIntended` boolean. The marker is not proof of dispatch. An accepted
+marked reply arms a session-local ten-second check against the actual sent
+record. If that record is still unconfirmed, a fixed urgent warning waits for
+the floor and asks the caller to check the terminal. Ordinary prose never arms
+this check. Final-result cleanup and call closure cancel pending checks.
+
+This is a prompt/template and server change only; the operator applies the
+secretary template to the live project after review. No live instructions or
+settings are installed automatically.
+
 ## Inbox and delivery
 
 `VOICE_STATE_DIR` defaults to `~/.config/console-voice` and must be an owner-only

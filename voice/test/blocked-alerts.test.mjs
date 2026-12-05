@@ -39,7 +39,7 @@ test('each new conversational delegation gets one reminder while blocked, with r
   const f = fixture(); f.alerts.start(); await flush();
   f.alerts.onTurn('d1'); f.alerts.onTurn('d1'); f.alerts.onTurn('d2'); f.alerts.onTurn('d1');
   assert.equal(f.spoken.length, 3);
-  assert.equal(f.spoken[1].text, 'Your orchestrator is still waiting on a prompt in its terminal');
+  assert.equal(f.spoken[1].text, "I'm still waiting on a prompt in my terminal");
   assert.deepEqual(f.spoken.slice(1).map(entry => entry.delegationId), ['d1', 'd2']);
   f.alerts.observe({ state: 'working' }); const count = f.spoken.length;
   f.alerts.onTurn('d3'); assert.equal(f.spoken.length, count);

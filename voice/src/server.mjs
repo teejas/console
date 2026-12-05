@@ -257,8 +257,8 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
       if (kind === 'working') {
         if (bridge.inFlight?.requestId === entry.id) bridge.markSent(bridge.inFlight, 'working');
       } else bridge.enqueueNotice({ key: kind === 'offline' ? 'secretary_offline' : `socket_unacked_${entry.id}`,
-        content: kind === 'unanswered' ? 'Voice secretary stopped without an answer. Please ask again.' : kind === 'offline' ? "Voice secretary is offline — your request is queued and will run once it's back."
-          : "I couldn't confirm that reached voice secretary — check the terminal.", priority: 'urgent' });
+        content: kind === 'unanswered' ? 'I couldn\'t finish that answer. Please ask again.' : kind === 'offline' ? "I can't start that yet — your request is queued."
+          : "I couldn't confirm delivery. Check the terminal.", priority: 'urgent' });
     },
     log: entry => requestLog({ sessionId: active?.id ?? null,
       hookState: turnStateByTerminal.get(activeTargetAddress)?.state ?? null, ...entry }),
@@ -763,7 +763,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
           if (orchSessionId && entry.orch_session_id !== orchSessionId) {
             inbox.transition(entry.id, entry.state, { orch_session_id: orchSessionId });
           }
-          const spokenText = body.failed ? 'The orchestrator hit an error handling that request — check chat for details.'
+          const spokenText = body.failed ? 'I hit an error — check chat for details.'
             : spokenReply(body.message, config.maxCommentaryChars);
           const bridge = active?.bridge;
           let result;
@@ -794,6 +794,10 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
             } else {
               surfacePriorSessionReplies();
             }
+          }
+          if (result.accepted && body.escalationIntended === true && body.failed !== true && body.hookEvent !== 'StopFailure'
+              && active?.id === entry.sessionId && !active.closing && !active.ended && bridge) {
+            bridge.watchEscalation(entry.id, () => wasEscalationSent(stateDir, entry.id, now(), config.escalationUpdateTtlMs));
           }
           void delivery.poll();
           return { status: 200, body: { ok: true, ...result } };

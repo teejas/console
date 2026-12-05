@@ -402,6 +402,20 @@ export async function startReceiver() {
 }
 
 // These scenarios drive production paths; only external IO and clocks are fake.
+async function escalationWatchdogScenario(env) {
+  const telemetry = createTelemetry({ env });
+  let now = 0;
+  /** @type {() => void} */
+  let check = () => { throw new Error('the watchdog did not arm'); };
+  const bridge = new VoiceBridge({ sessionId: 'live_watchdog', telemetry, now: () => now,
+    sendSideband: () => {}, sendToOrchestrator: () => ({ status: 'sent' }),
+    setTimer: (fn, ms) => { assert.equal(ms, 10_000); check = fn; return 1; }, clearTimer: () => {} });
+  bridge.watchEscalation('v-monitoring', () => false);
+  now = 10_000; check();
+  await telemetry.flush();
+  return async () => { bridge.onSidebandEvent({ type: 'session.closed' }); await telemetry.close(); };
+}
+
 /** @param {NodeJS.ProcessEnv} env @param {string} outcome */
 async function bridgeScenario(env, outcome) {
   const telemetry = createTelemetry({ env });
@@ -733,6 +747,7 @@ export const scenarios = {
   'voice-socket-fallback': env => hookScenario(env, 'fallback'),
   'voice-socket-unacked': env => hookScenario(env, 'unacked'),
   'voice-escalation-update': env => hookScenario(env, 'update'),
+  'voice-escalation-watchdog': env => escalationWatchdogScenario(env),
   'voice-direct-escalation-update': env => hookScenario(env, 'direct-update'),
   'secretary-message-policy': async env => { await gateSecretarySendMessage({ input: {}, env }); },
   'secretary-register-skipped': async env => {

@@ -7,7 +7,7 @@ import { DEFAULT_SETTINGS } from './settings-schema.mjs';
 
 const withdrawal = /^(?:(?:actually|okay|ok|oh)[,\s]+)*(?:never\s*mind(?:\s+that)?|cancel\s+that|forget\s+it|scratch\s+that)\b(.*)$/is;
 const clippedSuffix = ' Check chat for the full details.';
-const topicAnchorPrefix = 'Regarding your earlier request: ';
+const topicAnchorPrefix = 'Back on that: ';
 const PROGRESS_RECENT_MS = 12_000;
 const PROGRESS_CONFIRM_MS = 30_000;
 
@@ -63,7 +63,7 @@ export function spokenReply(message, maxChars = 1400) {
     .replace(/!?\[([^\]]+)\]\([^)]*\)/g, '$1')
     .replace(/(^|\n)\s*(?:#{1,6}\s+|>\s*|[-*+]\s+|\d+[.)]\s+)/g, ' ')
     .replace(/[*`~]/g, '').replace(/__([^_]+)__/g, '$1')
-    .replace(/\s+/g, ' ').trim() || 'The orchestrator left the details in chat.';
+    .replace(/\s+/g, ' ').trim() || 'Check chat for the details.';
   // Requested dependency-free estimate: ASCII chars / 2 + non-ASCII bytes.
   // Leave headroom below 500 tokens while retaining ordinary spoken replies.
   if (text.length <= maxChars && replyWeight(text) <= 480) return text;
@@ -208,6 +208,7 @@ export class VoiceBridge {
     /** @type {any[]} */
     this.replyOutbox = [];
     this.progressUtterances = []; this.lastProgressSpokenAtMs = -Infinity;
+    this.escalationWatches = new Map();
     /** @type {any} */
     this.drainingReply = null;
     this.drainTimer = null;
@@ -350,6 +351,8 @@ export class VoiceBridge {
     if (event.type === 'session.closed') {
       this.questions.cancel('closed');
       this.closed = true;
+      for (const timer of this.escalationWatches.values()) this.clearTimer(timer);
+      this.escalationWatches.clear();
       if (this.pending) this.clearTimer(this.pending.timer);
       this.clearTimer(this.followUpTimer); this.followUps = [];
       this.clearTimer(this.drainTimer); this.drainTimer = null;
@@ -596,7 +599,7 @@ export class VoiceBridge {
       this.enqueueNotice({
         key: 'status_notice',
         delegationId: active.delegationId,
-        content: "The orchestrator is still working — I'll leave the full answer in chat.",
+        content: "I'm still working — I'll leave the full answer in chat.",
         priority: 'urgent',
       });
       this.scheduleFollowUp();
@@ -736,10 +739,10 @@ export class VoiceBridge {
         key: 'status_notice',
         delegationId: active.delegationId,
         content: active.blockedKind ? blockedNotice(active.blockedKind)
-          : reason === 'unanswered_stop' ? 'Voice secretary stopped without an answer. Please ask again.'
-            : reason === 'socket_unacked' ? "I couldn't confirm that reached voice secretary — check the terminal."
-            : reason === 'send_timeout' ? "I couldn't confirm it reached your orchestrator. Check the terminal."
-            : "I couldn't reach your orchestrator right now. Check the terminal.",
+          : reason === 'unanswered_stop' ? 'I couldn\'t finish that answer. Please ask again.'
+            : reason === 'socket_unacked' ? "I couldn't confirm delivery. Check the terminal."
+            : reason === 'send_timeout' ? "I couldn't confirm delivery. Check the terminal."
+            : "I couldn't send that right now. Check the terminal.",
         priority: 'urgent',
       });
     }
@@ -765,12 +768,12 @@ export class VoiceBridge {
     this.deliveredIds.add(id); this.record('hook_accepted', id);
     this.retire(false, isFailed ? 'failed' : 'answered');
     const content = isFailed
-      ? 'The orchestrator hit an error handling that request — check chat for details.' : spokenReply(message, this.config.maxCommentaryChars);
+      ? 'I hit an error — check chat for details.' : spokenReply(message, this.config.maxCommentaryChars);
     const priority = isFailed ? 'urgent' : 'normal';
     const queuedAtMs = this.now();
     this.answerRequest?.({ id, message, spokenText: content, failed: isFailed, priority, queuedAtMs });
     active.answerContext.spoken = true;
-    this.dropNoticesForRequest(id);
+    this.dropNoticesForRequest(id, { keepEscalationWatch: true });
     this.enqueueReply({
       id,
       delegationId: active.delegationId,
@@ -810,7 +813,7 @@ export class VoiceBridge {
   enqueueReply({ id, delegationId = null, spokenText, priority = 'normal', originTurnSeq, queuedAtMs, late = false, traceparent } = {}) {
     if (this.closed || !id || typeof spokenText !== 'string' || !spokenText.trim()) return false;
     if (this.drainingReply?.id === id || this.replyOutbox.some(item => item.kind === 'reply' && item.id === id)) return false;
-    this.dropNoticesForRequest(id);
+    this.dropNoticesForRequest(id, { keepEscalationWatch: true });
     const now = this.now();
     const queuedAt = Number.isFinite(queuedAtMs) ? queuedAtMs : now;
     const resolvedPriority = priority === 'urgent' ? 'urgent' : 'normal';
@@ -878,8 +881,32 @@ export class VoiceBridge {
     this.replyOutbox = this.replyOutbox.filter(item => item.kind !== 'notice' || item.key !== key);
   }
 
-  dropNoticesForRequest(requestId) {
+  /** A metadata marker expresses intent, not proof of a successful send. */
+  watchEscalation(requestId, wasSent) {
+    if (this.closed || this.escalationWatches.has(requestId)) return false;
+    const timer = this.setTimer(() => {
+      this.escalationWatches.delete(requestId);
+      if (this.closed) return;
+      let sent = false;
+      try { sent = wasSent() === true; } catch {}
+      if (sent) return;
+      this.telemetry?.counter('voice_escalation_unrecorded', 1, {
+        ...this.requestAttributes(requestId), 'voice.request_id': requestId, correlation_id: requestId,
+      });
+      this.record('escalation_unrecorded', requestId);
+      this.enqueueNotice({ key: `escalation_unrecorded:${requestId}`, requestId, priority: 'urgent',
+        content: "Heads up — I couldn't confirm that hand-off was recorded. Check the terminal." });
+    }, 10_000);
+    timer?.unref?.();
+    this.escalationWatches.set(requestId, timer);
+    return true;
+  }
+
+  dropNoticesForRequest(requestId, { keepEscalationWatch = false } = {}) {
     if (!requestId) return;
+    if (!keepEscalationWatch) {
+      this.clearTimer(this.escalationWatches.get(requestId)); this.escalationWatches.delete(requestId);
+    }
     this.progressUtterances = this.progressUtterances.filter(item => item.requestId !== requestId);
     for (let i = this.replyOutbox.length - 1; i >= 0; i--) {
       if (this.replyOutbox[i].kind === 'notice' && this.replyOutbox[i].requestId === requestId) {

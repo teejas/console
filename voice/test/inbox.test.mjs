@@ -433,7 +433,7 @@ test('a timed-out send with no ack fails once after 15 seconds and logs the reas
   assert.equal(withdrawn[0].hc.stderrFirstLine, 'send timed out');
   const failures = f.logs.filter(event => event.event === 'delivery_failed');
   assert.equal(failures.length, 1); assert.equal(failures[0].reason, 'send_timeout');
-  assert.equal(f.events.filter(event => event.content === "I couldn't confirm it reached your orchestrator. Check the terminal.").length, 1);
+  assert.equal(f.events.filter(event => event.content === "I couldn't confirm delivery. Check the terminal.").length, 1);
   assert.ok(!f.events.some(event => /couldn't reach/.test(event.content)));
   assert.equal(f.queue.ack(entry.id, identity).valid, false);
   await f.queue.poll(); assert.equal(f.sends, 1); assert.equal(f.timers.size, 0);

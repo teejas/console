@@ -119,6 +119,7 @@ async function fixture(t, options = {}) {
     closeRetryMs: options.closeRetryMs, statusRetentionMs: options.statusRetentionMs,
     hookIdleSettleMs: options.hookIdleSettleMs, screenStabilityMs: options.screenStabilityMs,
     deliverySetTimer: options.deliverySetTimer, deliveryClearTimer: options.deliveryClearTimer,
+    bridgeSetTimer: options.bridgeSetTimer, bridgeClearTimer: options.bridgeClearTimer,
     readTargetImpl: options.readTargetImpl ?? (async () => ({ state: 'live', address: 'fake-orch', status: { app: 'claude-code', state: 'idle' } })),
     readOrchestratorStatus: options.readOrchestratorStatus, telemetry: options.telemetry,
     log: entry => { logs.push(entry); bus.emit('change'); },
@@ -483,7 +484,7 @@ test('blocked voice notices occur once on entry, once per new delegation, and on
   client.send(event); await until(f.bus, () => notices().length === 3);
   client.send(event); await new Promise(resolve => setTimeout(resolve, 40)); assert.equal(notices().length, 3);
   assert.deepEqual(notices().slice(1).map(event => event.delegation_id), ['delegation-1', 'delegation-2']);
-  assert.ok(notices().slice(1).every(event => event.content === 'Your orchestrator is still waiting on a prompt in its terminal'));
+  assert.ok(notices().slice(1).every(event => event.content === "I'm still waiting on a prompt in my terminal"));
   assert.ok(!JSON.stringify([client.received, f.logs]).includes('private dialog text'));
   assert.ok(!client.received.some(event => event.type === 'session.instructions.append'));
   state = { state: 'working' };
@@ -661,7 +662,7 @@ test('UserPromptSubmit over HTTP confirms a timed-out hc send without withdrawal
   assert.equal((await reply.json()).accepted, true);
   await until(f.bus, () => client.received.some(event => event.event_id === `ans_${id}`));
   assert.equal(sends.length, 1);
-  assert.ok(!client.received.some(event => /couldn't reach/.test(event.content)));
+  assert.ok(!client.received.some(event => /couldn't send/.test(event.content)));
   assert.ok(!f.logs.some(event => event.event === 'delivery_failed' || event.event === 'inbox.withdrawn'));
 });
 
@@ -1558,7 +1559,7 @@ test('blocked orch alerts remain independent of the secretary delivery target', 
   assert.ok(reads.includes('secretary')); assert.ok(reads.includes('orch'));
   const notices = f.upstream.clients[0].received;
   assert.equal(notices.filter(event => event.event_id?.startsWith('orch_alert_')).length, 1);
-  assert.match(notices.find(event => event.event_id?.startsWith('orch_alert_')).content, /orchestrator.*question/);
+  assert.match(notices.find(event => event.event_id?.startsWith('orch_alert_')).content, /I'm waiting on a question in my terminal/);
   assert.ok(!notices.some(event => /(?:orch|secretary) is waiting on a permission prompt/.test(event.content || '')));
   assert.ok(!JSON.stringify([notices, f.logs]).includes('private dialog text'));
 });
@@ -1576,4 +1577,29 @@ test('VOICE_BLOCKED_TERMINAL overrides only alert polling while delivery keeps t
     body: JSON.stringify({ terminalId: 'fixture-secretary', sessionId: 'fixture-secretary-session', interactivePid: 42, hookEvent: 'UserPromptSubmit' }) });
   assert.equal(hookState.status, 200); assert.equal((await hookState.json()).state, 'working');
   assert.ok(reads.includes('controller')); assert.ok(reads.includes('secretary')); assert.ok(!reads.includes('orch'));
+});
+
+for (const marked of [false, true]) test(`only an accepted explicit escalation-intent flag arms a session watchdog (marked=${marked})`, async t => {
+  const watches = new Map();
+  const f = await fixture(t, { env: { VOICE_ORCH_TERMINAL: 'secretary' },
+    bridgeSetTimer: (fn, ms) => {
+      if (ms !== 10_000) return setTimeout(fn, ms);
+      const id = {}; watches.set(id, fn); return id;
+    },
+    bridgeClearTimer: id => { if (!watches.delete(id)) clearTimeout(id); },
+  });
+  await f.create(); const request = await f.delegate();
+  if (marked) {
+    assert.equal(await stopVoiceReply({ input: { session_id: 'fake-orch-session', hook_event_name: 'Stop', stop_hook_active: true,
+      last_assistant_message: `[voice-reply:${request.requestId}] Sent.\n[voice-escalated:${request.requestId}]` },
+      env: { PORT: new URL(f.url).port, VOICE_STATE_DIR: f.stateDir, VOICE_ORCH_TERMINAL: 'secretary' },
+      identityImpl: async () => ({ sessionId: 'fake-orch-session', terminalId: 'fake-orch', interactivePid: 42 }) }), true);
+    assert.equal(readInbox(f.stateDir).get(request.requestId).replyText, 'Sent.');
+  } else {
+    assert.equal((await f.hook({ id: request.requestId, message: 'Sent to the worker.' })).status, 200);
+  }
+  assert.equal(watches.size, marked ? 1 : 0);
+  const duplicate = await f.hook({ id: request.requestId, message: 'Sent to the worker.', escalationIntended: true });
+  assert.equal((await duplicate.json()).duplicate, true); assert.equal(watches.size, marked ? 1 : 0);
+  await f.server.shutdown(); assert.equal(watches.size, 0);
 });

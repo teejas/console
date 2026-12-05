@@ -65,7 +65,7 @@ export class QuestionSession {
     this.current = q; this.userAudioStartMs = Infinity;
     q.timer = this.setTimer(() => this.finish(q, 'timeout'), Math.min(windowMs, QUESTION_MAX_WINDOW_MS));
     const question = questions[0];
-    this.say(q, `Question from your orchestrator. ${spoken(question.header)}. ${spoken(question.question)} `
+    this.say(q, `I have a question. ${spoken(question.header)}. ${spoken(question.question)} `
       + question.options.map((o, i) => `Option ${i + 1}: ${spoken(o.label)}.`).join(' '));
     return { qid, toolUseId: q.toolUseId, questionsHash: q.questionsHash };
   }

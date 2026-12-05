@@ -229,5 +229,5 @@ test('pending lookup guidance reassures filler without delegating it and preserv
   const instructions = buildSessionPayload({ mode: 'client', sdp: offer, config }).session.instructions;
   assert.match(instructions, /filler such as "hello", "go ahead", "okay", or "you there\?"/);
   assert.match(instructions, /brief reassurance and no new delegation/);
-  assert.match(instructions, /work already sent to the Orchestrator will finish first/);
+  assert.match(instructions, /work already accepted will finish first/);
 });
