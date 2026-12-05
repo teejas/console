@@ -1236,6 +1236,38 @@ async function typedMessageScenario(env) {
   } catch (error) { await cleanup(); throw error; }
 }
 
+async function clientEventScenario(env) {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'console-monitoring-client-event-'));
+  const token = 'fake-monitoring-client-event-token';
+  writeFileSync(path.join(stateDir, 'hook-token'), token, { mode: 0o600 });
+  const telemetry = createTelemetry({ env });
+  const server = createAppServer({
+    readManagedTerminalsImpl: async () => [],
+    config: loadConfig({ PORT: '0', VOICE_MODE: 'client', VOICE_STATE_DIR: stateDir,
+      VOICE_SETTINGS_PATH: path.join(stateDir, 'settings.json'), VOICE_ORCH_TERMINAL: 'orch' }),
+    apiKey: 'fake-monitoring-api-key', hookToken: token, telemetry, log: () => {},
+  });
+  const cleanup = async () => {
+    await server.shutdown();
+    await new Promise(resolve => { server.close(() => resolve(undefined)); server.closeAllConnections(); });
+    rmSync(stateDir, { recursive: true, force: true });
+  };
+  try {
+    server.listen(0, '127.0.0.1'); await once(server, 'listening');
+    const port = /** @type {import('node:net').AddressInfo} */ (server.address()).port;
+    const origin = `http://127.0.0.1:${port}`;
+    const response = await fetch(`${origin}/api/client-event`, {
+      method: 'POST',
+      headers: { Origin: origin, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ errorClass: 'audio_device_not_readable', source: 'desktop_renderer', sessionId: 'live_cov_client' }),
+    });
+    assert.equal(response.status, 200);
+    await response.json();
+    await telemetry.flush();
+    return cleanup;
+  } catch (error) { await cleanup(); throw error; }
+}
+
 // Each scenario drives real code with the given environment.
 /** @type {Record<string, (env: NodeJS.ProcessEnv) => void | (() => void | Promise<unknown>) | Promise<void | (() => void | Promise<unknown>)>>} */
 export const scenarios = {
@@ -1256,6 +1288,7 @@ export const scenarios = {
   'voice-inbox-transport': env => inboxTransportScenario(env),
   'voice-settings-canvas-hooks': env => settingsCanvasHooksScenario(env),
   'voice-typed-message': env => typedMessageScenario(env),
+  'voice-client-event': env => clientEventScenario(env),
   'voice-tailnet-auth-denied': env => tailnetScenario(env, 'denied'),
   'voice-tailnet-whois-failed': env => tailnetScenario(env, 'failed'),
   'voice-tls-cert-expiring': env => tailnetScenario(env, 'expiring'),

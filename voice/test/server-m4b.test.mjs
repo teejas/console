@@ -2254,3 +2254,61 @@ test('real createTelemetry OTLP export keeps reply_outbox_{enqueued,requeued,dro
     }
   }
 });
+
+test('POST /api/client-event enforces auth, closed 33-enum validation, 60/min rate limit, and low-cardinality OTLP export', async t => {
+  let clock = 1_700_000_000_000;
+  const sink = await mockTelemetry(t);
+  const f = await fixture(t, { telemetry: sink.telemetry, now: () => clock });
+  const postEvent = (body, headers = {}) => fetch(`${f.url}/api/client-event`, {
+    method: 'POST',
+    headers: { Origin: f.url, 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify(body),
+  });
+
+  // Auth and method guards.
+  assert.equal((await fetch(`${f.url}/api/client-event`, { headers: { Origin: f.url } })).status, 405);
+  assert.equal((await postEvent({ errorClass: 'audio_service_gone', source: 'desktop_main' }, { Origin: 'https://evil.example' })).status, 403);
+  assert.equal((await postEvent({ errorClass: 'not_allowed', source: 'desktop_main' })).status, 400);
+  assert.equal((await postEvent({ errorClass: 'audio_service_gone', source: 'desktop_main', extra: 'no' })).status, 400);
+
+  // Accepted event exports OTLP client.error log (with sessionId) and low-cardinality counter (without sessionId).
+  const ok = await postEvent({ errorClass: 'audio_device_not_readable', source: 'desktop_renderer', sessionId: 'live_airpods_1' });
+  assert.equal(ok.status, 200);
+  assert.deepEqual(await ok.json(), { ok: true });
+
+  // Exhaust remaining 59 slots of the 60/min window (invalid 400s do not consume slots; 1 + 59 = 60), then verify 61st hits 429.
+  for (let i = 0; i < 59; i++) {
+    const res = await postEvent({ errorClass: 'audio_track_muted', source: 'browser' });
+    assert.equal(res.status, 200);
+  }
+  const limited = await postEvent({ errorClass: 'audio_track_muted', source: 'browser' });
+  assert.equal(limited.status, 429);
+  assert.ok(Number(limited.headers.get('retry-after')) >= 1);
+  // Advance past 60 s window and verify recovery.
+  clock += 60_001;
+  assert.equal((await postEvent({ errorClass: 'audio_service_gone', source: 'desktop_main' })).status, 200);
+
+  await sink.flush();
+  const logs = sink.logs.map(spanAttributes);
+  const rendererLog = logs.find(a => a['event.name'] === 'client.error' && a.error_class === 'audio_device_not_readable');
+  assert.ok(rendererLog);
+  assert.equal(rendererLog['client.source'], 'desktop_renderer');
+  assert.equal(rendererLog['voice.session_id'], 'live_airpods_1');
+  assert.equal(rendererLog.correlation_id, 'live_airpods_1');
+  assert.ok(f.logs.some(entry => entry.event === 'client.error' && entry.errorClass === 'audio_device_not_readable' && entry.source === 'desktop_renderer'));
+
+  const byName = new Map(sink.metrics.map(m => [m.name, m]));
+  const clientErrMetric = byName.get('client.error');
+  assert.ok(clientErrMetric, 'expected client.error counter');
+  for (const dp of clientErrMetric.sum?.dataPoints ?? []) {
+    const keys = (dp.attributes ?? []).map(a => a.key);
+    assert.ok(keys.includes('error_class'));
+    assert.ok(keys.includes('client.source'));
+    assert.equal(keys.includes('voice.session_id'), false, 'client.error counter must not leak voice.session_id');
+    assert.equal(keys.includes('correlation_id'), false, 'client.error counter must not leak correlation_id');
+  }
+  const droppedMetric = byName.get('client.event_dropped');
+  assert.ok(droppedMetric, 'expected client.event_dropped counter on 429');
+  assert.ok((droppedMetric.sum?.dataPoints ?? []).some(dp =>
+    (dp.attributes ?? []).some(a => a.key === 'error_class' && a.value?.stringValue === 'rate_limited')));
+});

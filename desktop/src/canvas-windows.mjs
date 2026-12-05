@@ -206,6 +206,7 @@ export function createCanvasWindowManager({
   createWindow = null,
   onRevealAttached = null,
   onLog = /** @type {(entry: string) => void} */ (_entry => {}),
+  onClientEvent = /** @type {(errorClass: string) => void} */ (_errorClass => {}),
   now = Date.now,
   setTimer = setTimeout,
   clearTimer = clearTimeout,
@@ -424,6 +425,7 @@ export function createCanvasWindowManager({
     if (count >= 3) return false;
     subframeRecoveries.set(key, count + 1);
     onLog(`canvas detached iframe recovery id=${shell.canvasId} reason=${reason}`);
+    onClientEvent('canvas_subframe_recovery');
     return sendHostUpdate(shell.webContents, { type: 'recover-frame', id: shell.canvasId });
   }
 
@@ -521,6 +523,7 @@ export function createCanvasWindowManager({
       if (shell.destroyed || destroyed || shell.webContents !== wc) return;
       const reason = details?.reason || 'unknown';
       onLog(`canvas detached renderer gone id=${id} reason=${reason}`);
+      if (reason !== 'clean-exit') onClientEvent('canvas_renderer_gone');
       if (!shell.committed) {
         rollbackTransfer(id, shell.transferGeneration, `renderer_gone_${reason}`);
         return;
@@ -533,6 +536,7 @@ export function createCanvasWindowManager({
         shell.fallbackCrashCount += 1;
         if (shell.fallbackCrashCount > maxCrashRecoveries) {
           onLog(`canvas detached fallback recovery cap reached id=${id}`);
+          onClientEvent('canvas_crash_loop');
           return;
         }
         const fallbackDelayMs = Math.min(5000, shell.fallbackCrashCount * 500);
@@ -547,6 +551,7 @@ export function createCanvasWindowManager({
       shell.crashTimestamps = shell.crashTimestamps.filter(t => ts - t <= crashWindowMs);
       if (shell.crashTimestamps.length >= maxCrashRecoveries) {
         onLog(`canvas detached crash recovery cap reached id=${id}`);
+        onClientEvent('canvas_crash_loop');
         shell.crashedFallback = true;
         shell.fallbackCrashCount = 0;
         mountDetachedView(shell, { crashed: true });

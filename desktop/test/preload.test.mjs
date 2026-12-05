@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
+import { CLIENT_ERROR_CLASSES, RENDERER_CLIENT_ERROR_CLASSES } from '../src/telemetry-client.mjs';
 
 function fixture() {
   let bridge;
@@ -42,7 +43,7 @@ const plain = value => JSON.parse(JSON.stringify(value));
 
 test('preload exposes only the bounded voice bridge methods and strips Electron IPC events', async () => {
   const { bridge, ipc, sent } = fixture();
-  assert.deepEqual(Object.keys(bridge).sort(), ['getAppearance', 'getCapabilities', 'getMicrophone', 'onAppearance', 'onCommand', 'reportMicrophones', 'reportState']);
+  assert.deepEqual(Object.keys(bridge).sort(), ['getAppearance', 'getCapabilities', 'getMicrophone', 'onAppearance', 'onCommand', 'reportClientEvent', 'reportMicrophones', 'reportState']);
   assert.equal(Object.isFrozen(bridge), true);
   let received;
   const stop = bridge.onCommand((...args) => { received = args; return { closed: true }; });
@@ -163,4 +164,25 @@ test('settings microphone updates strip IPC events and disallowed fields', async
   await bridge.save({ microphone: { deviceId: 'fixture-mic', arbitrary: true } });
   assert.deepEqual(plain(invoked), [['settings:save', { microphone: { deviceId: 'fixture-mic' } }]]);
   assert.throws(() => bridge.save({ microphone: null }), /microphone/);
+});
+
+test('preload reportClientEvent forwards only allowlisted renderer error classes and valid session IDs', () => {
+  const { bridge, sent } = fixture();
+  bridge.reportClientEvent('audio_device_not_readable', 'live_abc-1');
+  bridge.reportClientEvent('audio_input_silent', 'bad session id with spaces');
+  bridge.reportClientEvent('audio_service_gone', 'live_abc-1');
+  bridge.reportClientEvent('unknown_error', 'live_abc-1');
+  bridge.reportClientEvent(null);
+  assert.deepEqual(plain(sent), [
+    ['voice:client-event', { errorClass: 'audio_device_not_readable', sessionId: 'live_abc-1' }],
+    ['voice:client-event', { errorClass: 'audio_input_silent' }],
+  ]);
+
+  // 17/17 parity between preload.cjs and RENDERER_CLIENT_ERROR_CLASSES (and all 16 main-only classes rejected).
+  sent.length = 0;
+  for (const errorClass of CLIENT_ERROR_CLASSES) bridge.reportClientEvent(errorClass);
+  assert.deepEqual(
+    sent.map(([, payload]) => payload.errorClass).sort(),
+    [...RENDERER_CLIENT_ERROR_CLASSES].sort(),
+  );
 });

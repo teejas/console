@@ -1139,6 +1139,7 @@ export function createCanvasViewController({
   getAppMetrics = null,
   subframePollMs = 2000,
   onLog = () => {},
+  onClientEvent = /** @type {(errorClass: string) => void} */ (_errorClass => {}),
   now = Date.now,
   setTimer = setTimeout,
   clearTimer = clearTimeout,
@@ -1172,6 +1173,8 @@ export function createCanvasViewController({
   let subframeTimer;
   let recentCrashCount = 0;
   let lastCrashAtMs = 0;
+  let recentRealCrashCount = 0;
+  let lastRealCrashAtMs = 0;
   let currentState = null;
   let currentStateInstanceId = null;
   let syncedStateKey = null;
@@ -1401,6 +1404,7 @@ export function createCanvasViewController({
     if (count >= 3) return false;
     subframeRecoveries.set(key, count + 1);
     onLog(`canvas iframe recovery id=${id} reason=${reason}`);
+    onClientEvent('canvas_subframe_recovery');
     return sendToHost({ type: 'recover-frame', id });
   }
 
@@ -1521,6 +1525,13 @@ export function createCanvasViewController({
       if (ts - lastCrashAtMs > 30_000) recentCrashCount = 0;
       lastCrashAtMs = ts;
       recentCrashCount++;
+      if (reason !== 'clean-exit') {
+        if (ts - lastRealCrashAtMs > 30_000) recentRealCrashCount = 0;
+        lastRealCrashAtMs = ts;
+        recentRealCrashCount++;
+        onClientEvent('canvas_renderer_gone');
+        if (recentRealCrashCount === 3) onClientEvent('canvas_crash_loop');
+      }
       const delayMs = recentCrashCount === 1 ? 0 : Math.min(5000, recentCrashCount * 500);
       clearTimer(recoveryTimer);
       recoveryTimer = setTimer(() => {

@@ -3973,3 +3973,55 @@ test('PR 5 desktop interaction checks mounted htmlRevision, propagates uncertain
   assert.equal(replayed[0].status, 'uncertain');
   client.stop();
 });
+
+test('canvas controller, detached windows, and SSE client report canvas telemetry client events', async () => {
+  const events = [];
+  let fakeNow = 1000;
+  const timers = [];
+  const { win, controller } = await layoutFixture({
+    onClientEvent: errorClass => events.push(errorClass),
+    now: () => fakeNow,
+    setTimer: (fn, ms) => { const entry = { fn, ms }; timers.push(entry); return entry; },
+    clearTimer: () => {},
+  });
+  controller.applyRender({
+    id: 'telemetry-tab',
+    title: 'Telemetry',
+    html: '<p>ok</p>',
+    data: null,
+    pinned: false,
+    htmlRevision: 1,
+    dataRevision: 0,
+  });
+  const currentView = () => win.contentView.children.at(-1);
+  // Clean exit does not emit canvas_renderer_gone; 3 real crashes within 30 s emit canvas_renderer_gone + canvas_crash_loop.
+  currentView().webContents.emit('render-process-gone', {}, { reason: 'clean-exit' });
+  while (timers.length) timers.shift().fn();
+  assert.deepEqual(events, []);
+  for (let i = 0; i < 4; i++) {
+    fakeNow += 1000;
+    currentView().webContents.emit('render-process-gone', {}, { reason: 'crashed' });
+    while (timers.length) timers.shift().fn();
+  }
+  assert.equal(events.filter(e => e === 'canvas_renderer_gone').length, 4);
+  assert.equal(events.filter(e => e === 'canvas_crash_loop').length, 1);
+
+  // Subframe load failure emits canvas_subframe_recovery.
+  currentView().webContents.emit('did-fail-load', {}, -100, 'err', 'app://canvas-frame/telemetry-tab', false);
+  assert.ok(events.includes('canvas_subframe_recovery'));
+  controller.destroy();
+
+  // Canvas SSE client reports errors via onError -> canvas_sse_error.
+  const sseErrors = [];
+  const sseClient = createCanvasClient({
+    origin: 'http://127.0.0.1:4799',
+    fetchImpl: async () => { throw new Error('sse down'); },
+    onError: () => sseErrors.push('canvas_sse_error'),
+    setTimer: () => 0,
+    clearTimer: () => {},
+  });
+  sseClient.start();
+  await new Promise(resolve => setImmediate(resolve));
+  sseClient.stop();
+  assert.deepEqual(sseErrors, ['canvas_sse_error']);
+});

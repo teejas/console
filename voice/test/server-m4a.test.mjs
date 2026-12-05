@@ -1017,3 +1017,95 @@ test('sound opt-in and mic state never replay old events, other-call results or 
   browser.run("setPhase('closing', 'Closing')"); assert.equal(browser.run('call.earconNodes.size'), 0);
   render(cueRow({ id: 'v-after-close' })); assert.equal(browser.run("cueOps.filter(op => op.type === 'start').length"), 1);
 });
+
+test('renderer reports WebRTC, audio, and 5 s outbound-rtp silence errors via desktop IPC or browser fetch', async () => {
+  // 1. Desktop renderer routes through desktop.reportClientEvent (no browser fetch to /api/client-event).
+  const ipcEvents = [];
+  let command;
+  const desktopBrowser = browserFixture({
+    onCommand(cb) { command = cb; },
+    reportState() {},
+    reportClientEvent(errorClass, sessionId) { ipcEvents.push({ errorClass, sessionId }); },
+    getCapabilities: async () => ({ pushToTalk: true, warning: '' }),
+  });
+  installWebRtcMocks(desktopBrowser);
+  desktopBrowser.run(`
+    var clientFetches = [];
+    const origFetch = fetch;
+    fetch = (url, init) => {
+      if (url === '/api/client-event') { clientFetches.push(init); return Promise.resolve({ ok: true }); }
+      return origFetch(url, init);
+    };
+  `);
+  await desktopBrowser.run('connect()');
+  // Unmute and feed 5 s of realistic Chrome W3C stats: outbound-rtp has rising bytesSent (no audioLevel),
+  // while linked media-source (kind: 'audio') reports audioLevel: 0 -> fires audio_input_silent once per unmute episode.
+  command('set-mic', { muted: false, pttActive: true, latched: false });
+  desktopBrowser.run(`
+    var fakeNow = 10_000, fakeBytes = 100, fakeLevel = 0, fakeEnergy = 0, includeLevel = true;
+    Date.now = () => fakeNow;
+    call.pc.getStats = async () => {
+      fakeBytes += 160;
+      const source = { id: 'SA1', type: 'media-source', kind: 'audio', totalAudioEnergy: fakeEnergy, ...(includeLevel ? { audioLevel: fakeLevel } : {}) };
+      return new Map([
+        ['out', { type: 'outbound-rtp', kind: 'audio', mediaSourceId: 'SA1', bytesSent: fakeBytes }],
+        ['src', source],
+      ]);
+    };
+  `);
+  await desktopBrowser.run('pollInputSilence(call)');
+  desktopBrowser.run('fakeNow = 14_999');
+  await desktopBrowser.run('pollInputSilence(call)');
+  assert.equal(ipcEvents.length, 0);
+  desktopBrowser.run('fakeNow = 15_000');
+  await desktopBrowser.run('pollInputSilence(call)');
+  await desktopBrowser.run('pollInputSilence(call)');
+  assert.deepEqual(ipcEvents, [{ errorClass: 'audio_input_silent', sessionId: 'live_browser_fake' }]);
+  assert.equal(desktopBrowser.run('clientFetches.length'), 0);
+
+  // Mute -> unmute resets the silence episode; non-zero audio resets silentSinceMs; flat totalAudioEnergy (without audioLevel) triggers after 5 s.
+  command('set-mic', { muted: true, pttActive: false, latched: false });
+  command('set-mic', { muted: false, pttActive: true, latched: false });
+  desktopBrowser.run('includeLevel = false; fakeEnergy = 0.5; fakeNow = 20_000');
+  await desktopBrowser.run('pollInputSilence(call)');
+  desktopBrowser.run('fakeNow = 21_000');
+  await desktopBrowser.run('pollInputSilence(call)');
+  desktopBrowser.run('fakeNow = 25_999');
+  await desktopBrowser.run('pollInputSilence(call)');
+  assert.equal(ipcEvents.filter(e => e.errorClass === 'audio_input_silent').length, 1);
+  desktopBrowser.run('fakeNow = 26_000');
+  await desktopBrowser.run('pollInputSilence(call)');
+  assert.equal(ipcEvents.filter(e => e.errorClass === 'audio_input_silent').length, 2);
+
+  // Unexpected data channel close reports data_channel_closed.
+  desktopBrowser.run('call.dc.onclose()');
+  assert.ok(ipcEvents.some(e => e.errorClass === 'data_channel_closed' && e.sessionId === 'live_browser_fake'));
+
+  // 2. Standalone browser POSTs to /api/client-event with source='browser' and keepalive=true.
+  const browser = browserFixture();
+  installWebRtcMocks(browser);
+  browser.run(`
+    globalThis.clientPosted = [];
+    const origFetch2 = fetch;
+    fetch = (url, init) => {
+      if (url === '/api/client-event') { globalThis.clientPosted.push({ init, body: JSON.parse(init.body) }); return Promise.resolve({ ok: true }); }
+      return origFetch2(url, init);
+    };
+    audio.play = () => Promise.reject(Object.assign(new Error('blocked'), { name: 'NotAllowedError' }));
+    const OrigAC = window.AudioContext;
+    window.AudioContext = class extends OrigAC { resume() { return Promise.reject(new Error('ctx')); } };
+  `);
+  await browser.run('connect()');
+  browser.run('call.pc.connectionState = "failed"; call.pc.onconnectionstatechange();');
+  for (const timer of [...browser.timers.values()]) timer.fn();
+  await Promise.resolve();
+  await Promise.resolve();
+  const posted = JSON.parse(browser.run('JSON.stringify(globalThis.clientPosted)'));
+  assert.ok(posted.length >= 4);
+  assert.ok(posted.every(p => p.init.method === 'POST' && p.init.keepalive === true && p.body.source === 'browser'));
+  const classes = posted.map(p => p.body.errorClass);
+  assert.ok(classes.includes('audio_context_failed'));
+  assert.ok(classes.includes('autoplay_blocked'));
+  assert.ok(classes.includes('webrtc_failed'));
+  assert.ok(classes.includes('close_unconfirmed'));
+});

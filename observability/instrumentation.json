@@ -246,6 +246,23 @@
       }
     },
     {
+      "id": "voice.http.POST /api/client-event",
+      "component": "voice.http",
+      "kind": "route",
+      "source": "voice/src/server.mjs",
+      "status": "covered",
+      "scenario": "voice-client-event",
+      "signal": {
+        "type": "log",
+        "name": "http.request",
+        "attributes": {
+          "http.request.method": "POST",
+          "http.route": "/api/client-event",
+          "http.status_code": 200
+        }
+      }
+    },
+    {
       "id": "voice.http.POST /api/orch/message",
       "component": "voice.http",
       "kind": "route",
@@ -724,6 +741,22 @@
         "attributes": {
           "orch.session_id": "fake-orch-session",
           "event.name": "answered"
+        }
+      }
+    },
+    {
+      "id": "voice.session.client.error",
+      "component": "voice.session",
+      "kind": "session_transition",
+      "source": "voice/src/server.mjs",
+      "status": "covered",
+      "scenario": "voice-client-event",
+      "signal": {
+        "type": "log",
+        "name": "client.error",
+        "attributes": {
+          "error_class": "audio_device_not_readable",
+          "client.source": "desktop_renderer"
         }
       }
     },

@@ -1,6 +1,13 @@
 'use strict';
 const { contextBridge, ipcRenderer } = require('electron');
 const commands = new Set(['toggle-mute', 'disconnect', 'set-mic', 'capabilities', 'microphone', 'refresh-microphones']);
+const rendererClientErrorClasses = new Set([
+  'audio_device_not_found', 'audio_device_not_readable', 'audio_device_overconstrained', 'audio_device_error',
+  'audio_track_ended', 'audio_track_muted', 'audio_context_failed', 'audio_input_silent', 'audio_capture_recovery_failed',
+  'webrtc_failed', 'mic_denied', 'ice_timeout', 'data_channel_timeout', 'data_channel_closed',
+  'session_start_timeout', 'autoplay_blocked', 'close_unconfirmed',
+]);
+const sessionIdPattern = /^[a-zA-Z0-9_.:-]{1,128}$/;
 const unit = value => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1;
 
 function cleanAppearance(payload) {
@@ -55,6 +62,11 @@ contextBridge.exposeInMainWorld('consoleVoiceDesktop', Object.freeze({
   reportMicrophones(value) {
     if (!Array.isArray(value) || value.length > 64 || value.some(d => !d || typeof d.deviceId !== 'string' || !d.deviceId || d.deviceId.length > 1024 || typeof d.label !== 'string' || d.label.length > 200)) return;
     ipcRenderer.send('voice:microphones', value.map(d => ({ deviceId: d.deviceId, label: d.label })));
+  },
+  reportClientEvent(errorClass, sessionId) {
+    if (typeof errorClass !== 'string' || !rendererClientErrorClasses.has(errorClass)) return;
+    const sid = typeof sessionId === 'string' && sessionIdPattern.test(sessionId) ? sessionId : undefined;
+    ipcRenderer.send('voice:client-event', { errorClass, ...(sid ? { sessionId: sid } : {}) });
   },
   getCapabilities() { return ipcRenderer.invoke('voice:capabilities'); },
   getAppearance() { return ipcRenderer.invoke('voice:appearance').then(cleanAppearance); },

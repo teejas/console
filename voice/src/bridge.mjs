@@ -239,7 +239,7 @@ export class VoiceBridge {
     this.requestTraceparent = new Map();
     this.seq = 0; this.pending = null; this.inFlight = null; this.closed = false;
     this.consumedThroughMs = -Infinity; this.maxOutputEndMs = -Infinity;
-    this.emptyDelegations = 0; this.transcriptRejectReasons = new Set();
+    this.emptyDelegations = 0; this.sawNonZeroInputAudio = false; this.transcriptRejectReasons = new Set();
     /** @type {import('./canvas-context.ts').CanvasContextMetadata | null} */
     this.canvasContext = null;
     /** @type {{ seq: number, text: string, expiresAtMs: number } | null} */
@@ -507,6 +507,10 @@ export class VoiceBridge {
   /** @param {{ role?: 'user' | 'assistant', active?: boolean, rms?: number }} [sample] */
   onAudioActivity(sample) {
     if (this.closed) return;
+    if (sample?.role === 'user' && !this.floor.inputMuted
+        && (sample.active === true || (typeof sample.rms === 'number' && Number.isFinite(sample.rms) && sample.rms > 0))) {
+      this.sawNonZeroInputAudio = true;
+    }
     const result = this.floor.onAudioActivity(sample);
     this.questions.onAudio(sample);
     if (result.active && result.role === 'user') this.requeueDraining('user_speech');
@@ -685,9 +689,11 @@ export class VoiceBridge {
     }
     if (current.empty) {
       this.emptyDelegations++;
-      this.telemetry?.counter('empty_transcript');
+      const emptyReason = this.sawNonZeroInputAudio ? 'untranscribed_audio' : 'zero_input_audio';
+      this.sawNonZeroInputAudio = false;
+      this.telemetry?.counter('empty_transcript', 1, { error_class: emptyReason });
       const newest = this.transcript.newestUserTiming();
-      this.record('empty_transcript', active?.requestId, { offsetMs,
+      this.record('empty_transcript', active?.requestId, { reason: emptyReason, offsetMs,
         afterMs: Number.isFinite(pending.afterMs) ? pending.afterMs : null,
         newestUserStartMs: newest.startMs, newestUserEndMs: newest.endMs,
         consecutiveEmpty: this.emptyDelegations });
@@ -709,6 +715,7 @@ export class VoiceBridge {
       this.scheduleFollowUp(); return;
     }
     this.emptyDelegations = 0;
+    this.sawNonZeroInputAudio = false;
     const transcript = current;
     let followUpTo = this.protected(active) ? active.requestId : protectedId || pending.followUpTo;
     let supersedesId = pending.supersedesId;

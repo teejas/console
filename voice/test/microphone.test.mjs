@@ -246,3 +246,71 @@ test('initial capture does not wait for a device enumeration that never settles'
   try { assert.equal(acquired,true,'getUserMedia resolved, but acquire is blocked on enumerateDevices'); }
   finally { enumeration.resolve([]);await acquiring; }
 });
+
+test('MicrophoneCapture reports audio device errors, track ended, 3 s sustained mute, and capture recovery failures', async () => {
+  const time = clock(), errors = [];
+  const { Capture } = browserCapture(time);
+  const current = { muted: false, mic: null, micSender: null, micRevision: 0, cleaned: false, cancelled: false, sessionId: 'live_mic_err', pc: {}, dc: {} };
+  let nextErr = null;
+  let nextTrack = null;
+  class Media extends EventTarget {
+    async enumerateDevices() { return [device('default', 'Default'), device('builtin', 'Built-in')]; }
+    async getUserMedia() {
+      if (nextErr) { const e = nextErr; nextErr = null; throw e; }
+      nextTrack = new Track('builtin');
+      return stream(nextTrack);
+    }
+  }
+  const media = new Media();
+  const capture = new Capture({
+    mediaDevices: () => media,
+    getCurrent: () => current,
+    isLive: c => !c.muted,
+    onDevices: () => {},
+    onNotice: () => {},
+    onClientError: (errorClass, cur) => errors.push({ errorClass, sessionId: cur?.sessionId }),
+  });
+  for (const [name, expected] of [
+    ['NotAllowedError', 'mic_denied'],
+    ['NotFoundError', 'audio_device_not_found'],
+    ['NotReadableError', 'audio_device_not_readable'],
+    ['OverconstrainedError', 'audio_device_overconstrained'],
+    ['AbortError', 'audio_device_error'],
+  ]) {
+    nextErr = Object.assign(new Error('fail'), { name });
+    await assert.rejects(capture.acquire(current));
+    assert.deepEqual(errors.at(-1), { errorClass: expected, sessionId: 'live_mic_err' });
+  }
+  errors.length = 0;
+
+  // Acquire succeeds; track mute does not report before 3000 ms, reports once at 3000 ms while unmuted.
+  await capture.acquire(current);
+  current.micSender = { track: nextTrack, async replaceTrack(t) { this.track = t; } };
+  capture.syncHealth(current);
+  nextTrack.mute();
+  time.advance(2999);
+  assert.equal(errors.length, 0);
+  time.advance(1);
+  assert.deepEqual(errors, [{ errorClass: 'audio_track_muted', sessionId: 'live_mic_err' }]);
+  nextTrack.unmute();
+  // Re-mute while PTT muted must not report.
+  current.muted = true;
+  capture.syncEnabled(current);
+  nextTrack.mute();
+  time.advance(5000);
+  assert.equal(errors.length, 1);
+  nextTrack.unmute();
+  current.muted = false;
+  capture.syncEnabled(current);
+
+  // Track ended reports audio_track_ended and triggers recovery; failing recovery reports audio_capture_recovery_failed.
+  nextErr = Object.assign(new Error('busy'), { name: 'NotReadableError' });
+  nextTrack.end();
+  await flush();
+  await capture.serial;
+  await flush();
+  assert.ok(errors.some(e => e.errorClass === 'audio_track_ended'));
+  assert.ok(errors.some(e => e.errorClass === 'audio_device_not_readable'));
+  assert.ok(errors.some(e => e.errorClass === 'audio_capture_recovery_failed'));
+  capture.dispose();
+});

@@ -1410,8 +1410,33 @@ test('pending writes and inbox creation retain the same context before and after
 test('each empty transcript increments the counter, including the stalled path, without starting a span', () => {
   const telemetry = telemetryProbe(), f = fixture({ telemetry });
   for (let i = 0; i < 4; i++) { delegate(f, `empty-${i}`, 1000); f.time.advance(350); }
-  assert.deepEqual(telemetry.counters, Array.from({ length: 4 }, () => ['empty_transcript']));
+  assert.deepEqual(telemetry.counters, Array.from({ length: 4 }, () => ['empty_transcript', 1, { error_class: 'zero_input_audio' }]));
   assert.equal(telemetry.spans.length, 0); assert.equal(f.requests.length, 0);
+});
+
+test('empty_transcript distinguishes zero_input_audio from untranscribed_audio and ignores muted or zero-RMS frames', () => {
+  const telemetry = telemetryProbe(), f = fixture({ telemetry });
+  // Zero-RMS frame and muted non-zero frame still classify as zero_input_audio.
+  f.bridge.onAudioActivity({ role: 'user', rms: 0 });
+  f.bridge.onSidebandEvent({ type: 'session.input_audio.muted' });
+  f.bridge.onAudioActivity({ role: 'user', rms: 0.2 });
+  f.bridge.onSidebandEvent({ type: 'session.input_audio.unmuted' });
+  delegate(f, 'empty-zero', 1000);
+  f.time.advance(350);
+  assert.deepEqual(telemetry.counters.at(-1), ['empty_transcript', 1, { error_class: 'zero_input_audio' }]);
+  assert.equal(telemetry.logs.filter(([name]) => name === 'empty_transcript').at(-1)[1].error_class, 'zero_input_audio');
+
+  // Non-zero unmuted audio followed by empty delegation classifies as untranscribed_audio, then resets.
+  f.bridge.onAudioActivity({ role: 'user', rms: 0.08 });
+  delegate(f, 'empty-untranscribed', 2000);
+  f.time.advance(350);
+  assert.deepEqual(telemetry.counters.at(-1), ['empty_transcript', 1, { error_class: 'untranscribed_audio' }]);
+  assert.equal(telemetry.logs.filter(([name]) => name === 'empty_transcript').at(-1)[1].error_class, 'untranscribed_audio');
+
+  // Next silent delegation resets back to zero_input_audio.
+  delegate(f, 'empty-reset', 3000);
+  f.time.advance(350);
+  assert.deepEqual(telemetry.counters.at(-1), ['empty_transcript', 1, { error_class: 'zero_input_audio' }]);
 });
 
 test('an unset telemetry endpoint preserves dispatch, correlation and replies as a silent no-op', () => {

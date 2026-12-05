@@ -15,6 +15,7 @@ import { createShutdown } from './shutdown.mjs';
 import { createAvailabilityCheck } from './availability.mjs';
 import { createPttController } from './ptt-controller.mjs';
 import { helperPath, startHelper } from './ptt-helper.mjs';
+import { classifyChildProcessGone, classifyPttHelperReason, classifyRenderProcessGone, createTelemetryClient } from './telemetry-client.mjs';
 
 protocol.registerSchemesAsPrivileged([{ scheme: 'app', privileges: { standard: true, secure: true } }]);
 
@@ -47,6 +48,7 @@ let canvasController;
 let canvasWindows;
 let canvasManager;
 let canvasClient;
+let telemetryClient;
 /** @type {Promise<unknown>} */
 let saveQueue = Promise.resolve();
 
@@ -232,6 +234,8 @@ function startPttHelper({ restarted = false } = {}) {
       } else {
         const exitDetail = Number.isInteger(status.exitCode) ? ` exitCode=${status.exitCode}` : '';
         console.warn(`[ptt] helper unavailable reason=${status.reason}${exitDetail}`);
+        const errorClass = classifyPttHelperReason(status.reason);
+        if (errorClass) void telemetryClient?.report(errorClass);
       }
       helperReason = status.reason;
       state = { ...state, pttAvailable: status.available };
@@ -330,7 +334,9 @@ async function loadDashboard() {
 }
 async function requestMicrophone() {
   const status = systemPreferences.getMediaAccessStatus('microphone');
-  return status === 'granted' || (status === 'not-determined' && await systemPreferences.askForMediaAccess('microphone'));
+  const granted = status === 'granted' || (status === 'not-determined' && await systemPreferences.askForMediaAccess('microphone'));
+  if (!granted) void telemetryClient?.report('mic_os_permission_denied');
+  return granted;
 }
 
 function requestClose() {
@@ -390,6 +396,15 @@ if (!app.requestSingleInstanceLock()) {
     const savedBounds = loadWindowBounds(boundsPath);
     await loadLocalAssets();
     const voiceSession = session.fromPartition('persist:voice');
+    telemetryClient = createTelemetryClient({
+      origin: config.allowedOrigin,
+      fetchImpl: (url, init) => voiceSession.fetch(url, init),
+      onWarn: message => console.warn(message),
+    });
+    app.on('child-process-gone', (_event, details) => {
+      const errorClass = classifyChildProcessGone(details);
+      if (errorClass) void telemetryClient?.report(errorClass);
+    });
     voiceSession.protocol.handle('app', request => request.url === OFFLINE_URL
       ? new Response(offlineHtml, { headers: { 'Content-Type': 'text/html; charset=utf-8',
         'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'" } })
@@ -431,7 +446,12 @@ if (!app.requestSingleInstanceLock()) {
       dispatch({ type: 'unavailable' });
     });
     contents().on('did-finish-load', () => { applyAppearance(config.appearance.translucency); });
-    contents().on('render-process-gone', () => { pendingClose?.resolve(false); void offline(); });
+    contents().on('render-process-gone', (_event, details) => {
+      const errorClass = classifyRenderProcessGone(details);
+      if (errorClass) void telemetryClient?.report(errorClass);
+      pendingClose?.resolve(false);
+      void offline();
+    });
     contents().on('did-fail-load', (_event, code, _description, url, isMainFrame) => {
       if (isMainFrame && code !== -3 && isAllowedUrl(url, config.allowedOrigin)) void offline();
     });
@@ -456,6 +476,10 @@ if (!app.requestSingleInstanceLock()) {
       if (swc && !swc.isDestroyed()) swc.send('settings:microphones', devices);
     });
     ipcMain.on('voice:state', (event, value) => { if (trusted(event)) dispatch({ type: 'report', value }); });
+    ipcMain.on('voice:client-event', (event, value) => {
+      if (!trusted(event)) return;
+      void telemetryClient?.reportFromRenderer(value);
+    });
     ipcMain.on('voice:command-result', (event, value) => {
       if (!trusted(event) || !pendingClose || value?.id !== pendingClose.id) return;
       pendingClose.resolve(value.confirmed === true);
@@ -581,6 +605,7 @@ if (!app.requestSingleInstanceLock()) {
       ipcMain,
       getAppMetrics: () => app.getAppMetrics(),
       onLog: entry => console.warn(`[canvas] ${entry}`),
+      onClientEvent: errorClass => { void telemetryClient?.report(errorClass); },
     });
     await canvasController.init();
     canvasWindows = createCanvasWindowManager({
@@ -613,6 +638,7 @@ if (!app.requestSingleInstanceLock()) {
       onWindowsChange: refreshApplicationMenu,
       onRevealAttached: id => canvasController.revealCanvas(id),
       onLog: entry => console.warn(`[canvas] ${entry}`),
+      onClientEvent: errorClass => { void telemetryClient?.report(errorClass); },
     });
     canvasManager.setActionSubmitter(({ canvasId, body }) => (canvasClient
       ? canvasClient.submitAction(canvasId, body)
@@ -633,10 +659,12 @@ if (!app.requestSingleInstanceLock()) {
       },
       onClose: id => canvasManager.applyClose(id),
       onMissing: () => canvasManager.applyMissing(),
+      onError: () => { void telemetryClient?.report('canvas_sse_error'); },
     });
     canvasClient.start();
     await loadDashboard();
   }).catch(error => {
+    void telemetryClient?.report('app_start_failed');
     dialog.showErrorBox('Console Desktop could not start', error.message);
     readyToQuit = true;
     app.quit();

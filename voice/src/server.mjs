@@ -38,6 +38,7 @@ import { readTodoitQueue, TodoitError } from './todoit.ts';
 import { OrchestratorTransport } from './orchestrator-transport.mjs';
 import { attachSideband, buildSessionPayload, createLiveWebRTCSession, InvalidSessionInput, UpstreamError } from './openai-live.mjs';
 import { createTypedMessageHandler, truncateTypedReply } from './typed-messages.mjs';
+import { createClientEventRateLimiter, parseClientEventPayload } from './client-events.ts';
 
 const indexUrl = new URL('../public/index.html', import.meta.url);
 const maxBodyBytes = 64 * 1024;
@@ -60,7 +61,7 @@ const voiceVersion = (() => {
 })();
 const STATIC_HTTP_ROUTES = new Set((
   '/ /api/health /api/history /api/inbox /api/todoit'
-  + ' /api/assets/version /api/assets/events /api/session /api/settings /api/orch/message'
+  + ' /api/assets/version /api/assets/events /api/session /api/settings /api/orch/message /api/client-event'
   + ' /api/canvas /api/canvas/events /api/canvas/state /api/canvas/open'
   + ' /internal/notice /internal/escalation-result /internal/question'
   + ' /internal/hook/claim /internal/hook/ack /internal/hook/stop'
@@ -205,6 +206,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
         && ['acked', 'answered'].includes(inbox.state(entry)) && !entry.updates?.length
         && wasEscalationSent(stateDir, id, now(), config.escalationUpdateTtlMs));
     } });
+  const clientEventRateLimiter = createClientEventRateLimiter({ now });
   const turnStateByTerminal = new Map();
   let activeTargetAddress = null, targetState = 'unavailable', idleSettleTimer = null;
   let lastMismatchResolveMs = -Infinity, mismatchResolution = null;
@@ -1223,11 +1225,45 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
         json(res, confirmed ? 200 : 504, { ok: confirmed, closed: confirmed }); return;
       }
       const methods = { '/': 'GET', '/api/health': 'GET', '/api/history': 'GET', '/api/inbox': 'GET', '/api/todoit': 'GET',
-        '/api/assets/version': 'GET', '/api/assets/events': 'GET', '/api/session': 'POST', '/api/orch/message': 'POST' };
+        '/api/assets/version': 'GET', '/api/assets/events': 'GET', '/api/session': 'POST', '/api/orch/message': 'POST',
+        '/api/client-event': 'POST' };
       if (!Object.hasOwn(methods, pathname)) {
         req.resume(); json(res, 404, { error: 'Not found' });
       } else if (req.method !== methods[pathname]) {
         req.resume(); json(res, 405, { error: 'Method not allowed' }, { Allow: methods[pathname] });
+      } else if (pathname === '/api/client-event') {
+        if (stopping) { req.resume(); json(res, 503, { error: 'Server is shutting down' }); return; }
+        const body = await readJson(req);
+        const event = parseClientEventPayload(body);
+        if (!event) {
+          httpErrorClass = 'invalid_client_event';
+          json(res, 400, { error: 'Invalid client event' });
+          return;
+        }
+        const rate = clientEventRateLimiter.allow();
+        if (!rate.allowed) {
+          httpErrorClass = 'rate_limited';
+          telemetry.counter?.('client.event_dropped', 1, { error_class: 'rate_limited' });
+          json(res, 429, { error: 'rate_limited', retryAfterSec: rate.retryAfterSec }, { 'Retry-After': String(rate.retryAfterSec) });
+          return;
+        }
+        if (event.sessionId) sessionId = event.sessionId;
+        telemetry.log('client.error', {
+          error_class: event.errorClass,
+          'client.source': event.source,
+          ...(event.sessionId ? { 'voice.session_id': event.sessionId, correlation_id: event.sessionId } : {}),
+        });
+        telemetry.counter?.('client.error', 1, {
+          error_class: event.errorClass,
+          'client.source': event.source,
+        });
+        requestLog({
+          event: 'client.error',
+          errorClass: event.errorClass,
+          source: event.source,
+          ...(event.sessionId ? { sessionId: event.sessionId } : {}),
+        });
+        json(res, 200, { ok: true });
       } else if (pathname === '/api/orch/message') {
         const result = await typedMessageHandler.handle(req, { listener, authResult, readJson });
         if (result.requestId) requestId = result.requestId;

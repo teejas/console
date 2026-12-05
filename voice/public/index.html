@@ -919,6 +919,86 @@ function sendEvent(current, type) {
 function safeErrorTag(value) {
   return typeof value === 'string' && /^[a-z0-9_.-]{1,64}$/.test(value) ? value : 'unknown';
 }
+function reportClientEvent(errorClass, sessionId = call?.sessionId) {
+  if (typeof errorClass !== 'string' || !errorClass) return;
+  const sid = typeof sessionId === 'string' && /^[a-zA-Z0-9_.:-]{1,128}$/.test(sessionId) ? sessionId : undefined;
+  if (desktop?.reportClientEvent) {
+    try { desktop.reportClientEvent(errorClass, sid); } catch {}
+    return;
+  }
+  if (typeof fetch !== 'function') return;
+  try {
+    void Promise.resolve(fetch('/api/client-event', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ errorClass, source: 'browser', ...(sid ? { sessionId: sid } : {}) }),
+      keepalive: true,
+    })).catch(() => {});
+  } catch {}
+}
+function resetInputSilenceMonitor(current) {
+  if (!current) return;
+  current.silentSinceMs = null;
+  current.silentReported = false;
+  current.prevAudioBytesSent = null;
+  current.prevTotalAudioEnergy = null;
+}
+function stopInputSilenceMonitor(current) {
+  if (!current) return;
+  if (current.silenceTimer !== undefined && current.silenceTimer !== null) {
+    clearInterval(current.silenceTimer);
+    current.silenceTimer = null;
+  }
+  resetInputSilenceMonitor(current);
+}
+async function pollInputSilence(current) {
+  if (!current || call !== current || current.cleaned || phase !== 'connected' || current.muted || !current.pc?.getStats) {
+    if (current) { current.silentSinceMs = null; current.prevAudioBytesSent = null; current.prevTotalAudioEnergy = null; }
+    return;
+  }
+  let stats;
+  try { stats = await current.pc.getStats(); } catch { return; }
+  if (call !== current || current.cleaned || phase !== 'connected' || current.muted) return;
+  const reports = typeof stats?.values === 'function' ? [...stats.values()] : Array.isArray(stats) ? stats : [];
+  const audioOut = reports.find(r => r && r.type === 'outbound-rtp' && (r.kind === 'audio' || r.mediaType === 'audio'));
+  const audioSource = (audioOut?.mediaSourceId
+    ? reports.find(r => r && r.id === audioOut.mediaSourceId && r.type === 'media-source' && r.kind === 'audio')
+    : null)
+    || reports.find(r => r && r.type === 'media-source' && r.kind === 'audio');
+  if (!audioSource && !audioOut) return;
+  let sourceSilent = null;
+  if (audioSource) {
+    const hasLevel = typeof audioSource.audioLevel === 'number' && Number.isFinite(audioSource.audioLevel);
+    const hasEnergy = typeof audioSource.totalAudioEnergy === 'number' && Number.isFinite(audioSource.totalAudioEnergy);
+    if (hasLevel) {
+      sourceSilent = audioSource.audioLevel === 0;
+    } else if (hasEnergy && current.prevTotalAudioEnergy !== null) {
+      sourceSilent = audioSource.totalAudioEnergy <= current.prevTotalAudioEnergy;
+    }
+    if (hasEnergy) current.prevTotalAudioEnergy = audioSource.totalAudioEnergy;
+  }
+  let rtpFlat = false;
+  if (audioOut && typeof audioOut.bytesSent === 'number' && Number.isFinite(audioOut.bytesSent)) {
+    rtpFlat = current.prevAudioBytesSent !== null && audioOut.bytesSent <= current.prevAudioBytesSent;
+    current.prevAudioBytesSent = audioOut.bytesSent;
+  }
+  const isSilent = sourceSilent === true || rtpFlat;
+  if (isSilent) {
+    const nowMs = Date.now();
+    if (current.silentSinceMs === null || current.silentSinceMs === undefined) current.silentSinceMs = nowMs;
+    if (!current.silentReported && nowMs - current.silentSinceMs >= 5000) {
+      current.silentReported = true;
+      reportClientEvent('audio_input_silent', current.sessionId);
+    }
+  } else {
+    current.silentSinceMs = null;
+  }
+}
+function startInputSilenceMonitor(current) {
+  if (!current || current.cleaned || current.silenceTimer != null || typeof current.pc?.getStats !== 'function') return;
+  resetInputSilenceMonitor(current);
+  current.silenceTimer = setInterval(() => { void pollInputSilence(current); }, 1000);
+}
 function closeViaServer(current, beacon = false) {
   if (serverMode !== 'client' || !current.sessionId || current.closedEvent) return;
   const url = `/api/session/${encodeURIComponent(current.sessionId)}/close`;
@@ -958,7 +1038,10 @@ async function pollServerStatus(current) {
     if (call !== current || status.state !== 'ended') return;
     current.serverEnded = true;
     current.serverConfirmed = status.closed === true;
-    if (!status.closed) sendEvent(current, 'session.close');
+    if (!status.closed) {
+      reportClientEvent('close_unconfirmed', current.sessionId);
+      sendEvent(current, 'session.close');
+    }
     cleanup(current);
     if (Number.isFinite(status.usageSeconds)) updateUsage(status.usageSeconds);
     setPhase('idle', status.closed ? 'Disconnected · server closure confirmed' : 'Disconnected · closure unconfirmed');
@@ -976,6 +1059,7 @@ function onEvent(current, event) {
     current.startedWaiters.clear();
     if (phase === 'connecting' && !current.cancelled) setPhase('connected', 'Connected');
     microphoneCapture.syncHealth(current);
+    startInputSilenceMonitor(current);
     void microphoneCapture.refresh(true);
     $('delegation').textContent = 'Listening';
   }
@@ -1033,7 +1117,11 @@ function waitForIce(current) {
       error ? reject(error) : resolve();
     };
     const changed = () => { if (current.pc.iceGatheringState === 'complete') done(); };
-    const timer = setTimeout(() => done(new Error('ICE gathering timed out')), 10000);
+    const timer = setTimeout(() => {
+      const error = new Error('ICE gathering timed out');
+      error.clientErrorClass = 'ice_timeout';
+      done(error);
+    }, 10000);
     current.cancelIce = () => done(new Error('Connection cancelled'));
     current.pc.addEventListener('icegatheringstatechange', changed);
     changed();
@@ -1042,7 +1130,11 @@ function waitForIce(current) {
 function waitForChannel(current) {
   if (current.dc.readyState === 'open') return Promise.resolve();
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => done(new Error('Data channel timed out')), 10000);
+    const timer = setTimeout(() => {
+      const error = new Error('Data channel timed out');
+      error.clientErrorClass = 'data_channel_timeout';
+      done(error);
+    }, 10000);
     const done = error => {
       clearTimeout(timer); current.channelReady = null;
       error ? reject(error) : resolve();
@@ -1057,6 +1149,7 @@ function cleanup(current) {
   }
   if (current.cleaned) return;
   stopEarcons(current);
+  stopInputSilenceMonitor(current);
   current.cleaned = true; finishCaptionTurn(current);
   try { microphoneCapture.detach(current); } catch (error) { console.warn('Microphone watcher cleanup failed', error); }
   $('microphoneNotice').textContent = ''; $('microphoneNotice').hidden = true;
@@ -1108,17 +1201,28 @@ async function disconnectCall(current) {
   cleanup(current);
   if (!call && !current.serverEnded) {
     setPhase('idle', event ? 'Disconnected · session.closed confirmed' : 'Disconnected · close unconfirmed');
-    if (!event) $('notice').textContent = 'Session start or close acknowledgement timed out. Local audio stopped; billing termination is unconfirmed.';
+    if (!event) {
+      reportClientEvent('close_unconfirmed', current.sessionId);
+      $('notice').textContent = 'Session start or close acknowledgement timed out. Local audio stopped; billing termination is unconfirmed.';
+    }
   }
   return { closed: !!event || current.serverConfirmed === true };
 }
 // Owns capture only; session, data channel and speaker audio stay on the same peer.
 class MicrophoneCapture {
-  constructor({ mediaDevices, getCurrent, isLive, onDevices, onNotice, setTimer = setTimeout.bind(globalThis), clearTimer = clearTimeout.bind(globalThis) }) {
-    Object.assign(this, { mediaDevices, getCurrent, isLive, onDevices, onNotice, setTimer, clearTimer });
+  constructor({ mediaDevices, getCurrent, isLive, onDevices, onNotice, onClientError = () => {}, setTimer = setTimeout.bind(globalThis), clearTimer = clearTimeout.bind(globalThis) }) {
+    Object.assign(this, { mediaDevices, getCurrent, isLive, onDevices, onNotice, onClientError, setTimer, clearTimer });
     this.selectedId = 'default'; this.devices = []; this.defaultSignature = null;
     this.deviceSource = null; this.deviceListener = null; this.changeTimer = null;
     this.refreshRevision = 0; this.selectionRevision = 0; this.serial = Promise.resolve(); this.disposed = false;
+  }
+  classifyMediaError(error) {
+    const name = error?.name;
+    if (name === 'NotAllowedError' || name === 'PermissionDeniedError') return 'mic_denied';
+    if (name === 'NotFoundError') return 'audio_device_not_found';
+    if (name === 'NotReadableError') return 'audio_device_not_readable';
+    if (name === 'OverconstrainedError') return 'audio_device_overconstrained';
+    return 'audio_device_error';
   }
   valid(current) { return !!current && !this.disposed && current === this.getCurrent() && !current?.cancelled && !current?.cleaned; }
   listen() {
@@ -1181,17 +1285,28 @@ class MicrophoneCapture {
   stop(stream) { for (const track of stream?.getTracks?.() || []) if (track.readyState !== 'ended') track.stop(); }
   unwatch(current) {
     this.clearTimer(current.micMuteTimer); current.micMuteTimer = null;
+    this.clearTimer(current.micMuteReportTimer); current.micMuteReportTimer = null;
+    current.micMuteReported = false;
     if (current.micWatch) for (const [name, fn] of Object.entries(current.micWatch.listeners)) current.micWatch.track.removeEventListener?.(name, fn);
     current.micWatch = null;
+  }
+  reportTrackEnded(current, track) {
+    if (!track || current.micEndedReportedTrack === track) return;
+    current.micEndedReportedTrack = track;
+    this.onClientError('audio_track_ended', current);
   }
   watch(current) {
     this.unwatch(current);
     const track = current.mic?.getAudioTracks?.()[0];
     if (!track) return;
     const listeners = {
-      ended: () => { if (this.valid(current)) void this.recover(current); },
+      ended: () => { if (this.valid(current)) { this.reportTrackEnded(current, track); void this.recover(current); } },
       mute: () => this.syncHealth(current),
-      unmute: () => { this.clearTimer(current.micMuteTimer); current.micMuteTimer = null; },
+      unmute: () => {
+        this.clearTimer(current.micMuteTimer); current.micMuteTimer = null;
+        this.clearTimer(current.micMuteReportTimer); current.micMuteReportTimer = null;
+        current.micMuteReported = false;
+      },
     };
     current.micWatch = { track, listeners };
     for (const [name, fn] of Object.entries(listeners)) track.addEventListener?.(name, fn);
@@ -1207,19 +1322,35 @@ class MicrophoneCapture {
     const watching = current.mic?.getAudioTracks?.()[0];
     if (current.micMuteTimer && watching?.muted && watching.readyState !== 'ended' && this.valid(current) && this.isLive(current)) return;
     this.clearTimer(current.micMuteTimer); current.micMuteTimer = null;
+    this.clearTimer(current.micMuteReportTimer); current.micMuteReportTimer = null;
     if (!this.valid(current) || !current.micSender) return;
     const track = current.mic?.getAudioTracks?.()[0];
-    if (track?.readyState === 'ended') { void this.recover(current); return; }
+    if (track?.readyState === 'ended') { this.reportTrackEnded(current, track); void this.recover(current); return; }
     // Track.muted is source failure; enabled=false is intentional PTT privacy.
-    if (track?.muted && this.isLive(current)) current.micMuteTimer = this.setTimer(() => {
-      current.micMuteTimer = null;
-      if (this.valid(current) && current.mic?.getAudioTracks?.()[0] === track && track.muted && this.isLive(current)) void this.recover(current);
-    }, 5000);
+    if (track?.muted && this.isLive(current)) {
+      if (!current.micMuteReported) {
+        current.micMuteReportTimer = this.setTimer(() => {
+          current.micMuteReportTimer = null;
+          if (this.valid(current) && current.mic?.getAudioTracks?.()[0] === track && track.muted && this.isLive(current)) {
+            current.micMuteReported = true;
+            this.onClientError('audio_track_muted', current);
+          }
+        }, 3000);
+      }
+      current.micMuteTimer = this.setTimer(() => {
+        current.micMuteTimer = null;
+        if (this.valid(current) && current.mic?.getAudioTracks?.()[0] === track && track.muted && this.isLive(current)) void this.recover(current);
+      }, 5000);
+    }
   }
   recover(current) {
     if (!this.valid(current) || current.micRecovering) return;
     if (current.micSwapPending) return current.micSwapPending;
-    if (current.micRecoveryUsed) { this.onNotice('Mic lost. Select another microphone or reconnect.'); return; }
+    if (current.micRecoveryUsed) {
+      this.onClientError('audio_capture_recovery_failed', current);
+      this.onNotice('Mic lost. Select another microphone or reconnect.');
+      return;
+    }
     current.micRecoveryUsed = true;
     current.micRecovering = true;
     return this.swap(current, 'Microphone recovered.').finally(() => { current.micRecovering = false; });
@@ -1230,7 +1361,13 @@ class MicrophoneCapture {
       const revision = this.selectionRevision;
       let opened;
       try { opened = await this.open(this.selectedId, () => this.valid(current) && revision === this.selectionRevision); }
-      catch (error) { if (!this.valid(current)) return null; if (revision !== this.selectionRevision) continue; throw error; }
+      catch (error) {
+        if (!this.valid(current)) return null;
+        if (revision !== this.selectionRevision) continue;
+        if (error && typeof error === 'object') error.clientErrorReported = true;
+        this.onClientError(this.classifyMediaError(error), current);
+        throw error;
+      }
       if (!this.valid(current) || revision !== this.selectionRevision) { this.stop(opened.stream); if (!this.valid(current)) return null; continue; }
       for (const track of opened.stream.getAudioTracks()) track.enabled = !current.muted;
       current.micCandidate = opened.stream;
@@ -1296,9 +1433,15 @@ class MicrophoneCapture {
         this.adopt(current, opened);
         if (revision === current.micRevision) this.onNotice(opened.fallback ? 'Selected microphone unavailable. Using System default.' : notice);
         return true;
-      } catch {
+      } catch (error) {
         this.stop(opened?.stream); current.micCandidate = null;
-        if (this.valid(current) && revision === current.micRevision) this.onNotice('Mic lost. Select another microphone or reconnect.');
+        if (this.valid(current) && revision === current.micRevision) {
+          if (['NotAllowedError', 'PermissionDeniedError', 'NotFoundError', 'NotReadableError', 'OverconstrainedError', 'AbortError'].includes(error?.name)) {
+            this.onClientError(this.classifyMediaError(error), current);
+          }
+          this.onClientError('audio_capture_recovery_failed', current);
+          this.onNotice('Mic lost. Select another microphone or reconnect.');
+        }
         return false;
       }
     });
@@ -1336,6 +1479,7 @@ const microphoneCapture = new MicrophoneCapture({ mediaDevices: () => navigator.
   getCurrent: () => call, isLive: current => phase === 'connected' && !current.muted,
   onDevices: devices => desktop?.reportMicrophones?.(devices),
   onNotice: message => { $('microphoneNotice').textContent = message; $('microphoneNotice').hidden = !message; },
+  onClientError: (errorClass, current) => reportClientEvent(errorClass, current?.sessionId),
 });
 let microphoneSettingsReady = null, microphoneSettingsVersion = 0;
 void microphoneCapture.refresh();
@@ -1353,15 +1497,27 @@ async function connect() {
   try {
     // Unlock audio synchronously in the tap, before awaiting microphone permission.
     const AudioContextImpl = window.AudioContext || window.webkitAudioContext;
-    current.context = new AudioContextImpl();
-    void current.context.resume().catch(() => { $('notice').textContent = 'Tap the page if audio is paused.'; });
+    try {
+      current.context = new AudioContextImpl();
+    } catch (error) {
+      reportClientEvent('audio_context_failed', current.sessionId);
+      if (error && typeof error === 'object') error.clientErrorReported = true;
+      throw error;
+    }
+    void current.context.resume().catch(() => {
+      reportClientEvent('audio_context_failed', current.sessionId);
+      $('notice').textContent = 'Tap the page if audio is paused.';
+    });
     const silent = current.context.createGain(); silent.gain.value = 0;
     const destination = current.context.createMediaStreamDestination();
     current.unlockSource = current.context.createOscillator();
     current.unlockSource.connect(silent); silent.connect(destination); current.unlockSource.start();
     current.nodes.push(silent, destination); current.unlockStream = destination.stream;
     audio.srcObject = destination.stream;
-    void audio.play().catch(() => { $('notice').textContent = 'Tap the page to play assistant audio.'; });
+    void audio.play().catch(() => {
+      reportClientEvent('autoplay_blocked', current.sessionId);
+      $('notice').textContent = 'Tap the page to play assistant audio.';
+    });
     if (microphoneSettingsReady) await microphoneSettingsReady;
     const mic = await microphoneCapture.acquire(current);
     if (!mic) return;
@@ -1373,7 +1529,10 @@ async function connect() {
       if (call !== current) return;
       current.remoteStream = new MediaStream([event.track]);
       audio.srcObject = current.remoteStream;
-      void audio.play().catch(() => { $('notice').textContent = 'Tap anywhere on the page to play assistant audio.'; });
+      void audio.play().catch(() => {
+        reportClientEvent('autoplay_blocked', current.sessionId);
+        $('notice').textContent = 'Tap anywhere on the page to play assistant audio.';
+      });
       try { current.unlockSource.stop(); } catch {}
       for (const track of current.unlockStream.getTracks()) track.stop();
     };
@@ -1391,12 +1550,14 @@ async function connect() {
     };
     current.dc.onclose = () => {
       if (call !== current || current.closedEvent || phase === 'closing') return;
+      reportClientEvent('data_channel_closed', current.sessionId);
       $('notice').textContent = 'Data channel closed before session.closed. Billing termination is unconfirmed.';
       closeViaServer(current);
       cleanup(current); setPhase('idle', 'Disconnected · close unconfirmed');
     };
     current.pc.onconnectionstatechange = () => {
       if (call === current && current.pc.connectionState === 'failed' && phase !== 'closing') {
+        reportClientEvent('webrtc_failed', current.sessionId);
         void disconnect();
       }
     };
@@ -1427,9 +1588,18 @@ async function connect() {
     if (call !== current || current.cancelled) return;
     const started = await waitForStarted(current, 10000);
     if (call !== current || current.cancelled) return;
-    if (started?.type !== 'session.started') throw new Error('Session start timed out');
-  } catch {
+    if (started?.type !== 'session.started') {
+      const error = new Error('Session start timed out');
+      error.clientErrorClass = 'session_start_timeout';
+      throw error;
+    }
+  } catch (error) {
     if (call !== current || current.cancelled) return;
+    if (error?.clientErrorClass) {
+      reportClientEvent(error.clientErrorClass, current.sessionId);
+    } else if (!error?.clientErrorReported && !current.brokerFailure) {
+      reportClientEvent('webrtc_failed', current.sessionId);
+    }
     if (current.sessionId) {
       $('notice').textContent = 'Connection failed after session creation. Attempting graceful close…';
       await disconnect();
@@ -1448,9 +1618,11 @@ $('disconnect').addEventListener('click', () => { void disconnect(); });
 function setMicMuted(muted, pttActive = false, latched = false) {
   if (!call || phase !== 'connected' || typeof muted !== 'boolean') return;
   if (!muted) stopEarcons(call);
+  const wasMuted = call.muted;
   call.muted = muted;
   call.pttActive = !muted && pttActive;
   call.latched = !muted && latched;
+  if (wasMuted !== muted) resetInputSilenceMonitor(call);
   microphoneCapture.syncEnabled(call);
   sendEvent(call, muted ? 'session.input_audio.mute' : 'session.input_audio.unmute');
   $('mute').textContent = muted ? 'Unmute Mic' : latched ? 'Mute Mic (latched)' : 'Mute Mic';
@@ -1517,6 +1689,7 @@ window.addEventListener('pagehide', () => {
   assetEvents?.close(); clearInterval(assetPollTimer); clearTimeout(dashboardReloadTimer); clearInterval(askPollTimer); askPollTimer = null;
   if (!call) return;
   const current = call;
+  stopInputSilenceMonitor(current);
   sendEvent(current, 'session.close');
   closeViaServer(current, true);
   current.cancelled = true;
