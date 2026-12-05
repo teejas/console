@@ -783,3 +783,18 @@ test('failed mic state reports do not block later PTT state reports', async () =
   vm.runInContext(`call = { sessionId: 'live_mic_retry', started: true, muted: true, nodes: [], mic: { getAudioTracks: () => [] }, dc: { readyState: 'open', send() {} } }; setPhase('connected', 'Connected'); setMicMuted(false, true); setMicMuted(true);`, b.context);
   await new Promise(setImmediate); assert.deepEqual(reports, [{ latched: false }, { latched: false }]);
 });
+
+test('a stalled mic state report times out so later PTT reports can proceed', async () => {
+  const b = await browserFixture({ desktop: true });
+  const controllers = [], reports = [];
+  b.context.AbortSignal = { timeout: ms => { assert.equal(ms, 5000); const controller = new AbortController(); controllers.push(controller); return controller.signal; } };
+  b.context.fetch = (_url, init) => {
+    reports.push(JSON.parse(init.body));
+    if (reports.length > 1) return Promise.resolve(new Response('{}'));
+    return new Promise((_resolve, reject) => init.signal?.addEventListener('abort', () => reject(init.signal.reason)));
+  };
+  vm.runInContext(`call = { sessionId: 'live_mic_stall', started: true, muted: true, nodes: [], mic: { getAudioTracks: () => [] }, dc: { readyState: 'open', send() {} } }; setPhase('connected', 'Connected'); setMicMuted(false, true); setMicMuted(true);`, b.context);
+  await new Promise(setImmediate);
+  assert.equal(controllers.length, 1); controllers[0].abort();
+  await new Promise(setImmediate); assert.equal(reports.length, 2);
+});

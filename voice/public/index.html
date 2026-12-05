@@ -1650,7 +1650,7 @@ function setMicMuted(muted, pttActive = false, latched = false) {
     const current = call, state = { latched: call.latched };
     current.micStateReport = Promise.resolve(current.micStateReport).catch(() => {}).then(() =>
       fetch(`/api/session/${encodeURIComponent(current.sessionId)}/mic-state`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(state),
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(state), signal: AbortSignal.timeout(5000),
       })).catch(() => {});
   }
   reportDesktopState();
