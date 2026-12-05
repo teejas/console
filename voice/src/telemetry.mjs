@@ -1,6 +1,6 @@
 // Best-effort, local OTLP/HTTP JSON via the lean OpenTelemetry JS SDK.
 // Lazy-loaded only when a valid loopback endpoint is configured; fail-open if absent.
-import { containsSecret } from './secret-redaction.mjs';
+import { containsSecret, redactSecrets, SECRET_TOKEN_PATTERNS } from './secret-redaction.mjs';
 import { randomBytes } from 'node:crypto';
 import http from 'node:http';
 import https from 'node:https';
@@ -10,6 +10,7 @@ export const SAFE_ATTRIBUTE_KEYS = Object.freeze([
   'service.name', 'service.version', 'service.namespace', 'deployment.environment',
   'telemetry.sdk.name', 'telemetry.sdk.language', 'telemetry.sdk.version', 'host.arch', 'os.type',
   'correlation_id', 'orch.session_id', 'voice.request_id', 'executor.run_id',
+  'voice.session_id', 'voice.turn.role',
   'executor.transport', 'executor.harness', 'executor.status', 'model', 'tool_name_safe',
   'bash_command_class', 'error_class', 'http.status_code', 'event.name',
   'input_tokens', 'output_tokens', 'cache_read_tokens', 'total_tokens',
@@ -23,12 +24,24 @@ export const SAFE_ATTRIBUTE_KEYS = Object.freeze([
 ]);
 const allowed = new Set(SAFE_ATTRIBUTE_KEYS);
 const attributionEnums = {
+  'voice.turn.role': new Set(['user', 'assistant']),
   floor_blocked_reason: new Set(['pending_delegation', 'user_audio', 'user_transcript', 'assistant_audio', 'assistant_transcript', 'idle']),
   input_mode: new Set(['ptt', 'hands_free']),
 };
 const attributionNumbers = new Set(['outbox_depth', 'ms_since_draining', 'orch_handback_ms', 'orch_work_ms', 'secretary_return_ms']);
 const identifier = /^[a-zA-Z0-9_.:/+-]{1,128}(?![\s\S])/;
 const signalName = /^[a-zA-Z][a-zA-Z0-9_.-]{0,63}(?![\s\S])/;
+export const TRANSCRIPT_BODY_MAX_BYTES = 8192;
+// A whole JWT must be removed before the base64-secret rule can match a component.
+const transcriptJwtPattern = new RegExp(SECRET_TOKEN_PATTERNS[7], 'g');
+function transcriptBody(text) {
+  const redacted = redactSecrets(text.replace(transcriptJwtPattern, '[redacted]'));
+  const bytes = Buffer.from(redacted, 'utf8');
+  if (bytes.length <= TRANSCRIPT_BODY_MAX_BYTES) return redacted;
+  let end = TRANSCRIPT_BODY_MAX_BYTES;
+  while ((bytes[end] & 0xc0) === 0x80) end--;
+  return bytes.subarray(0, end).toString('utf8');
+}
 const EXPORT_RESULT_SUCCESS = 0;
 const MAX_COUNTERS = 256;
 const SCOPE_NAME = 'console.voice';
@@ -383,7 +396,7 @@ export function createTelemetry({
       instrument.add(value, safeAttributes(attrs));
       return true;
     },
-    /** @param {string} name @param {Record<string, any>} [attrs] @param {{ traceparent?: string }} [context] */
+    /** @param {string} name @param {Record<string, any>} [attrs] @param {{ traceparent?: string, body?: string }} [context] */
     log(name, attrs = {}, context = {}) {
       if (!signalName.test(name) || containsSecret(name)) return false;
       if (closed) return false;
@@ -391,9 +404,14 @@ export function createTelemetry({
       const logCtx = parsed
         ? trace.setSpanContext(ROOT_CONTEXT, { ...parsed, isRemote: true })
         : ROOT_CONTEXT;
+      const attributes = safeAttributes({ ...attrs, 'event.name': name });
+      const transcript = name === 'voice.transcript';
+      if (transcript && (typeof context?.body !== 'string' || !context.body.trim()
+          || typeof attrs?.['voice.session_id'] !== 'string' || !attributes['voice.session_id']
+          || !attributes['voice.turn.role'])) return false;
       logger.emit({
-        body: '',
-        attributes: safeAttributes({ ...attrs, 'event.name': name }),
+        body: transcript ? transcriptBody(context.body) : '',
+        attributes,
         context: logCtx,
       });
       return true;

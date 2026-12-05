@@ -218,7 +218,11 @@ test('the real late-reply endpoint emits a child span in the stored request trac
     const original = receiver.received.find(signal => signal.name === 'voice.request').record;
     const reply = receiver.received.find(signal => signal.name === 'voice.reply').record;
     assert.equal(reply.traceId, original.traceId); assert.equal(reply.parentSpanId, original.spanId);
-    const wire = JSON.stringify(receiver.received);
+    const transcript = receiver.received.find(signal => signal.type === 'log' && signal.name === 'voice.transcript');
+    assert.equal(transcript.record.body.stringValue, 'Fake request.');
+    const metadata = structuredClone(receiver.received);
+    for (const signal of metadata) if (signal.type === 'log' && signal.name === 'voice.transcript') signal.record.body = { stringValue: '' };
+    const wire = JSON.stringify(metadata);
     for (const text of ['Fake request.', 'Fake answer.', 'fake-monitoring-api-key', 'fake-monitoring-hook-token']) {
       assert.equal(wire.includes(text), false);
     }

@@ -375,6 +375,12 @@ export class VoiceBridge {
     if (['session.input_transcript.delta', 'session.output_transcript.delta'].includes(event.type)) {
       this.updateTranscriptRetention();
       const result = this.transcript.push(event);
+      if (result.accepted && event.delta.trim()) {
+        this.telemetry?.log('voice.transcript', {
+          'voice.session_id': this.sessionId,
+          'voice.turn.role': event.type === 'session.input_transcript.delta' ? 'user' : 'assistant',
+        }, { body: event.delta });
+      }
       if (!result.accepted && !this.transcriptRejectReasons.has(result.reason)) {
         this.transcriptRejectReasons.add(result.reason);
         this.record('transcript_rejected', this.inFlight?.requestId, { reason: result.reason,

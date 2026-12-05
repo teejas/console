@@ -1331,6 +1331,22 @@
       "source": "voice/src/question-session.mjs",
       "status": "pending",
       "reason": "Question outcomes are recorded in the private JSONL log; OTLP wiring is pending."
+    },
+    {
+      "id": "voice.transcript",
+      "component": "voice.transcript",
+      "kind": "transcript_log",
+      "source": "voice/src/bridge.mjs",
+      "status": "covered",
+      "scenario": "voice-transcript",
+      "signal": {
+        "type": "log",
+        "name": "voice.transcript",
+        "attributes": {
+          "voice.session_id": "fake-monitoring-session",
+          "voice.turn.role": "user"
+        }
+      }
     }
   ]
 }

@@ -931,9 +931,19 @@ async function mockTelemetry(t) {
   return { telemetry, spans, metrics, logs, payloads, bus, flush: () => telemetry.flush() };
 }
 const spanAttributes = span => Object.fromEntries(span.attributes.map(item => [item.key, Object.values(item.value)[0]]));
+function withoutTranscriptBodies(payloads) {
+  const metadata = structuredClone(payloads);
+  for (const payload of metadata) for (const resource of payload.resourceLogs ?? []) for (const scope of resource.scopeLogs ?? []) {
+    for (const record of scope.logRecords) {
+      if (record.attributes.some(a => a.key === 'event.name' && a.value.stringValue === 'voice.transcript')) record.body = { stringValue: '' };
+    }
+  }
+  return metadata;
+}
+
 const orchIdentity = { sessionId: 'fake-orch-session', terminalId: 'fake-orch', interactivePid: 42 };
 
-test('Stop session joins the request span and JSONL context, with only allowlisted metadata on the wire', async t => {
+test('Stop session joins the request span and JSONL context, with transcript text confined to its log body', async t => {
   const sink = await mockTelemetry(t), f = await fixture(t, { telemetry: sink.telemetry });
   await f.create(); const request = await f.delegate();
   const entry = readInbox(f.stateDir).get(request.requestId), context = parseTraceparent(entry.traceparent);
@@ -963,9 +973,13 @@ test('Stop session joins the request span and JSONL context, with only allowlist
     if (['hook_accepted', 'request.finished', 'request.completed'].includes(event)) assert.equal(row['orch.session_id'], orchIdentity.sessionId);
   }
   const wire = JSON.stringify(sink.payloads);
-  for (const privateText of [body.message, body.transcript, body.token, 'PRIVATE_ENV', apiKey, hookToken, request.text, 'What is next?']) {
+  for (const privateText of [body.message, body.transcript, body.token, 'PRIVATE_ENV', apiKey, hookToken, request.text]) {
     assert.equal(wire.includes(privateText), false, privateText);
   }
+  const transcriptLogs = sink.logs.filter(record => record.attributes.some(a => a.key === 'event.name' && a.value.stringValue === 'voice.transcript'));
+  assert.equal(transcriptLogs.length, 1);
+  assert.equal(transcriptLogs[0].body.stringValue, 'What is next?');
+  assert.equal(JSON.stringify(withoutTranscriptBodies(sink.payloads)).includes('What is next?'), false);
   assert.equal((await (await f.hook(body)).json()).duplicate, true);
   await sink.flush();
   assert.equal(requestSpans().length, 1);
@@ -1035,7 +1049,7 @@ for (const lateAfter of ['answer_timeout', 'session_closed']) {
   });
 }
 
-test('voice.reply.delivery joins the voice.request trace end to end over OTLP without leaking reply text', async t => {
+test('voice.reply.delivery joins the request trace and carries spoken assistant text only in its transcript body', async t => {
   const sink = await mockTelemetry(t);
   const f = await fixture(t, {
     telemetry: sink.telemetry,
@@ -1064,7 +1078,10 @@ test('voice.reply.delivery joins the voice.request trace end to end over OTLP wi
   assert.ok(attrs.duration_ms >= 0);
   assert.ok(sink.metrics.some(metric => metric.name === 'reply_outbox_enqueued'));
   assert.ok(sink.logs.some(record => record.attributes?.some(a => a.key === 'event.name' && a.value?.stringValue === 'reply.draining')));
-  assert.equal(JSON.stringify(sink.payloads).includes('Confidential deployment result'), false);
+  const spoken = sink.logs.find(record => record.body?.stringValue === 'Confidential deployment result.');
+  assert.ok(spoken);
+  assert.ok(spoken.attributes.some(a => a.key === 'voice.turn.role' && a.value.stringValue === 'assistant'));
+  assert.equal(JSON.stringify(withoutTranscriptBodies(sink.payloads)).includes('Confidential deployment result'), false);
 });
 
 async function spawnServerForSigterm(t, otlpEndpoint) {

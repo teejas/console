@@ -231,8 +231,12 @@ docker compose -f compose.yaml down -v
   - **All signals (scope):** drop `scope.attributes` (`set(scope.attributes, nil)`);
     normalize non-identifier or secret-shaped `scope.name` to `"redacted.scope"`
     and clear non-identifier or secret-shaped `scope.version`.
-  - **Logs:** blank `log.body` (`""`), normalize non-identifier or secret-shaped
-    `log.event_name` to `"redacted.event"`, and clear non-standard `log.severity_text`.
+  - **Logs:** keep string bodies only for `event.name=voice.transcript`, with
+    string `voice.session_id` and a `voice.turn.role` of `user` or `assistant`.
+    Redact the same secret regex set as `blocked_values`, then cap at 8,192 UTF-8
+    bytes without splitting a character. All other bodies are blank (`""`).
+    Normalize non-identifier or secret-shaped `log.event_name` to
+    `"redacted.event"`, and clear non-standard `log.severity_text`.
   - **Traces:** drop `span.links` (including span-link attributes), clear
     `span.status.message` and `span.trace_state`, and normalize non-identifier or
     secret-shaped `span.name` (`"redacted.span"`) and `spanevent.name` (`"redacted.event"`).
@@ -388,10 +392,11 @@ totals survive multi-interval collector outages without losing counts; query
 across time buckets). `server.mjs` also writes a rate-limited local JSONL
 summary (`telemetry.dropped`, at most once per 60 s per `error_class`).
 
-Log bodies are always blank. Names must be static identifiers, and attributes
-must be allowlisted scalar metadata (`SAFE_ATTRIBUTE_KEYS`, kept in parity with
-`otelcol.yaml`): no free text, nested objects, prompts, transcripts, replies,
-ambient `OTEL_RESOURCE_ATTRIBUTES`, or credentials.
+Log bodies are blank except for the explicit `voice.transcript` event described
+below. Names must be static identifiers, and attributes must be allowlisted scalar
+metadata (`SAFE_ATTRIBUTE_KEYS`, kept in parity with `otelcol.yaml`): free text,
+prompts, transcripts, replies, nested objects, and credentials stay out of attributes.
+Ambient `OTEL_RESOURCE_ATTRIBUTES` are not exported.
 
 ```js
 import { createTelemetry } from './voice/src/telemetry.mjs';
@@ -497,12 +502,62 @@ probe through the running `otelcol-contrib 0.166.0` container placing fake
 sensitive values (including `xoxb-...`, 40-char AWS-secret shapes, `sk-...`, and
 free text) on every covered surface — scope attributes/names, log body/event_name,
 span name/status/links/events, metric name/description/metadata/exemplars, and
-allowlisted/disallowed attributes — and confirm none survive into OpenObserve.
+allowlisted/disallowed attributes — and confirm credentials never survive into
+OpenObserve. Safe text should survive only in tagged voice transcript bodies.
 After live wiring, check a fake request by correlation ID in Logs, follow its
-trace in Traces, and verify that secret/content fields and nonempty log bodies
-never survive. Then export the configured dashboards/alerts from the UI as a
+trace in Traces, and verify that secret/content attributes and non-transcript
+log bodies never survive; transcript bodies must retain safe speech text with
+secrets redacted and the byte cap enforced. Then export the configured dashboards/alerts from the UI as a
 deployment-specific backup. Imports and alerts have not been activated by this
 milestone.
+
+## Local transcript log bodies
+
+Accepted `session.input_transcript.delta` and `session.output_transcript.delta`
+events now emit `voice.transcript` through the existing voice telemetry logger.
+Each log body contains that accepted transcript chunk, with `voice.session_id`
+and `voice.turn.role` (`user` or `assistant`) as allowlisted attributes. Invalid,
+future-dated, duplicate, empty, and post-close events are not exported. The source
+is the spoken transcript, including ordinary assistant speech and question answers,
+rather than unspoken orchestrator reply text. Upstream speech can arrive in deltas,
+so one utterance may span multiple records; filter by session and role to read it.
+The source private JSONL logger still receives metadata only.
+
+The producer redacts secrets before enqueuing the OTLP log and truncates to at most
+8,192 UTF-8 bytes. The collector repeats body redaction independently using the
+same regex set as `blocked_values`: Bearer tokens, `sk-`, GitHub tokens, Slack tokens,
+AWS access-key IDs and 40-character base64-shaped secrets, and JWTs. JWTs are scrubbed
+before their components can match a base64-secret rule, and a second base64 pass
+catches adjacent secrets that share a delimiter. Redaction runs before truncation,
+including when a secret crosses the byte limit. Collector `Substring(..., true)`
+keeps the cap UTF-8 safe in the pinned [0.166.0 implementation](https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/v0.166.0/pkg/ottl/ottlfuncs/func_substring.go).
+Every non-transcript or malformed transcript body is blanked. The attribute
+allowlist still excludes free text.
+
+Storage is local: the producer permits only a loopback OTLP endpoint; the collector
+exports to the Compose stack's OpenObserve, published at `127.0.0.1:5080`. No external
+transcript exporter is added. Sanitized transcripts persist in the local
+`openobserve_data` volume and may wait in `otelcol_queue` during exporter retries.
+The configured OpenObserve retention is 30 days
+(`ZO_COMPACT_DATA_RETENTION_DAYS=30`), with deletion handled by its compactor.
+
+To purge persisted transcripts and pending queued copies, first stop the voice
+producer or disable its OTLP export using the approved service procedure, then
+run the following from the **deployed** `observability/` directory using the same
+Compose project name and overlays as the running stack:
+
+```sh
+# Destructive: removes OpenObserve data AND the collector's pending queue.
+docker compose -f compose.yaml down -v
+# After the approved restart, both named volumes are recreated empty.
+docker compose -f compose.yaml up -d
+```
+
+`down` without `-v` preserves both volumes and does not purge data. Clearing both
+volumes prevents queued transcripts from being re-imported on startup. These
+commands remove all local telemetry in those volumes, not just transcript logs.
+This change supplies code and instructions only; it does not execute a purge or
+restart any service.
 
 ## Part D: voice request instrumentation
 
@@ -536,10 +591,10 @@ context, with the session join and an `answered` or `failed` outcome. The origin
 request's completion remains intact. This also handles replies recovered from
 the inbox after the voice session ends. Duplicate answers create no new span.
 Every empty-transcript dispatch increments `empty_transcript`, including the
-stalled-transcript path. Only allowlisted metadata reaches OTLP; transcript and
-reply text stay in the private inbox. JSONL remains a local file; this wiring
-exports request/reply spans, the empty counter and a blank-body invalid-session
-diagnostic, without forwarding JSONL.
+stalled-transcript path. Attributes carry only allowlisted metadata. The bridge
+also exports accepted user/assistant transcript text as explicit `voice.transcript`
+log bodies; the private inbox is unchanged. JSONL remains a local file and is not
+forwarded. The invalid-session diagnostic and all other event bodies remain blank.
 
 To enable exports after deploying this code, restart the voice server with
 `OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318` in its process environment and

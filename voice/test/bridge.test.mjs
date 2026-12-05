@@ -1619,8 +1619,9 @@ test('reply telemetry preserves the floor blocker after the hold-off expires and
   f.time.advance(2500);
   f.bridge.onSidebandEvent({ type: 'session.closed' });
   assert.equal(f.logs.find(row => row.event === 'reply_dropped').input_mode, 'ptt');
-  assert.deepEqual(telemetryLogs.map(row => row.name), ['reply.draining', 'reply.requeued', 'reply.draining', 'reply.dropped']);
-  for (const { attrs } of telemetryLogs) {
+  const replyLogs = telemetryLogs.filter(row => row.name.startsWith('reply.'));
+  assert.deepEqual(replyLogs.map(row => row.name), ['reply.draining', 'reply.requeued', 'reply.draining', 'reply.dropped']);
+  for (const { attrs } of replyLogs) {
     for (const key of ['floor_blocked_reason', 'input_mode', 'outbox_depth', 'ms_since_draining']) assert.ok(Object.hasOwn(attrs, key));
     assert.ok(!JSON.stringify(attrs).includes('Synthetic'));
   }

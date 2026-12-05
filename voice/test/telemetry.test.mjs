@@ -4,8 +4,9 @@ import http from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 import {
-  createTelemetry, formatTraceparent, parseTraceparent, safeAttributes, SAFE_ATTRIBUTE_KEYS,
+  createTelemetry, formatTraceparent, parseTraceparent, safeAttributes, SAFE_ATTRIBUTE_KEYS, TRANSCRIPT_BODY_MAX_BYTES,
 } from '../src/telemetry.mjs';
+import { VoiceBridge } from '../src/bridge.mjs';
 import { formatReport, runBenchmark, summarize } from '../scripts/bench-telemetry.mjs';
 
 const parent = `00-${'a'.repeat(32)}-${'b'.repeat(16)}-01`;
@@ -498,4 +499,71 @@ test('wait and handback attributes accept only known enums and finite nonnegativ
   for (const value of ['PRIVATE_OUTCOME', true, {}, -1, Infinity, NaN]) {
     for (const key of Object.keys(valid)) assert.deepEqual(safeAttributes({ [key]: value }), {});
   }
+});
+
+
+test('accepted user and assistant transcripts use the existing OTLP path with body text and allowlisted session/role', async t => {
+  const records = [], localLogs = [];
+  const endpoint = await sink(t, (req, res) => readJsonBody(req, payload => {
+    if (req.url === '/v1/logs') for (const r of payload.resourceLogs ?? []) for (const s of r.scopeLogs ?? []) records.push(...s.logRecords);
+    res.end('{}');
+  }));
+  const telemetry = createTelemetry({ env: { OTEL_EXPORTER_OTLP_ENDPOINT: endpoint } });
+  const timers = new Map();
+  const bridge = new VoiceBridge({ sessionId: 'live_fixture', telemetry, now: () => 1000, config: { sessionStartMs: 0 },
+    setTimer: (fn, ms) => { timers.set(fn, ms); return fn; }, clearTimer: fn => timers.delete(fn),
+    sendSideband() {}, sendToOrchestrator() {}, log: e => localLogs.push(e) });
+  t.after(async () => { bridge.onSidebandEvent({ type: 'session.closed' }); await telemetry.close(); });
+  const user = { type: 'session.input_transcript.delta', event_id: 'synthetic-user', start_ms: 100, end_ms: 200, delta: 'Is the blue square ready?' };
+  const assistant = { type: 'session.output_transcript.delta', event_id: 'synthetic-assistant', start_ms: 300, end_ms: 400, delta: 'The blue square is ready.' };
+  bridge.onSidebandEvent(user); bridge.onSidebandEvent(user); bridge.onSidebandEvent(assistant);
+  bridge.onSidebandEvent({ ...user, event_id: 'invalid', start_ms: -1 });
+  bridge.onSidebandEvent({ ...user, event_id: 'future', end_ms: 1e9 });
+  bridge.onSidebandEvent({ ...user, event_id: 'empty', delta: '   ' });
+  bridge.onSidebandEvent({ type: 'session.closed' }); bridge.onSidebandEvent({ ...user, event_id: 'after-close' });
+  await telemetry.flush();
+  const transcripts = records.filter(r => r.attributes.some(a => a.key === 'event.name' && a.value.stringValue === 'voice.transcript'));
+  assert.equal(transcripts.length, 2);
+  assert.deepEqual(transcripts.map(r => r.body.stringValue), [user.delta, assistant.delta]);
+  for (const [index, record] of transcripts.entries()) {
+    const attrs = Object.fromEntries(record.attributes.map(a => [a.key, a.value.stringValue]));
+    assert.equal(attrs['voice.session_id'], 'live_fixture');
+    assert.equal(attrs['voice.turn.role'], index === 0 ? 'user' : 'assistant');
+    assert.ok(record.attributes.every(a => SAFE_ATTRIBUTE_KEYS.includes(a.key)));
+  }
+  assert.ok(!JSON.stringify(localLogs).includes('blue square'));
+});
+
+test('transcript bodies redact before capping bytes; other bodies and invalid transcript metadata remain empty', async t => {
+  const records = [];
+  const endpoint = await sink(t, (req, res) => readJsonBody(req, payload => {
+    if (req.url === '/v1/logs') for (const r of payload.resourceLogs ?? []) for (const s of r.scopeLogs ?? []) records.push(...s.logRecords);
+    res.end('{}');
+  }));
+  const telemetry = createTelemetry({ env: { OTEL_EXPORTER_OTLP_ENDPOINT: endpoint } }); t.after(() => telemetry.close());
+  const attrs = { 'voice.session_id': 'live_fixture', 'voice.turn.role': 'user', transcript: 'must-never-be-an-attribute' };
+  const tokens = ['Bearer fake-token', 'sk-fakeSecret12345678', 'ghp_FAKESECRET123456', 'github_pat_FAKESECRET123456',
+    'xoxb-1234567890-FAKESECRET', 'AKIA'+'A'.repeat(16), 'ASIA'+'A'.repeat(16),
+    'eyJmYWtl.eyJmYWtl.c2lnbmF0dXJl', `eyJmYWtl.${'X'.repeat(40)}.c2lnbmF0dXJl`,
+    'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd', 'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789/+=='];
+  const secretBody = 'Synthetic before ' + tokens.join(' / ') + ' synthetic after';
+  assert.equal(telemetry.log('voice.transcript', attrs, { body: secretBody }), true);
+  assert.equal(telemetry.log('voice.transcript', attrs, { body: '界'.repeat(4000) }), true);
+  assert.equal(telemetry.log('voice.transcript', attrs, { body: ' '.repeat(8191) + '界' }), true);
+  assert.equal(telemetry.log('voice.transcript', attrs, { body: ' '.repeat(8180) + tokens[1] }), true);
+  assert.equal(telemetry.log('session.close', {}, { body: secretBody }), true);
+  assert.equal(telemetry.log('voice.transcript', null, { body: 'Synthetic.' }), false);
+  for (const patch of [{ 'voice.session_id': '' }, { 'voice.session_id': true }, { 'voice.session_id': 'invalid session' },
+    { 'voice.turn.role': 'tool' }, { 'voice.turn.role': false }]) assert.equal(telemetry.log('voice.transcript', { ...attrs, ...patch }, { body: 'Synthetic.' }), false);
+  for (const body of [null, 42, {}, '', '   ']) assert.equal(telemetry.log('voice.transcript', attrs, { body }), false);
+  await telemetry.flush();
+  assert.equal(records.length, 5);
+  const bodies = records.map(r => r.body.stringValue);
+  for (const token of tokens) assert.ok(!bodies[0].includes(token));
+  assert.ok(!bodies[0].includes('eyJmYWtl') && !bodies[0].includes('c2lnbmF0dXJl'));
+  assert.match(bodies[0], /Synthetic before/); assert.match(bodies[0], /synthetic after/);
+  assert.equal(bodies[1], '界'.repeat(2730)); assert.equal(bodies[2], ' '.repeat(8191));
+  assert.equal(bodies[3], ' '.repeat(8180) + '[redacted]'); assert.equal(bodies[4], '');
+  assert.ok(bodies.every(body => Buffer.byteLength(body) <= TRANSCRIPT_BODY_MAX_BYTES));
+  assert.ok(!JSON.stringify(records).includes('must-never-be-an-attribute'));
 });

@@ -202,6 +202,9 @@ export function enumerateAll({ executor = enumerateExecutor(), sources = {} } = 
   for (const e of group(enumerateEvents(src('voice/src/bridge.mjs')), 'bridge delivery events')) {
     add(`voice.delivery.${e}`, 'voice.delivery', 'delivery_transition', 'voice/src/bridge.mjs');
   }
+  if (src('voice/src/bridge.mjs').includes("log('voice.transcript'")) {
+    add('voice.transcript', 'voice.transcript', 'transcript_log', 'voice/src/bridge.mjs');
+  }
   for (const e of enumerateEvents(src('voice/src/question-session.mjs'))) {
     add(`voice.question.${e}`, 'voice.question', 'question_transition', 'voice/src/question-session.mjs');
   }
@@ -401,7 +404,10 @@ async function bridgeScenario(env, outcome) {
     setTimer: (fn, ms) => { timers.set(fn, ms); return fn; }, clearTimer: fn => timers.delete(fn),
     sendSideband: () => {}, sendToOrchestrator: () => ({ status: outcome === 'failed' ? 'error' : 'sent' }),
   }));
-  if (outcome === 'empty') {
+  if (outcome === 'transcript') {
+    bridge.onSidebandEvent({ type: 'session.input_transcript.delta', start_ms: 100, end_ms: 200, delta: 'Synthetic blue square question.' });
+    bridge.onSidebandEvent({ type: 'session.output_transcript.delta', start_ms: 300, end_ms: 400, delta: 'Synthetic blue square reply.' });
+  } else if (outcome === 'empty') {
     bridge.dispatch({ delegationId: 'fake-empty', offsetMs: 0, afterMs: -Infinity, settings: DEFAULT_SETTINGS });
   } else {
     bridge.start({ requestId: 'v-monitoring', delegationId: 'fake-delegation', promptText: 'User: fake request',
@@ -721,6 +727,7 @@ export const scenarios = {
     await registerSecretarySocket({ input: { session_id: 'fake' }, env: { ...env, VOICE_ORCH_TERMINAL: 'secretary', CLAUDE_CODE_MESSAGING_SOCKET: '/fake/socket' },
       now: () => now, sleep: async ms => { now += ms; }, identityImpl: async () => null });
   },
+  'voice-transcript': env => bridgeScenario(env, 'transcript'),
   'voice-request-answered': env => bridgeScenario(env, 'answered'),
   'voice-request-delivered': env => bridgeScenario(env, 'delivered'),
   'voice-request-superseded': env => bridgeScenario(env, 'superseded'),

@@ -5,7 +5,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { parse } from 'yaml';
 import { SECRET_TOKEN_PATTERNS, SECRET_ALLOWED_VALUES } from '../voice/src/secret-redaction.mjs';
-import { SAFE_ATTRIBUTE_KEYS } from '../voice/src/telemetry.mjs';
+import { SAFE_ATTRIBUTE_KEYS, TRANSCRIPT_BODY_MAX_BYTES } from '../voice/src/telemetry.mjs';
 
 const dir = path.dirname(fileURLToPath(import.meta.url));
 
@@ -194,7 +194,8 @@ test('transform/sanitize_surfaces covers scope attributes, log bodies, span link
   for (const group of [logs, traces, metrics]) {
     assert.ok(group.scope.includes('set(scope.attributes, nil)'));
   }
-  assert.ok(logs.log.includes('set(log.body, "")'));
+  assert.ok(logs.log.some(s => s.startsWith('set(log.body, "") where ')));
+  assert.ok(!logs.log.includes('set(log.body, "")'));
   assert.ok(traces.span.includes('set(span.links, nil)'));
   assert.ok(traces.span.includes('set(span.status.message, "")'));
   assert.ok(traces.span.includes('set(span.trace_state, "")'));
@@ -242,4 +243,59 @@ test('transform/sanitize_surfaces covers scope attributes, log bodies, span link
   const [sevRe] = extractIsMatchPatterns(sevStmt).map(compileRe2);
   for (const good of ['INFO', 'error', 'WARN2']) assert.equal(sevRe.test(good), true, good);
   for (const bad of ['Bearer fake-token', 'INFO extra text']) assert.equal(sevRe.test(bad), false, bad);
+});
+
+
+test('only voice transcript strings keep bodies, with all secret rules before an 8 KiB UTF-8-safe cap', () => {
+  const statements = base.processors['transform/sanitize_surfaces'].log_statements.find(g => g.context === 'log').statements;
+  const blank = 'set(log.body, "") where log.attributes["event.name"] != "voice.transcript" or not IsString(log.body) or not IsString(log.attributes["voice.session_id"]) or (log.attributes["voice.turn.role"] != "user" and log.attributes["voice.turn.role"] != "assistant")';
+  const cap = `set(log.body, Substring(log.body, 0, ${TRANSCRIPT_BODY_MAX_BYTES}, true)) where Len(log.body) > ${TRANSCRIPT_BODY_MAX_BYTES}`;
+  const bodyStatements = statements.filter(s => s.includes('log.body'));
+  assert.equal(bodyStatements[0], blank);
+  assert.equal(bodyStatements.at(-1), cap);
+  const replacements = bodyStatements.slice(1, -1).map(s => {
+    const match = s.match(/^replace_pattern\(log\.body, "((?:\\.|[^"\\])*)", "( ?\[redacted\] ?)"\)$/);
+    assert.ok(match, 'body redaction must use replace_pattern with a fixed replacement');
+    return { source: unescapeOttlString(match[1]), replacement: match[2] };
+  });
+  assert.deepEqual(replacements, [7, 0, 1, 2, 3, 4, 5, 6, 6].map(i => ({ source: SECRET_TOKEN_PATTERNS[i], replacement: i === 6 ? ' [redacted] ' : '[redacted]' })));
+  assert.equal(TRANSCRIPT_BODY_MAX_BYTES, 8192);
+  const attrs = { 'event.name': 'voice.transcript', 'voice.session_id': 'live_fixture', 'voice.turn.role': 'user' };
+  // Offline model of these exact guarded OTTL statements; regexes are loaded
+  // from YAML, and Substring's pinned implementation slices bytes safely.
+  /** @param {any} body @param {Record<string, any>} [attributes] */
+  function apply(body, attributes = attrs) {
+    if (attributes['event.name'] !== 'voice.transcript' || typeof body !== 'string'
+        || typeof attributes['voice.session_id'] !== 'string' || !['user', 'assistant'].includes(attributes['voice.turn.role'])) body = '';
+    for (const { source, replacement } of replacements) {
+      const regex = compileRe2(source);
+      assert.ok(regex instanceof RegExp);
+      body = body.replace(new RegExp(regex.source, `${regex.flags}g`), replacement);
+    }
+    const bytes = Buffer.from(body);
+    if (bytes.length <= TRANSCRIPT_BODY_MAX_BYTES) return body;
+    for (let end = TRANSCRIPT_BODY_MAX_BYTES; end >= 0; end--) {
+      try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, end)); } catch {}
+    }
+  }
+  const plain = 'Synthetic words: the blue square is ready. 界';
+  assert.equal(apply(plain), plain);
+  assert.equal(apply(plain, { ...attrs, 'voice.turn.role': 'assistant' }), plain);
+  for (const attributes of [{}, { ...attrs, 'event.name': 'session.close' }, { ...attrs, 'voice.turn.role': 'tool' },
+    { ...attrs, 'voice.session_id': null }]) assert.equal(apply(plain, attributes), '');
+  for (const value of [null, { nested: plain }, [plain], 42]) assert.equal(apply(value), '');
+  const tokens = ['Bearer fake-token', 'sk-fakeSecret12345678', 'ghr_FAKESECRET123456',
+    'github_pat_FAKESECRET123456', 'xoxs-1234567890-FAKESECRET', 'AKIA' + 'A'.repeat(16),
+    'ASIA' + 'A'.repeat(16), 'eyJmYWtl.eyJmYWtl.c2lnbmF0dXJl',
+    `eyJmYWtl.${'X'.repeat(40)}.c2lnbmF0dXJl`,
+    'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd', 'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789/+=='];
+  for (const token of tokens) assert.equal(apply(`before ${token} after`), 'before [redacted] after');
+  const adjacent = `${tokens.at(-2)} ${tokens.at(-1)} ${tokens.at(-2)}`;
+  const scrubbed = apply(adjacent);
+  assert.ok(!scrubbed.includes(tokens.at(-2)) && !scrubbed.includes(tokens.at(-1)));
+  assert.equal(scrubbed.match(/\[redacted\]/g).length, 3);
+  assert.equal(apply('x '.repeat(5000)).length, 8192);
+  assert.equal(apply('界'.repeat(4000)), '界'.repeat(2730));
+  assert.equal(apply(' '.repeat(8191) + '界'), ' '.repeat(8191));
+  assert.equal(apply(' '.repeat(8180) + tokens[1]), ' '.repeat(8180) + '[redacted]');
 });

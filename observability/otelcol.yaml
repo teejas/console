@@ -36,7 +36,21 @@ processors:
           - 'set(scope.version, "") where scope.version != "" and (not IsMatch(scope.version, "^[a-zA-Z0-9_.-]{1,64}$") or (IsMatch(scope.version, "(?i:bearer\\s+|sk-[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9]{8,}|github_pat_[a-z0-9_]{8,}|xox[abprs]-[a-z0-9-]{8,})|(?:AKIA|ASIA)[A-Z0-9]{16}|eyJ[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+|(?:^|[^A-Za-z0-9/+])(?:[A-Za-z0-9/+]{40}|[A-Za-z0-9/+]{39}=|[A-Za-z0-9/+]{38}==)(?:$|[^A-Za-z0-9/+=])") and not IsMatch(scope.version, "^[0-9a-f]{40}$")))'
       - context: log
         statements:
-          - set(log.body, "")
+          # Only explicitly tagged voice transcript strings retain a body.
+          - 'set(log.body, "") where log.attributes["event.name"] != "voice.transcript" or not IsString(log.body) or not IsString(log.attributes["voice.session_id"]) or (log.attributes["voice.turn.role"] != "user" and log.attributes["voice.turn.role"] != "assistant")'
+          # Same secret regex set as blocked_values; JWT first, then a second
+          # base64 pass for adjacent tokens sharing a boundary delimiter.
+          - 'replace_pattern(log.body, "eyJ[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+", "[redacted]")'
+          - 'replace_pattern(log.body, "(?i)bearer\\s+\\S+", "[redacted]")'
+          - 'replace_pattern(log.body, "(?i)sk-[a-z0-9_-]{8,}", "[redacted]")'
+          - 'replace_pattern(log.body, "(?i)gh[pousr]_[a-z0-9]{8,}", "[redacted]")'
+          - 'replace_pattern(log.body, "(?i)github_pat_[a-z0-9_]{8,}", "[redacted]")'
+          - 'replace_pattern(log.body, "(?i)xox[abprs]-[a-z0-9-]{8,}", "[redacted]")'
+          - 'replace_pattern(log.body, "(?:AKIA|ASIA)[A-Z0-9]{16}", "[redacted]")'
+          - 'replace_pattern(log.body, "(?:^|[^A-Za-z0-9/+])(?:[A-Za-z0-9/+]{40}|[A-Za-z0-9/+]{39}=|[A-Za-z0-9/+]{38}==)(?:$|[^A-Za-z0-9/+=])", " [redacted] ")'
+          - 'replace_pattern(log.body, "(?:^|[^A-Za-z0-9/+])(?:[A-Za-z0-9/+]{40}|[A-Za-z0-9/+]{39}=|[A-Za-z0-9/+]{38}==)(?:$|[^A-Za-z0-9/+=])", " [redacted] ")'
+          # Redact before truncation so a secret crossing the cap is not exposed.
+          - 'set(log.body, Substring(log.body, 0, 8192, true)) where Len(log.body) > 8192'
           - 'set(log.event_name, "redacted.event") where log.event_name != "" and (not IsMatch(log.event_name, "^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$") or (IsMatch(log.event_name, "(?i:bearer\\s+|sk-[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9]{8,}|github_pat_[a-z0-9_]{8,}|xox[abprs]-[a-z0-9-]{8,})|(?:AKIA|ASIA)[A-Z0-9]{16}|eyJ[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+|(?:^|[^A-Za-z0-9/+])(?:[A-Za-z0-9/+]{40}|[A-Za-z0-9/+]{39}=|[A-Za-z0-9/+]{38}==)(?:$|[^A-Za-z0-9/+=])") and not IsMatch(log.event_name, "^[0-9a-f]{40}$")))'
           - 'set(log.severity_text, "") where log.severity_text != "" and not IsMatch(log.severity_text, "^(?i:TRACE|DEBUG|INFO|WARN|WARNING|ERROR|FATAL)[0-9]?$")'
     trace_statements:
@@ -86,6 +100,8 @@ processors:
       - orch.session_id
       - voice.request_id
       - executor.run_id
+      - voice.session_id
+      - voice.turn.role
       - executor.transport
       - executor.harness
       - executor.status
