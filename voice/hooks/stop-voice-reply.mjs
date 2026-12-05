@@ -2,11 +2,12 @@ import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { watcherHookContext, mergeHookContext } from '../src/orch-watch.mjs';
 import { emitHookError } from '../src/hook-telemetry.ts';
+import { AckedHookEntrySchema, StopHookInputSchema, hookValidationReason } from '../src/hook-schemas.ts';
 import { pathToFileURL } from 'node:url';
 import { voiceEnv, voiceStateDir } from '../src/config.mjs';
 import { effectiveState, readInbox, sameSession } from '../src/inbox.mjs';
 import { spokenReply } from '../src/bridge.mjs';
-import { hookIdentity, hookPost, pendingFlag, readHookInput, reminder, hookSignal, withinDeadline, isTopLevelHook } from './hook-client.mjs';
+import { hookIdentity, hookPost, pendingFlag, readHookInput, reminder, hookSignal, withinDeadline, reportHookValidationFailure } from './hook-client.mjs';
 import { typedReminder } from './typed-reminder.mjs';
 
 const failureTypes = new Set(['rate_limit', 'authentication_failed', 'oauth_org_not_allowed',
@@ -16,13 +17,12 @@ const failureTypes = new Set(['rate_limit', 'authentication_failed', 'oauth_org_
 function typedLiveFlag(env) { return existsSync(path.join(voiceStateDir(env), 'typed-live.flag')); }
 
 async function stopVoiceOnly({ input, env = process.env, fetchImpl = fetch, now = Date.now,
-  identityImpl = hookIdentity, signal = hookSignal(), telemetry = null, ...options }) {
+  identityImpl = hookIdentity, signal = hookSignal(), telemetry = null, log = null, stderr = null, ...options }) {
   let identity = null;
   let lastRequestId = null;
   try {
     env = voiceEnv(env);
-    const hookEvent = input?.hook_event_name;
-    if (!isTopLevelHook(input) || !['Stop', 'StopFailure'].includes(hookEvent)) return false;
+    const hookEvent = input.hook_event_name;
     identity = await withinDeadline(() => identityImpl({ input, env, ...options, signal }), signal);
     if (!identity) return false;
     const promptField = typeof input.prompt_id === 'string' && input.prompt_id ? { promptId: input.prompt_id } : {};
@@ -85,14 +85,19 @@ async function stopVoiceOnly({ input, env = process.env, fetchImpl = fetch, now 
     if (!failed && !input.stop_hook_active && pendingFlag(env)) {
       const result = await hookPost('claim', { ...identity, ...promptField, hookEvent: 'Stop' }, { env, fetchImpl, signal });
       if (result.ok && result.entry) {
-        return result.entry.kind === 'typed' ? typedReminder(result.entry, 'Stop') : reminder(result.entry, 'Stop');
+        const parsedEntry = AckedHookEntrySchema.safeParse(result.entry);
+        if (!parsedEntry.success) {
+          await reportHookValidationFailure({
+            hook: 'stop-voice-reply', reason: 'invalid_hook_entry', identity, requestId: lastRequestId, env, telemetry, now, log, stderr,
+          });
+          return false;
+        }
+        return parsedEntry.data.kind === 'typed' ? typedReminder(result.entry, 'Stop') : reminder(result.entry, 'Stop');
       }
       if (!result.ok) {
         await emitHookError({ errorClass: 'claim_post_failed', identity, env, telemetry, now });
       }
-      // A successful claim with no entry already recorded Stop idle state on the server.
       if (result.ok && env.VOICE_ORCH_TERMINAL !== 'secretary') return answered;
-      // With no continuation, secretary state is the last POST in the hook.
     }
     try { await hookPost('state', { ...identity, ...promptField, hookEvent }, { env, fetchImpl, signal }); } catch {}
     return answered;
@@ -105,12 +110,20 @@ async function stopVoiceOnly({ input, env = process.env, fetchImpl = fetch, now 
 /** @param {any} options */
 export async function stopVoiceReply(options) {
   try {
-    const { input, env = process.env, identityImpl = hookIdentity, signal = hookSignal() } = options;
-    if (!isTopLevelHook(input) || !['Stop', 'StopFailure'].includes(input.hook_event_name)) return false;
+    const { input, env = process.env, identityImpl = hookIdentity, signal = hookSignal(), log = null, stderr = null, telemetry = null, now = Date.now } = options;
+    const parsedInput = StopHookInputSchema.safeParse(input);
+    if (!parsedInput.success) {
+      await reportHookValidationFailure({
+        hook: 'stop-voice-reply',
+        reason: hookValidationReason(input, parsedInput.error),
+        env, telemetry, now, log, stderr,
+      });
+      return false;
+    }
     const identity = await withinDeadline(() => identityImpl({ ...options, input, env, signal, allowOrchFallback: true }), signal);
     if (!identity) return false;
     const extra = input.hook_event_name === 'Stop' && !input.stop_hook_active
-      ? await watcherHookContext({ input, env, fetchImpl: options.fetchImpl, now: options.now }) : null;
+      ? await watcherHookContext({ input, env, fetchImpl: options.fetchImpl, now }) : null;
     const output = await stopVoiceOnly({ ...options, identityImpl: async () => identity, signal });
     return mergeHookContext(output, extra);
   } catch { return false; }
@@ -119,7 +132,7 @@ export async function stopVoiceReply(options) {
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
     const signal = hookSignal();
-    const output = await stopVoiceReply({ input: await readHookInput({ signal }), signal });
+    const output = await stopVoiceReply({ input: await readHookInput({ signal }), signal, stderr: process.stderr });
     if (output && typeof output === 'object') process.stdout.write(`${JSON.stringify(output)}\n`);
   } catch {}
   process.exitCode = 0;

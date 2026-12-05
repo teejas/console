@@ -480,11 +480,14 @@ Defaults remain `VOICE_ORCH_TRANSPORT=hc` and `VOICE_ORCH_TERMINAL=orch`. The
 project, settings and launch files under `voice/templates/` are operator templates;
 this change does not install them, start secretary, restart the server or alter orch.
 
-Before deploying the reviewed checkout, run `npm ci --ignore-scripts` at the
-repository root. Zod 4.6.7 is pinned exactly in the root lockfile. Existing orch
-hooks and their config/settings/inbox imports require no new dependency, so they
-keep working between pull and install. Ordinary orch replies retain the legacy
-hook wire format during this transition; secretary uses batched replies and updates.
+Before deploying the reviewed checkout, run `npm --prefix voice ci --ignore-scripts`
+(hard requirement for voice deploys; `npm ci --ignore-scripts` at the repository root
+is also required for repo tooling). Zod 4.6.7 is pinned exactly in `voice/package.json`
+and locked in `voice/package-lock.json` (matching the root lockfile); hook startup must
+not depend on anything else unlocked. The voice/orch hook path fails closed (injects
+nothing, delivers nothing, and logs a reason) if Zod fails to import or schema validation
+fails. Ordinary orch replies retain the legacy hook wire format during this transition;
+secretary uses batched replies and updates.
 
 After approval, copy `templates/secretary/CLAUDE.md` and its `.claude/settings.json`
 into the dedicated secretary project. After approval, create the separate

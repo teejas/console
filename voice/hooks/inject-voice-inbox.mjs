@@ -1,23 +1,22 @@
 import { watcherHookContext, mergeHookContext } from '../src/orch-watch.mjs';
 import { emitHookError } from '../src/hook-telemetry.ts';
+import { AckedHookEntrySchema, InjectHookInputSchema, hookValidationReason } from '../src/hook-schemas.ts';
 import { voiceEnv } from '../src/config.mjs';
 import { pathToFileURL } from 'node:url';
-import { hookIdentity, hookPost, pendingFlag, readHookInput, reminder, hookSignal, withinDeadline, isTopLevelHook } from './hook-client.mjs';
+import { hookIdentity, hookPost, pendingFlag, readHookInput, reminder, hookSignal, withinDeadline, reportHookValidationFailure } from './hook-client.mjs';
 import { typedReminder } from './typed-reminder.mjs';
 
 function entryReminder(entry, hookEvent) {
   return entry?.kind === 'typed' ? typedReminder(entry, hookEvent) : reminder(entry, hookEvent);
 }
 
-async function injectVoiceOnly({ input, env = process.env, identityImpl = hookIdentity, signal = hookSignal(), now = Date.now, telemetry = null, ...options }) {
+async function injectVoiceOnly({ input, env = process.env, identityImpl = hookIdentity, signal = hookSignal(), now = Date.now, telemetry = null, log = null, stderr = null, ...options }) {
   let identity = null;
   let lastRequestId = null;
   let blockOnError = false;
   try {
     env = voiceEnv(env);
-    if (!isTopLevelHook(input)) return null;
     const hookEvent = input.hook_event_name;
-    if (!['UserPromptSubmit', 'PostToolUse', 'PostToolUseFailure', 'Stop'].includes(hookEvent)) return null;
     identity = await withinDeadline(() => identityImpl({ input, env, ...options, signal }), signal);
     if (!identity) return null;
     const promptField = typeof input.prompt_id === 'string' && input.prompt_id ? { promptId: input.prompt_id } : {};
@@ -39,16 +38,29 @@ async function injectVoiceOnly({ input, env = process.env, identityImpl = hookId
       if (!result.ok) {
         await emitHookError({ errorClass: 'ack_post_failed', identity, requestId: lastRequestId, env, telemetry, now });
       }
-      if (tagKind === 'typed') {
-        if (!result.ok || !result.valid) {
+      if (!result.ok || !result.valid) {
+        if (tagKind === 'typed') {
           return { decision: 'block', reason: 'Typed request could not be acknowledged; do not execute it.' };
         }
-        if (result.entry?.kind !== 'typed') {
+        return null;
+      }
+      const parsedEntry = AckedHookEntrySchema.safeParse(result.entry);
+      if (!parsedEntry.success) {
+        await reportHookValidationFailure({
+          hook: 'inject-voice-inbox', reason: 'invalid_hook_entry', identity, requestId: lastRequestId, env, telemetry, now, log, stderr,
+        });
+        if (tagKind === 'typed') {
+          return { decision: 'block', reason: 'Typed request could not be acknowledged; do not execute it.' };
+        }
+        return null;
+      }
+      if (tagKind === 'typed') {
+        if (parsedEntry.data.kind !== 'typed') {
           return { decision: 'block', reason: 'Typed tag does not match a typed request; do not execute it.' };
         }
         return typedReminder(result.entry, hookEvent);
       }
-      return result.ok && result.valid ? entryReminder(result.entry, hookEvent) : null;
+      return entryReminder(result.entry, hookEvent);
     }
     if ((hookEvent === 'Stop' && input.stop_hook_active) || !pendingFlag(env)) {
       await hookPost('state', { ...identity, ...promptField, hookEvent, ...(env.CLAUDE_CODE_MESSAGING_SOCKET ? { socketPath: env.CLAUDE_CODE_MESSAGING_SOCKET } : {}) }, { env, ...options, signal });
@@ -57,8 +69,16 @@ async function injectVoiceOnly({ input, env = process.env, identityImpl = hookId
     const result = await hookPost('claim', { ...identity, ...promptField, hookEvent, ...(env.CLAUDE_CODE_MESSAGING_SOCKET ? { socketPath: env.CLAUDE_CODE_MESSAGING_SOCKET } : {}) }, { env, ...options, signal });
     if (!result.ok) {
       await emitHookError({ errorClass: 'claim_post_failed', identity, env, telemetry, now });
+      return null;
     }
-    return result.ok ? entryReminder(result.entry, hookEvent) : null;
+    if (result.entry == null) return null;
+    if (!AckedHookEntrySchema.safeParse(result.entry).success) {
+      await reportHookValidationFailure({
+        hook: 'inject-voice-inbox', reason: 'invalid_hook_entry', identity, env, telemetry, now, log, stderr,
+      });
+      return null;
+    }
+    return entryReminder(result.entry, hookEvent);
   } catch {
     if (identity) await emitHookError({ errorClass: 'inject_hook_error', identity, requestId: lastRequestId, env, telemetry, now });
     if (blockOnError) return { decision: 'block', reason: 'Typed request could not be acknowledged; do not execute it.' };
@@ -66,15 +86,22 @@ async function injectVoiceOnly({ input, env = process.env, identityImpl = hookId
   }
 }
 
-// Resolve the existing top-level interactive identity once for both hook clients.
 /** @param {any} options */
 export async function injectVoiceInbox(options) {
   try {
-    const { input, env = process.env, identityImpl = hookIdentity, signal = hookSignal() } = options;
-    if (!isTopLevelHook(input)) return null;
+    const { input, env = process.env, identityImpl = hookIdentity, signal = hookSignal(), log = null, stderr = null, telemetry = null, now = Date.now } = options;
+    const parsedInput = InjectHookInputSchema.safeParse(input);
+    if (!parsedInput.success) {
+      await reportHookValidationFailure({
+        hook: 'inject-voice-inbox',
+        reason: hookValidationReason(input, parsedInput.error),
+        env, telemetry, now, log, stderr,
+      });
+      return null;
+    }
     const identity = await withinDeadline(() => identityImpl({ ...options, input, env, signal, allowOrchFallback: true }), signal);
     if (!identity) return null;
-    const extra = await watcherHookContext({ input, env, fetchImpl: options.fetchImpl, now: options.now });
+    const extra = await watcherHookContext({ input, env, fetchImpl: options.fetchImpl, now });
     const output = await injectVoiceOnly({ ...options, identityImpl: async () => identity, signal });
     return mergeHookContext(output, extra);
   } catch { return null; }
@@ -83,7 +110,7 @@ export async function injectVoiceInbox(options) {
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
     const signal = hookSignal();
-    const output = await injectVoiceInbox({ input: await readHookInput({ signal }), signal });
+    const output = await injectVoiceInbox({ input: await readHookInput({ signal }), signal, stderr: process.stderr });
     if (output) process.stdout.write(`${JSON.stringify(output)}\n`);
   } catch {}
   process.exitCode = 0;

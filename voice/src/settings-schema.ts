@@ -1,5 +1,6 @@
+import { z } from 'zod';
+
 export const ORCH_TRANSPORTS = ['hc', 'auto', 'socket'] as const;
-export type OrchTransport = (typeof ORCH_TRANSPORTS)[number];
 
 export interface SettingRange {
   readonly min: number;
@@ -19,11 +20,6 @@ const RAW_RANGES = {
 
 export type NumericSettingKey = keyof typeof RAW_RANGES;
 
-export type VoiceSettingsValues = {
-  voiceAnswersEnabled: boolean;
-  orchTransport: OrchTransport;
-} & Record<NumericSettingKey, number>;
-
 export const SETTINGS_RANGES: Readonly<Record<NumericSettingKey, SettingRange>> = Object.freeze(
   Object.fromEntries(
     Object.entries(RAW_RANGES).map(([key, tuple]) => {
@@ -32,6 +28,60 @@ export const SETTINGS_RANGES: Readonly<Record<NumericSettingKey, SettingRange>> 
     }),
   ) as Record<NumericSettingKey, SettingRange>,
 );
+
+const isFloatRange = (range: SettingRange): boolean => range.step !== undefined && !Number.isInteger(range.step);
+
+const numericMessage = (range: SettingRange): string => (isFloatRange(range)
+  ? `Use a number from ${range.min} to ${range.max}.`
+  : `Use a whole number from ${range.min} to ${range.max}.`);
+
+function numericSettingSchema(key: NumericSettingKey): z.ZodNumber {
+  const range = SETTINGS_RANGES[key];
+  const message = numericMessage(range);
+  const base = isFloatRange(range)
+    ? z.number({ error: message })
+    : z.number({ error: message }).int({ error: message });
+  return base.min(range.min, { error: message }).max(range.max, { error: message });
+}
+
+export const OrchTransportSchema = z.enum(ORCH_TRANSPORTS, { error: 'Use hc, auto, or socket.' });
+export type OrchTransport = z.infer<typeof OrchTransportSchema>;
+
+const voiceSettingsFields = {
+  voiceAnswersEnabled: z.boolean({ error: 'Use true or false.' }),
+  voiceAnswerWindowMs: numericSettingSchema('voiceAnswerWindowMs'),
+  orchTransport: OrchTransportSchema,
+  presendMs: numericSettingSchema('presendMs'),
+  sendMs: numericSettingSchema('sendMs'),
+  ackWaitMs: numericSettingSchema('ackWaitMs'),
+  settleMs: numericSettingSchema('settleMs'),
+  stabilityGapMs: numericSettingSchema('stabilityGapMs'),
+  requestTimeoutMs: numericSettingSchema('requestTimeoutMs'),
+  answerTimeoutMs: numericSettingSchema('answerTimeoutMs'),
+  pendingTtlMs: numericSettingSchema('pendingTtlMs'),
+  transcriptWindowMs: numericSettingSchema('transcriptWindowMs'),
+  transcriptCapChars: numericSettingSchema('transcriptCapChars'),
+  userHoldOffMs: numericSettingSchema('userHoldOffMs'),
+  pttUserHoldOffMs: numericSettingSchema('pttUserHoldOffMs'),
+  assistantHoldOffMs: numericSettingSchema('assistantHoldOffMs'),
+  userRmsThreshold: numericSettingSchema('userRmsThreshold'),
+  assistantRmsThreshold: numericSettingSchema('assistantRmsThreshold'),
+};
+
+export const VoiceSettingsSchema = z.strictObject(voiceSettingsFields).superRefine((values, ctx) => {
+  if (values.presendMs + values.sendMs + values.ackWaitMs >= values.requestTimeoutMs) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['requestTimeoutMs'],
+      message: 'Must exceed presendMs + sendMs + ackWaitMs.',
+    });
+  }
+});
+
+export const VoiceSettingsPatchSchema = z.strictObject(voiceSettingsFields).partial();
+
+export type VoiceSettingsValues = z.infer<typeof VoiceSettingsSchema>;
+export type VoiceSettingsPatch = z.infer<typeof VoiceSettingsPatchSchema>;
 
 export const DEFAULT_SETTINGS: Readonly<VoiceSettingsValues> = Object.freeze({
   voiceAnswersEnabled: false, voiceAnswerWindowMs: 75000,
@@ -46,34 +96,25 @@ export class SettingsValidationError extends Error {
   constructor(errors: Record<string, string>) { super('Invalid voice settings'); this.errors = errors; }
 }
 
-// Reject the entire edit, including out-of-range values, without coercing input.
-export function validateSettings(patch: unknown, previous: Readonly<VoiceSettingsValues> = DEFAULT_SETTINGS): Readonly<VoiceSettingsValues> {
+function mapSettingsIssues(issues: readonly z.core.$ZodIssue[]): Record<string, string> {
   const errors: Record<string, string> = Object.create(null);
-  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
-    throw new SettingsValidationError({ settings: 'Expected an object of settings.' });
-  }
-  for (const [key, value] of Object.entries(patch)) {
-    if (key === 'voiceAnswersEnabled') {
-      if (typeof value !== 'boolean') errors[key] = 'Use true or false.';
-    } else if (key === 'orchTransport') {
-      if (typeof value !== 'string' || !(ORCH_TRANSPORTS as readonly string[]).includes(value)) errors[key] = 'Use hc, auto, or socket.';
-    } else if (!Object.hasOwn(SETTINGS_RANGES, key)) errors[key] = 'Unknown setting.';
-    else {
-      const range = SETTINGS_RANGES[key as NumericSettingKey];
-      const isFloat = range.step !== undefined && !Number.isInteger(range.step);
-      const valid = typeof value === 'number' && Number.isFinite(value) && value >= range.min && value <= range.max
-        && (isFloat || Number.isInteger(value));
-      if (!valid) {
-        errors[key] = isFloat
-          ? `Use a number from ${range.min} to ${range.max}.`
-          : `Use a whole number from ${range.min} to ${range.max}.`;
-      }
+  for (const issue of issues) {
+    if (issue.code === 'unrecognized_keys') {
+      for (const key of issue.keys) errors[key] = 'Unknown setting.';
+    } else if (issue.path.length === 0) {
+      errors.settings = 'Expected an object of settings.';
+    } else {
+      errors[String(issue.path[0])] = issue.message;
     }
   }
-  const values = { ...previous, ...(patch as Partial<VoiceSettingsValues>) };
-  if (values.presendMs + values.sendMs + values.ackWaitMs >= values.requestTimeoutMs) {
-    errors.requestTimeoutMs = 'Must exceed presendMs + sendMs + ackWaitMs.';
-  }
-  if (Object.keys(errors).length) throw new SettingsValidationError(errors);
-  return Object.freeze(values);
+  return errors;
+}
+
+export function validateSettings(patch: unknown, previous: Readonly<VoiceSettingsValues> = DEFAULT_SETTINGS): Readonly<VoiceSettingsValues> {
+  const candidate = patch && typeof patch === 'object' && !Array.isArray(patch)
+    ? { ...previous, ...patch }
+    : patch;
+  const parsed = VoiceSettingsSchema.safeParse(candidate);
+  if (!parsed.success) throw new SettingsValidationError(mapSettingsIssues(parsed.error.issues));
+  return Object.freeze(parsed.data);
 }

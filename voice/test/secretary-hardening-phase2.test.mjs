@@ -2,13 +2,18 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { VoiceInbox, readInbox } from '../src/inbox.mjs';
 import { loadConfig } from '../src/config.mjs';
 import { acquireEscalationLock, readEscalations, reserveEscalation, finishEscalation, wasEscalationSent } from '../src/secretary-escalations.mjs';
+import { DEFAULT_SETTINGS, OrchTransportSchema, SettingsValidationError, VoiceSettingsPatchSchema, VoiceSettingsSchema, validateSettings } from '../src/settings-schema.ts';
+import { AckedHookEntrySchema, HcTargetSchema, InjectHookInputSchema, StopHookInputSchema, TopLevelHookInputSchema, hookValidationReason } from '../src/hook-schemas.ts';
 import { gateSecretarySendMessage, recordSecretarySendMessage, clearSecretarySendMessage } from '../hooks/gate-secretary-send-message.mjs';
+import { hookIdentity } from '../hooks/hook-client.mjs';
+import { injectVoiceInbox } from '../hooks/inject-voice-inbox.mjs';
 import { stopVoiceReply } from '../hooks/stop-voice-reply.mjs';
 import { secretaryTool, transcriptTail, readNotes } from '../bin/secretary-tool.mjs';
 import { registerSecretarySocket } from '../hooks/register-secretary-socket.mjs';
@@ -180,16 +185,209 @@ test('templates narrow working directories, pin the model/effort and record or c
   assert.equal(loadConfig({}).escalationUpdateTtlMs, 14_400_000);
   assert.equal(loadConfig({ VOICE_ESCALATION_UPDATE_TTL_MS: '86400000' }).escalationUpdateTtlMs, 86_400_000);
   for (const invalid of ['0', '-1', '86400001', 'NaN']) assert.throws(() => loadConfig({ VOICE_ESCALATION_UPDATE_TTL_MS: invalid }));
-  assert.equal(JSON.parse(readFileSync('package.json', 'utf8')).dependencies.zod, '4.6.7');
-  assert.equal(JSON.parse(readFileSync('voice/package.json', 'utf8')).dependencies.zod, undefined);
+  const rootZod = JSON.parse(readFileSync('package.json', 'utf8')).dependencies.zod;
+  assert.equal(rootZod, '4.6.7');
+  assert.equal(JSON.parse(readFileSync('voice/package.json', 'utf8')).dependencies.zod, rootZod);
+  const voiceLock = JSON.parse(readFileSync('voice/package-lock.json', 'utf8'));
+  assert.equal(voiceLock.packages[''].dependencies.zod, rootZod);
+  assert.equal(voiceLock.packages['node_modules/zod'].version, rootZod);
 });
-test('existing orch hook import graph works without resolving Zod', () => {
-  const result = spawnSync(process.execPath, ['--input-type=module', '-e', `
+test('Zod settings and hook schemas accept valid inputs and reject bad inputs', () => {
+  assert.equal(OrchTransportSchema.safeParse('hc').success, true);
+  assert.equal(OrchTransportSchema.safeParse('auto').success, true);
+  assert.equal(OrchTransportSchema.safeParse('socket').success, true);
+  assert.equal(OrchTransportSchema.safeParse('invalid').success, false);
+
+  const validFull = VoiceSettingsSchema.safeParse(DEFAULT_SETTINGS);
+  assert.equal(validFull.success, true);
+  assert.deepEqual(validFull.data, DEFAULT_SETTINGS);
+
+  const validPatch = VoiceSettingsPatchSchema.safeParse({
+    voiceAnswersEnabled: true,
+    orchTransport: 'auto',
+    settleMs: 3000,
+    userRmsThreshold: 0.025,
+  });
+  assert.equal(validPatch.success, true);
+  assert.equal(validateSettings(validPatch.data).settleMs, 3000);
+  assert.equal(validateSettings(validPatch.data).orchTransport, 'auto');
+  assert.equal(validateSettings(validPatch.data).voiceAnswersEnabled, true);
+
+  for (const bad of [
+    null,
+    [],
+    42,
+    { typo: 1 },
+    JSON.parse('{"__proto__":1}'),
+    { settleMs: undefined },
+    { settleMs: 1.5 },
+    { settleMs: 100 },
+    { userRmsThreshold: Number.NaN },
+    { userRmsThreshold: Number.POSITIVE_INFINITY },
+    { voiceAnswersEnabled: 'true' },
+    { orchTransport: 'bad' },
+    { requestTimeoutMs: 35000, settleMs: 4000 },
+  ]) {
+    assert.throws(() => validateSettings(bad), SettingsValidationError);
+  }
+  assert.equal(VoiceSettingsSchema.safeParse({ ...DEFAULT_SETTINGS, requestTimeoutMs: 35000 }).success, false);
+  assert.equal(VoiceSettingsPatchSchema.safeParse({ unknown: 1 }).success, false);
+
+  assert.equal(TopLevelHookInputSchema.safeParse({ session_id: 's1', extra: true }).success, true);
+  assert.equal(InjectHookInputSchema.safeParse({ session_id: 's1', hook_event_name: 'UserPromptSubmit', prompt: 'hi' }).success, true);
+  assert.equal(StopHookInputSchema.safeParse({ session_id: 's1', hook_event_name: 'StopFailure', error: 'rate_limit' }).success, true);
+  assert.equal(HcTargetSchema.safeParse({ address: 't1', state: 'live', status: { app: 'claude-code' } }).success, true);
+  assert.equal(AckedHookEntrySchema.safeParse({ id: 'v-1', state: 'acked', transcript: 'ok', kind: 'voice' }).success, true);
+
+  for (const [schema, bad, expectedReason] of [
+    [InjectHookInputSchema, null, 'invalid_hook_input'],
+    [InjectHookInputSchema, { session_id: '', hook_event_name: 'PostToolUse' }, 'invalid_session_id'],
+    [InjectHookInputSchema, { session_id: 's1', hook_event_name: 'BogusEvent' }, 'invalid_hook_event'],
+    [InjectHookInputSchema, { session_id: 's1', hook_event_name: 'PostToolUse', agent_id: 'sub' }, 'subagent_hook'],
+    [StopHookInputSchema, { session_id: 's1', hook_event_name: 'PostToolUse' }, 'invalid_hook_event'],
+    [StopHookInputSchema, { session_id: 123, hook_event_name: 'Stop' }, 'invalid_session_id'],
+    [StopHookInputSchema, { session_id: 's1', hook_event_name: 'Stop', agent_id: '' }, 'subagent_hook'],
+  ]) {
+    const parsed = schema.safeParse(bad);
+    assert.equal(parsed.success, false);
+    assert.equal(hookValidationReason(bad, parsed.error), expectedReason);
+  }
+  assert.equal(HcTargetSchema.safeParse({ address: '', state: 'live' }).success, false);
+  assert.equal(AckedHookEntrySchema.safeParse({ id: 'v-1', state: 'pending', transcript: 'ok' }).success, false);
+  assert.equal(AckedHookEntrySchema.safeParse({ id: '', state: 'acked', transcript: 'ok' }).success, false);
+  assert.equal(AckedHookEntrySchema.safeParse({ id: 'v-1', state: 'acked', transcript: 42 }).success, false);
+});
+test('orch hooks fail closed with a logged reason and deliver nothing when zod fails to import', async t => {
+  const f = fixture(t);
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    requests.push({ method: req.method, url: req.url });
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
+  const port = server.address().port;
+  const loaderPath = path.join(f.dir, 'block-zod.mjs');
+  writeFileSync(loaderPath, `
     import { registerHooks } from 'node:module';
-    registerHooks({ resolve(specifier, context, next) { if (specifier === 'zod' || specifier.startsWith('zod/')) throw new Error('unexpected runtime dependency'); return next(specifier, context); } });
-    await import('./voice/hooks/stop-voice-reply.mjs'); await import('./voice/hooks/inject-voice-inbox.mjs');
-  `], { encoding: 'utf8' });
-  assert.equal(result.status, 0, result.stderr);
+    registerHooks({
+      resolve(specifier, context, next) {
+        if (specifier === 'zod' || specifier.startsWith('zod/')) {
+          throw new Error('simulated missing zod package');
+        }
+        return next(specifier, context);
+      },
+    });
+  `, { mode: 0o600 });
+  const env = { ...process.env, VOICE_STATE_DIR: f.dir, PORT: String(port), HC_TERMINAL_ID: identity.terminalId };
+  for (const [script, payload] of [
+    ['voice/hooks/inject-voice-inbox.mjs', { session_id: identity.sessionId, hook_event_name: 'UserPromptSubmit', prompt: '[voice:v-1] hi' }],
+    ['voice/hooks/stop-voice-reply.mjs', { session_id: identity.sessionId, hook_event_name: 'Stop', last_assistant_message: '[voice-reply:v-1] hi' }],
+  ]) {
+    const result = spawnSync(process.execPath, ['--import', loaderPath, script], {
+      input: JSON.stringify(payload),
+      encoding: 'utf8',
+      env,
+    });
+    assert.notEqual(result.status, 0);
+    assert.equal(result.stdout, '');
+    assert.match(result.stderr, /zod/);
+  }
+  assert.equal(requests.length, 0);
+});
+test('orch hooks fail closed with a logged reason and deliver nothing when validation fails', async t => {
+  const f = fixture(t);
+  const logs = [];
+  const telemetryLogs = [];
+  const posts = [];
+  const telemetry = {
+    log: (name, attrs) => telemetryLogs.push({ name, attrs }),
+    counter: () => {},
+    flush: async () => {},
+    close: async () => {},
+  };
+  const env = { VOICE_STATE_DIR: f.dir, HC_TERMINAL_ID: identity.terminalId };
+  const baseOptions = {
+    env,
+    now: () => f.now,
+    telemetry,
+    log: entry => logs.push(entry),
+    identityImpl: async () => identity,
+    fetchImpl: async (url, init) => {
+      posts.push({ url, body: JSON.parse(init.body) });
+      return Response.json({ ok: true });
+    },
+  };
+
+  assert.equal(await injectVoiceInbox({ ...baseOptions, input: { session_id: '', hook_event_name: 'PostToolUse' } }), null);
+  assert.equal(await injectVoiceInbox({ ...baseOptions, input: { session_id: identity.sessionId, hook_event_name: 'BogusEvent' } }), null);
+  assert.equal(await stopVoiceReply({ ...baseOptions, input: { session_id: identity.sessionId, hook_event_name: 'PostToolUse' } }), false);
+  assert.equal(await stopVoiceReply({ ...baseOptions, input: { session_id: '', hook_event_name: 'Stop' } }), false);
+  assert.equal(posts.length, 0);
+  assert.deepEqual(logs, [
+    { event: 'hook.validation_failed', hook: 'inject-voice-inbox', reason: 'invalid_session_id' },
+    { event: 'hook.validation_failed', hook: 'inject-voice-inbox', reason: 'invalid_hook_event' },
+    { event: 'hook.validation_failed', hook: 'stop-voice-reply', reason: 'invalid_hook_event' },
+    { event: 'hook.validation_failed', hook: 'stop-voice-reply', reason: 'invalid_session_id' },
+  ]);
+
+  assert.equal(await hookIdentity({
+    input: { session_id: identity.sessionId, hook_event_name: 'PostToolUse' },
+    env,
+    execImpl: async () => ({ stdout: JSON.stringify({ address: 123, state: 'live' }) }),
+    interactiveImpl: async () => process.pid,
+  }), null);
+
+  logs.length = 0;
+  writeFileSync(path.join(f.dir, 'pending.flag'), '', { mode: 0o600 });
+  const badEntryFetch = async () => Response.json({ ok: true, valid: true, entry: { id: 'v-bad', state: 'pending', transcript: 123 } });
+  assert.equal(await injectVoiceInbox({
+    ...baseOptions,
+    fetchImpl: badEntryFetch,
+    input: { session_id: identity.sessionId, hook_event_name: 'UserPromptSubmit', prompt: '[voice:v-bad] test' },
+  }), null);
+  const typedBlock = await injectVoiceInbox({
+    ...baseOptions,
+    fetchImpl: badEntryFetch,
+    input: { session_id: identity.sessionId, hook_event_name: 'UserPromptSubmit', prompt: '[typed:t-bad] test' },
+  });
+  assert.equal(typedBlock.decision, 'block');
+  assert.equal(await injectVoiceInbox({
+    ...baseOptions,
+    fetchImpl: badEntryFetch,
+    input: { session_id: identity.sessionId, hook_event_name: 'PostToolUse' },
+  }), null);
+  assert.equal(await stopVoiceReply({
+    ...baseOptions,
+    fetchImpl: badEntryFetch,
+    input: { session_id: identity.sessionId, hook_event_name: 'Stop', stop_hook_active: false, last_assistant_message: 'done' },
+  }), false);
+  assert.equal(logs.filter(entry => entry.reason === 'invalid_hook_entry').length, 4);
+  assert.ok(telemetryLogs.some(entry => entry.name === 'hook.error' && entry.attrs.error_class === 'invalid_hook_entry'));
+
+  for (const [script, payload, expected] of [
+    ['voice/hooks/inject-voice-inbox.mjs', { session_id: '', hook_event_name: 'PostToolUse' }, /inject-voice-inbox: rejected \(invalid_session_id\)/],
+    ['voice/hooks/stop-voice-reply.mjs', { session_id: identity.sessionId, hook_event_name: 'PostToolUse' }, /stop-voice-reply: rejected \(invalid_hook_event\)/],
+  ]) {
+    const cli = spawnSync(process.execPath, [script], {
+      input: JSON.stringify(payload),
+      encoding: 'utf8',
+      env: { ...process.env, VOICE_STATE_DIR: f.dir },
+    });
+    assert.equal(cli.status, 0);
+    assert.equal(cli.stdout, '');
+    assert.match(cli.stderr, expected);
+  }
+  const subagentCli = spawnSync(process.execPath, ['voice/hooks/inject-voice-inbox.mjs'], {
+    input: JSON.stringify({ session_id: identity.sessionId, hook_event_name: 'PostToolUse', agent_id: 'worker' }),
+    encoding: 'utf8',
+    env: { ...process.env, VOICE_STATE_DIR: f.dir },
+  });
+  assert.equal(subagentCli.status, 0);
+  assert.equal(subagentCli.stdout, '');
+  assert.equal(subagentCli.stderr, '');
 });
 test('shell fast path avoids Node even with local config when explicit state dir has no flags', t => {
   const f = fixture(t), hooks = path.join(f.dir, 'hooks'), bin = path.join(f.dir, 'bin'); mkdirSync(hooks); mkdirSync(bin);
