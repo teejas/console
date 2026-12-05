@@ -556,7 +556,7 @@ export class VoiceBridge {
   reassure(active, delegationId = active.delegationId, force = false, reason = 'own_request') {
     if (this.isOrchestratorBlocked?.()) return;
     const quietMs = PROGRESS_RECENT_MS - (this.now() - this.lastProgressSpokenAtMs);
-    if (reason === 'own_request' && quietMs > 0) {
+    if (!force && reason === 'own_request' && quietMs > 0) {
       this.clearTimer(active.stillTimer);
       active.stillTimer = this.setTimer(() => {
         if (this.inFlight === active && !active.stillWorkingSent) this.reassure(active, delegationId, false, reason);
@@ -573,7 +573,7 @@ export class VoiceBridge {
         content: reason === 'delivery_unconfirmed'
           ? 'Still trying to confirm your request.' : reason === 'own_request'
             ? 'Still working on your last request.' : 'Sending your request — one moment.',
-        genericWorking: reason === 'own_request',
+        genericWorking: !force && reason === 'own_request',
         priority: 'normal',
       });
     }

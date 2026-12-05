@@ -1680,3 +1680,25 @@ test('the final reply discards queued progress before it can speak', () => {
   assert.ok(!f.events.some(event => event.content === 'Synthetic progress.'));
   assert.ok(f.events.some(event => event.content === 'Synthetic final answer.'));
 });
+
+test('forced working replies are not deferred during the quiet window after an earlier generic cue', () => {
+  const f = fixture(); const request = ask(f); f.time.advance(6000);
+  assert.equal(f.events.filter(event => event.content === 'Still working on your last request.').length, 1);
+  const progress = 'Codex started reviewing the synthetic branch.';
+  f.bridge.enqueueNotice({ key: 'progress', requestId: request.requestId, content: progress, progress: true });
+  f.time.advance(800); transcript(f, 'assistant', progress, 2000, 2300);
+  f.bridge.reassure(f.bridge.inFlight, request.delegationId, true);
+  f.time.advance(800);
+  assert.equal(f.events.filter(event => event.content === 'Still working on your last request.').length, 2);
+});
+
+test('progress speech confirmation does not cancel an already queued forced working reply', () => {
+  const f = fixture(); const request = ask(f); f.time.advance(1150);
+  const progress = 'Codex started reviewing the synthetic branch.';
+  f.bridge.enqueueNotice({ key: 'progress', requestId: request.requestId, content: progress, progress: true });
+  f.bridge.onAudioActivity({ role: 'user', active: true });
+  f.bridge.reassure(f.bridge.inFlight, request.delegationId, true);
+  transcript(f, 'assistant', progress, 2000, 2300);
+  f.bridge.onAudioActivity({ role: 'user', active: false }); f.time.advance(1500);
+  assert.equal(f.events.filter(event => event.content === 'Still working on your last request.').length, 1);
+});
