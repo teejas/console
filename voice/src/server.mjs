@@ -1,7 +1,7 @@
 import { promisify } from 'node:util';
 import { WatcherLiveness } from './orch-watch.mjs';
 import { todoitSink } from '../../orch-telemetry/src/sinks.mjs';
-import { wasEscalationSent, escalationHandbackTiming } from './secretary-escalations.mjs';
+import { wasEscalationSent, escalationHandbackTiming, recordEscalationHandback } from './secretary-escalations.mjs';
 import { randomUUID } from 'node:crypto';
 import { SessionSocketTransport, readTarget, registerSocket, loadSocketRegistration, TESTED_CLAUDE_SOCKET_VERSIONS } from './session-socket-transport.mjs';
 import { summarizeOrchestratorStatus } from './blocked-alerts.mjs';
@@ -18,6 +18,7 @@ import { authorizeClientRequest, authorizeInternalHook, authorizeTailnetRequest 
 import { ensureHookToken, loadApiKey, loadConfig, loadPrivateFile } from './config.mjs';
 import { BlockedAlerts, readManagedTerminals } from './blocked-alerts.mjs';
 import { noticeSchema, VoiceNotices } from './notices.mjs';
+import { escalationResultSchema } from './escalation-result.mjs';
 import { createJsonlLogger } from './log.mjs';
 import { createTelemetry, parseTraceparent, safeAttributes } from './telemetry.mjs';
 import { VoiceInbox, sameSession } from './inbox.mjs';
@@ -276,6 +277,47 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     todoit: todoitSink({ bin: config.todoitBin, ...(todoitExecFileImpl ? { execImpl: promisify(todoitExecFileImpl) } : {}) }) }) : null;
   const watcherMaintenanceTimer = watcherLiveness ? setInterval(() => { void watcherLiveness.tick(); }, 60_000) : null;
   watcherMaintenanceTimer?.unref();
+
+  function queueEscalationUpdate(id, message, { direct = false, receivedAtMs = now() } = {}) {
+    inbox.expire();
+    const entry = inbox.entries.get(id), checkedAtMs = now();
+    if (!entry || entry.targetName !== config.orchestratorTerminal || entry.state !== 'answered'
+        || !Number.isFinite(entry.answeredAtMs) || checkedAtMs < entry.answeredAtMs
+        || checkedAtMs - entry.answeredAtMs >= inbox.escalationUpdateTtlMs
+        || !wasEscalationSent(stateDir, id, checkedAtMs, config.escalationUpdateTtlMs)) {
+      return { status: 409, body: { accepted: false } };
+    }
+    // A timeout can leave the caller unsure whether its first POST committed.
+    if (direct && entry.updates?.some(update => update.replyText === message)) {
+      return { status: 200, body: { ok: true, accepted: true, duplicate: true } };
+    }
+    const update = inbox.recordUpdate(id, { updateId: `update_${randomUUID()}`,
+      replyText: message, spokenText: spokenReply(message), queuedAtMs: now() });
+    if (!update) return { status: 409, body: { accepted: false } };
+    notices.complete(id);
+    if (direct && entry.updates.length === 1) {
+      try { recordEscalationHandback(stateDir, id, receivedAtMs, config.escalationUpdateTtlMs, { telemetry }); }
+      catch { /* Optional handback bookkeeping must not prevent result delivery. */ }
+    }
+    const timing = entry.updates.length === 1
+      ? escalationHandbackTiming(stateDir, id, update.queuedAtMs, config.escalationUpdateTtlMs, direct ? receivedAtMs : undefined) : {};
+    if (Object.keys(timing).length) {
+      requestLog({ event: 'escalation.handback', requestId: id, ...timing });
+      telemetry.log('escalation.handback', { ...requestAttributes(id), ...timing }, { traceparent: entry.traceparent });
+    }
+    if (direct) {
+      requestLog({ event: 'escalation.direct_return', requestId: id, ...timing });
+      telemetry.log('escalation.direct_return', { ...requestAttributes(id), ...timing }, { traceparent: entry.traceparent });
+    }
+    const span = telemetry.startSpan('voice.reply.update', /** @type {any} */ ({ parent: entry.traceparent,
+      attributes: { ...requestAttributes(id), ...timing } }));
+    const live = active?.id === entry.sessionId && !active.closing && !active.ended && active.bridge;
+    if (live) updateSpans.set(update.updateId, { span, sessionId: entry.sessionId });
+    if (live) active.bridge.enqueueReply({ id: update.updateId, delegationId: null, spokenText: update.spokenText,
+      queuedAtMs: update.queuedAtMs, priority: 'normal', late: true, traceparent: entry.traceparent });
+    if (!live) span.end({ 'event.name': 'deferred_on_close' });
+    return { status: 200, body: { ok: true, accepted: true } };
+  }
 
   function surfacePriorSessionReplies({ includeSameSession = false } = {}) {
     if (!active?.started || active.closing || active.ended) return;
@@ -550,6 +592,17 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
         if (result.status === 429) res.setHeader('Retry-After', String(result.retryAfterSeconds ?? 60));
         json(res, result.status, result.body); return;
       }
+      if (pathname === '/internal/escalation-result') {
+        if (req.method !== 'POST') { req.resume(); json(res, 405, { error: 'Method not allowed' }, { Allow: 'POST' }); return; }
+        if (!clientMode || !authorizeInternalHook(req, token).ok) {
+          req.resume(); json(res, 401, { error: 'unauthorized' }); return;
+        }
+        const parsed = escalationResultSchema.safeParse(await readJson(req));
+        if (!parsed.success) { json(res, 400, { error: 'invalid_escalation_result' }); return; }
+        requestId = parsed.data.id;
+        const result = queueEscalationUpdate(parsed.data.id, parsed.data.message, { direct: true, receivedAtMs: now() });
+        json(res, result.status, result.body); return;
+      }
       if (pathname === '/internal/question' || pathname.startsWith('/internal/question/')) {
         if (!clientMode || !authorizeInternalHook(req, token).ok) {
           req.resume(); json(res, 403, { error: 'forbidden' }); return;
@@ -670,30 +723,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
           }
           inbox.expire();
           const entry = inbox.entries.get(body.id);
-          if (body.update === true) {
-            if (!entry || entry.targetName !== config.orchestratorTerminal
-                || !wasEscalationSent(stateDir, entry.id, now(), config.escalationUpdateTtlMs)) {
-              return { status: 409, body: { accepted: false } };
-            }
-            const update = inbox.recordUpdate(entry.id, { updateId: `update_${randomUUID()}`,
-              replyText: body.message, spokenText: spokenReply(body.message), queuedAtMs: now() });
-            if (!update) { return { status: 409, body: { accepted: false } }; }
-            notices.complete(entry.id);
-            const timing = entry.updates.length === 1
-              ? escalationHandbackTiming(stateDir, entry.id, update.queuedAtMs, config.escalationUpdateTtlMs) : {};
-            if (Object.keys(timing).length) {
-              requestLog({ event: 'escalation.handback', requestId: entry.id, ...timing });
-              telemetry.log('escalation.handback', { ...requestAttributes(entry.id), ...timing }, { traceparent: entry.traceparent });
-            }
-            const span = telemetry.startSpan('voice.reply.update', /** @type {any} */ ({ parent: entry.traceparent,
-              attributes: { ...requestAttributes(entry.id), ...timing } }));
-            const live = active?.id === entry.sessionId && !active.closing && !active.ended && active.bridge;
-            if (live) updateSpans.set(update.updateId, { span, sessionId: entry.sessionId });
-            if (live) active.bridge.enqueueReply({ id: update.updateId, delegationId: null, spokenText: update.spokenText,
-              queuedAtMs: update.queuedAtMs, priority: 'normal', late: true, traceparent: entry.traceparent });
-            if (!live) span.end({ 'event.name': 'deferred_on_close' });
-            return { status: 200, body: { ok: true, accepted: true } };
-          }
+          if (body.update === true) return queueEscalationUpdate(body.id, body.message);
           if (entry?.state === 'answered') { return { status: 200, body: { accepted: false, duplicate: true } }; }
           if (entry && ['delivered', 'acked'].includes(inbox.state(entry)) && entry.orchSessionId
               && body.terminalId === entry.terminalId && typeof body.sessionId === 'string' && !sameSession(entry, body)) {

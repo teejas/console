@@ -32,3 +32,17 @@ test('successful result hook splits orch work from the return hop, without stori
   assert.equal(recordEscalationHandback(dir, 'v-example', 1200 + 14_400_000), false);
   assert.ok(!readFileSync(path.join(dir, 'secretary-escalations.json'), 'utf8').includes('SYNTHETIC_PRIVATE_OUTCOME'));
 });
+
+test('a server-observed direct handback can measure its queue delay without rewriting an earlier handback', t => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'voice-direct-handback-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  reserveEscalation(dir, 'v-direct', 'tool-1', 1000); finishEscalation(dir, 'v-direct', 'tool-1', true, 1000);
+  recordEscalationHandback(dir, 'v-direct', 2000);
+  assert.deepEqual(escalationHandbackTiming(dir, 'v-direct', 3050, 14_400_000, 3000), {
+    orch_handback_ms: 3000, orch_work_ms: 2000, secretary_return_ms: 50,
+  });
+  assert.deepEqual(escalationHandbackTiming(dir, 'v-direct', 3050), {
+    orch_handback_ms: 2000, orch_work_ms: 1000, secretary_return_ms: 1050,
+  });
+  assert.deepEqual(escalationHandbackTiming(dir, 'v-direct', 3050, 14_400_000, 4000), {});
+});

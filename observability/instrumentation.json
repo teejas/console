@@ -1371,6 +1371,34 @@
       "source": "voice/src/canvas.mjs",
       "status": "pending",
       "reason": "Canvas action status is broadcast over SSE; OTLP producer wiring is pending."
+    },
+    {
+      "id": "voice.http.POST /internal/escalation-result",
+      "component": "voice.http",
+      "kind": "route",
+      "source": "voice/src/server.mjs",
+      "status": "covered",
+      "scenario": "voice-direct-escalation-update",
+      "signal": {
+        "type": "log",
+        "name": "escalation.direct_return",
+        "attributes": {
+          "secretary_return_ms": 0,
+          "orch_work_ms": 2000
+        }
+      }
+    },
+    {
+      "id": "voice.session.escalation.direct_return",
+      "component": "voice.session",
+      "kind": "session_transition",
+      "source": "voice/src/server.mjs",
+      "status": "covered",
+      "scenario": "voice-direct-escalation-update",
+      "signal": {
+        "type": "log",
+        "name": "escalation.direct_return"
+      }
     }
   ]
 }

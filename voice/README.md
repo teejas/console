@@ -575,6 +575,29 @@ change. Full target rollback to orch requires an approved restart while its hook
 still exist. In-flight secretary update messages then receive 409; their outcomes
 remain in the referenced todoit rows.
 
+## Direct escalation results
+
+`node voice/bin/escalation-reply.mjs <verified-voice-id> "<spoken outcome>"`
+posts only `{ id, message }` to authenticated loopback
+`POST /internal/escalation-result`, outside the target-bound hook routes.
+It uses the same private configuration/token as notify.mjs, enforces a
+1400-character outcome and a three-second request timeout, and prints only a
+fixed status. Exit 0 means durably accepted (not necessarily spoken), exit 3
+means not accepted, and exit 1 means validation, configuration or transport
+failure. The original request must already have its secretary receipt and an
+unexpired sent escalation. Exact direct retries reuse the durable update;
+distinct direct and legacy results share the three-update cap. Never repeat an
+underlying action on a timeout.
+
+Direct results use the existing floor-gated reply outbox, cancel queued progress,
+and preserve the original request trace. First-result timing is measured from
+server receipt to durable queue and logged as escalation.direct_return with
+allowlisted numeric handback fields. Result text stays in the private inbox and
+voice channel. Post-call results are retained and surface silently in a later
+call. The legacy secretary update path remains supported for rollback. The
+operator applies templates/orch-escalations.md after deploying the new server;
+this build does not install instructions or restart services.
+
 ## Spoken notices from the orchestrator
 
 During an active client voice session, orch can send short status updates through

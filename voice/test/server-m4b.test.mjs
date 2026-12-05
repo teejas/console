@@ -1,5 +1,6 @@
+import { escalationReply } from '../bin/escalation-reply.mjs';
 import { recordHandback } from '../hooks/record-escalation-handback.mjs';
-import { reserveEscalation, finishEscalation } from '../src/secretary-escalations.mjs';
+import { reserveEscalation, finishEscalation, wasEscalationSent } from '../src/secretary-escalations.mjs';
 import net from 'node:net';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -1425,4 +1426,95 @@ test('progress notices require sent provenance and final escalation updates disc
   assert.ok(!client.received.some(event => event.content === progress.text));
   assert.equal((await post(progress)).status, 400);
   assert.ok(!JSON.stringify(f.logs).includes(progress.text));
+});
+
+test('direct escalation result authenticates and validates before accepting only a sent, answered escalation', async t => {
+  let time = 10_000;
+  const f = await fixture(t, { now: () => time, env: { VOICE_ORCH_TERMINAL: 'secretary' } });
+  const post = (body, headers = {}) => fetch(`${f.url}/internal/escalation-result`, { method: 'POST',
+    headers: { Authorization: `Bearer ${hookToken}`, 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body) });
+  const value = { id: 'v-unknown', message: 'Synthetic outcome.' };
+  const get = await fetch(`${f.url}/internal/escalation-result`); assert.equal(get.status, 405); assert.equal(get.headers.get('allow'), 'POST');
+  assert.equal((await post(value, { Authorization: '' })).status, 401);
+  assert.equal((await post(value, { Authorization: 'Bearer wrong' })).status, 401);
+  assert.equal((await post(value, { 'X-Forwarded-For': '192.0.2.1' })).status, 401);
+  for (const patch of [{ id: 'bad' }, { message: '' }, { message: 'x'.repeat(1401) }, { terminalId: 'secretary' }, { agent_id: 'child' }]) {
+    assert.equal((await post({ ...value, ...patch })).status, 400);
+  }
+  assert.equal((await post(value)).status, 409);
+  await f.create(); const request = await f.delegate(); value.id = request.requestId;
+  reserveEscalation(f.stateDir, request.requestId, 'direct-tool', time);
+  assert.equal((await post(value)).status, 409);
+  finishEscalation(f.stateDir, request.requestId, 'direct-tool', true, time);
+  assert.equal((await post(value)).status, 409); // The grounded secretary receipt has not arrived yet.
+  assert.equal((await f.hook({ id: request.requestId, message: 'Synthetic receipt.' })).status, 200);
+  time += 100;
+  const response = await post(value); assert.equal(response.status, 200); assert.equal((await response.json()).accepted, true);
+  const row = readInbox(f.stateDir).get(request.requestId);
+  assert.equal(row.updates.length, 1); assert.equal(row.updates[0].replyText, value.message);
+  const timing = f.logs.find(entry => entry.event === 'escalation.handback');
+  assert.equal(timing.orch_handback_ms, 10_100); assert.equal(timing.orch_work_ms, 100); assert.equal(timing.secretary_return_ms, 0);
+  assert.ok(!JSON.stringify(f.logs).includes(value.message));
+  assert.equal(f.requests.length, 1);
+});
+
+test('direct result retries dedupe durably and share the three-update cap with secretary hooks', async t => {
+  let time = 10_000;
+  const f = await fixture(t, { now: () => time }); await f.create(); const request = await f.delegate();
+  await f.hook({ id: request.requestId, message: 'Synthetic receipt.' });
+  time += 2000;
+  reserveEscalation(f.stateDir, request.requestId, 'direct-tool', time);
+  finishEscalation(f.stateDir, request.requestId, 'direct-tool', true, time);
+  const post = message => fetch(`${f.url}/internal/escalation-result`, { method: 'POST',
+    headers: { Authorization: `Bearer ${hookToken}` }, body: JSON.stringify({ id: request.requestId, message }) });
+  const responses = await Promise.all(Array.from({ length: 4 }, () => post('First synthetic outcome.')));
+  assert.ok(responses.every(response => response.status === 200));
+  assert.equal((await Promise.all(responses.map(response => response.json()))).filter(body => body.duplicate === true).length, 3);
+  assert.equal(readInbox(f.stateDir).get(request.requestId).updates.length, 1);
+  assert.equal((await post('Second synthetic outcome.')).status, 200);
+  assert.equal((await f.hook({ id: request.requestId, message: 'Third synthetic outcome.', update: true })).status, 200);
+  assert.equal((await post('Fourth synthetic outcome.')).status, 409);
+  assert.equal((await post('First synthetic outcome.')).status, 200);
+  assert.equal(readInbox(f.stateDir).get(request.requestId).updates.length, 3);
+  time = 10_000 + 14_400_000;
+  assert.equal(wasEscalationSent(f.stateDir, request.requestId, time), true);
+  assert.equal((await post('First synthetic outcome.')).status, 409);
+});
+
+test('direct CLI results after a call close persist and surface silently on the next call', async t => {
+  const sink = await mockTelemetry(t); let time = 10_000;
+  const f = await fixture(t, { now: () => time, telemetry: sink.telemetry }); await f.create(); const request = await f.delegate();
+  await f.hook({ id: request.requestId, message: 'Synthetic receipt.' });
+  reserveEscalation(f.stateDir, request.requestId, 'direct-tool', time);
+  finishEscalation(f.stateDir, request.requestId, 'direct-tool', true, time);
+  assert.equal((await fetch(`${f.url}/api/session/live_test1/close`, { method: 'POST', headers: { Origin: f.url } })).status, 200);
+  time += 5000;
+  const result = await escalationReply([request.requestId, 'Synthetic late outcome.'], { env: { PORT: new URL(f.url).port, VOICE_STATE_DIR: f.stateDir } });
+  assert.deepEqual(result, { code: 0, output: 'accepted' });
+  assert.equal(readInbox(f.stateDir).get(request.requestId).updates[0].replyState, 'queued');
+  await sink.flush();
+  const span = sink.spans.find(entry => entry.name === 'voice.reply.update'); assert.ok(span);
+  assert.equal(span.traceId, parseTraceparent(readInbox(f.stateDir).get(request.requestId).traceparent).traceId);
+  assert.equal(spanAttributes(span).secretary_return_ms, 0);
+  assert.ok(!JSON.stringify(sink.logs).includes('Synthetic late outcome.'));
+  await f.create();
+  await until(f.bus, () => f.upstream.clients[1].received.some(event => event.type === 'session.thinking.append' && event.content.includes('Synthetic late outcome.')));
+  assert.equal(readInbox(f.stateDir).get(request.requestId).updates[0].replyState, 'surfaced_silent');
+  assert.equal(f.requests.length, 1);
+});
+
+test('direct results reject sent records belonging to another configured target', async t => {
+  const time = 10_000;
+  const f = await fixture(t, { now: () => time, env: { VOICE_ORCH_TERMINAL: 'secretary' }, prepareStateDir: stateDir => {
+    const seed = new VoiceInbox({ stateDir, now: () => time });
+    seed.create({ id: 'v-other-target', sessionId: 'old-call', targetName: 'another-target', transcript: 'Synthetic request.' });
+    seed.deliver('v-other-target', 'hc-send', { terminalId: 'fake-orch', sessionId: 'fake-orch-session', interactivePid: 42 });
+    seed.answer('v-other-target', { spokenText: 'Synthetic receipt.' });
+    reserveEscalation(stateDir, 'v-other-target', 'direct-tool', time); finishEscalation(stateDir, 'v-other-target', 'direct-tool', true, time);
+  } });
+  assert.equal(readInbox(f.stateDir).get('v-other-target').state, 'answered');
+  assert.equal(wasEscalationSent(f.stateDir, 'v-other-target', time), true);
+  const response = await fetch(`${f.url}/internal/escalation-result`, { method: 'POST', headers: { Authorization: `Bearer ${hookToken}` },
+    body: JSON.stringify({ id: 'v-other-target', message: 'Synthetic outcome.' }) });
+  assert.equal(response.status, 409);
 });

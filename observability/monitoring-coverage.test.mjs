@@ -27,6 +27,7 @@ test('every voice HTTP route is enumerated with its method', () => {
     'GET /api/session/:id/status', 'GET /api/settings', 'GET /api/todoit', 'GET /internal/canvas',
     'POST /api/canvas/:id/action', 'POST /api/session', 'POST /api/session/:id/close', 'POST /api/settings',
     'POST /internal/canvas/action-status', 'POST /internal/canvas/close', 'POST /internal/canvas/render', 'POST /internal/canvas/set-data',
+    'POST /internal/escalation-result',
     'POST /internal/hook/ack', 'POST /internal/hook/claim', 'POST /internal/hook/register', 'POST /internal/hook/state', 'POST /internal/hook/stop', 'POST /internal/notice',
     'POST /internal/question', 'POST /internal/question/:qid/wait',
   ].sort());

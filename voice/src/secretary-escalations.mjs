@@ -119,22 +119,24 @@ export function wasEscalationSent(stateDir, id, now = Date.now(), ttlMs = SENT_T
 }
 
 // Observational only: existing sent provenance is required; no inbox authority is granted.
-export function recordEscalationHandback(stateDir, id, now = Date.now(), ttlMs = SENT_TTL_MS) {
+export function recordEscalationHandback(stateDir, id, now = Date.now(), ttlMs = SENT_TTL_MS, options = {}) {
   return change(stateDir, now, records => {
     const record = records.find(record => record.id === id && record.status === 'sent'
       && now >= record.atMs && now - record.atMs < ttlMs);
     if (!record || record.handbackAtMs !== undefined) return false;
     record.handbackAtMs = now;
     return true;
-  });
+  }, options);
 }
 
-export function escalationHandbackTiming(stateDir, id, now = Date.now(), ttlMs = SENT_TTL_MS) {
+export function escalationHandbackTiming(stateDir, id, now = Date.now(), ttlMs = SENT_TTL_MS, observedHandbackAtMs) {
   try {
     const record = readEscalations(stateDir).records.find(record => record.id === id && record.status === 'sent'
       && now >= record.atMs && now - record.atMs < ttlMs);
-    if (!record || !Number.isFinite(record.handbackAtMs) || record.handbackAtMs < record.atMs || record.handbackAtMs > now) return {};
-    return { orch_handback_ms: record.handbackAtMs, orch_work_ms: record.handbackAtMs - record.atMs,
-      secretary_return_ms: now - record.handbackAtMs };
+    const handbackAtMs = observedHandbackAtMs ?? record?.handbackAtMs;
+    if (!record || typeof handbackAtMs !== 'number' || !Number.isFinite(handbackAtMs)
+        || handbackAtMs < record.atMs || handbackAtMs > now) return {};
+    return { orch_handback_ms: handbackAtMs, orch_work_ms: handbackAtMs - record.atMs,
+      secretary_return_ms: now - handbackAtMs };
   } catch { return {}; }
 }

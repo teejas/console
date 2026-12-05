@@ -438,7 +438,7 @@ async function waitFor(predicate) {
   }
 }
 
-/** @param {NodeJS.ProcessEnv} env @param {'join' | 'invalid' | 'late' | 'socket' | 'socket-version' | 'fallback' | 'unacked' | 'update' | 'notice'} mode */
+/** @param {NodeJS.ProcessEnv} env @param {'join' | 'invalid' | 'late' | 'socket' | 'socket-version' | 'fallback' | 'unacked' | 'update' | 'direct-update' | 'notice'} mode */
 async function hookScenario(env, mode) {
   const stateDir = mkdtempSync(path.join(os.tmpdir(), 'console-monitoring-'));
   const token = 'fake-monitoring-hook-token';
@@ -537,15 +537,19 @@ async function hookScenario(env, mode) {
         stop_hook_active: true, last_assistant_message: `[voice-reply:${id}] Fake answer.` },
         env: { VOICE_STATE_DIR: stateDir, PORT: String(port) }, identityImpl: async () => identity }), true);
     }
-    if (mode === 'update') {
+    if (mode === 'update' || mode === 'direct-update') {
       reserveEscalation(stateDir, id, 'monitoring', now); finishEscalation(stateDir, id, 'monitoring', true, now);
       now += 2000;
-      assert.equal(recordHandback({ input: { session_id: identity.sessionId, hook_event_name: 'PostToolUse', tool_name: 'SendMessage',
-        tool_input: { to: 'secretary', message: `[voice-escalation-result:${id}] Synthetic outcome.` } },
-        env: { VOICE_STATE_DIR: stateDir }, now: () => now }), true);
-      now += 1000;
-      const response = await fetch(`${origin}/internal/hook/stop`, { method: 'POST', headers: { Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ ...identity, id, message: 'A fake update.', update: true }) });
+      if (mode === 'update') {
+        assert.equal(recordHandback({ input: { session_id: identity.sessionId, hook_event_name: 'PostToolUse', tool_name: 'SendMessage',
+          tool_input: { to: 'secretary', message: `[voice-escalation-result:${id}] Synthetic outcome.` } },
+          env: { VOICE_STATE_DIR: stateDir }, now: () => now }), true);
+        now += 1000;
+      }
+      const response = await fetch(`${origin}${mode === 'direct-update' ? '/internal/escalation-result' : '/internal/hook/stop'}`,
+        { method: 'POST', headers: { Authorization: `Bearer ${token}` },
+          body: JSON.stringify(mode === 'direct-update' ? { id, message: 'A fake update.' }
+            : { ...identity, id, message: 'A fake update.', update: true }) });
       assert.equal(response.status, 200);
       socket.emit({ type: 'session.closed' });
     }
@@ -725,6 +729,7 @@ export const scenarios = {
   'voice-socket-fallback': env => hookScenario(env, 'fallback'),
   'voice-socket-unacked': env => hookScenario(env, 'unacked'),
   'voice-escalation-update': env => hookScenario(env, 'update'),
+  'voice-direct-escalation-update': env => hookScenario(env, 'direct-update'),
   'secretary-message-policy': async env => { await gateSecretarySendMessage({ input: {}, env }); },
   'secretary-register-skipped': async env => {
     let now = 0;
