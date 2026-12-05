@@ -97,6 +97,7 @@ or missing keys uses these defaults:
 
 | Key | Default | Allowed range | Purpose |
 | --- | --- | --- | --- |
+| `alertNoticesEnabled` | true | Boolean | Poll local OpenObserve firing history in client mode and queue spoken notices |
 | `presendMs` | 5000 | 2000–20000 | Budget for status, screen, dialog and draft checks |
 | `sendMs` | 15000 | 5000–60000 | `hc send` budget |
 | `ackWaitMs` | 15000 | 5000–60000 | Hook acknowledgement wait after an unconfirmed send |
@@ -108,7 +109,7 @@ or missing keys uses these defaults:
 | `transcriptWindowMs` | 600000 | 120000–1800000 | Transcript retention window |
 | `transcriptCapChars` | 4000 | 1000–20000 | Transcript character cap in the prompt |
 
-Times are milliseconds. Values must be whole numbers in the listed ranges.
+Timing settings are milliseconds and must be whole numbers in the listed ranges.
 The entire edit is rejected if `presendMs + sendMs + ackWaitMs >= requestTimeoutMs`.
 `answerTimeoutMs` starts after delivery and is outside this sum rule.
 The dashboard's collapsible **Settings** form shows ranges and defaults, reports
@@ -326,6 +327,17 @@ scoped hooks first; run this only when authorized to send a live diagnostic.
 It never restarts the server.
 
 The dashboard omits trial metrics and the Events log; server JSONL logging remains active.
+
+The client-mode server also polls local OpenObserve alert firing history every
+minute when `alertNoticesEnabled` is true (the default). It calls `VoiceNotices`
+directly, using credentials from the existing private
+`~/.config/console-observability/openobserve.env` only for the history read.
+`VOICE_STATE_DIR/alert-poller.json` persists the cursor and dedupe state across
+restarts. Catch-up is limited to 24 hours and five notices per tick. Without an
+active call, firings remain eligible; queue admission is not confirmation of
+speech. The switch reloads live, and shutdown cancels polling. See the
+[alert definitions and operator import steps](../observability/README.md#view-the-dashboards-and-alerts-after-installation)
+for the eight enabled rules, four holds, delivery bounds, and rollback.
 
 ## Private runtime configuration
 

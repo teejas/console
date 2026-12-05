@@ -20,6 +20,7 @@ import { authorizeClientRequest, authorizeInternalHook, authorizeTailnetRequest 
 import { ensureHookToken, loadApiKey, loadConfig, loadPrivateFile } from './config.mjs';
 import { BlockedAlerts, readManagedTerminals } from './blocked-alerts.ts';
 import { noticeSchema, VoiceNotices } from './notices.ts';
+import { AlertPoller } from './alert-poller.mjs';
 import { escalationResultSchema } from './escalation-result.ts';
 import { createJsonlLogger } from './log.mjs';
 import { createTelemetry, parseTraceparent, safeAttributes } from './telemetry.ts';
@@ -160,12 +161,13 @@ export function loadTailnetTlsCredentials(config, { now = Date.now } = {}) {
  *   closeTimeoutMs?: number, closeRetryMs?: number, statusRetentionMs?: number, serverHeartbeatMs?: number, sessionHeartbeatMs?: number, hookIdleSettleMs?: any,
  *   screenStabilityMs?: any, readOrchestratorStatus?: any, readManagedTerminalsImpl?: any, log?: (entry: any) => void,
  *   telemetry?: ReturnType<typeof createTelemetry>, tailnetWhois?: import('./tailnet-whois.ts').TailnetWhois,
- *   allowLoopbackTlsForTest?: boolean }} options
+ *   allowLoopbackTlsForTest?: boolean, alertPollerFactory?: (options: any) => any }} options
  */
 export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketImpl = WebSocket,
   transport, typedTransport, bridgeSetTimer, bridgeClearTimer, hcExecFileImpl, deliverySetTimer, deliveryClearTimer, readTargetImpl, socketTransport, hookToken, canvasToken, canvasStore, canvasActionSink, canvasSpoolEnv = process.env, todoitExecFileImpl, dashboardAssets = new DashboardAssets({ file: indexUrl }), watcherHeartbeatPath = process.env.ORCH_WATCH_HEARTBEAT_PATH, stateDir = config.stateDir, now = Date.now, closeTimeoutMs = 10_000,
   closeRetryMs = 10_000, statusRetentionMs = 30_000, serverHeartbeatMs = 60_000, sessionHeartbeatMs = 60_000, hookIdleSettleMs, screenStabilityMs, readOrchestratorStatus, readManagedTerminalsImpl,
-  telemetry = createTelemetry(), log = createJsonlLogger(config, { telemetry }), tailnetWhois, allowLoopbackTlsForTest = false }) {
+  telemetry = createTelemetry(), log = createJsonlLogger(config, { telemetry }), tailnetWhois, allowLoopbackTlsForTest = false,
+  alertPollerFactory = options => new AlertPoller(options) }) {
   if (config.host !== '127.0.0.1') throw new Error('Server must bind to 127.0.0.1');
   if (config.tailnetTls?.enabled && !isTailscaleIpv4(config.tailnetTls.bindHost)
       && !(allowLoopbackTlsForTest && config.tailnetTls.bindHost === '127.0.0.1')) {
@@ -207,6 +209,9 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
         && wasEscalationSent(stateDir, id, now(), config.escalationUpdateTtlMs));
     } });
   const clientEventRateLimiter = createClientEventRateLimiter({ now });
+  const alertPoller = clientMode ? alertPollerFactory({ stateDir, now,
+    enabled: () => !stopping && getSettings().alertNoticesEnabled,
+    routeNotice: notice => notices.route(notice), log: entry => log({ ts: new Date().toISOString(), ...entry }) }) : null;
   const separateTypedTarget = config.orchestratorTerminal !== 'orch';
   const turnStateByTerminal = new Map();
   const idleSettleTimers = new Map();
@@ -892,6 +897,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
   function shutdown() {
     shutdownPromise ??= (async () => {
       stopping = true;
+      await alertPoller?.close();
       clearInterval(expiryTimer);
       clearInterval(heartbeatTimer); heartbeatTimer = null;
       whois?.clearCache();
@@ -1554,6 +1560,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
       resolvedCanvasStore?.initialize();
       inboxReady = true;
       restoreTurnState();
+      alertPoller?.start();
       syncOrchIdleFlag();
       void delivery?.poll();
       if (separateTypedTarget) void typedDelivery?.poll();

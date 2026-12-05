@@ -588,7 +588,7 @@ test('Settings renders all effective values, ranges and defaults in a collapsibl
   assert.equal(b.get('saveSettings').disabled, true);
   for (const [key, value] of Object.entries(DEFAULT_SETTINGS)) {
     const control = setting(b, key);
-    if (key === 'voiceAnswersEnabled') { assert.equal(control.input.type, 'checkbox'); assert.equal(control.input.checked, false); continue; }
+    if (typeof value === 'boolean') { assert.equal(control.input.type, 'checkbox'); assert.equal(control.input.checked, value); continue; }
     if (key === 'orchTransport') { assert.equal(control.input.value, value); continue; }
     assert.equal(control.input.value, String(value)); assert.equal(control.input.min, String(SETTINGS_RANGES[key].min));
     assert.equal(control.input.max, String(SETTINGS_RANGES[key].max));
@@ -705,4 +705,16 @@ test('DashboardAssets.render computes atomic SHA-256 script hash and subscribe e
   const r4 = makeRes();
   assets.subscribe(r4);
   assert.equal(r4.status, 200);
+});
+
+test('Settings saves the alert notice switch as a boolean', async () => {
+  const b = await browserFixture(), posts = [];
+  b.context.fetch = async (_url, options) => {
+    posts.push(JSON.parse(options.body));
+    return new Response(JSON.stringify({ values: { ...DEFAULT_SETTINGS, alertNoticesEnabled: false }, defaults: DEFAULT_SETTINGS, ranges: SETTINGS_RANGES }));
+  };
+  const input = setting(b, 'alertNoticesEnabled').input;
+  input.checked = false; input.listeners.input();
+  await vm.runInContext('saveSettings()', b.context);
+  assert.deepEqual(posts, [{ alertNoticesEnabled: false }]);
 });

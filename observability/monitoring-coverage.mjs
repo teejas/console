@@ -1,4 +1,5 @@
 import net from 'node:net';
+import { ENABLED_ALERT_NAMES } from './alert-policy.mjs';
 import { createJsonlLogger } from '../voice/src/log.mjs';
 import { ORCH_SIGNALS } from '../orch-telemetry/src/telemetry.mjs';
 import { COLLECTOR_ALLOWED_KEYS } from './safe-attributes.ts';
@@ -119,10 +120,10 @@ export function checkAlertProducers(alerts, manifest, { sources = {} } = {}) {
     const label = typeof alert?.name === 'string' && alert.name ? alert.name : '<unnamed>';
     if (seenNames.has(label)) errors.push(`alert ${label}: duplicate alert name`);
     seenNames.add(label);
-    if (alert?.enabled !== false) errors.push(`alert ${label}: must ship with enabled: false`);
-    if (!Array.isArray(alert?.destinations) || alert.destinations.length === 0
-        || alert.destinations.some(d => d !== 'REPLACE_WITH_LOCAL_DESTINATION')) {
-      errors.push(`alert ${label}: destinations must only contain REPLACE_WITH_LOCAL_DESTINATION`);
+    const expectedEnabled = ENABLED_ALERT_NAMES.includes(label);
+    if (alert?.enabled !== expectedEnabled) errors.push(`alert ${label}: must ship with enabled: ${expectedEnabled}`);
+    if (!Array.isArray(alert?.destinations) || alert.destinations.length !== 0) {
+      errors.push(`alert ${label}: destinations must be empty for host-side history polling`);
     }
     if (!Number.isFinite(alert?.trigger_condition?.threshold) || alert.trigger_condition.threshold < 1) {
       errors.push(`alert ${label}: trigger_condition.threshold must be >= 1`);
@@ -146,6 +147,9 @@ export function checkAlertProducers(alerts, manifest, { sources = {} } = {}) {
         errors.push(`alert ${label}: references un-allowlisted SQL column "${column}"`);
       }
     }
+  }
+  for (const name of ENABLED_ALERT_NAMES) {
+    if (!seenNames.has(name)) errors.push(`missing enabled alert: ${name}`);
   }
   return errors;
 }

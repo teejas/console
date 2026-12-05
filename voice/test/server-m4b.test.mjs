@@ -122,6 +122,7 @@ async function fixture(t, options = {}) {
     serverHeartbeatMs: options.serverHeartbeatMs, sessionHeartbeatMs: options.sessionHeartbeatMs,
     hookIdleSettleMs: options.hookIdleSettleMs, screenStabilityMs: options.screenStabilityMs,
     deliverySetTimer: options.deliverySetTimer, deliveryClearTimer: options.deliveryClearTimer,
+    alertPollerFactory: options.alertPollerFactory,
     bridgeSetTimer: options.bridgeSetTimer, bridgeClearTimer: options.bridgeClearTimer,
     readTargetImpl: options.readTargetImpl ?? (async () => ({ state: 'live', address: 'fake-orch', status: { app: 'claude-code', state: 'idle' } })),
     readOrchestratorStatus: options.readOrchestratorStatus, telemetry: options.telemetry,
@@ -960,7 +961,7 @@ test('hook idle delivery requires Stop, no newer prompt/tool, settle window, sta
 test('file reload in a live session applies to the next request and preserves the active snapshot', async t => {
   const f = await fixture(t); await f.create(); const first = await f.delegate();
   assert.equal(first.settings.requestTimeoutMs, 45000); assert.equal(first.settings.pendingTtlMs, 900000);
-  const changed = { voiceAnswersEnabled: false, voiceAnswerWindowMs: 75000, orchTransport: 'hc', presendMs: 8000, sendMs: 20000, ackWaitMs: 10000, settleMs: 3000,
+  const changed = { alertNoticesEnabled: true, voiceAnswersEnabled: false, voiceAnswerWindowMs: 75000, orchTransport: 'hc', presendMs: 8000, sendMs: 20000, ackWaitMs: 10000, settleMs: 3000,
     stabilityGapMs: 2000, requestTimeoutMs: 60000, answerTimeoutMs: 180000, pendingTtlMs: 1200000,
     transcriptWindowMs: 900000, transcriptCapChars: 1000,
     userHoldOffMs: 1200, pttUserHoldOffMs: 400, assistantHoldOffMs: 600,
@@ -2362,4 +2363,29 @@ test('POST /api/client-event enforces auth, closed 33-enum validation, 60/min ra
   assert.ok(droppedMetric, 'expected client.event_dropped counter on 429');
   assert.ok((droppedMetric.sum?.dataPoints ?? []).some(dp =>
     (dp.attributes ?? []).some(a => a.key === 'error_class' && a.value?.stringValue === 'rate_limited')));
+});
+
+test('client server owns alert polling, routes notices directly, reads the live switch and closes on shutdown', async t => {
+  let pollerOptions, starts = 0, closes = 0;
+  const f = await fixture(t, { alertPollerFactory: options => {
+    pollerOptions = options;
+    return { start: () => { starts++; }, close: async () => { closes++; } };
+  } });
+  assert.equal(starts, 1); assert.equal(pollerOptions.stateDir, f.stateDir);
+  assert.equal(pollerOptions.enabled(), true);
+  const notice = { key: 'alert-fixture', text: 'A synthetic alert fired.', priority: 'normal' };
+  assert.equal(pollerOptions.routeNotice(notice).status, 409);
+  await f.create();
+  assert.equal(pollerOptions.routeNotice(notice).status, 200);
+  await until(f.bus, () => f.upstream.clients[0].received.some(event => event.content === notice.text));
+  assert.equal(f.fetchCalls.length, 1);
+  const response = await fetch(`${f.url}/api/settings`, { method: 'POST', headers: { Origin: f.url, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ alertNoticesEnabled: false }) });
+  assert.equal(response.status, 200); assert.equal(pollerOptions.enabled(), false);
+  await f.server.shutdown(); assert.equal(closes, 1);
+});
+
+test('responses-mode server does not create an alert poller', async t => {
+  const f = await fixture(t, { env: { VOICE_MODE: 'responses' }, alertPollerFactory: () => assert.fail('responses mode started alert polling') });
+  assert.equal((await fetch(`${f.url}/api/health`)).status, 200);
 });

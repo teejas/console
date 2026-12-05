@@ -463,20 +463,116 @@ They use OpenObserve's native v5 dashboard shape (retained in OSS v1.2.0), with
 SQL table panels. SQL lives in each panel's `queries[0].query` for direct use in
 Logs SQL mode too. No UI import or SQL execution has been live-tested here.
 
-Under **Alerts → Import**, load [alerts.json](definitions/alerts.json), a native
-array of four **disabled** scheduled SQL rules. Before importing, replace
-`REPLACE_WITH_LOCAL_DESTINATION` with a reviewed local destination name. External
-notification destinations would send telemetry off the host. Preview each query
-on synthetic metadata and choose thresholds before enabling:
+[alerts.json](definitions/alerts.json) contains 12 scheduled SQL rules: exactly
+8 enabled and 4 held. The queries were previewed against the local v1.2.0 engine
+on 2026-12-05 before this enablement change; repeat the preview after changing
+SQL or deploying against a fresh stream schema.
 
-| Alert | Schedule / window | Condition |
-| --- | --- | --- |
-| Voice session close/age | Every minute / 24 hours | Latest close is unconfirmed, or latest open-session heartbeat exceeds 30 minutes |
-| PR sweep / Linear sync | Every minute / 24 hours | Last two completed runs of the same job both have `error_class` |
-| Send spool / orchestrator | Every minute / 5 minutes | Oldest spool item exceeds 1,800 s, or at least 5 `orch.error` events |
-| Daily estimated spend | Every minute / current UTC day within 24 hours | Voice plus executor estimated USD exceeds **example threshold $10** |
+| Enabled alert | Window / condition |
+| --- | --- |
+| `voice_session_unconfirmed_or_long` | 24 hours / latest close unconfirmed or open heartbeat older than 30 minutes |
+| `voice_routing_target_changed` | 60 minutes / delivery target changed |
+| `voice_routing_target_wrong` | 60 minutes / latest client delivery target is not `secretary` |
+| `voice_announcer_target_wrong` | 60 minutes / latest announcer target is not `orch` |
+| `voice_announcer_poll_unavailable` | 5 minutes / at least three failed status polls |
+| `voice_announcer_notice_dropped` | 15 minutes / blocked notice dropped |
+| `voice_telemetry_export_gap` | 24 hours / heartbeat gap over five minutes without clean stop |
+| `voice_escalation_latency_high` | 15 minutes / escalation exceeds its latency budget |
 
-These queries rely on a future safe-event contract, not parsing arbitrary agent
+| Held alert | Why it stays disabled |
+| --- | --- |
+| `voice_duplicate_spoken_reply` | Receipts measured 143–301 B (median 194 B), exceeding the 160 B threshold. Normal receipt plus update produced 18 false groups in 24 hours; recalibrate first. |
+| `daily_estimated_voice_spend` | $10 is an example threshold that fires daily; Tejas has not chosen a real limit. |
+| `voice_announcer_silent_while_orch_blocked` | Zero orch-watcher events in seven days; needs orch-watch telemetry, gate R2-7. |
+| `voice_speaker_self_answer` | The 12 unprompted-speaker hits in 24 hours still need classification as real or noise. |
+
+All twelve rules use `destinations: []`. No destination or template needs to be
+created. OpenObserve evaluates the alerts and records firings in its own history;
+the client-mode voice server polls
+`GET http://127.0.0.1:5080/api/v2/default/alerts/history` once per minute and calls
+its existing `VoiceNotices.route` directly. This avoids the Docker/Colima outbound
+loopback boundary. Nothing sends a webhook or makes an HTTP request back to the
+voice server. History recording is independent of usage reporting in the pinned
+[v1.2.0 source](https://github.com/openobserve/openobserve/blob/v1.2.0/src/usage_reporting/src/lib.rs).
+
+The poller reads the existing owner-only, mode-0600
+`~/.config/console-observability/openobserve.env` credentials at each tick, using
+the unquoted `ZO_ROOT_USER_EMAIL` and `ZO_ROOT_USER_PASSWORD` assignments documented
+in [openobserve.env.example](openobserve.env.example). Values never enter logs,
+notice text, or cursor state. The endpoint is fixed to `127.0.0.1:5080`; redirects
+are rejected. The live `GET` was verified with a 200 response and empty history;
+no synthetic live firing, import, or voice-server restart was performed.
+
+`alertNoticesEnabled` is a live voice setting, default `true`; set it to `false`
+in the existing private voice settings file or through `/api/settings` to stop
+polling without a restart. The first poll runs one minute after server startup.
+Responses mode never creates the poller. Shutdown cancels its interval and request.
+There is no separate service or launchd job.
+
+The private `VOICE_STATE_DIR/alert-poller.json` stores an atomic mode-0600 cursor
+and dedupe entries keyed by alert name plus trigger timestamp. Each tick reads
+at most 1,000 history rows / 1 MiB, with a three-second timeout, and admits at most
+five notices, retaining the rest for later ticks. Catch-up covers at most the last
+24 hours; a five-minute overlap catches delayed history ingestion. Records arriving
+later than that overlap, older downtime, and sustained history volume exceeding
+the page/catch-up limits are outside the delivery guarantee. Dedupe state is bounded
+to 1,000 entries and pruned behind the overlap. Only the eight reviewed names in the
+`default` organization with `status: firing` and `is_silenced: false` are admitted.
+
+No active call (`409`) or a full notice rate limit (`429`) leaves the firing
+eligible for a later tick. Other notice admission failures also retain it. Normal,
+error, suppressed, held, and foreign events do not generate notices. Only fixed
+wording and a reviewed alert name are spoken; query rows, response/error content,
+and secrets are excluded. Successful queue admission is the receipt: the existing
+floor gate can still drop an accepted notice, and a crash between admission and
+cursor persistence can replay it. Corrupt/unsafe state or credentials fail closed
+with a fixed local `alert.poll_failed` log and never silently reset the cursor.
+The existing `VoiceNotices` two-minute dedupe and six-per-minute limit also apply.
+
+After review, orch can import these definitions using the native alert importer,
+or run the following from the repository root to create/update each rule by name.
+This command makes live writes and is an operator step; CI does not run it. It
+creates no destination and keeps the four held rules disabled. The definition's
+`enabled` field is applied directly, so load the reviewed voice-server code at an
+approved restart before import if proactive notice delivery is required immediately.
+
+```sh
+node --input-type=module <<'JS'
+import { readFileSync } from 'node:fs';
+import { loadAlertAuthorization } from './voice/src/alert-poller.mjs';
+const base = 'http://127.0.0.1:5080/api/v2/default/alerts';
+const authorization = loadAlertAuthorization();
+async function request(url, method = 'GET', body) {
+  const response = await fetch(url, {
+    method, headers: { Authorization: authorization, 'Content-Type': 'application/json' },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    redirect: 'error', signal: AbortSignal.timeout(10000),
+  });
+  if (!response.ok) throw new Error(`OpenObserve returned HTTP ${response.status}`);
+  return response;
+}
+const { list } = await (await request(base)).json();
+if (!Array.isArray(list)) throw new Error('Unexpected alert list');
+const definitions = JSON.parse(readFileSync('observability/definitions/alerts.json', 'utf8'));
+for (const definition of definitions) {
+  const matches = list.filter(item => item.name === definition.name);
+  if (matches.length > 1) throw new Error('Duplicate alert name; resolve before import');
+  const existing = matches[0];
+  await request(existing ? `${base}/${encodeURIComponent(existing.alert_id)}` : base,
+    existing ? 'PUT' : 'POST', definition);
+}
+console.log('Imported 12 alert definitions: 8 enabled, 4 held.');
+JS
+```
+
+Verify the enabled set through a read-only `GET /api/v2/default/alerts`, then check
+Alert History and the next active call. Do not use the API's manual trigger endpoint
+as a read-only verification step. To roll back notices, set `alertNoticesEnabled`
+to `false`; to stop alert evaluation as well, disable the eight imported rules.
+The separately planned sweep/sync and send-spool rules remain in
+[alerts.planned.json](definitions/alerts.planned.json), outside these twelve.
+
+These queries use structured producer events rather than parsing arbitrary agent
 logs. OTLP attribute dots become underscores in OpenObserve SQL (`event.name` →
 `event_name`, `orch.session_id` → `orch_session_id`); trace/span IDs are native
 log-record fields. `service.name` groups producers. Producer conventions:

@@ -352,9 +352,11 @@ test('OpenObserve dashboards and alerts use only allowlisted flattened columns, 
 
   const alerts = JSON.parse(readFileSync(path.join(dir, 'definitions', 'alerts.json'), 'utf8'));
   assert.equal(alerts.length, 12);
+  const enabledNames = ['voice_session_unconfirmed_or_long', 'voice_routing_target_changed', 'voice_routing_target_wrong', 'voice_announcer_target_wrong', 'voice_announcer_poll_unavailable', 'voice_announcer_notice_dropped', 'voice_telemetry_export_gap', 'voice_escalation_latency_high'];
+  assert.deepEqual(alerts.filter(alert => alert.enabled).map(alert => alert.name).sort(), [...enabledNames].sort());
   for (const alert of alerts) {
-    assert.equal(alert.enabled, false);
-    assert.deepEqual(alert.destinations, ['REPLACE_WITH_LOCAL_DESTINATION']);
+    assert.equal(alert.enabled, enabledNames.includes(alert.name));
+    assert.deepEqual(alert.destinations, []);
     assert.equal(/\bUNION\b/i.test(alert.query_condition.sql), false, `${alert.name} must not use UNION`);
     assert.equal(/\bSELECT\s+\*/i.test(alert.query_condition.sql), false, `${alert.name} must not use SELECT *`);
     for (const col of extractSqlColumns(alert.query_condition.sql)) {

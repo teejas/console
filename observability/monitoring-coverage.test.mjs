@@ -306,13 +306,26 @@ export async function betaHook<T>(input: T): Promise<void> {}
 
 test('checkAlertProducers enforces single-query alerts, live producer events, allowlisted columns, and local-only defaults', () => {
   const alerts = JSON.parse(readFileSync(path.join(repoRoot, alertsPath), 'utf8'));
-  assert.deepEqual(checkAlertProducers(alerts, manifest), []);
+  const enabledNames = ['voice_session_unconfirmed_or_long', 'voice_routing_target_changed', 'voice_routing_target_wrong', 'voice_announcer_target_wrong', 'voice_announcer_poll_unavailable', 'voice_announcer_notice_dropped', 'voice_telemetry_export_gap', 'voice_escalation_latency_high'];
+  assert.deepEqual(alerts.filter(alert => alert.enabled).map(alert => alert.name).sort(), [...enabledNames].sort());
+  const reviewed = alerts.map(alert => ({ ...alert, enabled: enabledNames.includes(alert.name), destinations: [] }));
+  assert.deepEqual(checkAlertProducers(reviewed, manifest), []);
+  assert.ok(checkAlertProducers(reviewed.filter(alert => alert.name !== enabledNames[0]), manifest).some(error => error.includes('missing enabled alert')));
+  assert.ok(checkAlertProducers(reviewed.map(alert => alert.name === enabledNames[0] ? { ...alert, enabled: false } : alert), manifest).some(error => error.includes('enabled: true')));
+  assert.ok(checkAlertProducers(reviewed.map(alert => alert.name === 'daily_estimated_voice_spend' ? { ...alert, enabled: true } : alert), manifest).some(error => error.includes('enabled: false')));
 
   const baseAlert = alerts[0];
-  assert.ok(checkAlertProducers([{ ...baseAlert, enabled: true }], manifest).some(e => e.includes('enabled: false')));
-  assert.ok(checkAlertProducers([{ ...baseAlert, destinations: ['https://hooks.example.com'] }], manifest).some(e => e.includes('REPLACE_WITH_LOCAL_DESTINATION')));
+  assert.ok(checkAlertProducers([{ ...baseAlert, name: 'daily_estimated_voice_spend', enabled: true }], manifest).some(e => e.includes('enabled: false')));
+  assert.ok(checkAlertProducers([{ ...baseAlert, destinations: ['https://hooks.example.com'] }], manifest).some(e => e.includes('destinations must be empty')));
   assert.ok(checkAlertProducers([{ ...baseAlert, query_condition: { ...baseAlert.query_condition, sql: "SELECT * FROM console WHERE event_name = 'server.start'" } }], manifest).some(e => e.includes('SELECT *')));
   assert.ok(checkAlertProducers([{ ...baseAlert, query_condition: { ...baseAlert.query_condition, sql: "SELECT event_name FROM console WHERE event_name = 'server.start' UNION ALL SELECT event_name FROM console WHERE event_name = 'server.stop'" } }], manifest).some(e => e.includes('UNION')));
   assert.ok(checkAlertProducers([{ ...baseAlert, query_condition: { ...baseAlert.query_condition, sql: "SELECT event_name FROM console WHERE event_name = 'pr_sweep.finished'" } }], manifest).some(e => e.includes('unwired event_name "pr_sweep.finished"')));
   assert.ok(checkAlertProducers([{ ...baseAlert, query_condition: { ...baseAlert.query_condition, sql: "SELECT secret_prompt_text FROM console WHERE event_name = 'server.start'" } }], manifest).some(e => e.includes('un-allowlisted SQL column "secret_prompt_text"')));
+});
+
+test('poller alerts reject every notification destination, including the old placeholder', () => {
+  const alerts = JSON.parse(readFileSync(path.join(repoRoot, alertsPath), 'utf8'));
+  for (const destinations of [['REPLACE_WITH_LOCAL_DESTINATION'], ['console_local_notice'], ['http://127.0.0.1:4791/internal/notice'], ['https://external.invalid'], null]) {
+    assert.ok(checkAlertProducers(alerts.map(alert => ({ ...alert, destinations })), manifest).some(error => error.includes('destinations must be empty')));
+  }
 });

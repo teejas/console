@@ -48,6 +48,7 @@ export const OrchTransportSchema = z.enum(ORCH_TRANSPORTS, { error: 'Use hc, aut
 export type OrchTransport = z.infer<typeof OrchTransportSchema>;
 
 const voiceSettingsFields = {
+  alertNoticesEnabled: z.boolean({ error: 'Use true or false.' }),
   voiceAnswersEnabled: z.boolean({ error: 'Use true or false.' }),
   voiceAnswerWindowMs: numericSettingSchema('voiceAnswerWindowMs'),
   orchTransport: OrchTransportSchema,
@@ -84,6 +85,7 @@ export type VoiceSettingsValues = z.infer<typeof VoiceSettingsSchema>;
 export type VoiceSettingsPatch = z.infer<typeof VoiceSettingsPatchSchema>;
 
 export const DEFAULT_SETTINGS: Readonly<VoiceSettingsValues> = Object.freeze({
+  alertNoticesEnabled: true,
   voiceAnswersEnabled: false, voiceAnswerWindowMs: 75000,
   orchTransport: 'hc', presendMs: 5000, sendMs: 15000, ackWaitMs: 15000, settleMs: 2000, stabilityGapMs: 1000,
   requestTimeoutMs: 45000, answerTimeoutMs: 120000, pendingTtlMs: 900000, transcriptWindowMs: 600000, transcriptCapChars: 4000,

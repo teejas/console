@@ -26,13 +26,11 @@
       "silence": 30,
       "timezone": "UTC"
     },
-    "destinations": [
-      "REPLACE_WITH_LOCAL_DESTINATION"
-    ],
+    "destinations": [],
     "context_attributes": {},
     "row_template": "",
-    "description": "Latest session heartbeat exceeds 30 minutes, or latest close is unconfirmed. Alert History only until a local loopback destination is configured.",
-    "enabled": false,
+    "description": "Latest session heartbeat exceeds 30 minutes, or latest close is unconfirmed.",
+    "enabled": true,
     "tz_offset": 0
   },
   {
@@ -62,9 +60,7 @@
       "silence": 30,
       "timezone": "UTC"
     },
-    "destinations": [
-      "REPLACE_WITH_LOCAL_DESTINATION"
-    ],
+    "destinations": [],
     "context_attributes": {},
     "row_template": "",
     "description": "UTC calendar-day estimated voice spend exceeds the example USD 10 threshold. Adjust threshold and preview before enabling.",
@@ -98,13 +94,11 @@
       "silence": 30,
       "timezone": "UTC"
     },
-    "destinations": [
-      "REPLACE_WITH_LOCAL_DESTINATION"
-    ],
+    "destinations": [],
     "context_attributes": {},
     "row_template": "",
     "description": "Voice delivery target drifted across restarts or heartbeats within the last 60 minutes.",
-    "enabled": false,
+    "enabled": true,
     "tz_offset": 0
   },
   {
@@ -134,13 +128,11 @@
       "silence": 30,
       "timezone": "UTC"
     },
-    "destinations": [
-      "REPLACE_WITH_LOCAL_DESTINATION"
-    ],
+    "destinations": [],
     "context_attributes": {},
     "row_template": "",
     "description": "Latest client-mode voice server delivery target is not 'secretary'. Confirm expected target before enabling.",
-    "enabled": false,
+    "enabled": true,
     "tz_offset": 0
   },
   {
@@ -170,13 +162,11 @@
       "silence": 30,
       "timezone": "UTC"
     },
-    "destinations": [
-      "REPLACE_WITH_LOCAL_DESTINATION"
-    ],
+    "destinations": [],
     "context_attributes": {},
     "row_template": "",
     "description": "Latest client-mode BlockedAlerts announcer target (VOICE_BLOCKED_TERMINAL) is not 'orch'. Confirm expected target before enabling.",
-    "enabled": false,
+    "enabled": true,
     "tz_offset": 0
   },
   {
@@ -206,9 +196,7 @@
       "silence": 15,
       "timezone": "UTC"
     },
-    "destinations": [
-      "REPLACE_WITH_LOCAL_DESTINATION"
-    ],
+    "destinations": [],
     "context_attributes": {},
     "row_template": "",
     "description": "Orchestrator is blocked in console-orch-watcher (dialog open/heartbeat or blocked transition) during an active voice session with zero primary voice.alert.decision in ('sent', 'deduped'). Note: if status polling fails during an active block, this alert overlaps with voice_announcer_poll_unavailable. Requires live orch-watch on PR 3 code with OTLP enabled; preview CASE aggregation in OpenObserve v1.2.0 before enabling.",
@@ -242,13 +230,11 @@
       "silence": 15,
       "timezone": "UTC"
     },
-    "destinations": [
-      "REPLACE_WITH_LOCAL_DESTINATION"
-    ],
+    "destinations": [],
     "context_attributes": {},
     "row_template": "",
     "description": "BlockedAlerts status polling failed at least 3 times in 5 minutes.",
-    "enabled": false,
+    "enabled": true,
     "tz_offset": 0
   },
   {
@@ -278,13 +264,11 @@
       "silence": 15,
       "timezone": "UTC"
     },
-    "destinations": [
-      "REPLACE_WITH_LOCAL_DESTINATION"
-    ],
+    "destinations": [],
     "context_attributes": {},
     "row_template": "",
     "description": "At least one blocked alert notice was dropped (bridge_closed, floor_replaced, or speak_failed). Never fires on designed worker exclusions.",
-    "enabled": false,
+    "enabled": true,
     "tz_offset": 0
   },
   {
@@ -314,13 +298,11 @@
       "silence": 30,
       "timezone": "UTC"
     },
-    "destinations": [
-      "REPLACE_WITH_LOCAL_DESTINATION"
-    ],
+    "destinations": [],
     "context_attributes": {},
     "row_template": "",
     "description": "No voice server heartbeat for >5 minutes without a clean server.stop. Gate: verify now()/_timestamp microsecond arithmetic in OpenObserve v1.2.0 SQL Preview before enabling.",
-    "enabled": false,
+    "enabled": true,
     "tz_offset": 0
   },
   {
@@ -350,9 +332,7 @@
       "silence": 15,
       "timezone": "UTC"
     },
-    "destinations": [
-      "REPLACE_WITH_LOCAL_DESTINATION"
-    ],
+    "destinations": [],
     "context_attributes": {},
     "row_template": "",
     "description": "Two or more substantive spoken replies (answers, updates, or verbose receipts >160 B) emitted for the same voice_request_id. Calibrate the 160 B receipt threshold against live inbox.jsonl before enabling.",
@@ -386,9 +366,7 @@
       "silence": 15,
       "timezone": "UTC"
     },
-    "destinations": [
-      "REPLACE_WITH_LOCAL_DESTINATION"
-    ],
+    "destinations": [],
     "context_attributes": {},
     "row_template": "",
     "description": "GPT-Live spoke an unprompted >6-word turn while a delegation was active with no new user turn (F3 narrowed).",
@@ -422,13 +400,11 @@
       "silence": 15,
       "timezone": "UTC"
     },
-    "destinations": [
-      "REPLACE_WITH_LOCAL_DESTINATION"
-    ],
+    "destinations": [],
     "context_attributes": {},
     "row_template": "",
     "description": "Voice escalation exceeded latency budget (e2e > 120 s, secretary return > 15 s, or dispatch > 20 s).",
-    "enabled": false,
+    "enabled": true,
     "tz_offset": 0
   }
 ]

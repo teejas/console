@@ -124,7 +124,7 @@ async function startOtlpReceiver(t) {
 function runAlertSql(alertName, rows, nowUs = Date.now() * 1000) {
   const alert = alertByName.get(alertName);
   assert.ok(alert, `unknown alert ${alertName}`);
-  assert.equal(alert.enabled, false);
+  assert.equal(typeof alert.enabled, 'boolean');
   const db = new DatabaseSync(':memory:');
   try {
     db.function('oo_now_epoch', () => Math.floor(nowUs / 1_000_000));
