@@ -889,7 +889,7 @@ class MicrophoneCapture {
       const actualId = settings.deviceId || current.micEffectiveId;
       const missing = actualId && actualId !== 'default' && !this.devices.some(d => d.deviceId === actualId);
       const usingDefault = current.micEffectiveId === 'default';
-      const defaultChanged = usingDefault && (current.micDefaultSignature !== this.defaultSignature
+      const defaultChanged = usingDefault && (current.micDefaultSignature !== null && current.micDefaultSignature !== this.defaultSignature
         || defaultDevice?.groupId && settings.groupId && defaultDevice.groupId !== settings.groupId);
       const returned = current.micFallback && this.devices.some(d => d.deviceId === this.selectedId);
       if (missing || defaultChanged || returned) {
@@ -969,10 +969,11 @@ class MicrophoneCapture {
       catch (error) { if (!this.valid(current)) return null; if (revision !== this.selectionRevision) continue; throw error; }
       if (!this.valid(current) || revision !== this.selectionRevision) { this.stop(opened.stream); if (!this.valid(current)) return null; continue; }
       for (const track of opened.stream.getAudioTracks()) track.enabled = !current.muted;
-      current.micCandidate = opened.stream;
-      await this.refresh();
-      if (!this.valid(current) || revision !== this.selectionRevision) { this.stop(opened.stream); current.micCandidate = null; if (!this.valid(current)) return null; continue; }
       this.adopt(current, opened);
+      // Device inventory is optional metadata, not a prerequisite for capture/SDP.
+      void this.refresh().then(() => {
+        if (this.valid(current) && current.mic === opened.stream && !current.micSwapPending) current.micDefaultSignature = this.defaultSignature;
+      }).catch(() => {});
       if (opened.fallback) this.onNotice('Selected microphone unavailable. Using System default.');
       return opened.stream;
     }

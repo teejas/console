@@ -215,3 +215,12 @@ test('disconnect prevents the late replace completion from starting another acqu
   const changing=f.capture.select('usb');await flush();f.time.advance(10000);await flush();await changing;
   f.disconnect();pending.resolve();await f.settle();assert.equal(f.calls.length,2);assert.equal(f.replacements.length,1);
 });
+
+test('initial capture does not wait for a device enumeration that never settles',async()=>{
+  const f=fixture(),enumeration=deferred();let acquired=false;
+  f.media.enumerateDevices=()=>enumeration.promise;
+  const acquiring=f.capture.acquire(f.current).then(value=>{acquired=!!value;return value;});
+  await flush();assert.equal(f.calls.length,1);
+  try { assert.equal(acquired,true,'getUserMedia resolved, but acquire is blocked on enumerateDevices'); }
+  finally { enumeration.resolve([]);await acquiring; }
+});
