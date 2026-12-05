@@ -286,6 +286,99 @@ test('simultaneous create attempts do not create concurrent upstream sessions', 
   release(); assert.equal((await first).status, 201);
 });
 
+test('client disconnect mid-POST /api/session immediately closes the billed upstream session and records session_closed_during_setup', async t => {
+  let release, bus;
+  const gate = new Promise(resolve => { release = resolve; });
+  const endedSpans = [];
+  const telemetry = {
+    enabled: true,
+    log() {},
+    counter() {},
+    startSpan(name) {
+      return {
+        traceId: 'a'.repeat(32),
+        spanId: 'b'.repeat(16),
+        traceparent: `00-${'a'.repeat(32)}-${'b'.repeat(16)}-01`,
+        end(attrs) { endedSpans.push({ name, attrs }); bus?.emit('change'); },
+      };
+    },
+    flush: async () => {},
+    close: async () => {},
+  };
+  const f = await fixture(t, { fetchGate: gate, telemetry });
+  bus = f.bus;
+  let serverSawClose = false;
+  f.server.once('connection', socket => {
+    socket.once('close', () => { serverSawClose = true; f.bus.emit('change'); });
+  });
+  const req = http.request(`${f.url}/api/session`, {
+    method: 'POST',
+    headers: { Origin: f.url, 'Content-Type': 'application/json', Connection: 'close' },
+  });
+  req.on('error', () => {});
+  req.end(JSON.stringify({ sdp: offer, inputMode: 'hands_free' }));
+
+  await until(f.bus, () => f.fetchCalls.length === 1);
+  req.destroy();
+  await until(f.bus, () => serverSawClose);
+  release();
+
+  await until(f.bus, () => endedSpans.some(span => span.name === 'voice.session.create'));
+  await until(f.bus, () => f.logs.some(row => row.event === 'session.closed' && row.sessionId === 'live_test1'));
+  assert.equal(f.upstream.clients.length, 1);
+  assert.deepEqual(f.upstream.clients[0].received.map(event => event.type), ['session.close']);
+  const createSpan = endedSpans.find(span => span.name === 'voice.session.create');
+  assert.equal(createSpan.attrs['voice.session_id'], 'live_test1');
+  assert.equal(createSpan.attrs['http.status_code'], 503);
+  assert.equal(createSpan.attrs.error_class, 'session_closed_during_setup');
+
+  const status = await (await fetch(`${f.url}/api/session/live_test1/status`)).json();
+  assert.equal(status.state, 'ended');
+  assert.equal(status.closed, true);
+
+  const followUp = await f.create();
+  assert.equal(followUp.status, 201);
+  assert.equal((await followUp.json()).session.id, 'live_test2');
+});
+
+test('server shutdown mid-POST /api/session closes the new upstream session, returns 503, and records session_closed_during_setup', async t => {
+  let release, bus;
+  const gate = new Promise(resolve => { release = resolve; });
+  const endedSpans = [];
+  const telemetry = {
+    enabled: true,
+    log() {},
+    counter() {},
+    startSpan(name) {
+      return {
+        traceId: 'a'.repeat(32),
+        spanId: 'b'.repeat(16),
+        traceparent: `00-${'a'.repeat(32)}-${'b'.repeat(16)}-01`,
+        end(attrs) { endedSpans.push({ name, attrs }); bus?.emit('change'); },
+      };
+    },
+    flush: async () => {},
+    close: async () => {},
+  };
+  const f = await fixture(t, { fetchGate: gate, telemetry });
+  bus = f.bus;
+  const pendingCreate = f.create();
+  await until(f.bus, () => f.fetchCalls.length === 1);
+  const shuttingDown = f.server.shutdown();
+  release();
+
+  const [createRes, shutdownConfirmed] = await Promise.all([pendingCreate, shuttingDown]);
+  assert.equal(createRes.status, 503);
+  assert.deepEqual(await createRes.json(), { error: 'Session closed during setup' });
+  assert.equal(shutdownConfirmed, true);
+  assert.equal(f.upstream.clients.length, 1);
+  assert.deepEqual(f.upstream.clients[0].received.map(event => event.type), ['session.close']);
+  const createSpan = endedSpans.find(span => span.name === 'voice.session.create');
+  assert.equal(createSpan.attrs['voice.session_id'], 'live_test1');
+  assert.equal(createSpan.attrs['http.status_code'], 503);
+  assert.equal(createSpan.attrs.error_class, 'session_closed_during_setup');
+});
+
 test('sideband setup errors never copy credentials into the HTTP response or logs', async t => {
   class FailingWebSocket { constructor() { throw new Error(apiKey); } }
   const f = await fixture(t, { WebSocketImpl: FailingWebSocket });

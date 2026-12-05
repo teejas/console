@@ -494,3 +494,103 @@ test('request snapshots control all hc phase budgets and hook stability checks',
   assert.ok(calls[3].budget > 19000 && calls[3].budget <= 20000);
   assert.deepEqual(gaps, [2000]); assert.ok(idleSettings.every(value => value === settings));
 });
+
+test('mid-stability hook-idle revocation, second-read dialog/draft/error, and pre-send abort refuse delivery without invoking hc send', async () => {
+  const rule = '─'.repeat(80);
+  const cleanScreen = ['⏺ Ready', '', rule, '❯ ', rule].join('\n');
+  const dialogScreen = ['⏺ Running command', rule, ' Do you want to proceed?', ' ❯ 1. Yes', ' Esc to cancel'].join('\n');
+  const draftScreen = ['⏺ Ready', '', rule, '❯ half typed draft', rule].join('\n');
+  const workingRow = JSON.stringify({ address: 't1k', state: 'live', status: { app: 'claude-code', state: 'working' } });
+
+  const scenarios = [
+    {
+      name: 'hook-idle revoked during stability sleep',
+      expectedState: 'working',
+      expectedCommands: ['get', 'read'],
+      onSleep: state => { state.hookIdle = false; },
+    },
+    {
+      name: 'second screen read fails',
+      expectedState: 'screen_read_failed',
+      expectedCommands: ['get', 'read', 'read'],
+      secondRead: () => ({ error: Object.assign(new Error('read failed'), { code: 1 }), stdout: '', stderr: 'io error' }),
+    },
+    {
+      name: 'permission dialog appears on second screen read',
+      expectedState: 'screen_dialog',
+      expectedCommands: ['get', 'read', 'read'],
+      secondRead: () => ({ error: null, stdout: dialogScreen, stderr: '' }),
+    },
+    {
+      name: 'user draft appears on second screen read',
+      expectedState: 'screen_draft',
+      expectedCommands: ['get', 'read', 'read'],
+      secondRead: () => ({ error: null, stdout: draftScreen, stderr: '' }),
+    },
+    {
+      name: 'hook-idle revoked during second screen read',
+      expectedState: 'working',
+      expectedCommands: ['get', 'read', 'read'],
+      secondRead: state => { state.hookIdle = false; return { error: null, stdout: cleanScreen, stderr: '' }; },
+    },
+  ];
+
+  for (const scenario of scenarios) {
+    const state = { hookIdle: true, reads: 0 };
+    const calls = [];
+    const progress = [];
+    const transport = new OrchestratorTransport({
+      isHookIdle: () => state.hookIdle,
+      execFileImpl: (_file, args, _options, callback) => {
+        calls.push(args[0]);
+        if (args[0] === 'get') {
+          callback(null, workingRow, '');
+          return;
+        }
+        if (args[0] === 'read') {
+          state.reads += 1;
+          if (state.reads === 1) {
+            callback(null, cleanScreen, '');
+            return;
+          }
+          const second = scenario.secondRead(state);
+          callback(second.error, second.stdout, second.stderr);
+          return;
+        }
+        assert.fail(`must not invoke hc send during ${scenario.name}`);
+      },
+    });
+    transport.sleep = async () => { scenario.onSleep?.(state); };
+    const result = await transport.send({ ...request, retry: false, onProgress: event => progress.push(event) });
+    assert.deepEqual(result, { status: 'busy' }, scenario.name);
+    assert.deepEqual(calls, scenario.expectedCommands, scenario.name);
+    assert.equal(progress.at(-1).terminalState, scenario.expectedState, scenario.name);
+  }
+
+  const abortCalls = [];
+  const controller = new AbortController();
+  const abortTransport = new OrchestratorTransport({
+    isHookIdle: () => true,
+    execFileImpl: (_file, args, _options, callback) => {
+      abortCalls.push(args[0]);
+      if (args[0] === 'get') callback(null, workingRow, '');
+      else if (args[0] === 'read') callback(null, cleanScreen, '');
+      else assert.fail('must not invoke hc send after pre-send persistence aborts signal');
+    },
+  });
+  abortTransport.sleep = async () => {};
+  const abortResult = await abortTransport.send({
+    ...request,
+    retry: false,
+    signal: controller.signal,
+    onProgress: event => {
+      if (event.phase === 'sending') {
+        controller.abort();
+        throw new Error('persist failed');
+      }
+    },
+  });
+  assert.equal(abortResult.status, 'error');
+  assert.equal(abortResult.reason, 'cancelled_or_timed_out');
+  assert.deepEqual(abortCalls, ['get', 'read', 'read']);
+});

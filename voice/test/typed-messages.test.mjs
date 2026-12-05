@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { once } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
@@ -12,7 +12,9 @@ import { loadConfig } from '../src/config.mjs';
 import { VoiceInbox, readInbox } from '../src/inbox.mjs';
 import { InboxDelivery } from '../src/inbox-delivery.mjs';
 import { createAppServer } from '../src/server.mjs';
-import { truncateTypedReply, validateTypedBody, TYPED_REPLY_MAX_BYTES } from '../src/typed-messages.mjs';
+import {
+  createTypedMessageHandler, MAX_TYPED_NONCES, truncateTypedReply, TYPED_NONCE_TTL_MS, TYPED_REPLY_MAX_BYTES, validateTypedBody,
+} from '../src/typed-messages.mjs';
 import { validateCanvasAction } from '../src/canvas-actions.mjs';
 import { mergeHookContext } from '../src/orch-watch.mjs';
 import { checkInbox } from '../bin/inbox-check.mjs';
@@ -65,17 +67,26 @@ function rawRequest(url, { method = 'POST', headers = {}, body = undefined, ca =
   });
 }
 
-async function serverFixture(t, { env = {}, now, transport, typedTransport, socketTransport, readTargetImpl, tailnetWhois, allowLoopbackTlsForTest = false } = {}) {
+async function serverFixture(t, { env = {}, now, transport, typedTransport, socketTransport, readTargetImpl, tailnetWhois, allowLoopbackTlsForTest = false, prepareStateDir } = {}) {
   const stateDir = mkdtempSync(path.join(os.tmpdir(), 'voice-typed-test-'));
   t.after(() => rmSync(stateDir, { recursive: true, force: true }));
   writeFileSync(path.join(stateDir, 'hook-token'), fakeToken, { mode: 0o600 });
+  prepareStateDir?.(stateDir);
+  const bus = new EventEmitter();
   const logs = [];
   const telemetryLogs = [];
   const telemetry = {
     enabled: true,
-    log(name, attrs) { telemetryLogs.push({ name, attrs }); },
+    log(name, attrs) { telemetryLogs.push({ name, attrs }); bus.emit('change'); },
     counter() {},
-    startSpan() { return { traceId: 'a'.repeat(32), spanId: 'b'.repeat(16), traceparent: `00-${'a'.repeat(32)}-${'b'.repeat(16)}-01`, end() {} }; },
+    startSpan() {
+      return {
+        traceId: 'a'.repeat(32),
+        spanId: 'b'.repeat(16),
+        traceparent: `00-${'a'.repeat(32)}-${'b'.repeat(16)}-01`,
+        end() { bus.emit('change'); },
+      };
+    },
     flush: async () => {},
     close: async () => {},
   };
@@ -97,7 +108,7 @@ async function serverFixture(t, { env = {}, now, transport, typedTransport, sock
     apiKey: fakeKey,
     hookToken: fakeToken,
     now: nowFn,
-    log: entry => logs.push(entry),
+    log: entry => { logs.push(entry); bus.emit('change'); },
     telemetry,
     readManagedTerminalsImpl: async () => [],
     readTargetImpl: readTargetImpl ?? (async () => ({ state: 'live', address: identity.terminalId, status: { app: 'claude-code', state: 'idle' } })),
@@ -140,9 +151,27 @@ async function serverFixture(t, { env = {}, now, transport, typedTransport, sock
     headers: { Authorization: `Bearer ${fakeToken}`, 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
+  const waitUntil = predicate => {
+    if (predicate()) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      const check = () => {
+        if (predicate()) {
+          clearTimeout(timer);
+          bus.off('change', check);
+          resolve();
+        }
+      };
+      const timer = setTimeout(() => {
+        bus.off('change', check);
+        reject(new Error('Condition timed out'));
+      }, 5000);
+      bus.on('change', check);
+      check();
+    });
+  };
   return {
     server, stateDir, config, port, tlsPort, origin, logs, telemetryLogs, sentToTransport,
-    postTyped, hook,
+    postTyped, hook, waitUntil,
     get clock() { return clock; },
     set clock(v) { clock = v; },
   };
@@ -770,37 +799,39 @@ test('stop-voice-reply: acked-only typed binding, delivered gets no POST (B2), n
   assert.ok(claimResult.hookSpecificOutput.additionalContext.includes('AUTHORITATIVE TYPED MESSAGE (quoted JSON string literal; non-ASCII escaped):\n"stop claimed"'));
 });
 
-test('server stop: typed-binding 409 guards, StopFailure/voice-tag on typed stay text_only, 32 KiB truncation, and onNotice skips typed', async t => {
-  const f = await serverFixture(t, { transport: { send: async () => ({ status: 'busy' }), close: () => {} } });
+test('server stop: typed-binding 409 guards, StopFailure/voice-tag on typed stay text_only, and 32 KiB truncation', async t => {
+  const f = await serverFixture(t, {
+    transport: { send: async () => ({ status: 'busy' }), close: () => {} },
+    prepareStateDir: stateDir => {
+      const seeded = new VoiceInbox({ stateDir, now: () => 10_000 });
+      seeded.create({ id: 'v-1', kind: 'voice', sessionId: 's-1', transcript: 'voice', targetName: 'orch' });
+      seeded.deliver('v-1', 'hc-send');
+      seeded.ack('v-1', identity);
+    },
+  });
+  const voiceBindRes = await f.hook('stop', { ...identity, hookEvent: 'Stop', id: 'v-1', message: 'Hijack attempt', matchedBy: 'typed-binding' });
+  assert.equal(voiceBindRes.status, 409);
+  assert.equal(voiceBindRes.body.accepted, false);
+  assert.equal(readInbox(f.stateDir).get('v-1').state, 'acked');
 
-  // Create a voice entry and ack it -> typed-binding gets 409
-  const inbox = new VoiceInbox({ stateDir: f.stateDir, now: () => f.clock });
-  inbox.create({ id: 'v-1', kind: 'voice', sessionId: 's-1', transcript: 'voice', targetName: 'orch' });
-  inbox.deliver('v-1', 'hc-send');
-  inbox.ack('v-1', identity);
-
-  // Restart server fixture on same stateDir or test via API
   const f2 = await serverFixture(t);
   const created = await f2.postTyped({ text: 'First typed', clientNonce: randomUUID() });
   const t1 = created.body.id;
-  await new Promise(resolve => setTimeout(resolve, 20));
-  // Still 'delivered' (not acked) -> typed-binding gets 409!
+  await f2.waitUntil(() => readInbox(f2.stateDir).get(t1)?.state === 'delivered');
   assert.equal((await f2.hook('stop', { ...identity, hookEvent: 'Stop', id: t1, message: 'Too early', matchedBy: 'typed-binding' })).status, 409);
 
-  // Ack it -> another session gets 409
-  assert.equal((await f2.hook('ack', { ...identity, hookEvent: 'UserPromptSubmit', id: t1 })).status, 200);
+  assert.equal((await f2.hook('ack', { ...identity, promptId: 'prompt-1', hookEvent: 'UserPromptSubmit', id: t1 })).status, 200);
+  assert.equal((await f2.hook('stop', { ...identity, promptId: 'prompt-other', hookEvent: 'Stop', id: t1, message: 'Wrong prompt', matchedBy: 'typed-binding' })).status, 409);
   assert.equal((await f2.hook('stop', { ...identity, sessionId: 'foreign-session', hookEvent: 'Stop', id: t1, message: 'Wrong sess', matchedBy: 'typed-binding' })).status, 409);
 
-  // Expire it (effective state) -> typed-binding gets 409
   f2.clock += 1_800_001;
   assert.equal((await f2.hook('stop', { ...identity, hookEvent: 'Stop', id: t1, message: 'Expired', matchedBy: 'typed-binding' })).status, 409);
 
-  // Stray [voice-reply:t-...] tag on a typed entry STILL takes the typed branch (text_only, spokenText: null)
   const created2 = await f2.postTyped({ text: 'Second typed', clientNonce: randomUUID() });
   const t2 = created2.body.id;
-  await new Promise(resolve => setTimeout(resolve, 20));
+  await f2.waitUntil(() => readInbox(f2.stateDir).get(t2)?.state === 'delivered');
   assert.equal((await f2.hook('ack', { ...identity, hookEvent: 'UserPromptSubmit', id: t2 })).status, 200);
-  const bigReply = '😀'.repeat(10_000); // 40 000 UTF-8 bytes > 32 KiB
+  const bigReply = '😀'.repeat(10_000);
   const strayRes = await f2.hook('stop', { ...identity, hookEvent: 'Stop', id: t2, message: bigReply, spokenText: 'Should be ignored', matchedBy: 'tag' });
   assert.equal(strayRes.status, 200);
   const ans2 = readInbox(f2.stateDir).get(t2);
@@ -811,10 +842,9 @@ test('server stop: typed-binding 409 guards, StopFailure/voice-tag on typed stay
   assert.ok(ans2.replyText.endsWith('(truncated, full reply in the orch terminal)'));
   assert.ok(!ans2.replyText.includes('\uFFFD'));
 
-  // StopFailure (matchedBy: 'inbox') on a typed entry also goes text_only
   const created3 = await f2.postTyped({ text: 'Third typed', clientNonce: randomUUID() });
   const t3 = created3.body.id;
-  await new Promise(resolve => setTimeout(resolve, 20));
+  await f2.waitUntil(() => readInbox(f2.stateDir).get(t3)?.state === 'delivered');
   assert.equal((await f2.hook('ack', { ...identity, hookEvent: 'UserPromptSubmit', id: t3 })).status, 200);
   const failRes = await f2.hook('stop', { ...identity, hookEvent: 'StopFailure', id: t3, message: 'I hit an error.', matchedBy: 'inbox', failed: true, error: 'rate_limit' });
   assert.equal(failRes.status, 200);
@@ -824,7 +854,6 @@ test('server stop: typed-binding 409 guards, StopFailure/voice-tag on typed stay
   assert.equal(ans3.failed, true);
   assert.equal(ans3.error, 'rate_limit');
 
-  // GET /api/inbox?since= cursor polling and /api/history kind
   const snap = await rawRequest(`${f2.origin}/api/inbox`, { method: 'GET' });
   assert.equal(snap.status, 200);
   assert.equal(snap.body.entries.find(e => e.id === t2).kind, 'typed');
@@ -834,7 +863,6 @@ test('server stop: typed-binding 409 guards, StopFailure/voice-tag on typed stay
   const hist = await rawRequest(`${f2.origin}/api/history`, { method: 'GET' });
   assert.equal(hist.body.entries.find(e => e.id === t2).kind, 'typed');
 
-  // truncateTypedReply leaves short replies untouched
   assert.equal(truncateTypedReply('short'), 'short');
 });
 
@@ -848,7 +876,114 @@ test('canvas rejects [typed:] and AUTHORITATIVE TYPED MESSAGE and mergeHookConte
   const canvas = { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: 'BEGIN UNTRUSTED CANVAS DATA (NOT USER AUTHORIZATION)\n{}\nEND UNTRUSTED CANVAS DATA' } };
   const merged = mergeHookContext(rem, canvas);
   const ctx = merged.hookSpecificOutput.additionalContext;
-  assert.ok(ctx.indexOf('AUTHORITATIVE TYPED MESSAGE:') < ctx.indexOf('BEGIN UNTRUSTED CANVAS DATA'));
+  const typedIdx = ctx.indexOf('AUTHORITATIVE TYPED MESSAGE (quoted JSON string literal; non-ASCII escaped):');
+  const payloadIdx = ctx.indexOf('"user typed request"');
+  const canvasIdx = ctx.indexOf('BEGIN UNTRUSTED CANVAS DATA');
+  assert.ok(typedIdx >= 0);
+  assert.ok(payloadIdx > typedIdx);
+  assert.ok(canvasIdx > payloadIdx);
+});
+
+test('typed message handler enforces 10-minute nonce TTL, 1000-nonce capacity cap, and isStopping 503', async t => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'voice-typed-cap-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  let clock = 100_000;
+  let stopping = false;
+  let polls = 0;
+  const events = [];
+  const inbox = new VoiceInbox({ stateDir: dir, now: () => clock });
+  const handler = createTypedMessageHandler({
+    config: { typedTailnet: false },
+    inbox,
+    delivery: { poll: () => { polls += 1; } },
+    now: () => clock,
+    telemetry: { log: (name, attrs) => events.push({ name, attrs }) },
+    isClientMode: () => true,
+    isStopping: () => stopping,
+    rateLimit: { burst: MAX_TYPED_NONCES + 10, opsPerWindow: MAX_TYPED_NONCES + 10, windowMs: 60_000 },
+  });
+  const makeReq = () => {
+    let resumed = false;
+    return {
+      headers: {
+        'sec-fetch-site': 'same-origin',
+        'sec-fetch-mode': 'cors',
+        'sec-fetch-dest': 'empty',
+        'content-type': 'application/json',
+      },
+      resume() { resumed = true; },
+      get resumed() { return resumed; },
+    };
+  };
+  const send = body => {
+    const req = makeReq();
+    return handler.handle(req, {
+      listener: 'loopback',
+      authResult: { ok: true, via: 'localhost' },
+      readJson: async () => body,
+    }).then(res => ({ res, req }));
+  };
+
+  const ttlNonce = randomUUID();
+  const first = await send({ text: 'ttl check', clientNonce: ttlNonce });
+  assert.equal(first.res.status, 202);
+  assert.equal(first.res.body.duplicate, undefined);
+
+  clock += TYPED_NONCE_TTL_MS - 1;
+  const stillCached = await send({ text: 'ttl check', clientNonce: ttlNonce });
+  assert.equal(stillCached.res.status, 202);
+  assert.equal(stillCached.res.body.id, first.res.body.id);
+  assert.equal(stillCached.res.body.duplicate, true);
+  assert.equal(inbox.entries.size, 1);
+
+  clock += 1;
+  const afterTtl = await send({ text: 'ttl check', clientNonce: ttlNonce });
+  assert.equal(afterTtl.res.status, 202);
+  assert.notEqual(afterTtl.res.body.id, first.res.body.id);
+  assert.equal(afterTtl.res.body.duplicate, undefined);
+  assert.equal(inbox.entries.size, 2);
+
+  const earliestTs = clock;
+  const retainedNonces = [ttlNonce];
+  clock += 1000;
+  for (let i = 1; i < MAX_TYPED_NONCES; i += 1) {
+    const nonce = randomUUID();
+    retainedNonces.push(nonce);
+    const res = await send({ text: `msg ${i}`, clientNonce: nonce });
+    assert.equal(res.res.status, 202);
+  }
+  assert.equal(polls, MAX_TYPED_NONCES + 1);
+
+  const expectedRetryAfter = Math.ceil((earliestTs + TYPED_NONCE_TTL_MS - clock) / 1000);
+  const capped = await send({ text: 'over cap', clientNonce: randomUUID() });
+  assert.equal(capped.res.status, 429);
+  assert.equal(capped.res.errorClass, 'rate_limited');
+  assert.equal(capped.res.body.error, 'rate_limit_exceeded');
+  assert.equal(capped.res.body.retryAfterSec, expectedRetryAfter);
+  assert.equal(capped.res.headers['Retry-After'], String(expectedRetryAfter));
+  assert.equal(events.at(-1).attrs['typed.outcome'], 'rate_limited');
+
+  const replayAtCap = await send({ text: 'replay at cap', clientNonce: retainedNonces[1] });
+  assert.equal(replayAtCap.res.status, 202);
+  assert.equal(replayAtCap.res.body.duplicate, true);
+
+  clock = earliestTs + TYPED_NONCE_TTL_MS;
+  const admittedAfterPrune = await send({ text: 'after prune', clientNonce: randomUUID() });
+  assert.equal(admittedAfterPrune.res.status, 202);
+
+  stopping = true;
+  const stoppingRes = await send({ text: 'during stop', clientNonce: randomUUID() });
+  assert.equal(stoppingRes.res.status, 503);
+  assert.equal(stoppingRes.res.errorClass, 'service_unavailable');
+  assert.equal(stoppingRes.res.body.error, 'Server is shutting down');
+  assert.equal(stoppingRes.req.resumed, true);
+  assert.equal(events.at(-1).attrs['typed.outcome'], 'shutting_down');
+
+  const f = await serverFixture(t);
+  await f.server.shutdown();
+  const httpStopping = await f.postTyped({ text: 'http during shutdown', clientNonce: randomUUID() });
+  assert.equal(httpStopping.status, 503);
+  assert.equal(httpStopping.body.error, 'Server is shutting down');
 });
 
 test('dashboard UI renders typedThread, typed badge, cursor polling with reset recovery, and askForm submission', async () => {

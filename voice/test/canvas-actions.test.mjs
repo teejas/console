@@ -1282,3 +1282,222 @@ test('PR 5 R3 B4/N2: late watcher delivered callback never overwrites canceled/a
   assert.equal(sinkCalls, callsAfterReject, 'definite 4xx stops background retry loop');
   assert.equal((await actions.submit('chess', body({ payload: m400 }))).status, 'rejected');
 });
+
+test('/internal/canvas/wait cleans up activeWaiters on HTTP disconnect, enforces cross-canvas sessionId conflict, and respects afterActionId', async t => {
+  const dir = tempDir(t);
+  const store = new CanvasStore({ stateDir: dir });
+  const chessA = store.render({
+    id: 'chess-a',
+    html: '<p>Board A</p>',
+    data: { gameId: 'g-a', ply: 0, turn: 'w', playerSide: 'w' },
+    interactions: { enabled: true, allowedTypes: ['chess.move'], mode: 'single_pending' },
+  }).canvas;
+  store.render({
+    id: 'chess-b',
+    html: '<p>Board B</p>',
+    data: { gameId: 'g-b', ply: 0, turn: 'w', playerSide: 'w' },
+    interactions: { enabled: true, allowedTypes: ['chess.move'], mode: 'single_pending' },
+  });
+  const handler = createCanvasHandler({
+    store,
+    canvasToken: token,
+    actionSink: async () => ({ ok: true }),
+    waitCooldownMs: 0,
+    reconcilePollMs: 5000,
+    heartbeatMs: 0,
+    authorizeClient: () => ({ ok: true }),
+  });
+  const waitHooks = [];
+  const nextWaitLifecycle = () => {
+    let onRegistered, onFinished;
+    const registered = new Promise(resolve => { onRegistered = resolve; });
+    const finished = new Promise(resolve => { onFinished = resolve; });
+    waitHooks.push({ onRegistered, onFinished });
+    return { registered, finished };
+  };
+  const voiceServer = http.createServer(async (req, res) => {
+    const pathname = new URL(req.url, 'http://localhost').pathname;
+    const hook = pathname === '/internal/canvas/wait' ? waitHooks.shift() : null;
+    if (hook) {
+      const origOnce = res.once.bind(res);
+      res.once = (event, listener) => {
+        const out = origOnce(event, listener);
+        if (event === 'close') hook.onRegistered();
+        return out;
+      };
+    }
+    try {
+      if (!await handler.handleRequest(req, res, pathname)) {
+        res.writeHead(404);
+        res.end();
+      }
+    } finally {
+      hook?.onFinished();
+    }
+  });
+  voiceServer.listen(0, '127.0.0.1');
+  await once(voiceServer, 'listening');
+  t.after(() => { handler.closeAllStreams(); voiceServer.close(); voiceServer.closeAllConnections(); });
+  const base = `http://127.0.0.1:${voiceServer.address().port}`;
+  const hAuth = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+
+  const firstWait = nextWaitLifecycle();
+  const droppedReq = http.request(`${base}/internal/canvas/wait`, {
+    method: 'POST',
+    headers: { ...hAuth, Connection: 'close' },
+  });
+  droppedReq.on('error', () => {});
+  droppedReq.end(JSON.stringify({ id: 'chess-a', timeoutMs: 20_000, sessionId: 'sess-shared' }));
+  await firstWait.registered;
+
+  const crossCanvasConflict = await fetch(`${base}/internal/canvas/wait`, {
+    method: 'POST',
+    headers: hAuth,
+    body: JSON.stringify({ id: 'chess-b', timeoutMs: 500, sessionId: 'sess-shared' }),
+  });
+  assert.equal(crossCanvasConflict.status, 409);
+  assert.equal((await crossCanvasConflict.json()).reason, 'waiter_active');
+
+  droppedReq.destroy();
+  await firstWait.finished;
+
+  const secondWait = nextWaitLifecycle();
+  const wait2Promise = fetch(`${base}/internal/canvas/wait`, {
+    method: 'POST',
+    headers: hAuth,
+    body: JSON.stringify({ id: 'chess-a', timeoutMs: 20_000, sessionId: 'sess-shared' }),
+  });
+  await secondWait.registered;
+
+  const move1 = {
+    v: 1, type: 'chess.move', instanceId: chessA.instanceId, eventId: randomUUID(),
+    gameId: 'g-a', ply: 0, baseDataRevision: 1, from: 'e2', to: 'e4', promotion: null,
+  };
+  const sub1 = await (await fetch(`${base}/api/canvas/chess-a/action`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body({ payload: move1 })),
+  })).json();
+  assert.equal(sub1.status, 'queued');
+
+  const wait2Res = await wait2Promise;
+  assert.equal(wait2Res.status, 200);
+  const wait2 = await wait2Res.json();
+  assert.equal(wait2.ready, true);
+  assert.equal(wait2.actionId, sub1.actionId);
+
+  const differentAfterRes = await (await fetch(`${base}/internal/canvas/wait`, {
+    method: 'POST',
+    headers: hAuth,
+    body: JSON.stringify({ id: 'chess-a', afterActionId: `ca_${randomUUID()}`, timeoutMs: 1000 }),
+  })).json();
+  assert.equal(differentAfterRes.ready, true);
+  assert.equal(differentAfterRes.actionId, sub1.actionId);
+
+  const thirdWait = nextWaitLifecycle();
+  const afterWaitPromise = fetch(`${base}/internal/canvas/wait`, {
+    method: 'POST',
+    headers: hAuth,
+    body: JSON.stringify({ id: 'chess-a', afterActionId: sub1.actionId, timeoutMs: 20_000 }),
+  });
+  await thirdWait.registered;
+
+  store.setData({ id: 'chess-a', data: { gameId: 'g-a', ply: 2, turn: 'w', playerSide: 'w', lastEventId: move1.eventId } });
+  const move2 = {
+    v: 1, type: 'chess.move', instanceId: chessA.instanceId, eventId: randomUUID(),
+    gameId: 'g-a', ply: 2, baseDataRevision: 2, from: 'd2', to: 'd4', promotion: null,
+  };
+  const sub2 = await (await fetch(`${base}/api/canvas/chess-a/action`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body({ payload: move2 })),
+  })).json();
+  assert.equal(sub2.status, 'queued');
+
+  const afterWait = await (await afterWaitPromise).json();
+  assert.equal(afterWait.ready, true);
+  assert.equal(afterWait.actionId, sub2.actionId);
+});
+
+test('reconcilePending handles 409 duplicate on resubmit by re-querying watcher once without looping', async t => {
+  const dir = tempDir(t);
+  const store = new CanvasStore({ stateDir: dir });
+  const chess = store.render({
+    id: 'chess',
+    html: '<p>Board</p>',
+    data: { gameId: 'g-dup', ply: 0, turn: 'w', playerSide: 'w' },
+    interactions: { enabled: true, allowedTypes: ['chess.move'], mode: 'single_pending' },
+  }).canvas;
+  const events = [];
+  let sinkCalls = 0;
+  let lookupCalls = 0;
+  let duplicateReturned = false;
+  let findAfterDuplicate = true;
+  let expectedDigest = '';
+  const actions = createCanvasActions({
+    store,
+    stateDir: dir,
+    uncertainRetryMs: 60_000,
+    emit: ev => events.push(ev),
+    sink: async item => {
+      sinkCalls += 1;
+      const msg = buildCanvasSpoolMessage({
+        canvasId: item.canvasId,
+        htmlRevision: item.htmlRevision,
+        actionId: item.actionId,
+        payload: item.payload,
+      });
+      expectedDigest = computeCanvasMessageDigest(item.canvasId, msg);
+      if (sinkCalls % 2 === 1) throw Object.assign(new Error('timeout'), { name: 'TimeoutError' });
+      duplicateReturned = true;
+      return { ok: false, status: 409, error: 'duplicate' };
+    },
+    lookupStatus: async () => {
+      lookupCalls += 1;
+      if (duplicateReturned && findAfterDuplicate) {
+        return { ok: true, found: true, status: 'queued', leased: false, messageDigest: expectedDigest };
+      }
+      return { ok: true, found: false };
+    },
+  });
+  t.after(() => actions.dispose());
+
+  const move1 = {
+    v: 1, type: 'chess.move', instanceId: chess.instanceId, eventId: randomUUID(),
+    gameId: 'g-dup', ply: 0, baseDataRevision: 1, from: 'e2', to: 'e4', promotion: null,
+  };
+  const first = await actions.submit('chess', body({ payload: move1 }));
+  assert.equal(first.status, 'uncertain');
+  assert.equal(sinkCalls, 1);
+
+  lookupCalls = 0;
+  duplicateReturned = false;
+  const rec1 = await actions.reconcilePending('chess');
+  assert.equal(rec1.length, 1);
+  assert.equal(rec1[0].status, 'queued');
+  assert.equal(rec1[0].found, true);
+  assert.equal(duplicateReturned, true);
+  assert.equal(sinkCalls, 2);
+  assert.equal(lookupCalls, 2);
+  assert.equal(events.at(-1).status, 'queued');
+
+  store.setData({ id: 'chess', data: { gameId: 'g-dup', ply: 2, turn: 'w', playerSide: 'w', lastEventId: move1.eventId } });
+  findAfterDuplicate = false;
+  const move2 = {
+    v: 1, type: 'chess.move', instanceId: chess.instanceId, eventId: randomUUID(),
+    gameId: 'g-dup', ply: 2, baseDataRevision: 2, from: 'd2', to: 'd4', promotion: null,
+  };
+  const second = await actions.submit('chess', body({ payload: move2 }));
+  assert.equal(second.status, 'uncertain');
+  assert.equal(sinkCalls, 3);
+
+  lookupCalls = 0;
+  duplicateReturned = false;
+  const rec2 = await actions.reconcilePending('chess');
+  assert.equal(rec2.length, 1);
+  assert.equal(rec2[0].status, 'uncertain');
+  assert.equal(rec2[0].found, false);
+  assert.equal(duplicateReturned, true);
+  assert.equal(sinkCalls, 4);
+  assert.equal(lookupCalls, 2);
+});
