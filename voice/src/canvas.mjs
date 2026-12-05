@@ -22,6 +22,7 @@ export const RATE_LIMIT_BURST = 20;
 export const STATE_RATE_LIMIT_OPS_PER_WINDOW = 50;
 export const STATE_RATE_LIMIT_BURST = 20;
 export const MAX_TITLE_LENGTH = 120;
+export const NAVIGATION_DELIVERY_TTL_MS = 3000;
 
 const MAX_RENDER_BODY_BYTES = 448 * 1024;
 const MAX_SET_DATA_BODY_BYTES = 80 * 1024;
@@ -642,7 +643,9 @@ export class CanvasStore {
     const valid = validateCanvasState(body);
     this.pruneExpired();
     const ts = this.now();
+    this.pruneNavigations();
     if (valid.id === null) {
+      this.navigations.clear();
       this.uiState = {
         activeCanvasId: null,
         htmlRevision: null,
@@ -669,6 +672,7 @@ export class CanvasStore {
         || navigation.navSeq !== valid.navSeq || navigation.page !== valid.page || navigation.acknowledged)) {
       return { ignored: true, state: this.getUiState() };
     }
+    if (valid.navSeq === null) this.navigations.clear(); // Manual state supersedes an unacknowledged command, including a tab switch.
     if (navigation) navigation.acknowledged = true;
     this.uiState = {
       activeCanvasId: valid.id,
@@ -682,8 +686,16 @@ export class CanvasStore {
     return { ignored: false, ...(navigation ? { acknowledged: true } : {}), state: this.getUiState() };
   }
 
-  // Pending delivery survives an SSE reconnect; only frame page reports confirm it.
+  pruneNavigations() {
+    const ts = this.now();
+    for (const [id, navigation] of this.navigations) {
+      if (ts >= navigation.expiresAtMs) this.navigations.delete(id);
+    }
+  }
+
+  // Reconnect may retry only recent delivery; it must not resurrect an abandoned command.
   getPendingNavigations() {
+    this.pruneNavigations();
     return [...this.navigations.values()].filter(item => !item.acknowledged)
       .sort((a, b) => a.navSeq - b.navSeq)
       .map(({ id, htmlRevision, page, navSeq }) => ({ id, htmlRevision, page, navSeq }));
@@ -712,7 +724,7 @@ export class CanvasStore {
     const navigation = { id, htmlRevision: record.htmlRevision, page, navSeq: ++this.navigationSeq };
     this.persist();
     this.navigations.clear(); // One visible canvas: a newer target supersedes pending delivery to any other tab.
-    this.navigations.set(id, { ...navigation, acknowledged: false });
+    this.navigations.set(id, { ...navigation, acknowledged: false, expiresAtMs: this.now() + NAVIGATION_DELIVERY_TTL_MS });
     this.emit('navigate', navigation);
     return { navigation };
   }

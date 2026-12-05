@@ -783,6 +783,9 @@ CSP remains unchanged. The web voice dashboard currently has no canvas renderer.
 Acceptance means the command was queued for delivery. A matching `canvas:page`
 report confirms the displayed page; stale HTML revisions, superseded commands
 and duplicate acknowledgments cannot change server state or trigger another
-navigation. Only the newest pending command is replayed on SSE reconnect, and
-the sequence counter persists across server restarts. Re-render, expiry and close
+navigation. Only the newest pending command may replay on SSE reconnect, for at most three
+seconds. A manual page/tab report or collapse retires it. Desktop load/delivery
+waits expire after 2.5 seconds; tab switches cancel them immediately so a
+non-acking frame cannot block upward page sync. The sequence counter persists
+across server restarts. Re-render, expiry and close
 invalidate pending delivery. Navigation adds no model call or speech authority.

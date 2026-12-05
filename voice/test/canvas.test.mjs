@@ -1062,3 +1062,30 @@ test('navigation to another tab supersedes older pending delivery even across an
   assert.deepEqual(store.getPendingNavigations(), [], 'reconnect cannot replay a superseded tab command');
   assert.equal(store.getUiState().activeCanvasId, 'b');
 });
+
+
+test('manual page/tab reports and a short delivery TTL retire abandoned commands before SSE reconnect', async t => {
+  let clock = 1000;
+  const { store, baseUrl } = await startTestCanvasServer(t, { stateDir: makeTempStateDir(t), now: () => clock });
+  for (const id of ['a', 'b']) store.render({ id, html: makePaginatedHtml(3), manifest: makeManifest(3) });
+  const ackCoalescedAway = store.navigate({ id: 'a', page: 3 }).navigation;
+  store.updateState({ id: 'a', htmlRevision: 1, page: 2, navSeq: null });
+  assert.deepEqual(store.getPendingNavigations(), [], 'manual flip after an ack was coalesced retires the command');
+  assert.equal(store.updateState(ackCoalescedAway).ignored, true);
+  assert.equal(store.getUiState().page, 2);
+  store.navigate({ id: 'a', page: 3 });
+  store.updateState({ id: 'b', htmlRevision: 1, page: 2 });
+  assert.deepEqual(store.getPendingNavigations(), [], 'manual switch to another tab retires the command');
+  store.navigate({ id: 'a', page: 3 });
+  store.updateState({ id: null });
+  assert.deepEqual(store.getPendingNavigations(), [], 'collapse retires the command');
+  const expired = store.navigate({ id: 'a', page: 3 }).navigation;
+  clock += 2999;
+  assert.equal(store.getPendingNavigations().length, 1);
+  clock += 1;
+  const abort = new AbortController(); t.after(() => abort.abort());
+  const response = await fetch(`${baseUrl}/api/canvas/events`, { signal: abort.signal });
+  const chunk = await response.body.getReader().read();
+  assert.match(new TextDecoder().decode(chunk.value), /"navigations":\[\]/, 'new desktop must not receive expired navigation');
+  assert.equal(store.updateState(expired).ignored, true, 'expired ack cannot change page state');
+});

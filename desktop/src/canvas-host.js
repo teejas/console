@@ -11,6 +11,7 @@
   const PAGE_RATE_LIMIT_MAX = 5;
   const PAGE_RATE_LIMIT_WINDOW_MS = 1000;
   const MAX_PAGES = 200;
+  const NAVIGATION_TIMEOUT_MS = 2500;
 
   const panelEl = document.getElementById('panel');
   const railEl = document.getElementById('collapsedRail');
@@ -45,6 +46,22 @@
   let lastReportedStateKey = null;
   let pendingNavigation = null;
   let lastNavigationSeq = 0;
+  let navigationTimer = null;
+  let navigationDeadlineMs = 0;
+
+  function clearPendingNavigation() {
+    if (navigationTimer !== null) clearTimeout(navigationTimer);
+    navigationTimer = null;
+    navigationDeadlineMs = 0;
+    if (pendingNavigation) lastReportedStateKey = null; // Retirement must cross dedupe even when manual state is unchanged.
+    pendingNavigation = null;
+  }
+
+  function expirePendingNavigation() {
+    if (!pendingNavigation || Date.now() < navigationDeadlineMs) return false;
+    clearPendingNavigation();
+    return true;
+  }
 
   function clearPendingPageReport() {
     if (pageDebounceTimer !== null) {
@@ -63,6 +80,7 @@
   }
 
   function reportActiveState() {
+    expirePendingNavigation();
     const active = findCanvas(selectedId);
     if (collapsed || !active) {
       clearPendingPageReport();
@@ -105,6 +123,7 @@
   }
 
   function handleFramePageMessage(msg) {
+    expirePendingNavigation();
     if (!mountedFrame || collapsed) return;
     for (const key of Object.keys(msg)) {
       if (key !== 'type' && key !== 'page' && key !== 'total' && key !== 'navSeq') return;
@@ -117,9 +136,9 @@
     const active = findCanvas(mountedFrame.id);
     if (!active || active.id !== selectedId || active.htmlRevision !== mountedFrame.htmlRevision) return;
     if (!active.hasManifest || page > active.pageCount) return;
-    if (pendingNavigation) {
+    if (pendingNavigation?.id === active.id && pendingNavigation.htmlRevision === active.htmlRevision) {
       if (navSeq !== pendingNavigation.navSeq || page !== pendingNavigation.page) return;
-      pendingNavigation = null;
+      clearPendingNavigation();
     } else if (navSeq !== null) return; // Duplicate/unsolicited delivery acks never become user page changes.
     pageByKey.set(recoveryKey(active), page);
     pendingPageReport = {
@@ -134,6 +153,7 @@
   }
 
   function postPendingNavigation() {
+    if (expirePendingNavigation()) { reportActiveState(); return; }
     const navigation = pendingNavigation;
     if (!navigation || navigation.sent || !mountedFrame?.loaded || mountedFrame.id !== navigation.id
         || mountedFrame.htmlRevision !== navigation.htmlRevision) return;
@@ -276,6 +296,7 @@
       selectBtn.title = item.title;
       selectBtn.addEventListener('click', () => {
         clearPendingPageReport();
+        if (selectedId !== item.id) clearPendingNavigation();
         selectedId = item.id;
         renderTabs();
         syncFrame();
@@ -355,7 +376,14 @@
           || !Number.isSafeInteger(update.navSeq) || update.navSeq <= lastNavigationSeq) return;
       lastNavigationSeq = update.navSeq;
       clearPendingPageReport();
+      clearPendingNavigation();
       pendingNavigation = { ...update, sent: false };
+      navigationDeadlineMs = Date.now() + NAVIGATION_TIMEOUT_MS;
+      // Bound the entire load/delivery wait, including a frame that never loads.
+      navigationTimer = setTimeout(() => {
+        clearPendingNavigation();
+        reportActiveState();
+      }, NAVIGATION_TIMEOUT_MS);
       selectedId = target.id;
       collapsed = false;
       render();
@@ -366,7 +394,7 @@
       canvases = [...update.canvases];
       collapsed = update.collapsed;
       if (pendingNavigation && (collapsed || !canvases.some(item => item.id === pendingNavigation.id
-          && item.htmlRevision === pendingNavigation.htmlRevision))) pendingNavigation = null;
+          && item.htmlRevision === pendingNavigation.htmlRevision))) clearPendingNavigation();
       if (collapsed || canvases.length === 0) stopDrag();
       // Preserve the user's selected tab unless it is unset or was closed/evicted.
       if (!selectedId || !findCanvas(selectedId)) {
@@ -374,8 +402,8 @@
           ? update.activeId
           : (canvases.length > 0 ? canvases[0].id : null);
       }
-      render();
       if (update.navigation) applyUpdate(update.navigation);
+      render();
       return;
     }
     if (update.type === 'set-data') {

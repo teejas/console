@@ -1487,6 +1487,59 @@ test('canvas-host debounces integer-only canvas:page, rate-limits at 5/s, drops 
   byId.get('reloadButton').emit('click');
   const recovered = byId.get('stage').children[0]; recovered.emit('load');
   assert.deepEqual(recovered.contentWindow.posted.at(-1), { type: 'canvas:navigate', page: 5, navSeq: 22 });
+
+  // F1: a non-acking target must not suppress reports on a different user-selected tab.
+  byId.get('tabBar').children[0].children[0].emit('click');
+  frame = byId.get('stage').children[0]; frame.emit('load');
+  assert.equal(reported.at(-1).id, 'wt');
+  emitMessage(frame.contentWindow, { type: 'canvas:page', page: 2, total: 6, navSeq: null });
+  flushTimers(1000);
+  assert.equal(reported.at(-1).page, 2);
+  assert.equal(reported.at(-1).navSeq, null);
+
+  // No ack even after load: only this tab is gated, and the gate expires at 2.5 s.
+  updateCb({ type: 'navigate', id: 'wt', htmlRevision: 2, page: 3, navSeq: 30 });
+  const beforeTimeout = reported.length;
+  emitMessage(frame.contentWindow, { type: 'canvas:page', page: 4, total: 6, navSeq: null });
+  flushTimers(2499);
+  assert.equal(reported.length, beforeTimeout);
+  flushTimers(1);
+  assert.equal(reported.length, beforeTimeout + 1, 'timeout forces even the last-known state upstream to retire delivery');
+  assert.equal(reported.at(-1).page, 2);
+  emitMessage(frame.contentWindow, { type: 'canvas:page', page: 4, total: 6, navSeq: null });
+  flushTimers(150);
+  assert.equal(reported.at(-1).page, 4, 'manual reporting resumes on the non-acking target');
+  emitMessage(frame.contentWindow, { type: 'canvas:page', page: 3, total: 6, navSeq: 30 });
+  flushTimers(1000);
+  assert.equal(reported.at(-1).page, 4, 'late ack cannot undo the manual flip');
+
+  // An immediate manual flip may coalesce away an ack; it must still report normally.
+  updateCb({ type: 'navigate', id: 'wt', htmlRevision: 2, page: 3, navSeq: 31 });
+  emitMessage(frame.contentWindow, { type: 'canvas:page', page: 3, total: 6, navSeq: 31 });
+  flushTimers(50);
+  emitMessage(frame.contentWindow, { type: 'canvas:page', page: 2, total: 6, navSeq: null });
+  flushTimers(150);
+  assert.equal(reported.at(-1).page, 2);
+  assert.equal(reported.at(-1).navSeq, null);
+
+  // Returning to the exact previously reported state still sends retirement upstream.
+  updateCb({ type: 'navigate', id: 'second', htmlRevision: 2, page: 4, navSeq: 32 });
+  const beforeReturn = reported.length;
+  byId.get('tabBar').children[0].children[0].emit('click');
+  assert.equal(reported.length, beforeReturn + 1);
+  assert.deepEqual(reported.at(-1), { id: 'wt', htmlRevision: 2, page: 2, navSeq: null, autoNarrate: false });
+
+  // A frame that never loads also releases the reporting gate, even before its overdue timer runs.
+  updateCb({ type: 'navigate', id: 'second', htmlRevision: 2, page: 4, navSeq: 33 });
+  frame = byId.get('stage').children[0];
+  const postsBeforeTimeout = frame.contentWindow.posted.length;
+  fakeNow += 2500; // Simulate a delayed timer task; the load path checks its own deadline.
+  frame.emit('load');
+  assert.equal(frame.contentWindow.posted.length, postsBeforeTimeout, 'expired delivery is not sent after late frame load');
+  emitMessage(frame.contentWindow, { type: 'canvas:page', page: 1, total: 6, navSeq: null });
+  flushTimers(150);
+  assert.equal(reported.at(-1).id, 'second');
+  assert.equal(reported.at(-1).page, 1);
 });
 
 test('canvas view controller validates canvas:state IPC, clears on collapse/close, and canvas client posts Origin to /api/canvas/state', async t => {
@@ -1747,4 +1800,37 @@ test('sandbox helper accepts only integer navigation from its parent and support
   message({ source: parent, data: navigation });
   message({ source: parent, data: { ...navigation, navSeq: 2 } });
   assert.equal(dispatched.length, 1, 'old/duplicate commands cannot page again');
+});
+
+
+test('abandoned navigation leaves no replay command after manual tab state, collapse or delivery timeout', async t => {
+  let clock = 1000;
+  const timers = new Map(); let nextTimer = 0; const states = [];
+  const { controller, send } = await layoutFixture({ now: () => clock,
+    setTimer: (fn, ms) => { const id = ++nextTimer; timers.set(id, { fn, at: clock + ms }); return id; },
+    clearTimer: id => timers.delete(id), onStateChange: state => states.push(state) });
+  t.after(() => controller.destroy());
+  for (const id of ['a', 'b']) controller.applyRender({ id, html: '<p>Custom shell without navigation handler</p>',
+    htmlRevision: 1, hasManifest: true, pageCount: 3 });
+  const manual = { id: 'b', htmlRevision: 1, page: 2, navSeq: null, autoNarrate: false };
+  send('canvas:state', manual);
+  controller.applyNavigate({ id: 'a', htmlRevision: 1, page: 3, navSeq: 1 });
+  const count = states.length;
+  send('canvas:state', manual);
+  assert.equal(states.length, count + 1, 'unchanged manual state must still retire pending delivery on the server');
+  assert.equal(controller.getSnapshot().navigation, undefined);
+  controller.applyNavigate({ id: 'a', htmlRevision: 1, page: 3, navSeq: 2 });
+  clock += 2500;
+  for (const [id, timer] of [...timers]) if (timer.at <= clock) { timers.delete(id); timer.fn(); }
+  assert.equal(controller.getSnapshot().navigation, undefined, 'host reload after timeout cannot replay the command');
+  controller.applyNavigate({ id: 'a', htmlRevision: 1, page: 3, navSeq: 3 });
+  clock += 2500;
+  assert.equal(controller.getSnapshot().navigation, undefined, 'snapshot expiry works even if its timer has not run yet');
+  send('canvas:collapse', { collapsed: true });
+  controller.applyNavigate({ id: 'a', htmlRevision: 1, page: 3, navSeq: 4 });
+  const beforeCollapse = states.length;
+  send('canvas:collapse', { collapsed: true });
+  assert.equal(states.length, beforeCollapse + 1, 'a repeated collapsed state still retires a newer pending command');
+  assert.equal(states.at(-1).id, null);
+  assert.equal(controller.getSnapshot().navigation, undefined);
 });

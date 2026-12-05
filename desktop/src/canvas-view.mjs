@@ -14,6 +14,7 @@ import {
 } from './canvas-security.mjs';
 
 export const CANVAS_DRAG_TIMEOUT_MS = 10_000;
+export const CANVAS_NAVIGATION_TIMEOUT_MS = 2500;
 const SCRIM_CSS = 'html::after { content: ""; position: fixed; inset: 0; z-index: 2147483647; background: rgba(0, 0, 0, 0.12); pointer-events: none; }';
 
 export { COLLAPSED_WIDTH, MIN_PANEL_WIDTH, MAX_PANEL_WIDTH, computePanelLayout } from './canvas-layout.mjs';
@@ -357,6 +358,14 @@ export function createCanvasViewController({
   let stateRetryCount = 0;
   let lastNavigationSeq = 0;
   let pendingNavigation = null;
+  let navigationDeadlineMs = 0;
+  let navigationTimer;
+
+  function clearPendingNavigation() {
+    clearTimer(navigationTimer);
+    navigationTimer = undefined;
+    pendingNavigation = null;
+  }
 
   function clearStateRetry() {
     clearTimer(stateRetryTimer);
@@ -452,11 +461,12 @@ export function createCanvasViewController({
 
   function snapshotPayload() {
     const list = visibleCanvases();
+    if (pendingNavigation && now() >= navigationDeadlineMs) clearPendingNavigation();
     if (!list.some(item => item.id === activeId)) {
       activeId = list.length > 0 ? list[0].id : null;
     }
     if (pendingNavigation && !list.some(item => item.id === pendingNavigation.id
-        && item.htmlRevision === pendingNavigation.htmlRevision)) pendingNavigation = null;
+        && item.htmlRevision === pendingNavigation.htmlRevision)) clearPendingNavigation();
     return { type: 'snapshot', canvases: list, activeId, collapsed, ...layoutPayload(),
       ...(pendingNavigation ? { navigation: { type: 'navigate', ...pendingNavigation } } : {}) };
   }
@@ -703,8 +713,11 @@ export function createCanvasViewController({
     if (!isTrustedCanvasIpc(event, view?.webContents)) return;
     if (typeof payload?.collapsed !== 'boolean') return;
     collapsed = payload.collapsed;
+    const retired = collapsed && pendingNavigation !== null;
+    if (retired) clearPendingNavigation();
     publishSnapshot();
-    clearStateIfEmpty();
+    if (retired) emitState({ id: null, htmlRevision: null, page: null, navSeq: null, autoNarrate: false }, { force: true });
+    else clearStateIfEmpty();
   };
   const handleResizeIpc = (event, payload) => {
     if (!isTrustedCanvasIpc(event, view?.webContents) || collapsed || visibleCanvases().length === 0) return;
@@ -768,7 +781,9 @@ export function createCanvasViewController({
       if ((payload.htmlRevision !== undefined && payload.htmlRevision !== null)
           || (payload.page !== undefined && payload.page !== null)
           || (payload.navSeq !== undefined && payload.navSeq !== null)) return;
-      emitState({ id: null, htmlRevision: null, page: null, navSeq: null, autoNarrate: false });
+      const retired = pendingNavigation !== null;
+      clearPendingNavigation();
+      emitState({ id: null, htmlRevision: null, page: null, navSeq: null, autoNarrate: false }, { force: retired });
       return;
     }
     if (collapsed) return;
@@ -785,9 +800,10 @@ export function createCanvasViewController({
     const navSeq = payload.navSeq === undefined ? null : payload.navSeq;
     if (navSeq !== null && (!Number.isSafeInteger(navSeq) || navSeq < 0)) return;
     activeId = record.id;
-    if (pendingNavigation?.id === record.id && pendingNavigation.htmlRevision === record.htmlRevision
-        && pendingNavigation.page === page && pendingNavigation.navSeq === navSeq) pendingNavigation = null;
-    emitState({ id: record.id, htmlRevision: record.htmlRevision, page, navSeq, autoNarrate });
+    const retiredByManualState = pendingNavigation !== null && navSeq === null;
+    if (retiredByManualState || (pendingNavigation?.id === record.id && pendingNavigation.htmlRevision === record.htmlRevision
+        && pendingNavigation.page === page && pendingNavigation.navSeq === navSeq)) clearPendingNavigation();
+    emitState({ id: record.id, htmlRevision: record.htmlRevision, page, navSeq, autoNarrate }, { force: retiredByManualState });
   };
 
   return Object.freeze({
@@ -876,7 +892,11 @@ export function createCanvasViewController({
           || !Number.isSafeInteger(payload.page) || payload.page < 1 || payload.page > record.pageCount
           || !Number.isSafeInteger(payload.navSeq) || payload.navSeq <= lastNavigationSeq) return;
       lastNavigationSeq = payload.navSeq;
+      clearPendingNavigation();
       pendingNavigation = { id: record.id, htmlRevision: record.htmlRevision, page: payload.page, navSeq: payload.navSeq };
+      navigationDeadlineMs = now() + CANVAS_NAVIGATION_TIMEOUT_MS;
+      navigationTimer = setTimer(clearPendingNavigation, CANVAS_NAVIGATION_TIMEOUT_MS);
+      navigationTimer?.unref?.();
       dismissedRevisions.delete(record.id);
       activeId = record.id;
       collapsed = false;
@@ -942,6 +962,7 @@ export function createCanvasViewController({
       clearTimer(recoveryTimer);
       recoveryTimer = undefined;
       clearStateRetry();
+      clearPendingNavigation();
       stateSyncGeneration += 1;
       stopSubframeMonitor();
       if (initialized) {
