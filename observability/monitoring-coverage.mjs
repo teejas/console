@@ -1044,7 +1044,9 @@ async function settingsCanvasHooksScenario(env) {
   const actionHandler = createCanvasHandler({ store: canvasStore, canvasToken: token, heartbeatMs: 0,
     actionSink: async () => ({ ok: true }), authorizeClient: () => ({ ok: true }) });
   const actionServer = http.createServer((req, res) => { void actionHandler.handleRequest(req, res, new URL(req.url, 'http://localhost').pathname); });
+  const canvasEventsAbort = new AbortController();
   const cleanup = async () => {
+    canvasEventsAbort.abort();
     actionHandler.closeAllStreams();
     if (actionServer.listening) await new Promise(resolve => { actionServer.close(() => resolve(undefined)); actionServer.closeAllConnections(); });
     await server.shutdown();
@@ -1062,16 +1064,31 @@ async function settingsCanvasHooksScenario(env) {
       body: JSON.stringify({ answerTimeoutMs: 65_000 }) })).status, 200);
     assert.equal((await fetch(`${origin}/api/settings`, { method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json' },
       body: JSON.stringify({ answerTimeoutMs: -1 }) })).status, 400);
-    // Canvas routes + all 4 canvas events
+    // Canvas routes and their real lifecycle events
     const hAuth = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
     assert.equal((await fetch(`${origin}/internal/canvas/render`, { method: 'POST', headers: hAuth,
-      body: JSON.stringify({ id: 'mon-c1', title: 'Monitor', html: '<p>Synthetic</p>' }) })).status, 200);
+      body: JSON.stringify({ id: 'mon-c1', title: 'Monitor', html: '<input class="pg-r" type="radio">',
+        manifest: { version: 1, kind: 'walkthrough', pages: [{ index: 1, slug: 'one', title: 'One', narration: 'Synthetic.', facts: [] }] } }) })).status, 200);
     assert.equal((await fetch(`${origin}/internal/canvas/set-data`, { method: 'POST', headers: hAuth,
       body: JSON.stringify({ id: 'mon-c1', data: { count: 1 } }) })).status, 200);
     assert.equal((await fetch(`${origin}/internal/canvas`, { headers: { Authorization: `Bearer ${token}` } })).status, 200);
     assert.equal((await fetch(`${origin}/api/canvas`)).status, 200);
+    const canvasEvents = await fetch(`${origin}/api/canvas/events`, { signal: canvasEventsAbort.signal });
+    const reader = canvasEvents.body.getReader(), decoder = new TextDecoder();
+    let initialSnapshot = '';
+    while (!initialSnapshot.includes('\n\n')) {
+      const chunk = await reader.read(); assert.equal(chunk.done, false);
+      initialSnapshot += decoder.decode(chunk.value, { stream: true });
+    }
+    const viewId = JSON.parse(/^data: (.+)$/m.exec(initialSnapshot)[1]).viewId;
+    assert.equal((await fetch(`${origin}/api/canvas/open`, { method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ viewId, canvases: [{ id: 'mon-c1', htmlRevision: 1 }] }) })).status, 200);
+    const navigated = await fetch(`${origin}/internal/canvas/navigate`, { method: 'POST', headers: hAuth,
+      body: JSON.stringify({ id: 'mon-c1', page: 1 }) });
+    assert.equal(navigated.status, 200);
+    const navSeq = (await navigated.json()).navigation.navSeq;
     assert.equal((await fetch(`${origin}/api/canvas/state`, { method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: 'mon-c1', htmlRevision: 1, page: null, navSeq: 1, autoNarrate: false }) })).status, 200);
+      body: JSON.stringify({ id: 'mon-c1', htmlRevision: 1, page: 1, navSeq, autoNarrate: false }) })).status, 200);
     assert.equal((await fetch(`${origin}/api/canvas/mon-c1/action`, { method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json' },
       body: JSON.stringify({ action: 'send_to_orch', payload: { ok: true }, htmlRevision: 1, nonce: randomUUID() }) })).status, 503);
     assert.equal((await fetch(`http://127.0.0.1:${actionPort}/api/canvas/mon-c1/action`, { method: 'POST', headers: { 'Content-Type': 'application/json' },

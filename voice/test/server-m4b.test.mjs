@@ -1705,6 +1705,10 @@ test('http.request exports static route templates, suppresses quiet 200s, and al
     method: 'POST', headers: { Origin: f.url, 'Content-Type': 'application/json' },
     body: JSON.stringify({ action: 'noop' }),
   })).status, 400);
+  assert.equal((await fetch(`${f.url}/api/canvas/open`, {
+    method: 'POST', headers: { Origin: f.url, 'Content-Type': 'application/json' }, body: '{}',
+  })).status, 400);
+  assert.equal((await fetch(`${f.url}/internal/canvas/navigate`, { method: 'POST', body: '{}' })).status, 403);
   failUpstream = true;
   assert.equal((await f.create()).status, 502);
   await sink.flush();
@@ -1726,6 +1730,8 @@ test('http.request exports static route templates, suppresses quiet 200s, and al
   assert.ok(httpLogs.some(a => a['http.route'] === '/api/settings' && a['http.status_code'] === 400 && a.error_class === 'settings_validation'));
   assert.ok(httpLogs.some(a => a['http.route'] === '/api/canvas/:id/action' && a['http.status_code'] === 400 && a.error_class === 'bad_request'));
   assert.ok(httpLogs.some(a => a['http.route'] === '/api/session' && a['http.status_code'] === 502 && a.error_class === 'upstream_error'));
+  assert.ok(httpLogs.some(a => a['http.route'] === '/api/canvas/open' && a['http.request.method'] === 'POST' && a['http.status_code'] === 400));
+  assert.ok(httpLogs.some(a => a['http.route'] === '/internal/canvas/navigate' && a['http.request.method'] === 'POST' && a['http.status_code'] === 403));
   const wire = JSON.stringify(sink.payloads);
   assert.equal(wire.includes('secret-missing-id'), false);
   assert.equal(wire.includes('private-segment'), false);

@@ -58,12 +58,12 @@ const voiceVersion = (() => {
 const STATIC_HTTP_ROUTES = new Set((
   '/ /api/health /api/history /api/inbox /api/todoit'
   + ' /api/assets/version /api/assets/events /api/session /api/settings'
-  + ' /api/canvas /api/canvas/events /api/canvas/state'
+  + ' /api/canvas /api/canvas/events /api/canvas/state /api/canvas/open'
   + ' /internal/notice /internal/escalation-result /internal/question'
   + ' /internal/hook/claim /internal/hook/ack /internal/hook/stop'
   + ' /internal/hook/state /internal/hook/register'
   + ' /internal/canvas /internal/canvas/render /internal/canvas/set-data'
-  + ' /internal/canvas/close /internal/canvas/action-status'
+  + ' /internal/canvas/close /internal/canvas/action-status /internal/canvas/navigate'
 ).split(' '));
 const QUIET_HTTP_ROUTES = new Set([
   'GET /',
