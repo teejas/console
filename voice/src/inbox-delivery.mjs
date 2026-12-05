@@ -25,10 +25,10 @@ export class SocketCircuitBreaker {
 // All queue mutations run synchronously on the server's event loop. Only hc IO yields.
 export class InboxDelivery {
   /** @param {any} options */
-  constructor({ inbox, transport, now = Date.now, onDelivered = () => {}, onBlocked = () => {}, log = () => {},
+  constructor({ inbox, transport, targetName = undefined, now = Date.now, onDelivered = () => {}, onBlocked = () => {}, log = () => {},
     socketTransport, readTarget, telemetry, queueWhenTargetDown = false, onNotice = (_kind, _entry) => {},
     ackTimeoutMs = DEFAULT_SETTINGS.ackWaitMs, getSettings = () => DEFAULT_SETTINGS, setTimer = setTimeout, clearTimer = clearTimeout }) {
-    this.inbox = inbox; this.transport = transport; this.now = now; this.onDelivered = onDelivered;
+    this.inbox = inbox; this.transport = transport; this.targetName = targetName; this.now = now; this.onDelivered = onDelivered;
     this.onBlocked = onBlocked; this.log = log; this.ackTimeoutMs = ackTimeoutMs; this.getSettings = getSettings;
     this.setTimer = setTimer; this.clearTimer = clearTimer;
     this.queueWhenTargetDown = queueWhenTargetDown; this.socketTransport = socketTransport; this.readTarget = readTarget; this.telemetry = telemetry; this.onNotice = onNotice;
@@ -211,7 +211,7 @@ export class InboxDelivery {
   claim(identity) {
     // A hook cannot steal an hc send already in progress.
     if (this.closed || this.delivering) return null;
-    const entry = this.inbox.oldestPending();
+    const entry = this.inbox.oldestPending(this.targetName);
     if (!entry) return null;
     const delivered = this.inbox.deliver(entry.id, 'hook-inject', identity);
     const result = this.inbox.ack(delivered.id, identity);
@@ -222,7 +222,7 @@ export class InboxDelivery {
 
   async poll() {
     if (this.closed || this.delivering) return;
-    const entry = this.inbox.oldestPending();
+    const entry = this.inbox.oldestPending(this.targetName);
     if (!entry) return;
     const controller = new AbortController();
     const settings = this.waiters.get(entry.id)?.request.settings ?? entry.settings ?? this.getSettings();

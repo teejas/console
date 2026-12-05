@@ -111,10 +111,6 @@ export function createTypedMessageHandler({ config, inbox, delivery, now = Date.
       req.resume();
       return reject(409, 'typed_requires_client_mode', 'typed_requires_client_mode', 'wrong_mode');
     }
-    if (config.orchestratorTerminal !== 'orch') {
-      req.resume();
-      return reject(409, 'typed_requires_orch_target', 'typed_requires_orch_target', 'wrong_target');
-    }
 
     let body;
     try {
@@ -167,7 +163,7 @@ export function createTypedMessageHandler({ config, inbox, delivery, now = Date.
     }
 
     const id = `t-${randomUUID()}`;
-    inbox.create({ id, kind: 'typed', sessionId: null, transcript: parsed.text, targetName: config.orchestratorTerminal });
+    inbox.create({ id, kind: 'typed', sessionId: null, transcript: parsed.text, targetName: 'orch' });
     nonces.set(parsed.clientNonce, { id, expiresAtMs: now() + TYPED_NONCE_TTL_MS });
     void delivery.poll();
     emit('accepted', id);

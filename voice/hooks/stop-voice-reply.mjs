@@ -31,9 +31,13 @@ async function stopVoiceOnly({ input, env = process.env, fetchImpl = fetch, now 
     const updates = [];
     if (failed) {
       const entries = readInbox(voiceStateDir(env));
-      const entry = [...entries.values()].find(entry => ['delivered', 'acked'].includes(effectiveState(entry, now(), {
-        deliveredTtlMs: Number(env.VOICE_INBOX_DELIVERED_TTL_MS || 1_800_000),
-      })) && (!entry.orchSessionId || sameSession(entry, identity)));
+      const entry = [...entries.values()].find(entry => {
+        const state = effectiveState(entry, now(), {
+          deliveredTtlMs: Number(env.VOICE_INBOX_DELIVERED_TTL_MS || 1_800_000),
+        });
+        if (entry.kind === 'typed') return state === 'acked' && sameSession(entry, identity);
+        return ['delivered', 'acked'].includes(state) && (!entry.orchSessionId || sameSession(entry, identity));
+      });
       if (entry) reply = { id: entry.id, message: 'I hit an error. Check chat for details.',
         matchedBy: 'inbox', failed: true, error: failureTypes.has(input.error) ? input.error : 'unknown' };
     } else if (typeof input.last_assistant_message === 'string') {
@@ -101,7 +105,7 @@ export async function stopVoiceReply(options) {
   try {
     const { input, env = process.env, identityImpl = hookIdentity, signal = hookSignal() } = options;
     if (!isTopLevelHook(input) || !['Stop', 'StopFailure'].includes(input.hook_event_name)) return false;
-    const identity = await withinDeadline(() => identityImpl({ ...options, input, env, signal }), signal);
+    const identity = await withinDeadline(() => identityImpl({ ...options, input, env, signal, allowOrchFallback: true }), signal);
     if (!identity) return false;
     const extra = input.hook_event_name === 'Stop' && !input.stop_hook_active
       ? await watcherHookContext({ input, env, fetchImpl: options.fetchImpl, now: options.now }) : null;

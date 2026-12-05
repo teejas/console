@@ -49,16 +49,29 @@ export async function interactiveClaude({ execImpl = exec, parentPid = process.p
 }
 
 export async function hookIdentity({ input, env = process.env, execImpl = exec, interactiveImpl = interactiveClaude,
-  signal = hookSignal() } = {}) {
+  signal = hookSignal(), allowOrchFallback = false } = {}) {
   env = voiceEnv(env);
   if (!isTopLevelHook(input) || !env.HC_TERMINAL_ID) return null;
-  const { stdout } = await withinDeadline(() => execImpl(env.VOICE_HC_BIN || 'hc', ['get', env.VOICE_ORCH_TERMINAL || 'orch', '--json'],
-    { timeout: 700, maxBuffer: 64 * 1024, signal }), signal);
-  const orch = JSON.parse(stdout);
-  if (orch.address !== env.HC_TERMINAL_ID || orch.state !== 'live' || orch.status?.app !== 'claude-code') return null;
+  const primary = env.VOICE_ORCH_TERMINAL || 'orch';
+  const candidates = allowOrchFallback && primary !== 'orch' ? [primary, 'orch'] : [primary];
+  let matched = null;
+  for (const terminal of candidates) {
+    try {
+      const { stdout } = await withinDeadline(() => execImpl(env.VOICE_HC_BIN || 'hc', ['get', terminal, '--json'],
+        { timeout: 700, maxBuffer: 64 * 1024, signal }), signal);
+      const target = JSON.parse(stdout);
+      if (target.address === env.HC_TERMINAL_ID && target.state === 'live' && target.status?.app === 'claude-code') {
+        matched = target;
+        break;
+      }
+    } catch {
+      if (terminal === candidates.at(-1)) return null;
+    }
+  }
+  if (!matched) return null;
   const interactivePid = await withinDeadline(() => interactiveImpl({ execImpl, signal }), signal);
   if (!interactivePid) return null;
-  return { terminalId: orch.address, interactivePid, sessionId: input.session_id };
+  return { terminalId: matched.address, interactivePid, sessionId: input.session_id };
 }
 
 export async function hookPost(endpoint, body, { env = process.env, fetchImpl = fetch, signal = hookSignal(),

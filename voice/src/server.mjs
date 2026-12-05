@@ -156,7 +156,7 @@ export function loadTailnetTlsCredentials(config, { now = Date.now } = {}) {
 
 /**
  * @param {{ config: any, apiKey: string, fetchImpl?: typeof fetch, WebSocketImpl?: typeof WebSocket,
- *   transport?: any, bridgeSetTimer?: any, bridgeClearTimer?: any, hcExecFileImpl?: any, deliverySetTimer?: any, deliveryClearTimer?: any, readTargetImpl?: any, socketTransport?: any, hookToken?: string, canvasToken?: string, canvasStore?: CanvasStore, canvasActionSink?: any, canvasSpoolEnv?: any,
+ *   transport?: any, typedTransport?: any, bridgeSetTimer?: any, bridgeClearTimer?: any, hcExecFileImpl?: any, deliverySetTimer?: any, deliveryClearTimer?: any, readTargetImpl?: any, socketTransport?: any, hookToken?: string, canvasToken?: string, canvasStore?: CanvasStore, canvasActionSink?: any, canvasSpoolEnv?: any,
  *   todoitExecFileImpl?: any, dashboardAssets?: DashboardAssets, watcherHeartbeatPath?: string, stateDir?: string, now?: () => number,
  *   closeTimeoutMs?: number, closeRetryMs?: number, statusRetentionMs?: number, serverHeartbeatMs?: number, sessionHeartbeatMs?: number, hookIdleSettleMs?: any,
  *   screenStabilityMs?: any, readOrchestratorStatus?: any, readManagedTerminalsImpl?: any, log?: (entry: any) => void,
@@ -164,7 +164,7 @@ export function loadTailnetTlsCredentials(config, { now = Date.now } = {}) {
  *   allowLoopbackTlsForTest?: boolean }} options
  */
 export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketImpl = WebSocket,
-  transport, bridgeSetTimer, bridgeClearTimer, hcExecFileImpl, deliverySetTimer, deliveryClearTimer, readTargetImpl, socketTransport, hookToken, canvasToken, canvasStore, canvasActionSink, canvasSpoolEnv = process.env, todoitExecFileImpl, dashboardAssets = new DashboardAssets({ file: indexUrl }), watcherHeartbeatPath = process.env.ORCH_WATCH_HEARTBEAT_PATH, stateDir = config.stateDir, now = Date.now, closeTimeoutMs = 10_000,
+  transport, typedTransport, bridgeSetTimer, bridgeClearTimer, hcExecFileImpl, deliverySetTimer, deliveryClearTimer, readTargetImpl, socketTransport, hookToken, canvasToken, canvasStore, canvasActionSink, canvasSpoolEnv = process.env, todoitExecFileImpl, dashboardAssets = new DashboardAssets({ file: indexUrl }), watcherHeartbeatPath = process.env.ORCH_WATCH_HEARTBEAT_PATH, stateDir = config.stateDir, now = Date.now, closeTimeoutMs = 10_000,
   closeRetryMs = 10_000, statusRetentionMs = 30_000, serverHeartbeatMs = 60_000, sessionHeartbeatMs = 60_000, hookIdleSettleMs, screenStabilityMs, readOrchestratorStatus, readManagedTerminalsImpl,
   telemetry = createTelemetry(), log = createJsonlLogger(config, { telemetry }), tailnetWhois, allowLoopbackTlsForTest = false }) {
   if (config.host !== '127.0.0.1') throw new Error('Server must bind to 127.0.0.1');
@@ -207,27 +207,35 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
         && wasEscalationSent(stateDir, id, now(), config.escalationUpdateTtlMs));
     } });
   const clientEventRateLimiter = createClientEventRateLimiter({ now });
+  const separateTypedTarget = config.orchestratorTerminal !== 'orch';
   const turnStateByTerminal = new Map();
-  let activeTargetAddress = null, targetState = 'unavailable', idleSettleTimer = null;
-  let lastMismatchResolveMs = -Infinity, mismatchResolution = null;
-  const resolveTarget = async (options = {}) => {
-    const target = await (readTargetImpl ?? readTarget)({ hcBin: config.hcBin,
-      terminal: config.orchestratorTerminal, ...(hcExecFileImpl ? { execFileImpl: hcExecFileImpl } : {}), ...options });
-    activeTargetAddress = target?.state === 'live' && target.status?.app === 'claude-code' ? target.address : null;
-    targetState = activeTargetAddress ? target.status.state : 'unavailable';
-    return target;
-  };
-  const isTarget = async terminalId => {
-    if (typeof terminalId !== 'string' || !terminalId) return false;
-    if (terminalId !== activeTargetAddress) {
-      if (!mismatchResolution && now() - lastMismatchResolveMs >= 3000) {
-        lastMismatchResolveMs = now();
-        mismatchResolution = resolveTarget({ timeoutMs: 700 }).finally(() => { mismatchResolution = null; });
+  const idleSettleTimers = new Map();
+  const createTargetResolver = terminal => {
+    let address = null, state = 'unavailable', lastMismatchResolveMs = -Infinity, mismatchResolution = null;
+    const resolve = async (options = {}) => {
+      const target = await (readTargetImpl ?? readTarget)({ hcBin: config.hcBin,
+        terminal, ...(hcExecFileImpl ? { execFileImpl: hcExecFileImpl } : {}), ...options });
+      address = target?.state === 'live' && target.status?.app === 'claude-code' ? target.address : null;
+      state = address ? target.status.state : 'unavailable';
+      return target;
+    };
+    const matches = async terminalId => {
+      if (typeof terminalId !== 'string' || !terminalId) return false;
+      if (terminalId !== address) {
+        if (!mismatchResolution && now() - lastMismatchResolveMs >= 3000) {
+          lastMismatchResolveMs = now();
+          mismatchResolution = resolve({ timeoutMs: 700 }).finally(() => { mismatchResolution = null; });
+        }
+        if (mismatchResolution) await mismatchResolution;
       }
-      if (mismatchResolution) await mismatchResolution;
-    }
-    return terminalId === activeTargetAddress;
+      return terminalId === address;
+    };
+    return { resolve, matches, getAddress: () => address, getState: () => state };
   };
+  const primaryResolver = createTargetResolver(config.orchestratorTerminal);
+  const typedResolver = separateTypedTarget ? createTargetResolver('orch') : primaryResolver;
+  const resolveTarget = primaryResolver.resolve;
+  const isTarget = primaryResolver.matches;
   settings.subscribe(() => { active?.bridge?.onSettingsReload(getSettings()); delivery?.onSettingsReload(getSettings()); });
   const syncOrchIdleFlag = isIdle => {
     if (!orchIdleFlag || !inboxReady) return;
@@ -236,8 +244,9 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
       else unlinkSync(orchIdleFlag);
     } catch {}
   };
-  const recordOrchEvent = (hookEvent, meta = {}) => {
-    const prev = turnStateByTerminal.get(meta.terminalId ?? activeTargetAddress);
+  const recordOrchEvent = (hookEvent, meta = {}, { targetName = config.orchestratorTerminal, targetDelivery = delivery, isPrimary = true } = {}) => {
+    const defaultAddress = isPrimary ? primaryResolver.getAddress() : typedResolver.getAddress();
+    const prev = turnStateByTerminal.get(meta.terminalId ?? defaultAddress);
     const prevState = prev?.state ?? null;
     const terminalId = meta.terminalId ?? prev?.terminalId ?? null;
     const sessionId = meta.sessionId ?? prev?.sessionId ?? null;
@@ -256,15 +265,18 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     const question = active?.bridge?.questions.current;
     if (question && (question.sessionId !== sessionId || question.terminalId !== terminalId
         || question.voiceRequestId !== voiceRequestId || isStop)) active.bridge.questions.cancel('turn_changed');
-    if (isStop) delivery?.onTargetStop(terminalId, stopMs);
-    syncOrchIdleFlag(isStop);
-    clearTimeout(idleSettleTimer); idleSettleTimer = null;
+    if (isStop) targetDelivery?.onTargetStop(terminalId, stopMs);
+    if (isPrimary) syncOrchIdleFlag(isStop);
+    const prevTimer = idleSettleTimers.get(targetName);
+    if (prevTimer) { clearTimeout(prevTimer); idleSettleTimers.delete(targetName); }
     if (isStop && !stopping) {
-      const remaining = Math.max(0, inbox?.oldestPending()?.settings?.settleMs ?? getSettings().settleMs);
-      if (remaining === 0) void delivery?.poll();
+      const pendingFilter = separateTypedTarget ? targetName : undefined;
+      const remaining = Math.max(0, inbox?.oldestPending(pendingFilter)?.settings?.settleMs ?? getSettings().settleMs);
+      if (remaining === 0) void targetDelivery?.poll();
       else {
-        idleSettleTimer = setTimeout(() => { idleSettleTimer = null; void delivery?.poll(); }, remaining);
-        idleSettleTimer.unref?.();
+        const timer = setTimeout(() => { idleSettleTimers.delete(targetName); void targetDelivery?.poll(); }, remaining);
+        timer.unref?.();
+        idleSettleTimers.set(targetName, timer);
       }
     }
     if (prevState !== state) {
@@ -279,17 +291,21 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     return state;
   };
   const isHookIdle = (terminal, request) => {
-    const orchTurnState = turnStateByTerminal.get(terminal?.address ?? activeTargetAddress);
+    const orchTurnState = turnStateByTerminal.get(terminal?.address ?? primaryResolver.getAddress());
     if (orchTurnState?.state !== 'idle' || orchTurnState.idleSinceMs === null) return false;
     if (terminal?.address && orchTurnState.terminalId && terminal.address !== orchTurnState.terminalId) return false;
     return now() - orchTurnState.idleSinceMs >= (request?.settings?.settleMs ?? getSettings().settleMs);
   };
-  const orchestrator = clientMode ? (transport ?? new OrchestratorTransport({
-    hcBin: config.hcBin, terminal: config.orchestratorTerminal,
+  const createOrchestratorTransport = terminal => new OrchestratorTransport({
+    hcBin: config.hcBin, terminal,
     redactValues: [apiKey, token, resolvedCanvasToken, stateDir],
     ...(hcExecFileImpl ? { execFileImpl: hcExecFileImpl } : {}),
     isHookIdle, telemetry,
-  })) : null;
+  });
+  const orchestrator = clientMode ? (transport ?? createOrchestratorTransport(config.orchestratorTerminal)) : null;
+  const typedOrchestrator = !clientMode ? null
+    : !separateTypedTarget ? orchestrator
+    : (typedTransport ?? createOrchestratorTransport('orch'));
   const inbox = clientMode ? new VoiceInbox({ stateDir, now, pendingTtlMs: getSettings().pendingTtlMs,
     deliveredTtlMs: config.inboxDeliveredTtlMs, escalationUpdateTtlMs: config.escalationUpdateTtlMs, telemetry, initialize: false }) : null;
   const requestAttributes = id => {
@@ -311,7 +327,8 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
   const updateSpans = new Map();
   const record = (event, sessionId, status = 200) => log({ ts: new Date().toISOString(), event, sessionId, status, ms: 0 });
 
-  const delivery = clientMode ? new InboxDelivery({ inbox, transport: orchestrator, now, getSettings, telemetry,
+  const delivery = clientMode ? new InboxDelivery({ inbox, transport: orchestrator,
+    targetName: separateTypedTarget ? config.orchestratorTerminal : undefined, now, getSettings, telemetry,
     ...(deliverySetTimer ? { setTimer: deliverySetTimer } : {}), ...(deliveryClearTimer ? { clearTimer: deliveryClearTimer } : {}), readTarget: resolveTarget, queueWhenTargetDown: config.orchestratorTerminal === 'secretary',
     socketTransport: socketTransport ?? new SessionSocketTransport({ stateDir, timeoutMs: config.socketTimeoutMs, readTargetImpl: resolveTarget }),
     onNotice: (kind, entry) => {
@@ -328,7 +345,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
           : "I couldn't confirm delivery. Check the terminal.", priority: 'urgent' });
     },
     log: entry => requestLog({ sessionId: active?.id ?? null,
-      hookState: turnStateByTerminal.get(activeTargetAddress)?.state ?? null, ...entry }),
+      hookState: turnStateByTerminal.get(primaryResolver.getAddress())?.state ?? null, ...entry }),
     onDelivered: (entry, state) => {
       if (entry.deliveryMethod === 'hc-send') recordOrchEvent('hc-send');
       const bridge = active?.bridge;
@@ -337,12 +354,37 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     },
     onBlocked: kind => active?.alerts?.observe({ state: 'blocked', kind }),
   }) : null;
+  const typedDelivery = !clientMode ? null
+    : !separateTypedTarget ? delivery
+    : new InboxDelivery({
+        inbox, transport: typedOrchestrator, targetName: 'orch', now,
+        getSettings: () => ({ ...getSettings(), orchTransport: 'hc' }),
+        telemetry,
+        ...(deliverySetTimer ? { setTimer: deliverySetTimer } : {}),
+        ...(deliveryClearTimer ? { clearTimer: deliveryClearTimer } : {}),
+        readTarget: typedResolver.resolve,
+        queueWhenTargetDown: false,
+        socketTransport: null,
+        onNotice: () => {},
+        log: entry => requestLog({ sessionId: null,
+          hookState: turnStateByTerminal.get(typedResolver.getAddress())?.state ?? null, ...entry }),
+        onDelivered: entry => {
+          if (entry.deliveryMethod === 'hc-send') {
+            recordOrchEvent('hc-send', { terminalId: typedResolver.getAddress() },
+              { targetName: 'orch', targetDelivery: typedDelivery, isPrimary: false });
+          }
+        },
+        onBlocked: () => {},
+      });
   const typedMessageHandler = createTypedMessageHandler({
-    config, inbox, delivery, now, telemetry,
+    config, inbox, delivery: typedDelivery, now, telemetry,
     isClientMode: () => clientMode,
     isStopping: () => stopping,
   });
-  const deliveryTimer = clientMode ? setInterval(() => { void delivery.poll(); }, 2000) : null;
+  const deliveryTimer = clientMode ? setInterval(() => {
+    void delivery.poll();
+    if (separateTypedTarget) void typedDelivery.poll();
+  }, 2000) : null;
   const retentionTimer = clientMode ? setInterval(() => inbox.compact(), 3_600_000) : null;
   deliveryTimer?.unref(); retentionTimer?.unref();
   const watcherLiveness = watcherHeartbeatPath ? new WatcherLiveness({ file: watcherHeartbeatPath, now, telemetry,
@@ -462,7 +504,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
   }
 
   function socketRegistered() {
-    try { return loadSocketRegistration(stateDir).terminalId === activeTargetAddress; } catch { return false; }
+    try { return loadSocketRegistration(stateDir).terminalId === primaryResolver.getAddress(); } catch { return false; }
   }
 
   function acceptRegistration(body) {
@@ -478,11 +520,11 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
   const normalSessionCloseReasons = new Set(['closed', 'close_requested', 'remote_hangup', 'server_shutdown']);
   const lastStopWithoutReplyAt = new Map();
 
-  function checkStopWithoutReply(body) {
+  function checkStopWithoutReply(body, targetName = config.orchestratorTerminal) {
     if (!inbox || body?.hookEvent !== 'Stop') return;
     const ts = now();
     for (const entry of inbox.entries.values()) {
-      if (entry.targetName !== config.orchestratorTerminal || !['delivered', 'acked'].includes(inbox.state(entry))) continue;
+      if ((entry.targetName ?? 'orch') !== targetName || !['delivered', 'acked'].includes(inbox.state(entry))) continue;
       if (entry.orchSessionId && !sameSession(entry, body)) continue;
       const last = lastStopWithoutReplyAt.get(entry.id);
       if (last !== undefined && ts - last < 60_000) continue;
@@ -718,7 +760,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
       },
       readWorkers: options => (readManagedTerminalsImpl ?? readManagedTerminals)({ ...options, hcBin: config.hcBin,
         ...(hcExecFileImpl ? { execFileImpl: hcExecFileImpl } : {}) }),
-      excludeWorkers: () => ['orch', config.blockedTerminal || 'orch', blockedTargetAddress, config.orchestratorTerminal, activeTargetAddress],
+      excludeWorkers: () => ['orch', config.blockedTerminal || 'orch', blockedTargetAddress, config.orchestratorTerminal, primaryResolver.getAddress(), typedResolver.getAddress()],
       speakWorker: (content, address) => Boolean(session.bridge?.enqueueNotice({ key: `worker:${address}`, content, priority: 'urgent' })),
       cancelWorker: address => session.bridge?.dropNotice(`worker:${address}`),
       log: entry => log({ ts: new Date().toISOString(), sessionId: session.id, ...entry }),
@@ -817,18 +859,22 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
       whois?.clearCache();
       if (tlsServer?.listening) tlsServer.close();
       tlsServer?.closeAllConnections();
-      clearTimeout(idleSettleTimer); idleSettleTimer = null;
+      for (const timer of idleSettleTimers.values()) clearTimeout(timer);
+      idleSettleTimers.clear();
       syncOrchIdleFlag(false);
       dashboardAssets.close(); settings.close();
       unsubscribeCanvasState?.(); unsubscribeCanvasState = null;
       canvasHandler?.closeAllStreams();
-      clearInterval(deliveryTimer); clearInterval(retentionTimer); clearInterval(watcherMaintenanceTimer); delivery?.close();
+      clearInterval(deliveryTimer); clearInterval(retentionTimer); clearInterval(watcherMaintenanceTimer);
+      delivery?.close();
+      if (typedDelivery && typedDelivery !== delivery) typedDelivery.close();
       if (creating) { try { await creating; } catch {} }
       const tracked = [...sessions.values()];
       for (const session of tracked) { clearTimeout(session.retryTimer); clearTimeout(session.pruneTimer); }
       const results = await Promise.all(tracked.map(session => closeSession(session, 'server_shutdown')));
       for (const session of tracked) forgetSession(session);
       orchestrator?.close?.();
+      if (typedOrchestrator && typedOrchestrator !== orchestrator) typedOrchestrator.close?.();
       const confirmed = results.every(Boolean);
       if (!crashRecorded) telemetry.log('server.stop', { 'session.close_confirmed': confirmed });
       await telemetry.close({ timeoutMs: 2000 });
@@ -979,12 +1025,25 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
         if ((pathname.endsWith('/claim') || pathname.endsWith('/ack') || pathname.endsWith('/state'))
             && (typeof body.sessionId !== 'string' || !body.sessionId || typeof body.terminalId !== 'string'
               || !Number.isInteger(body.interactivePid) || body.interactivePid < 1)) throw new RequestError(400, 'Invalid hook identity');
-        if (!await isTarget(body.terminalId)) {
+        const shouldCheckTypedHook = separateTypedTarget && !pathname.endsWith('/register') && (
+          [...inbox.entries.values()].some(entry => entry.kind === 'typed')
+          || (typeof body.id === 'string' && body.id.startsWith('t-'))
+          || body.matchedBy === 'typed-binding'
+          || body.reply?.matchedBy === 'typed-binding'
+        );
+        const hookTarget = await isTarget(body.terminalId)
+          ? { role: 'primary', targetName: config.orchestratorTerminal }
+          : (shouldCheckTypedHook && await typedResolver.matches(body.terminalId)
+              ? { role: 'typed', targetName: 'orch' } : null);
+        if (!hookTarget) {
           if (pathname.endsWith('/state') || pathname.endsWith('/claim')) json(res, 200, { ok: true, ignored: true });
           else json(res, 409, { ok: false, error: 'Non-target hook' });
           return;
         }
+        const hookDelivery = hookTarget.role === 'typed' ? typedDelivery : delivery;
+        const hookEventTarget = { targetName: hookTarget.targetName, targetDelivery: hookDelivery, isPrimary: hookTarget.role === 'primary' };
         if (pathname.endsWith('/register')) {
+          if (hookTarget.role !== 'primary') { json(res, 409, { ok: false, error: 'Non-target hook' }); return; }
           try { acceptRegistration(body); }
           catch { throw new RequestError(400, 'Invalid socket registration'); }
           json(res, 200, { ok: true }); return;
@@ -1000,7 +1059,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
           if (!allowedEvents.includes(body.hookEvent)) throw new RequestError(400, 'Invalid hook event');
           if (pathname.endsWith('/state')) {
             quietStatusPoll = true;
-            if (config.orchestratorTerminal === 'secretary' && body.socketPath) {
+            if (hookTarget.role === 'primary' && config.orchestratorTerminal === 'secretary' && body.socketPath) {
               let current;
               try { current = loadSocketRegistration(stateDir); } catch {}
               if (!current || current.sessionId !== body.sessionId || current.terminalId !== body.terminalId || current.socketPath !== body.socketPath) {
@@ -1021,23 +1080,28 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
                 inbox.withdraw(entry.id, 'interrupted');
                 withdrew = true;
               }
-              if (withdrew) void delivery.poll();
+              if (withdrew) void typedDelivery.poll();
             }
-            checkStopWithoutReply(body);
-            const state = recordOrchEvent(body.hookEvent, { ...body, stopMs });
+            checkStopWithoutReply(body, hookTarget.targetName);
+            const state = recordOrchEvent(body.hookEvent, { ...body, stopMs }, hookEventTarget);
             json(res, 200, { ok: true, state }); return;
           }
           if (pathname.endsWith('/claim')) {
-            checkStopWithoutReply(body);
-            const entry = delivery.claim(body);
-            recordOrchEvent(entry && body.hookEvent === 'Stop' ? 'Stop-claim' : body.hookEvent, { ...body, stopMs, ...(entry ? { voiceRequestId: entry.id } : {}) });
+            checkStopWithoutReply(body, hookTarget.targetName);
+            const entry = hookDelivery.claim(body);
+            recordOrchEvent(entry && body.hookEvent === 'Stop' ? 'Stop-claim' : body.hookEvent,
+              { ...body, stopMs, ...(entry ? { voiceRequestId: entry.id } : {}) }, hookEventTarget);
             json(res, 200, { ok: true, entry }); return;
           }
-          const result = delivery.ack(body.id, body);
-          recordOrchEvent('UserPromptSubmit', { ...body, voiceRequestId: result.valid ? result.entry.id : null });
+          const ackEntry = inbox.entries.get(body.id);
+          if (separateTypedTarget && ackEntry && (ackEntry.targetName ?? 'orch') !== hookTarget.targetName) {
+            json(res, 409, { ok: false, valid: false, error: 'Non-target hook' }); return;
+          }
+          const result = hookDelivery.ack(body.id, body);
+          recordOrchEvent('UserPromptSubmit', { ...body, voiceRequestId: result.valid ? result.entry.id : null }, hookEventTarget);
           json(res, result.valid ? 200 : 409, { ok: result.valid, ...result }); return;
         }
-        recordOrchEvent(body.hookEvent === 'StopFailure' ? 'StopFailure' : 'Stop', { ...body, stopMs });
+        recordOrchEvent(body.hookEvent === 'StopFailure' ? 'StopFailure' : 'Stop', { ...body, stopMs }, hookEventTarget);
         const processItem = body => {
           if (typeof body.id !== 'string' || !/^[A-Za-z0-9_-]+$/.test(body.id) || typeof body.message !== 'string') {
             throw new RequestError(400, 'Invalid hook reply');
@@ -1055,7 +1119,13 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
           }
           inbox.expire();
           const entry = inbox.entries.get(body.id);
-          if (body.update === true) return queueEscalationUpdate(body.id, body.message);
+          if (separateTypedTarget && entry && (entry.targetName ?? 'orch') !== hookTarget.targetName) {
+            return { status: 409, body: { accepted: false, error: 'Non-target hook' } };
+          }
+          if (body.update === true) {
+            if (hookTarget.role !== 'primary') return { status: 409, body: { accepted: false, error: 'Non-target hook' } };
+            return queueEscalationUpdate(body.id, body.message);
+          }
           if (entry?.state === 'answered') { return { status: 200, body: { accepted: false, duplicate: true } }; }
           if (body.matchedBy === 'typed-binding') {
             const promptId = typeof body.promptId === 'string' && body.promptId.length > 0 && body.promptId.length <= 256 ? body.promptId : null;
@@ -1088,7 +1158,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
                 });
               }
             }
-            void delivery.poll();
+            void (entry.kind === 'typed' ? typedDelivery : delivery).poll();
             return { status: 409, body: { accepted: false, reason: 'session_changed', error: 'Orchestrator session changed' } };
           }
           if (!entry || !['delivered', 'acked'].includes(inbox.state(entry))
@@ -1110,7 +1180,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
               failed: body.failed === true,
               error: body.failed ? body.error || 'unknown' : null,
             });
-            void delivery.poll();
+            void typedDelivery.poll();
             return { status: 200, body: { ok: true, ...result } };
           }
           const spokenText = body.failed ? 'I hit an error — check chat for details.'
@@ -1218,7 +1288,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
             echoCaption: session.bridge?.echoCaption?.expiresAtMs > snapshotAtMs ? session.bridge.echoCaption : null,
             state: session.ended ? 'ended' : session.closing ? 'closing' : 'active',
             closed: session.confirmed, reason: session.reason || null, usageSeconds: session.usageSeconds,
-            target: { terminal: config.orchestratorTerminal, state: targetState, socketRegistered: socketRegistered(), circuitState: delivery.breaker.state },
+            target: { terminal: config.orchestratorTerminal, state: primaryResolver.getState(), socketRegistered: socketRegistered(), circuitState: delivery.breaker.state },
             orchestrator: session.alerts?.snapshot() }); return;
         }
         const confirmed = await closeSession(session);
@@ -1451,6 +1521,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
       inboxReady = true;
       syncOrchIdleFlag(false);
       void delivery?.poll();
+      if (separateTypedTarget) void typedDelivery?.poll();
       emitServerStart();
       heartbeatTimer = setInterval(emitServerHeartbeat, serverHeartbeatMs);
       heartbeatTimer.unref?.();

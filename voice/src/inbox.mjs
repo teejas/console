@@ -174,10 +174,11 @@ export class VoiceInbox {
       late: false, lateSurfacedAtMs: null, failed: false, error: null, reason: null });
   }
 
-  oldestPending() {
+  oldestPending(targetName = undefined) {
     this.expire();
-    if ([...this.entries.values()].some(entry => ['delivered', 'acked'].includes(entry.state))) return null;
-    return [...this.entries.values()].filter(entry => entry.state === 'pending').sort((a, b) => a.seq - b.seq)[0];
+    const matches = entry => targetName === undefined || (entry.targetName ?? 'orch') === targetName;
+    if ([...this.entries.values()].some(entry => matches(entry) && ['delivered', 'acked'].includes(entry.state))) return null;
+    return [...this.entries.values()].filter(entry => matches(entry) && entry.state === 'pending').sort((a, b) => a.seq - b.seq)[0];
   }
 
   deliver(id, method, identity = {}) {
@@ -214,7 +215,7 @@ export class VoiceInbox {
     if (entry?.state !== 'withdrawn' || entry.reason !== 'socket_unacked' || !Number.isFinite(entry.withdrawnAtMs)
         || this.now() - entry.withdrawnAtMs > windowMs || this.now() < entry.withdrawnAtMs
         || !identity?.sessionId || entry.terminalId !== identity.terminalId
-        || [...this.entries.values()].some(other => other.id !== id && ['delivered', 'acked'].includes(this.state(other)))) return false;
+        || [...this.entries.values()].some(other => other.id !== id && (other.targetName ?? 'orch') === (entry.targetName ?? 'orch') && ['delivered', 'acked'].includes(this.state(other)))) return false;
     this.transition(id, 'acked', { ackedAtMs: this.now(), reason: null,
       orchSessionId: identity.sessionId, interactivePid: identity.interactivePid,
       ...(validPromptId(identity.promptId) ? { orchPromptId: identity.promptId } : {}) });

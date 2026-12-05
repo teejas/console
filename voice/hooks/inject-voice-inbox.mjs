@@ -72,7 +72,7 @@ export async function injectVoiceInbox(options) {
   try {
     const { input, env = process.env, identityImpl = hookIdentity, signal = hookSignal() } = options;
     if (!isTopLevelHook(input)) return null;
-    const identity = await withinDeadline(() => identityImpl({ ...options, input, env, signal }), signal);
+    const identity = await withinDeadline(() => identityImpl({ ...options, input, env, signal, allowOrchFallback: true }), signal);
     if (!identity) return null;
     const extra = await watcherHookContext({ input, env, fetchImpl: options.fetchImpl, now: options.now });
     const output = await injectVoiceOnly({ ...options, identityImpl: async () => identity, signal });

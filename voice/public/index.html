@@ -742,7 +742,6 @@ async function submitAskForm(event) {
       }
       let message = 'Could not send message.';
       if (result.error === 'typed_tailnet_disabled') message = 'Typed requests over tailnet are disabled (VOICE_TYPED_TAILNET=1 required).';
-      else if (result.error === 'typed_requires_orch_target') message = 'Typed requests require VOICE_ORCH_TERMINAL=orch.';
       else if (response.status === 429) {
         const retry = Number(response.headers?.get?.('Retry-After') || result.retryAfterSec);
         message = Number.isFinite(retry) && retry > 0 ? `Rate limit reached. Try again in ${retry} s.` : 'Rate limit reached. Try again shortly.';

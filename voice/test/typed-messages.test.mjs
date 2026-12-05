@@ -17,6 +17,7 @@ import { validateCanvasAction } from '../src/canvas-actions.mjs';
 import { mergeHookContext } from '../src/orch-watch.mjs';
 import { checkInbox } from '../bin/inbox-check.mjs';
 import { typedReminder, ensureAsciiJsonString } from '../hooks/typed-reminder.mjs';
+import { hookIdentity } from '../hooks/hook-client.mjs';
 import { injectVoiceInbox } from '../hooks/inject-voice-inbox.mjs';
 import { stopVoiceReply } from '../hooks/stop-voice-reply.mjs';
 import { initCa, issueLeaf } from '../scripts/tailnet-tls.mjs';
@@ -63,7 +64,7 @@ function rawRequest(url, { method = 'POST', headers = {}, body = undefined, ca =
   });
 }
 
-async function serverFixture(t, { env = {}, now, transport, socketTransport, readTargetImpl, tailnetWhois, allowLoopbackTlsForTest = false } = {}) {
+async function serverFixture(t, { env = {}, now, transport, typedTransport, socketTransport, readTargetImpl, tailnetWhois, allowLoopbackTlsForTest = false } = {}) {
   const stateDir = mkdtempSync(path.join(os.tmpdir(), 'voice-typed-test-'));
   t.after(() => rmSync(stateDir, { recursive: true, force: true }));
   writeFileSync(path.join(stateDir, 'hook-token'), fakeToken, { mode: 0o600 });
@@ -107,6 +108,7 @@ async function serverFixture(t, { env = {}, now, transport, socketTransport, rea
       },
       close: () => {},
     },
+    ...(typedTransport ? { typedTransport } : {}),
     ...(socketTransport ? { socketTransport } : {}),
     ...(tailnetWhois ? { tailnetWhois } : {}),
     allowLoopbackTlsForTest,
@@ -382,11 +384,14 @@ test('route validates Content-Type, JSON, payload fields, ESC paste breakout, ra
   });
   assert.equal(settingsPost.status, 400);
 
-  // Secretary mode gets 409 typed_requires_orch_target
-  const fSec = await serverFixture(t, { env: { VOICE_ORCH_TERMINAL: 'secretary' } });
-  const secRes = await fSec.postTyped({ text: 'hi', clientNonce: randomUUID() });
-  assert.equal(secRes.status, 409);
-  assert.equal(secRes.body.error, 'typed_requires_orch_target');
+  // Secretary mode accepts typed messages and targets orch directly (no 409)
+  const fSec = await serverFixture(t, {
+    env: { VOICE_ORCH_TERMINAL: 'secretary' },
+    typedTransport: { send: async () => ({ status: 'busy' }), close: () => {} },
+  });
+  const secRes = await fSec.postTyped({ text: 'hi in secretary mode', clientNonce: randomUUID() });
+  assert.equal(secRes.status, 202);
+  assert.equal(readInbox(fSec.stateDir).get(secRes.body.id).targetName, 'orch');
 
   // Responses mode gets 409 typed_requires_client_mode
   const fResp = await serverFixture(t, { env: { VOICE_MODE: 'responses' } });
@@ -1115,4 +1120,167 @@ test('live voice call stays completely silent on typed answer and typed delivery
   assert.equal(stop2.status, 200);
   await new Promise(resolve => setTimeout(resolve, 30));
   assert.equal(sidebandSent.length, 0);
+});
+
+
+test('secretary mode: typed requests deliver to orch via dedicated InboxDelivery while voice routes to secretary unchanged', async t => {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'voice-typed-sec-mode-'));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  writeFileSync(path.join(stateDir, 'hook-token'), fakeToken, { mode: 0o600 });
+
+  const secAddr = 'term-secretary', orchAddr = 'term-orch';
+  const secIdentity = { terminalId: secAddr, sessionId: 'sec-session-1', interactivePid: 5001 };
+  const orchIdentity = { terminalId: orchAddr, sessionId: 'orch-session-1', interactivePid: 5002 };
+
+  // Seed a pending voice entry targeting secretary before server starts
+  writeFileSync(path.join(stateDir, 'inbox.jsonl'), JSON.stringify({
+    op: 'create', id: 'v-sec-1', kind: 'voice', seq: 1, sessionId: 'voice-call-1',
+    createdAtMs: 10_000, state: 'pending', targetName: 'secretary', updates: [],
+    transcript: 'Voice question for secretary', supersedesId: null, followUpTo: null,
+    replyText: null, spokenText: null, replySpoken: false, replyState: null, replyPriority: null,
+    replyQueuedAtMs: null, replySpokenAtMs: null, late: false, lateSurfacedAtMs: null, failed: false, error: null, reason: null,
+  }) + '\n', { mode: 0o600 });
+
+  const hcCalls = [];
+  const hcExecFileImpl = (bin, args, _options, callback) => {
+    hcCalls.push({ bin, args });
+    const cmd = args[0];
+    if (cmd === 'get') {
+      const target = args[1];
+      if (target === 'secretary') {
+        callback(null, JSON.stringify({ address: secAddr, name: 'secretary', state: 'live', status: { app: 'claude-code', state: 'idle' } }), '');
+        return;
+      }
+      if (target === 'orch') {
+        callback(null, JSON.stringify({ address: orchAddr, name: 'orch', state: 'live', status: { app: 'claude-code', state: 'idle' } }), '');
+        return;
+      }
+    }
+    if (cmd === 'read') { callback(null, '❯ \n', ''); return; }
+    if (cmd === 'send') { callback(null, JSON.stringify({ started: true, turn: 1 }), ''); return; }
+    callback(new Error(`unexpected hc call: ${args.join(' ')}`), '', '');
+  };
+  const readTargetImpl = async ({ terminal }) => {
+    if (terminal === 'secretary') return { state: 'live', address: secAddr, status: { app: 'claude-code', state: 'idle' } };
+    if (terminal === 'orch') return { state: 'live', address: orchAddr, status: { app: 'claude-code', state: 'idle' } };
+    return null;
+  };
+  const socketWrites = [];
+  const socketTransport = {
+    send: async req => {
+      socketWrites.push(req.text);
+      req.onWriting?.({ ...secIdentity, socketPath: '/fake/sec.sock' }, 'idle');
+      return { status: 'written', terminalState: 'idle' };
+    },
+  };
+
+  let clock = 10_000;
+  const config = loadConfig({
+    PORT: '0', VOICE_MODE: 'client', VOICE_STATE_DIR: stateDir,
+    VOICE_SETTINGS_PATH: path.join(stateDir, 'settings.json'),
+    VOICE_ORCH_TERMINAL: 'secretary',
+    VOICE_ORCH_TRANSPORT: 'auto',
+  });
+  const server = createAppServer({
+    config, apiKey: fakeKey, hookToken: fakeToken, now: () => clock, log: () => {},
+    hcExecFileImpl, readTargetImpl, socketTransport,
+    readManagedTerminalsImpl: async () => [],
+  });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  t.after(async () => {
+    await server.shutdown();
+    await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
+  });
+  const port = server.address().port;
+  const origin = `http://127.0.0.1:${port}`;
+  const hook = (endpoint, body) => rawRequest(`${origin}/internal/hook/${endpoint}`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${fakeToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+
+  // 1. Voice entry v-sec-1 was delivered to secretary via socketTransport (not orch), and secretary acks it
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(socketWrites.length, 1);
+  assert.match(socketWrites[0], /^\[voice:v-sec-1\]/);
+  const secAck = await hook('ack', { ...secIdentity, hookEvent: 'UserPromptSubmit', id: 'v-sec-1' });
+  assert.equal(secAck.status, 200);
+  assert.equal(readInbox(stateDir).get('v-sec-1').state, 'acked');
+
+  // 2. While secretary is actively working on v-sec-1, POST /api/orch/message succeeds (202) and delivers to orch via hc!
+  const typedRes = await rawRequest(`${origin}/api/orch/message`, {
+    method: 'POST', headers: fetchMetaHeaders(origin),
+    body: JSON.stringify({ text: 'Check prod alerts', clientNonce: randomUUID() }),
+  });
+  assert.equal(typedRes.status, 202);
+  const tid = typedRes.body.id;
+  assert.equal(readInbox(stateDir).get(tid).targetName, 'orch');
+
+  await new Promise(resolve => setTimeout(resolve, 40));
+  // Verify hc send targeted orch (NOT secretary) and never went down secretary socketTransport
+  const orchSend = hcCalls.find(c => c.args[0] === 'send' && c.args.includes('orch'));
+  assert.ok(orchSend, 'expected hc send to orch terminal');
+  assert.match(orchSend.args.at(-1), new RegExp(`^\\[typed:${tid}\\] Check prod alerts$`));
+  assert.equal(socketWrites.length, 1, 'typed message must never use secretary socket transport');
+
+  // 3. Cross-target isolation: secretary cannot ack/stop orch typed entry; orch cannot register secretary socket or ack voice entry
+  assert.equal((await hook('ack', { ...secIdentity, hookEvent: 'UserPromptSubmit', id: tid })).status, 409);
+  assert.equal((await hook('ack', { ...orchIdentity, hookEvent: 'UserPromptSubmit', id: 'v-sec-1' })).status, 409);
+  assert.equal((await hook('register', { ...orchIdentity, socketPath: '/fake/orch.sock' })).status, 409);
+  assert.equal((await hook('stop', { ...secIdentity, hookEvent: 'Stop', id: tid, message: 'wrong target', matchedBy: 'typed-binding' })).status, 409);
+
+  // 4. Real injectVoiceInbox + stopVoiceReply running inside orch even when env has VOICE_ORCH_TERMINAL=secretary
+  const execPromise = async (_bin, args) => {
+    const target = args[1];
+    if (target === 'secretary') return { stdout: JSON.stringify({ address: secAddr, state: 'live', status: { app: 'claude-code' } }) };
+    if (target === 'orch') return { stdout: JSON.stringify({ address: orchAddr, state: 'live', status: { app: 'claude-code' } }) };
+    throw new Error(`unknown terminal ${target}`);
+  };
+  const orchHookEnv = { PORT: String(port), VOICE_STATE_DIR: stateDir, VOICE_ORCH_TERMINAL: 'secretary', HC_TERMINAL_ID: orchAddr };
+
+  // Default hookIdentity without allowOrchFallback still rejects orch when VOICE_ORCH_TERMINAL=secretary
+  assert.equal(await hookIdentity({
+    input: { session_id: orchIdentity.sessionId, hook_event_name: 'UserPromptSubmit' },
+    env: orchHookEnv, execImpl: execPromise, interactiveImpl: async () => orchIdentity.interactivePid,
+  }), null);
+
+  // injectVoiceInbox opts into allowOrchFallback and injects the typed reminder for orch
+  const injectOut = await injectVoiceInbox({
+    env: orchHookEnv, execImpl: execPromise, interactiveImpl: async () => orchIdentity.interactivePid,
+    input: { session_id: orchIdentity.sessionId, prompt_id: 'p-orch-1', hook_event_name: 'UserPromptSubmit', prompt: orchSend.args.at(-1) },
+  });
+  assert.ok(injectOut?.hookSpecificOutput?.additionalContext?.includes('"Check prod alerts"'));
+  assert.equal(readInbox(stateDir).get(tid).state, 'acked');
+
+  // stopVoiceReply in orch records the typed reply as text_only while v-sec-1 remains acked on secretary
+  const stopOk = await stopVoiceReply({
+    env: orchHookEnv, now: () => clock, execImpl: execPromise, interactiveImpl: async () => orchIdentity.interactivePid,
+    input: { session_id: orchIdentity.sessionId, prompt_id: 'p-orch-1', hook_event_name: 'Stop', stop_hook_active: false, last_assistant_message: 'All prod alerts clear.' },
+  });
+  assert.equal(stopOk, true);
+  const answeredTyped = readInbox(stateDir).get(tid);
+  assert.equal(answeredTyped.state, 'answered');
+  assert.equal(answeredTyped.replyText, 'All prod alerts clear.');
+  assert.equal(answeredTyped.replyState, 'text_only');
+  assert.equal(answeredTyped.spokenText, null);
+  assert.equal(readInbox(stateDir).get('v-sec-1').state, 'acked');
+
+  // 5. Secretary finishes its own voice turn unchanged
+  const secStop = await hook('stop', { ...secIdentity, hookEvent: 'Stop', id: 'v-sec-1', message: 'Secretary voice reply.', matchedBy: 'tag' });
+  assert.equal(secStop.status, 200);
+  const answeredVoice = readInbox(stateDir).get('v-sec-1');
+  assert.equal(answeredVoice.state, 'answered');
+  assert.equal(answeredVoice.replyText, 'Secretary voice reply.');
+  assert.equal(answeredVoice.spokenText, 'Secretary voice reply.');
+
+  // 6. Claim isolation: a pending typed entry on orch is claimed only by orch, never stolen by secretary
+  const typed2 = await rawRequest(`${origin}/api/orch/message`, {
+    method: 'POST', headers: fetchMetaHeaders(origin),
+    body: JSON.stringify({ text: 'Second typed for claim', clientNonce: randomUUID() }),
+  });
+  assert.equal(typed2.status, 202);
+  // Claim from secretary returns null (cannot steal orch typed entry)
+  const secClaim = await hook('claim', { ...secIdentity, hookEvent: 'PostToolUse' });
+  assert.equal(secClaim.status, 200);
+  assert.equal(secClaim.body.entry, null);
 });
