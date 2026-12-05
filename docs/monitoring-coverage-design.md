@@ -37,7 +37,7 @@ The runner derives the list from code, not from the manifest:
 | `voice.canvas` | `voice/src/canvas.mjs` | CanvasStore emitted render/set-data/close transitions |
 | `voice.transport` | `voice/src/orchestrator-transport.mjs` | Literal progress phases |
 | `voice.settings` | `voice/src/settings.mjs` | Change/rejection events |
-| `voice.telemetry` | `voice/src/telemetry.mjs` | Keys of a real `createTelemetry()` instance, minus `close` |
+| `voice.telemetry` | `voice/src/telemetry.ts` | Keys of a real `createTelemetry()` instance, minus `close` |
 | `executor.state` | `executors/contract.py` | `RunState` values, imported from Python |
 | `executor.phase` | `executors/contract.py` | `ExecutorTransport.__abstractmethods__` |
 | `executor.quarantine` | `executors/quarantine.py` | Public methods of `QuarantineApply` |
@@ -123,7 +123,7 @@ repository this size.
   ([source](https://docs.rs/crate/opentelemetry_sdk/0.32.0/source/src/testing/mod.rs)),
   Java has `opentelemetry-sdk-testing`, and Python has `InMemorySpanExporter`
   and `InMemoryMetricReader` in the SDK. This repo uses no OTel SDK.
-  `voice/src/telemetry.mjs` writes OTLP/HTTP JSON itself. The in-memory point
+  `voice/src/telemetry.ts` writes OTLP/HTTP JSON itself. The in-memory point
   is therefore a loopback receiver rather than an SDK exporter. It exercises
   the real serializer and transport too, which an SDK exporter swap would skip.
 - *Instrumentation policy and coverage tools.* OpenTelemetry Weaver checks a

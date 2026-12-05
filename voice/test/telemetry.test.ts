@@ -1,32 +1,63 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import http from 'node:http';
+import http, { type IncomingMessage, type RequestListener, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { spawn, spawnSync } from 'node:child_process';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import {
   createTelemetry, formatTraceparent, parseTraceparent, safeAttributes, SAFE_ATTRIBUTE_KEYS, TRANSCRIPT_BODY_MAX_BYTES,
-} from '../src/telemetry.mjs';
+  type TelemetryDrop,
+} from '../src/telemetry.ts';
 import { VoiceBridge } from '../src/bridge.mjs';
 import { formatReport, runBenchmark, summarize } from '../scripts/bench-telemetry.mjs';
 
+interface OtlpAttr {
+  key: string;
+  value: { stringValue?: string };
+}
+
+interface OtlpLogRecord {
+  attributes: OtlpAttr[];
+  body: { stringValue: string };
+}
+
+interface OtlpPayload {
+  resourceSpans?: Array<{
+    resource: { attributes: OtlpAttr[] };
+    scopeSpans: Array<{ spans: Array<{ parentSpanId?: string; startTimeUnixNano: string; endTimeUnixNano: string; attributes: OtlpAttr[] }> }>;
+  }>;
+  resourceLogs?: Array<{ scopeLogs: Array<{ logRecords: OtlpLogRecord[] }> }>;
+  resourceMetrics?: Array<{
+    scopeMetrics?: Array<{
+      metrics?: Array<{
+        name?: string;
+        sum?: {
+          aggregationTemporality?: number;
+          dataPoints?: Array<{ attributes?: OtlpAttr[]; asInt?: number | string; asDouble?: number }>;
+        };
+      }>;
+    }>;
+  }>;
+}
+
 const parent = `00-${'a'.repeat(32)}-${'b'.repeat(16)}-01`;
 
-async function sink(t, handler) {
+async function sink(t: TestContext, handler: RequestListener): Promise<string> {
   const server = http.createServer(handler);
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   t.after(() => { server.closeAllConnections(); server.close(); });
-  return `http://127.0.0.1:${server.address().port}`;
+  return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 }
 
-function readJsonBody(req, callback) {
+function readJsonBody(req: IncomingMessage, callback: (body: OtlpPayload) => void): void {
   let body = '';
   req.on('data', chunk => { body += chunk; });
-  req.on('end', () => callback(body ? JSON.parse(body) : {}));
+  req.on('end', () => callback(body ? JSON.parse(body) as OtlpPayload : {}));
 }
 
-function extractDropped(metricPayloads) {
-  const latest = new Map();
-  let temporality = null;
+function extractDropped(metricPayloads: OtlpPayload[]) {
+  const latest = new Map<string, number>();
+  let temporality: number | null = null;
   for (const payload of metricPayloads) {
     for (const rm of payload.resourceMetrics ?? []) {
       for (const sm of rm.scopeMetrics ?? []) {
@@ -47,14 +78,14 @@ function extractDropped(metricPayloads) {
 
 test('W3C version 00 parses and formats without accepting zero IDs or malformed context', () => {
   assert.deepEqual(parseTraceparent(parent), { traceId: 'a'.repeat(32), spanId: 'b'.repeat(16), traceFlags: 1 });
-  assert.equal(formatTraceparent(parseTraceparent(parent)), parent);
-  assert.equal(formatTraceparent({ ...parseTraceparent(parent), traceFlags: 0 }), parent.slice(0, -2) + '00');
+  assert.equal(formatTraceparent(parseTraceparent(parent)!), parent);
+  assert.equal(formatTraceparent({ ...parseTraceparent(parent)!, traceFlags: 0 }), parent.slice(0, -2) + '00');
   for (const bad of [undefined, null, '', parent.toUpperCase(), `${parent}\n`, ` ${parent}`, `${parent}-extra`,
     parent.replace(/^00/, 'ff'), parent.replace('a'.repeat(32), '0'.repeat(32)), parent.replace('b'.repeat(16), '0'.repeat(16))]) {
     assert.equal(parseTraceparent(bad), null);
   }
   assert.throws(() => formatTraceparent({ traceId: '0'.repeat(32), spanId: 'b'.repeat(16) }));
-  assert.throws(() => formatTraceparent({ ...parseTraceparent(parent), traceFlags: 256 }));
+  assert.throws(() => formatTraceparent({ ...parseTraceparent(parent)!, traceFlags: 256 }));
 });
 
 test('mock OTLP sink receives a parented span, delta counter, and blank log with only safe attributes and no ambient resource leak', async t => {
@@ -65,10 +96,10 @@ test('mock OTLP sink receives a parented span, delta counter, and blank log with
     else process.env.OTEL_RESOURCE_ATTRIBUTES = prevResourceAttrs;
   });
 
-  const received = [];
+  const received: Array<{ url: string; type: string | undefined; body: OtlpPayload }> = [];
   const endpoint = await sink(t, (req, res) => {
     readJsonBody(req, body => {
-      received.push({ url: req.url, type: req.headers['content-type'], body });
+      received.push({ url: req.url ?? '', type: req.headers['content-type'], body });
       res.end('{}');
     });
   });
@@ -92,8 +123,8 @@ test('mock OTLP sink receives a parented span, delta counter, and blank log with
     'os.type': 'private\n', queue: { depth: 2 }, cost_usd: Infinity,
   };
   const span = telemetry.startSpan('voice.request', { parent, attributes: attrs });
-  assert.equal(span.traceId, parseTraceparent(parent).traceId);
-  assert.notEqual(span.spanId, parseTraceparent(parent).spanId);
+  assert.equal(span.traceId, parseTraceparent(parent)!.traceId);
+  assert.notEqual(span.spanId, parseTraceparent(parent)!.spanId);
   assert.equal(span.end({ 'http.status_code': 200 }), true);
   assert.equal(span.end(), false);
   assert.equal(telemetry.counter('empty_transcript', 1, attrs), true);
@@ -110,14 +141,14 @@ test('mock OTLP sink receives a parented span, delta counter, and blank log with
   ]) {
     assert.equal(wire.includes(forbidden), false, forbidden);
   }
-  const exported = byUrl['/v1/traces'].body.resourceSpans[0];
-  assert.equal(exported.resource.attributes.find(x => x.key === 'service.name').value.stringValue, 'console-voice');
+  const exported = byUrl['/v1/traces'].body.resourceSpans![0];
+  assert.equal(exported.resource.attributes.find(x => x.key === 'service.name')!.value.stringValue, 'console-voice');
   const output = exported.scopeSpans[0].spans[0];
   assert.equal(output.parentSpanId, 'b'.repeat(16));
   assert.ok(BigInt(output.endTimeUnixNano) >= BigInt(output.startTimeUnixNano));
   assert.ok(output.attributes.every(a => SAFE_ATTRIBUTE_KEYS.includes(a.key)));
-  assert.equal(byUrl['/v1/metrics'].body.resourceMetrics[0].scopeMetrics[0].metrics[0].sum.aggregationTemporality, 1);
-  assert.equal(byUrl['/v1/logs'].body.resourceLogs[0].scopeLogs[0].logRecords[0].body.stringValue, '');
+  assert.equal(byUrl['/v1/metrics'].body.resourceMetrics![0].scopeMetrics![0].metrics![0].sum!.aggregationTemporality, 1);
+  assert.equal(byUrl['/v1/logs'].body.resourceLogs![0].scopeLogs[0].logRecords[0].body.stringValue, '');
 });
 
 test('fake Slack and 40-char AWS-secret shapes are rejected in attributes and signal names without blocking safe IDs', async () => {
@@ -155,7 +186,7 @@ test('fake Slack and 40-char AWS-secret shapes are rejected in attributes and si
 
 test('disabled, invalid, and remote endpoints load zero OTel packages and act as silent no-ops', async () => {
   let loads = 0;
-  const loadSdk = () => { loads++; throw new Error('must not load'); };
+  const loadSdk = (): never => { loads++; throw new Error('must not load'); };
   for (const endpoint of [undefined, '', 'invalid', 'https://example.invalid:4318', 'http://user:pass@127.0.0.1:4318']) { // trufflehog:ignore
     const telemetry = createTelemetry({ env: { OTEL_EXPORTER_OTLP_ENDPOINT: endpoint }, loadSdk });
     assert.equal(telemetry.startSpan('voice.request').end(), false);
@@ -168,7 +199,7 @@ test('disabled, invalid, and remote endpoints load zero OTel packages and act as
 
   // Also verify in a fresh child process that zero @opentelemetry modules are loaded when endpoint is unset.
   const code = `import { createRequire } from 'node:module';
-    import { createTelemetry } from ${JSON.stringify(new URL('../src/telemetry.mjs', import.meta.url).href)};
+    import { createTelemetry } from ${JSON.stringify(new URL('../src/telemetry.ts', import.meta.url).href)};
     const t = createTelemetry({ env: {} });
     t.startSpan('voice.request').end(); t.counter('empty_transcript'); t.log('session.close');
     await t.close();
@@ -181,7 +212,7 @@ test('disabled, invalid, and remote endpoints load zero OTel packages and act as
 });
 
 test('missing SDK fails open to no-op and reports sdk_unavailable once via onDrop', async () => {
-  const drops = [];
+  const drops: TelemetryDrop[] = [];
   const telemetry = createTelemetry({
     env: { OTEL_EXPORTER_OTLP_ENDPOINT: 'http://127.0.0.1:4318' },
     loadSdk: () => { throw new Error('Cannot find package @opentelemetry/api'); },
@@ -201,15 +232,15 @@ test('burst of 1000 events in one tick batches into <= 4 POSTs with zero drops',
   let logPosts = 0;
   let spanCount = 0;
   let logCount = 0;
-  const metricPayloads = [];
+  const metricPayloads: OtlpPayload[] = [];
   const endpoint = await sink(t, (req, res) => {
     readJsonBody(req, body => {
       if (req.url === '/v1/traces') {
         spanPosts++;
-        spanCount += body.resourceSpans.reduce((n, r) => n + r.scopeSpans.reduce((m, s) => m + s.spans.length, 0), 0);
+        spanCount += (body.resourceSpans ?? []).reduce((n, r) => n + r.scopeSpans.reduce((m, s) => m + s.spans.length, 0), 0);
       } else if (req.url === '/v1/logs') {
         logPosts++;
-        logCount += body.resourceLogs.reduce((n, r) => n + r.scopeLogs.reduce((m, s) => m + s.logRecords.length, 0), 0);
+        logCount += (body.resourceLogs ?? []).reduce((n, r) => n + r.scopeLogs.reduce((m, s) => m + s.logRecords.length, 0), 0);
       } else if (req.url === '/v1/metrics') {
         metricPayloads.push(body);
       }
@@ -245,7 +276,7 @@ test('HTTP 503 with Retry-After is retried and delivered', async t => {
           res.end('{}');
           return;
         }
-        delivered += body.resourceSpans[0].scopeSpans[0].spans.length;
+        delivered += body.resourceSpans![0].scopeSpans[0].spans.length;
       }
       res.end('{}');
     });
@@ -263,25 +294,26 @@ test('HTTP 503 with Retry-After is retried and delivered', async t => {
 });
 
 test('HTTP 400 is not retried and increments telemetry.dropped across spans, logs, and metrics', async t => {
-  const counts = { '/v1/traces': 0, '/v1/logs': 0, '/v1/metrics': 0 };
+  const counts: Record<string, number> = { '/v1/traces': 0, '/v1/logs': 0, '/v1/metrics': 0 };
   let failMetrics = true;
-  const metricPayloads = [];
-  const drops = [];
+  const metricPayloads: OtlpPayload[] = [];
+  const drops: TelemetryDrop[] = [];
   let now = 100_000;
   const endpoint = await sink(t, (req, res) => {
     readJsonBody(req, body => {
-      counts[req.url] = (counts[req.url] ?? 0) + 1;
-      if (req.url === '/v1/traces' || req.url === '/v1/logs') {
+      const url = req.url ?? '';
+      counts[url] = (counts[url] ?? 0) + 1;
+      if (url === '/v1/traces' || url === '/v1/logs') {
         res.writeHead(400);
         res.end('{}');
         return;
       }
-      if (req.url === '/v1/metrics' && failMetrics) {
+      if (url === '/v1/metrics' && failMetrics) {
         res.writeHead(400);
         res.end('{}');
         return;
       }
-      if (req.url === '/v1/metrics') metricPayloads.push(body);
+      if (url === '/v1/metrics') metricPayloads.push(body);
       res.end('{}');
     });
   });
@@ -328,8 +360,8 @@ test('HTTP 400 is not retried and increments telemetry.dropped across spans, log
 });
 
 test('queue-full drops overflow without throwing and exports span_queue_full and log_queue_full', async t => {
-  const metricPayloads = [];
-  const heldResponses = [];
+  const metricPayloads: OtlpPayload[] = [];
+  const heldResponses: ServerResponse[] = [];
   const endpoint = await sink(t, (req, res) => {
     readJsonBody(req, body => {
       if (req.url === '/v1/metrics') {
@@ -373,7 +405,7 @@ test('queue-full drops overflow without throwing and exports span_queue_full and
 test('multi-cycle 503 outage preserves exact cumulative telemetry.dropped total on recovery', async t => {
   let outage = true;
   let failedMetricExports = 0;
-  const metricPayloads = [];
+  const metricPayloads: OtlpPayload[] = [];
   const endpoint = await sink(t, (req, res) => {
     readJsonBody(req, body => {
       if (outage) {
@@ -419,9 +451,9 @@ test('multi-cycle 503 outage preserves exact cumulative telemetry.dropped total 
 
 test('close flushes responsive sinks, bounds hung sinks to timeoutMs, suppresses unsampled spans, and caps counters', async t => {
   // Responsive sink: close() flushes pending span/log/metric before resolving.
-  const received = [];
+  const received: Array<{ url: string; body: OtlpPayload }> = [];
   const responsive = await sink(t, (req, res) => {
-    readJsonBody(req, body => { received.push({ url: req.url, body }); res.end('{}'); });
+    readJsonBody(req, body => { received.push({ url: req.url ?? '', body }); res.end('{}'); });
   });
   const ok = createTelemetry({
     env: { OTEL_EXPORTER_OTLP_ENDPOINT: responsive },
@@ -462,7 +494,7 @@ test('close flushes responsive sinks, bounds hung sinks to timeoutMs, suppresses
 
 test('idle provider timers and keep-alive sockets do not keep a child Node process alive', async t => {
   const endpoint = await sink(t, (req, res) => { req.resume(); res.end('{}'); });
-  const code = `import { createTelemetry } from ${JSON.stringify(new URL('../src/telemetry.mjs', import.meta.url).href)};
+  const code = `import { createTelemetry } from ${JSON.stringify(new URL('../src/telemetry.ts', import.meta.url).href)};
     const t = createTelemetry({ env: { OTEL_EXPORTER_OTLP_ENDPOINT: ${JSON.stringify(endpoint)} },
       spanScheduleDelayMs: 60000, logScheduleDelayMs: 60000, metricExportIntervalMs: 60000 });
     t.startSpan('voice.request').end();
@@ -503,16 +535,16 @@ test('wait and handback attributes accept only known enums and finite nonnegativ
 
 
 test('accepted user and assistant transcripts use the existing OTLP path with body text and allowlisted session/role', async t => {
-  const records = [], localLogs = [];
+  const records: OtlpLogRecord[] = [], localLogs: unknown[] = [];
   const endpoint = await sink(t, (req, res) => readJsonBody(req, payload => {
     if (req.url === '/v1/logs') for (const r of payload.resourceLogs ?? []) for (const s of r.scopeLogs ?? []) records.push(...s.logRecords);
     res.end('{}');
   }));
   const telemetry = createTelemetry({ env: { OTEL_EXPORTER_OTLP_ENDPOINT: endpoint } });
-  const timers = new Map();
+  const timers = new Map<() => void, number>();
   const bridge = new VoiceBridge({ sessionId: 'live_fixture', telemetry, now: () => 1000, config: { sessionStartMs: 0 },
-    setTimer: (fn, ms) => { timers.set(fn, ms); return fn; }, clearTimer: fn => timers.delete(fn),
-    sendSideband() {}, sendToOrchestrator() {}, log: e => localLogs.push(e) });
+    setTimer: (fn: () => void, ms: number) => { timers.set(fn, ms); return fn; }, clearTimer: (fn: () => void) => timers.delete(fn),
+    sendSideband() {}, sendToOrchestrator() {}, log: (e: unknown) => localLogs.push(e) });
   t.after(async () => { bridge.onSidebandEvent({ type: 'session.closed' }); await telemetry.close(); });
   const user = { type: 'session.input_transcript.delta', event_id: 'synthetic-user', start_ms: 100, end_ms: 200, delta: 'Is the blue square ready?' };
   const assistant = { type: 'session.output_transcript.delta', event_id: 'synthetic-assistant', start_ms: 300, end_ms: 400, delta: 'The blue square is ready.' };
@@ -535,7 +567,7 @@ test('accepted user and assistant transcripts use the existing OTLP path with bo
 });
 
 test('transcripts redact before capping bytes; other strings export and invalid transcript metadata is rejected', async t => {
-  const records = [];
+  const records: OtlpLogRecord[] = [];
   const endpoint = await sink(t, (req, res) => readJsonBody(req, payload => {
     if (req.url === '/v1/logs') for (const r of payload.resourceLogs ?? []) for (const s of r.scopeLogs ?? []) records.push(...s.logRecords);
     res.end('{}');
@@ -543,7 +575,7 @@ test('transcripts redact before capping bytes; other strings export and invalid 
   const telemetry = createTelemetry({ env: { OTEL_EXPORTER_OTLP_ENDPOINT: endpoint } }); t.after(() => telemetry.close());
   const attrs = { 'voice.session_id': 'live_fixture', 'voice.turn.role': 'user', transcript: 'must-never-be-an-attribute' };
   const tokens = ['Bearer fake-token', 'sk-fakeSecret12345678', 'ghp_FAKESECRET123456', 'github_pat_FAKESECRET123456',
-    'xoxb-1234567890-FAKESECRET', 'AKIA'+'A'.repeat(16), 'ASIA'+'A'.repeat(16),
+    'xoxb-1234567890-FAKESECRET', 'AKIA' + 'A'.repeat(16), 'ASIA' + 'A'.repeat(16),
     'eyJmYWtl.eyJmYWtl.c2lnbmF0dXJl', `eyJmYWtl.${'X'.repeat(40)}.c2lnbmF0dXJl`,
     'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd', 'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789/+=='];
   const secretBody = 'Synthetic before ' + tokens.join(' / ') + ' synthetic after';

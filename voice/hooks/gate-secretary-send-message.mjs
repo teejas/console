@@ -4,7 +4,7 @@ import { voiceEnv, voiceStateDir } from '../src/config.mjs';
 import { readInbox, effectiveState } from '../src/inbox.mjs';
 import { reserveEscalation, finishEscalation } from '../src/secretary-escalations.mjs';
 import { closeHookTelemetry } from '../src/hook-telemetry.ts';
-import { createTelemetry } from '../src/telemetry.mjs';
+import { createTelemetry } from '../src/telemetry.ts';
 import { isTopLevelHook, readHookInput } from './hook-client.mjs';
 
 /** @typedef {{ input: any, env?: NodeJS.ProcessEnv, now?: () => number, telemetry?: ReturnType<typeof createTelemetry> }} HookOptions */

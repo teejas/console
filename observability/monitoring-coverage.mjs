@@ -23,7 +23,7 @@ import https from 'node:https';
 import { initCa } from '../voice/scripts/tailnet-tls.mjs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { createTelemetry } from '../voice/src/telemetry.mjs';
+import { createTelemetry } from '../voice/src/telemetry.ts';
 import { VoiceBridge } from '../voice/src/bridge.mjs';
 import { BlockedAlerts } from '../voice/src/blocked-alerts.ts';
 import { createAppServer } from '../voice/src/server.mjs';
@@ -1235,7 +1235,7 @@ async function typedMessageScenario(env) {
 }
 
 // Each scenario drives real code with the given environment.
-/** @type {Record<string, (env: NodeJS.ProcessEnv) => void | (() => void | Promise<void>) | Promise<void | (() => void | Promise<void>)>>} */
+/** @type {Record<string, (env: NodeJS.ProcessEnv) => void | (() => void | Promise<unknown>) | Promise<void | (() => void | Promise<unknown>)>>} */
 export const scenarios = {
   'voice-jsonl-log': async env => {
     const dir = mkdtempSync(path.join(os.tmpdir(), 'monitoring-jsonl-')), telemetry = createTelemetry({ env });

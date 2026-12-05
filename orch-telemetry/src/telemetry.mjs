@@ -1,5 +1,5 @@
-import { createTelemetry, safeAttributes, formatTraceparent } from '../../observability/telemetry-core.mjs';
-import { ORCH_SAFE_ATTRIBUTE_KEYS } from '../../observability/safe-attributes.mjs';
+import { createTelemetry, safeAttributes, formatTraceparent } from '../../observability/telemetry-core.ts';
+import { ORCH_SAFE_ATTRIBUTE_KEYS } from '../../observability/safe-attributes.ts';
 
 const logs = ['orch.state.transition', 'orch.dialog.open', 'orch.dialog.heartbeat', 'orch.dialog.closed',
   'task.blocked.heartbeat', 'task.report_unacked.heartbeat', 'task.finished', 'watcher.heartbeat',

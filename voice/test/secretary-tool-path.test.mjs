@@ -10,7 +10,7 @@ import { gateSecretarySendMessage, recordSecretarySendMessage } from '../hooks/g
 import { loadConfig } from '../src/config.mjs';
 import { VoiceInbox, readInbox } from '../src/inbox.mjs';
 import { createAppServer } from '../src/server.mjs';
-import { createTelemetry } from '../src/telemetry.mjs';
+import { createTelemetry } from '../src/telemetry.ts';
 import { wasEscalationSent } from '../src/secretary-escalations.mjs';
 
 const identity = { terminalId: 'fixture-secretary', sessionId: 'fixture-session', interactivePid: 42 };

@@ -3,7 +3,7 @@ import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { closeHookTelemetry } from '../src/hook-telemetry.ts';
-import { createTelemetry } from '../src/telemetry.mjs';
+import { createTelemetry } from '../src/telemetry.ts';
 import { voiceEnv } from '../src/config.mjs';
 import { hookIdentity, hookPost, isTopLevelHook, readHookInput, withinDeadline } from './hook-client.mjs';
 const exec = promisify(execFile);

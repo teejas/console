@@ -12,7 +12,7 @@ import { HcWatcher } from '../src/hc-watcher.mjs';
 import { classifierRule } from '../src/classifier.mjs';
 import { makeHookRecord, sanitizeHookRecord } from '../src/hook-record.mjs';
 import { createWatcherTelemetry } from '../src/telemetry.mjs';
-import { ORCH_SAFE_ATTRIBUTE_KEYS, METRIC_IDENTIFIER_KEYS } from '../../observability/safe-attributes.mjs';
+import { ORCH_SAFE_ATTRIBUTE_KEYS, METRIC_IDENTIFIER_KEYS } from '../../observability/safe-attributes.ts';
 
 async function sink(t) {
   const records = [], server = http.createServer((req, res) => {

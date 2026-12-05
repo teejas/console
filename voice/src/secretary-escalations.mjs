@@ -1,6 +1,6 @@
 import { lstatSync, mkdtempSync, readdirSync, renameSync, rmdirSync, unlinkSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import { createTelemetry } from './telemetry.mjs';
+import { createTelemetry } from './telemetry.ts';
 import path from 'node:path';
 import { z } from 'zod';
 import { RETENTION_MS } from './inbox.mjs';

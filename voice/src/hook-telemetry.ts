@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { loadPrivateFile, voiceStateDir } from './config.mjs';
 import { ensureStateDirectory, writePrivateText } from './private-state.ts';
-import { createTelemetry } from './telemetry.mjs';
+import { createTelemetry } from './telemetry.ts';
 
 export interface HookTelemetryCloser {
   flush: (options?: { timeoutMs?: number }) => Promise<unknown>;

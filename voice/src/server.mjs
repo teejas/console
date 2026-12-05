@@ -21,7 +21,7 @@ import { BlockedAlerts, readManagedTerminals } from './blocked-alerts.ts';
 import { noticeSchema, VoiceNotices } from './notices.ts';
 import { escalationResultSchema } from './escalation-result.ts';
 import { createJsonlLogger } from './log.mjs';
-import { createTelemetry, parseTraceparent, safeAttributes } from './telemetry.mjs';
+import { createTelemetry, parseTraceparent, safeAttributes } from './telemetry.ts';
 import { VoiceInbox, sameSession } from './inbox.mjs';
 import { InboxDelivery } from './inbox-delivery.mjs';
 import { VoiceBridge, spokenReply } from './bridge.mjs';

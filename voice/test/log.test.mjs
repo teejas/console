@@ -5,7 +5,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import http from 'node:http';
 import { once } from 'node:events';
-import { createTelemetry } from '../src/telemetry.mjs';
+import { createTelemetry } from '../src/telemetry.ts';
 import { createAppServer, main } from '../src/server.mjs';
 import { loadConfig } from '../src/config.mjs';
 import { createJsonlLogger } from '../src/log.mjs';

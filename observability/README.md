@@ -27,7 +27,7 @@ make install-dryrun
 [validate_policy.mjs](validate_policy.mjs) (YAML parsing of `compose.yaml`,
 `compose.tailnet.yaml`, `otelcol.yaml`, and `otelcol-tailnet.yaml`; digest
 pinning and `127.0.0.1`-only port checks; allowlist parity with
-`voice/src/telemetry.mjs`; surface-sanitization rules; and RE2 fake-secret
+`voice/src/telemetry.ts`; surface-sanitization rules; and RE2 fake-secret
 regression checks), runs `docker compose config --quiet` if `docker compose` is
 present, and runs `otelcol-contrib validate` if a local binary is present. It
 never pulls images or starts containers. When `docker compose` or
@@ -246,7 +246,7 @@ docker compose -f compose.yaml down -v
     drop `datapoint.exemplars` on non-Summary metrics.
 - **Attribute redaction:** Traces, logs and metrics then run `redaction` with
   `allow_all_keys: false`. Its exact key list includes resource and scope keys,
-  and matches `SAFE_ATTRIBUTE_KEYS` in `voice/src/telemetry.mjs`.
+  and matches `SAFE_ATTRIBUTE_KEYS` in `voice/src/telemetry.ts`.
   `blocked_values` masks Bearer, `sk-`, GitHub (`gh[pousr]_`, `github_pat_`),
   Slack (`xox[abpr]-`), AWS access key (`AKIA...`), 40-character AWS-secret
   shapes, and JWT patterns, and `summary: silent` avoids echoing rejected key
@@ -363,8 +363,8 @@ local harnesses still target their **own loopback collector**.
 
 ## Voice emitter and executor API
 
-`voice/src/telemetry.mjs` fixes the voice service/profile over the shared
-`observability/telemetry-core.mjs`, which wraps the lean OpenTelemetry JS SDK (8 exact-pinned
+`voice/src/telemetry.ts` fixes the voice service/profile over the shared
+`observability/telemetry-core.ts`, which wraps the lean OpenTelemetry JS SDK (8 exact-pinned
 `@opentelemetry/*` packages in `voice/package.json` + `voice/package-lock.json`,
 no auto-instrumentation or `sdk-node`). The SDK is lazy-loaded via
 `createRequire` only when `OTEL_EXPORTER_OTLP_ENDPOINT` is a valid loopback
@@ -402,7 +402,7 @@ prompts, transcripts, replies, nested objects, and credentials stay out of attri
 Ambient `OTEL_RESOURCE_ATTRIBUTES` are not exported.
 
 ```js
-import { createTelemetry } from './voice/src/telemetry.mjs';
+import { createTelemetry } from './voice/src/telemetry.ts';
 const telemetry = createTelemetry();
 const request = telemetry.startSpan('voice.request', {
   parent: incomingTraceparent, // optional validated W3C version 00 header
@@ -650,7 +650,7 @@ job producers, session heartbeats and agent configuration remain separate work.
 
 ## Orchestrator producer profiles and native Claude Code
 
-`safe-attributes.mjs` defines the 69-key voice profile,
+`safe-attributes.ts` defines the 69-key voice profile,
 38-key watcher profile and 31-key Claude Code profile. The watcher additionally permits opaque `tool_use_id` for denied-tool joins;
 it was already in the collector union and remains forbidden on metrics.
 The 20 common keys include
@@ -671,8 +671,8 @@ The shared SDK accepts only keys in the voice/watcher producer profiles; native
 Claude-specific keys are collector-only. Other producers can import the shared core:
 
 ```js
-import { createTelemetry } from './observability/telemetry-core.mjs';
-import { ORCH_SAFE_ATTRIBUTE_KEYS } from './observability/safe-attributes.mjs';
+import { createTelemetry } from './observability/telemetry-core.ts';
+import { ORCH_SAFE_ATTRIBUTE_KEYS } from './observability/safe-attributes.ts';
 const telemetry = createTelemetry({
   serviceName: 'console-orch-watcher', scopeName: 'console.orch',
   allowedKeys: ORCH_SAFE_ATTRIBUTE_KEYS,

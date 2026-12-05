@@ -1,5 +1,5 @@
-import { safeAttributes, parseTraceparent } from '../../observability/telemetry-core.mjs';
-import { ORCH_SAFE_ATTRIBUTE_KEYS } from '../../observability/safe-attributes.mjs';
+import { safeAttributes, parseTraceparent } from '../../observability/telemetry-core.ts';
+import { ORCH_SAFE_ATTRIBUTE_KEYS } from '../../observability/safe-attributes.ts';
 import { HOOK_EVENTS, safeTool, opaqueId, terminalId, classifierRule, failedSendTarget } from './classifier.mjs';
 
 const hookAttributeKeys = new Set(['console.role', 'worker.harness', 'orch.session_id', 'worker.session_id', 'task.role', 'hc.terminal',

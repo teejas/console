@@ -1,5 +1,5 @@
 // Source-specific producer boundaries; collector accepts only this exact union.
-export const COMMON_SAFE_ATTRIBUTE_KEYS = Object.freeze([
+export const COMMON_SAFE_ATTRIBUTE_KEYS: readonly string[] = Object.freeze([
   'service.name', 'service.version', 'service.namespace', 'deployment.environment',
   'telemetry.sdk.name', 'telemetry.sdk.language', 'telemetry.sdk.version', 'host.arch', 'os.type',
   'event.name', 'duration_ms', 'error_class', 'orch.session_id', 'tool_name_safe',
@@ -7,7 +7,7 @@ export const COMMON_SAFE_ATTRIBUTE_KEYS = Object.freeze([
   'console.role', 'orch.state', 'orch.dialog_kind',
 ]);
 // Preserve the existing voice contract, including newer floor/handback fields.
-export const VOICE_SAFE_ATTRIBUTE_KEYS = Object.freeze([
+export const VOICE_SAFE_ATTRIBUTE_KEYS: readonly string[] = Object.freeze([
   'service.name', 'service.version', 'service.namespace', 'deployment.environment',
   'telemetry.sdk.name', 'telemetry.sdk.language', 'telemetry.sdk.version', 'host.arch', 'os.type',
   'correlation_id', 'orch.session_id', 'voice.request_id', 'executor.run_id',
@@ -29,7 +29,7 @@ export const VOICE_SAFE_ATTRIBUTE_KEYS = Object.freeze([
   'voice.reply_kind', 'reply.attempt', 'escalation_dispatch_ms', 'escalation_e2e_ms',
   'client.source', 'typed.outcome', 'typed.request_id',
 ]);
-export const ORCH_SAFE_ATTRIBUTE_KEYS = Object.freeze([
+export const ORCH_SAFE_ATTRIBUTE_KEYS: readonly string[] = Object.freeze([
   ...COMMON_SAFE_ATTRIBUTE_KEYS,
   'hc.terminal', 'task.id', 'parent_task.id', 'task.role', 'task.outcome',
   'task.ack_source', 'worker.harness', 'worker.session_id', 'worker.turn_index', 'worker.review_round',
@@ -37,7 +37,7 @@ export const ORCH_SAFE_ATTRIBUTE_KEYS = Object.freeze([
   'orch.alert_kind', 'task.work_ms', 'task.blocked_ms', 'task.handoff_wait_ms',
   'tool_use_id',
 ]);
-export const CLAUDE_SAFE_ATTRIBUTE_KEYS = Object.freeze([
+export const CLAUDE_SAFE_ATTRIBUTE_KEYS: readonly string[] = Object.freeze([
   'session.id', 'prompt.id', 'event.sequence', 'cache_creation_tokens', 'cost_usd_micros',
   'ttft_ms', 'first_content_ms', 'interaction.duration_ms', 'query_source', 'query_source_safe',
   'classifier_verdict', 'permission_mode', 'tool_source', 'tool_use_id', 'pre_tokens', 'post_tokens',
@@ -45,11 +45,11 @@ export const CLAUDE_SAFE_ATTRIBUTE_KEYS = Object.freeze([
   'claude.metric_type', 'claude.decision', 'claude.decision_source', 'claude.compact_trigger',
   'claude.effort', 'claude.speed', 'claude.stop_reason', 'claude.success', 'claude.attempt', 'claude.start_type',
 ]);
-export const COLLECTOR_ALLOWED_KEYS = Object.freeze([...new Set([
+export const COLLECTOR_ALLOWED_KEYS: readonly string[] = Object.freeze([...new Set([
   ...VOICE_SAFE_ATTRIBUTE_KEYS, ...ORCH_SAFE_ATTRIBUTE_KEYS, ...CLAUDE_SAFE_ATTRIBUTE_KEYS,
 ])]);
 // These identifiers remain available on logs/spans, never metric data or resources.
-export const METRIC_IDENTIFIER_KEYS = Object.freeze([
+export const METRIC_IDENTIFIER_KEYS: readonly string[] = Object.freeze([
   'task.id', 'parent_task.id', 'prompt.id', 'tool_use_id', 'session.id',
   'branch.hash', 'hc.terminal', 'worker.session_id',
   'voice.request_id', 'correlation_id', 'voice.session_id',

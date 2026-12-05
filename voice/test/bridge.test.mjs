@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { matchSpokenAnswer, VoiceBridge } from '../src/bridge.mjs';
-import { createTelemetry, parseTraceparent } from '../src/telemetry.mjs';
+import { createTelemetry, parseTraceparent } from '../src/telemetry.ts';
 import { DEFAULT_SETTINGS, validateSettings } from '../src/settings-schema.ts';
 
 function clock() {

@@ -10,7 +10,7 @@ import { createWatcherTelemetry, taskParent } from '../orch-telemetry/src/teleme
 import { createWatcherServer } from '../orch-telemetry/src/http-server.mjs';
 import { emitHook } from '../orch-telemetry/src/hook-emit.mjs';
 import { ensureHookToken } from '../voice/src/config.mjs';
-import { createTelemetry as createVoiceTelemetry } from '../voice/src/telemetry.mjs';
+import { createTelemetry as createVoiceTelemetry } from '../voice/src/telemetry.ts';
 import { WatcherLiveness } from '../voice/src/orch-watch.mjs';
 
 /** @param {NodeJS.ProcessEnv} env */

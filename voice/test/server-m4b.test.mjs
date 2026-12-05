@@ -18,7 +18,7 @@ import { stopVoiceReply } from '../hooks/stop-voice-reply.mjs';
 import { injectVoiceInbox } from '../hooks/inject-voice-inbox.mjs';
 import { checkInbox } from '../bin/inbox-check.mjs';
 import { readInbox, VoiceInbox } from '../src/inbox.mjs';
-import { createTelemetry, parseTraceparent, SAFE_ATTRIBUTE_KEYS } from '../src/telemetry.mjs';
+import { createTelemetry, parseTraceparent, SAFE_ATTRIBUTE_KEYS } from '../src/telemetry.ts';
 import { emitHookError } from '../src/hook-telemetry.ts';
 import { gateSecretarySendMessage, recordSecretarySendMessage } from '../hooks/gate-secretary-send-message.mjs';
 import { VoiceBridge } from '../src/bridge.mjs';

@@ -9,7 +9,7 @@ import {
   type NoticeSessionLike,
 } from '../src/notices.ts';
 import { notify } from '../bin/notify.mjs';
-import { createTelemetry } from '../src/telemetry.mjs';
+import { createTelemetry } from '../src/telemetry.ts';
 import { startReceiver } from '../../observability/monitoring-coverage.mjs';
 
 const notice: Notice = { key: 'task-review', text: 'A task needs a decision.', priority: 'normal' };

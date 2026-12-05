@@ -1,32 +1,47 @@
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { once } from 'node:events';
 import http from 'node:http';
-import { createTelemetry as voiceTelemetry, safeAttributes as voiceAttributes, SAFE_ATTRIBUTE_KEYS } from '../src/telemetry.mjs';
-import { createTelemetry, safeAttributes } from '../../observability/telemetry-core.mjs';
-import { COMMON_SAFE_ATTRIBUTE_KEYS, VOICE_SAFE_ATTRIBUTE_KEYS, ORCH_SAFE_ATTRIBUTE_KEYS, CLAUDE_SAFE_ATTRIBUTE_KEYS, METRIC_IDENTIFIER_KEYS } from '../../observability/safe-attributes.mjs';
+import type { AddressInfo } from 'node:net';
+import { createTelemetry as voiceTelemetry, safeAttributes as voiceAttributes, SAFE_ATTRIBUTE_KEYS, type TelemetryOptions } from '../src/telemetry.ts';
+import { createTelemetry, safeAttributes } from '../../observability/telemetry-core.ts';
+import { COMMON_SAFE_ATTRIBUTE_KEYS, VOICE_SAFE_ATTRIBUTE_KEYS, ORCH_SAFE_ATTRIBUTE_KEYS, CLAUDE_SAFE_ATTRIBUTE_KEYS, METRIC_IDENTIFIER_KEYS } from '../../observability/safe-attributes.ts';
 
-async function receiver(t) {
-  const received = [], server = http.createServer((req, res) => {
-    let body = ''; req.on('data', chunk => { body += chunk; }); req.on('end', () => { received.push({ url: req.url, body: JSON.parse(body) }); res.end('{}'); });
+interface OtlpAttr {
+  key: string;
+  value: { stringValue?: string; intValue?: number | string; doubleValue?: number; boolValue?: boolean };
+}
+
+interface OtlpBody {
+  resourceLogs?: Array<{ resource: { attributes: OtlpAttr[] }; scopeLogs: Array<{ scope: { name: string }; logRecords: Array<{ attributes: OtlpAttr[]; body: { stringValue: string } }> }> }>;
+  resourceSpans?: Array<{ scopeSpans: Array<{ spans: Array<{ startTimeUnixNano: string; endTimeUnixNano: string }> }> }>;
+  resourceMetrics?: unknown[];
+}
+
+async function receiver(t: TestContext) {
+  const received: Array<{ url: string; body: OtlpBody }> = [];
+  const server = http.createServer((req, res) => {
+    let body = ''; req.on('data', chunk => { body += chunk; }); req.on('end', () => { received.push({ url: req.url ?? '', body: JSON.parse(body) as OtlpBody }); res.end('{}'); });
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   t.after(() => { server.closeAllConnections(); server.close(); });
-  return { received, endpoint: `http://127.0.0.1:${server.address().port}` };
+  return { received, endpoint: `http://127.0.0.1:${(server.address() as AddressInfo).port}` };
 }
-const decode = list => Object.fromEntries((list ?? []).map(({ key, value }) => [key, value.stringValue ?? value.intValue ?? value.doubleValue ?? value.boolValue]));
-function attrKeys(value, keys = []) {
+const decode = (list: OtlpAttr[] | undefined): Record<string, string | number | boolean | undefined> =>
+  Object.fromEntries((list ?? []).map(({ key, value }) => [key, value.stringValue ?? value.intValue ?? value.doubleValue ?? value.boolValue]));
+function attrKeys(value: unknown, keys: string[] = []): string[] {
   if (!value || typeof value !== 'object') return keys;
-  if (Array.isArray(value.attributes)) keys.push(...value.attributes.map(item => item.key));
-  for (const [key, child] of Object.entries(value)) if (key !== 'attributes') {
+  const record = value as Record<string, unknown>;
+  if (Array.isArray(record.attributes)) keys.push(...(record.attributes as OtlpAttr[]).map(item => item.key));
+  for (const [key, child] of Object.entries(record)) if (key !== 'attributes') {
     if (Array.isArray(child)) child.forEach(item => attrKeys(item, keys)); else attrKeys(child, keys);
   }
   return keys;
 }
 
 test('voice allowlist matches its pre-extraction contract exactly and rejects new profiles', () => {
-  const previous = JSON.parse(readFileSync(new URL('./fixtures/voice-safe-attributes.json', import.meta.url), 'utf8'));
+  const previous = JSON.parse(readFileSync(new URL('./fixtures/voice-safe-attributes.json', import.meta.url), 'utf8')) as string[];
   assert.deepEqual(VOICE_SAFE_ATTRIBUTE_KEYS, previous); assert.deepEqual(SAFE_ATTRIBUTE_KEYS, previous);
   const newKeys = [...ORCH_SAFE_ATTRIBUTE_KEYS, ...CLAUDE_SAFE_ATTRIBUTE_KEYS].filter(key => !previous.includes(key));
   assert.deepEqual(voiceAttributes(Object.fromEntries(newKeys.map(key => [key, 'fixture_value']))), {});
@@ -41,7 +56,7 @@ test('voice callers cannot override the service, scope, or allowed keys', async 
   t.after(() => telemetry.close());
   telemetry.log('voice.profile.probe', { 'task.id': 'tsk_1234abcd', 'orch.state': 'working', 'claude.decision': 'allow', 'failure.count': 1 });
   await telemetry.flush();
-  const body = sink.received.find(item => item.url === '/v1/logs').body.resourceLogs[0];
+  const body = sink.received.find(item => item.url === '/v1/logs')!.body.resourceLogs![0];
   assert.equal(decode(body.resource.attributes)['service.name'], 'console-voice');
   assert.equal(body.scopeLogs[0].scope.name, 'console.voice');
   assert.ok(attrKeys(body).every(key => VOICE_SAFE_ATTRIBUTE_KEYS.includes(key)));
@@ -65,10 +80,10 @@ test('orch profile exports common/task metadata on spans/logs and strips metric 
   telemetry.log('task.finished', attrs, span); telemetry.counter('orch.state.seconds', 1, attrs); await telemetry.flush();
   const byUrl = Object.fromEntries(sink.received.map(item => [item.url, item.body]));
   assert.ok(byUrl['/v1/logs'] && byUrl['/v1/traces'] && byUrl['/v1/metrics']);
-  const work = byUrl['/v1/traces'].resourceSpans[0].scopeSpans[0].spans[0];
+  const work = byUrl['/v1/traces'].resourceSpans![0].scopeSpans[0].spans[0];
   assert.equal(BigInt(work.startTimeUnixNano), BigInt(startTimeMs) * 1_000_000n);
   assert.equal(BigInt(work.endTimeUnixNano), BigInt(startTimeMs + 8) * 1_000_000n);
-  const logs = byUrl['/v1/logs'].resourceLogs[0], row = logs.scopeLogs[0].logRecords[0], out = decode(row.attributes);
+  const logs = byUrl['/v1/logs'].resourceLogs![0], row = logs.scopeLogs[0].logRecords[0], out = decode(row.attributes);
   assert.equal(decode(logs.resource.attributes)['service.name'], 'console-orch-watcher');
   assert.equal(decode(logs.resource.attributes)['hc.terminal'], 't1');
   assert.equal(out['task.id'], 'tsk_1234abcd'); assert.equal(out['failure.count'], 3); assert.equal(out['orch.session_id'], 'session-orch');
@@ -94,7 +109,7 @@ test('orch enum, opaque-id, and duration constraints reject content even on allo
 });
 
 test('shared core refuses arbitrary content allowlists and invalid service profiles before SDK loading', async () => {
-  let loads = 0; const loadSdk = () => { loads++; throw new Error('must not load'); };
+  let loads = 0; const loadSdk = (): never => { loads++; throw new Error('must not load'); };
   for (const options of [{ allowedKeys: ['prompt'] }, { allowedKeys: ['claude.decision'] }, { serviceName: 'free text service' }, { scopeName: 'free text scope' }]) {
     assert.throws(() => createTelemetry({ ...options, env: {}, loadSdk }), TypeError);
   }
@@ -116,14 +131,14 @@ test('all producer profiles export string bodies without widening attribute prof
   const defaultProfile = createTelemetry({ env, serviceName: 'console-voice', scopeName: 'console.voice' });
   defaultProfile.log('voice.transcript', metadata, { body: 'PRIVATE_DEFAULT_PROFILE_BODY' }); await defaultProfile.close();
   const forged = createTelemetry({ env, serviceName: 'console-voice', scopeName: 'console.voice', allowedKeys: VOICE_SAFE_ATTRIBUTE_KEYS,
-    voiceWrapperToken: Symbol('voice-wrapper'), allowTranscriptBodies: true });
+    voiceWrapperToken: Symbol('voice-wrapper'), allowTranscriptBodies: true } as TelemetryOptions);
   forged.log('voice.transcript', metadata, { body: 'PRIVATE_FORGED_CAPABILITY' }); await forged.close();
   const voice = voiceTelemetry({ env, serviceName: 'custom-service', scopeName: 'custom.scope', allowedKeys: ORCH_SAFE_ATTRIBUTE_KEYS });
   assert.equal(voice.log('voice.transcript', metadata, { body: 'Synthetic approved voice words.' }), true); await voice.close();
-  const records = sink.received.filter(item => item.url === '/v1/logs').flatMap(item => item.body.resourceLogs)
+  const records = sink.received.filter(item => item.url === '/v1/logs').flatMap(item => item.body.resourceLogs ?? [])
     .flatMap(group => group.scopeLogs).flatMap(group => group.logRecords);
   assert.equal(records.length, 8);
-  assert.deepEqual(records.map(record => record.body.stringValue), [...Array(4).fill('PRIVATE_NONVOICE_BODY'),
+  assert.deepEqual(records.map(record => record.body.stringValue), [...Array<string>(4).fill('PRIVATE_NONVOICE_BODY'),
     'PRIVATE_NATIVE_BODY', 'PRIVATE_DEFAULT_PROFILE_BODY', 'PRIVATE_FORGED_CAPABILITY', 'Synthetic approved voice words.']);
   assert.ok(!JSON.stringify(sink.received).includes('PRIVATE_ATTRIBUTE'));
 });
@@ -152,7 +167,7 @@ test('new voice allowlist attributes enforce enums, booleans, integer bounds, an
   for (const role of ['secretary', 'manager', 'other']) {
     assert.deepEqual(voiceAttributes({ 'console.role': role }), { 'console.role': role });
   }
-  const invalidCases = [
+  const invalidCases: Array<[string, unknown]> = [
     ['voice.mode', 'invalid'],
     ['voice.delivery_target', 'laptop/t3'],
     ['voice.delivery_target', 'x'.repeat(65)],
@@ -217,7 +232,7 @@ test('voice metrics strip high-cardinality identifiers while logs and spans reta
   }
   assert.ok(metricKeys.includes('voice.mode'));
   assert.ok(metricKeys.includes('error_class'));
-  const logOut = decode(byUrl['/v1/logs'].resourceLogs[0].scopeLogs[0].logRecords[0].attributes);
+  const logOut = decode(byUrl['/v1/logs'].resourceLogs![0].scopeLogs[0].logRecords[0].attributes);
   assert.equal(logOut['voice.request_id'], 'v-card-1');
   assert.equal(logOut['voice.delivery_target'], 'secretary');
   assert.equal(logOut['voice.announcer_target'], 'orch');

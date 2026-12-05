@@ -1,4 +1,4 @@
-import { createTelemetry } from '../voice/src/telemetry.mjs';
+import { createTelemetry } from '../voice/src/telemetry.ts';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';

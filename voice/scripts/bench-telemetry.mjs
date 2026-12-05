@@ -1,9 +1,9 @@
-// Reproducible startup-time and RSS benchmark for voice/src/telemetry.mjs.
+// Reproducible startup-time and RSS benchmark for voice/src/telemetry.ts.
 // Runs isolated child Node processes for baseline, disabled, and enabled modes.
 import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 
-const telemetryUrl = new URL('../src/telemetry.mjs', import.meta.url).href;
+const telemetryUrl = new URL('../src/telemetry.ts', import.meta.url).href;
 
 /** @param {'baseline' | 'disabled' | 'enabled'} mode */
 export function probeScript(mode) {

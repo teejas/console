@@ -1,15 +1,33 @@
 // Voice's public entrypoint cannot widen its attribute contract or service identity.
-import { createVoiceTelemetryForWrapper as createTelemetryCore, safeAttributes as filterAttributes } from '../../observability/telemetry-core.mjs';
-import { VOICE_SAFE_ATTRIBUTE_KEYS } from '../../observability/safe-attributes.mjs';
-export { parseTraceparent, formatTraceparent, TRANSCRIPT_BODY_MAX_BYTES } from '../../observability/telemetry-core.mjs';
+import {
+  createVoiceTelemetryForWrapper as createTelemetryCore,
+  safeAttributes as filterAttributes,
+  type SafeAttributes,
+  type TelemetryClient,
+  type TelemetryOptions,
+} from '../../observability/telemetry-core.ts';
+import { VOICE_SAFE_ATTRIBUTE_KEYS } from '../../observability/safe-attributes.ts';
+export {
+  parseTraceparent,
+  formatTraceparent,
+  TRANSCRIPT_BODY_MAX_BYTES,
+  type SafeAttributeValue,
+  type SafeAttributes,
+  type TelemetryClient,
+  type TelemetryDrop,
+  type TelemetryLogContext,
+  type TelemetryOptions,
+  type TelemetrySpan,
+  type TelemetrySpanOptions,
+  type TelemetryTimeoutOptions,
+  type TraceContext,
+} from '../../observability/telemetry-core.ts';
 export const SAFE_ATTRIBUTE_KEYS = VOICE_SAFE_ATTRIBUTE_KEYS;
 
-/** @param {Record<string, any>} [attributes] */
-export function safeAttributes(attributes = {}) {
+export function safeAttributes(attributes: Record<string, unknown> = {}): SafeAttributes {
   return filterAttributes(attributes, VOICE_SAFE_ATTRIBUTE_KEYS);
 }
 
-/** @param {Parameters<typeof createTelemetryCore>[0]} [options] */
-export function createTelemetry(options = {}) {
+export function createTelemetry(options: TelemetryOptions = {}): TelemetryClient {
   return createTelemetryCore(options);
 }

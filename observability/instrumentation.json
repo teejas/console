@@ -1241,7 +1241,7 @@
       "id": "voice.telemetry.counter",
       "component": "voice.telemetry",
       "kind": "export_primitive",
-      "source": "voice/src/telemetry.mjs",
+      "source": "voice/src/telemetry.ts",
       "status": "covered",
       "scenario": "telemetry-counter",
       "signal": {
@@ -1253,7 +1253,7 @@
       "id": "voice.telemetry.log",
       "component": "voice.telemetry",
       "kind": "export_primitive",
-      "source": "voice/src/telemetry.mjs",
+      "source": "voice/src/telemetry.ts",
       "status": "covered",
       "scenario": "telemetry-log",
       "signal": {
@@ -1265,7 +1265,7 @@
       "id": "voice.telemetry.startSpan",
       "component": "voice.telemetry",
       "kind": "export_primitive",
-      "source": "voice/src/telemetry.mjs",
+      "source": "voice/src/telemetry.ts",
       "status": "covered",
       "scenario": "telemetry-span",
       "signal": {

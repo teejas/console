@@ -243,7 +243,7 @@ processors:
   redaction:
     allow_all_keys: false
     summary: silent
-    # Exact union from safe-attributes.mjs. Never add content keys.
+    # Exact union from safe-attributes.ts. Never add content keys.
     allowed_keys:
       - service.name
       - service.version

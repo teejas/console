@@ -7,7 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parse, stringify } from 'yaml';
-import { COLLECTOR_ALLOWED_KEYS, METRIC_IDENTIFIER_KEYS } from './safe-attributes.mjs';
+import { COLLECTOR_ALLOWED_KEYS, METRIC_IDENTIFIER_KEYS } from './safe-attributes.ts';
 
 const obs = path.dirname(fileURLToPath(import.meta.url)), root = path.dirname(obs);
 const yaml = file => parse(readFileSync(path.join(obs, file), 'utf8'), { version: '1.2' });

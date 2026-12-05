@@ -5,8 +5,8 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { parse } from 'yaml';
 import { SECRET_TOKEN_PATTERNS, SECRET_ALLOWED_VALUES } from '../voice/src/secret-redaction.ts';
-import { TRANSCRIPT_BODY_MAX_BYTES } from '../voice/src/telemetry.mjs';
-import { COLLECTOR_ALLOWED_KEYS, COMMON_SAFE_ATTRIBUTE_KEYS, VOICE_SAFE_ATTRIBUTE_KEYS, ORCH_SAFE_ATTRIBUTE_KEYS, CLAUDE_SAFE_ATTRIBUTE_KEYS, METRIC_IDENTIFIER_KEYS } from './safe-attributes.mjs';
+import { TRANSCRIPT_BODY_MAX_BYTES } from '../voice/src/telemetry.ts';
+import { COLLECTOR_ALLOWED_KEYS, COMMON_SAFE_ATTRIBUTE_KEYS, VOICE_SAFE_ATTRIBUTE_KEYS, ORCH_SAFE_ATTRIBUTE_KEYS, CLAUDE_SAFE_ATTRIBUTE_KEYS, METRIC_IDENTIFIER_KEYS } from './safe-attributes.ts';
 
 const dir = path.dirname(fileURLToPath(import.meta.url));
 
