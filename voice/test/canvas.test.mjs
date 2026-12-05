@@ -455,13 +455,18 @@ test('validateManifest and countWalkthroughRadios enforce schema, size, and radi
   assert.equal(countWalkthroughRadios(trickyHtml), 3);
   assert.equal(countWalkthroughRadios('<p>no radios</p>'), 0);
 
-  // S1 regression: malformed 256 KiB HTML with unterminated openers must scan linearly (< 100 ms each)
-  for (const unit of ['<input ', '<!--', '<script>', '<style>']) {
-    const hostile = unit.repeat(Math.ceil(MAX_RENDER_HTML_BYTES / unit.length)).slice(0, MAX_RENDER_HTML_BYTES);
+  // S1 regression: malformed 256 KiB HTML with unterminated/long openers must scan linearly (< 100 ms each)
+  for (const [label, hostile] of [
+    ['<input ', '<input '.repeat(Math.ceil(MAX_RENDER_HTML_BYTES / 7)).slice(0, MAX_RENDER_HTML_BYTES)],
+    ['<input ...>', `${'<input '.repeat(Math.ceil(MAX_RENDER_HTML_BYTES / 7)).slice(0, MAX_RENDER_HTML_BYTES - 1)}>`],
+    ['<!--', '<!--'.repeat(Math.ceil(MAX_RENDER_HTML_BYTES / 4)).slice(0, MAX_RENDER_HTML_BYTES)],
+    ['<script>', '<script>'.repeat(Math.ceil(MAX_RENDER_HTML_BYTES / 8)).slice(0, MAX_RENDER_HTML_BYTES)],
+    ['<style>', '<style>'.repeat(Math.ceil(MAX_RENDER_HTML_BYTES / 7)).slice(0, MAX_RENDER_HTML_BYTES)],
+  ]) {
     const start = performance.now();
     assert.equal(countWalkthroughRadios(hostile), 0);
     const elapsedMs = performance.now() - start;
-    assert.ok(elapsedMs < 100, `countWalkthroughRadios(${JSON.stringify(unit)}) took ${elapsedMs.toFixed(1)} ms`);
+    assert.ok(elapsedMs < 100, `countWalkthroughRadios(${label}) took ${elapsedMs.toFixed(1)} ms`);
   }
 
   // Valid manifest with optional title, empty narration, and empty facts

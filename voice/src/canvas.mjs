@@ -176,6 +176,7 @@ function findClosingTag(lower, closePrefix, fromIndex) {
 
 function scanInputTag(html, lower, start) {
   const len = html.length;
+  if (html.indexOf('>', start) === -1) return { closed: false, nextIndex: len, typeVal: null, classVal: null };
   let i = start;
   let typeVal = null;
   let classVal = null;
@@ -194,11 +195,11 @@ function scanInputTag(html, lower, start) {
       if (ch <= 32 || ch === 61 || ch === 62 || ch === 47 || ch === 34 || ch === 39) break;
       i += 1;
     }
-    if (i === nameStart) {
+    const nameEnd = i;
+    if (nameEnd === nameStart) {
       i += 1;
       continue;
     }
-    const name = lower.slice(nameStart, i);
 
     while (i < len && html.charCodeAt(i) <= 32) i += 1;
     if (i < len && html.charCodeAt(i) === 61) {
@@ -217,8 +218,9 @@ function scanInputTag(html, lower, start) {
         while (i < len && html.charCodeAt(i) > 32 && html.charCodeAt(i) !== 62) i += 1;
         value = html.slice(valStart, i);
       }
-      if (name === 'type' && typeVal === null) typeVal = value;
-      else if (name === 'class' && classVal === null) classVal = value;
+      const nameLen = nameEnd - nameStart;
+      if (nameLen === 4 && typeVal === null && lower.slice(nameStart, nameEnd) === 'type') typeVal = value;
+      else if (nameLen === 5 && classVal === null && lower.slice(nameStart, nameEnd) === 'class') classVal = value;
     }
   }
   return { closed: false, nextIndex: len, typeVal, classVal };
