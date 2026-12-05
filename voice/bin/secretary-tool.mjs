@@ -85,7 +85,7 @@ export async function readNotes(file) {
     return (await fd.readFile('utf8'));
   } finally { await fd.close(); }
 }
-export async function secretaryTool(argv, { env = process.env, execImpl = exec, tailImpl = transcriptTail, readNotesImpl = readNotes } = {}) {
+export async function secretaryTool(argv, { env = process.env, execImpl = exec, tailImpl = transcriptTail, readNotesImpl = readNotes, now = Date.now } = {}) {
   if (!argv.length || (argv.length === 1 && argv[0] === '--help')) return usage;
   const [command, ...args] = argv;
   let parsed, values;
@@ -146,7 +146,7 @@ export async function secretaryTool(argv, { env = process.env, execImpl = exec, 
   if (api === 'queue') return todoit('queue', { limit: 10 });
   if (api === 'add') {
     const { when, ...fields } = values;
-    return todoit('add', { kind: 'todo', ...fields, due: when || 'today' });
+    return todoit('add', { kind: 'todo', ...fields, due: when || (new Date(now()).getHours() < 17 ? 'today' : 'tomorrow') });
   }
   if (values.status) return todoit('complete', { id: values.id, done: values.status === 'done' });
   const { when, ...fields } = values;

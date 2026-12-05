@@ -108,3 +108,29 @@ test('source errors expose safe reason codes without stderr, arguments or paths'
   }
   assert.equal(toolErrorCode(new Error('private')), 'request_failed');
 });
+
+
+test('todoit additions default to today before 17:00 local and tomorrow from 17:00', async () => {
+  for (const [hour, minute, second, ms, due] of [
+    [0, 0, 0, 0, 'today'], [16, 59, 59, 999, 'today'],
+    [17, 0, 0, 0, 'tomorrow'], [23, 59, 59, 999, 'tomorrow'],
+  ]) {
+    const calls = [];
+    await secretaryTool(['todoit-add', '--title', 'Synthetic evening task'], {
+      env: {}, now: () => new Date(2026, 11, 4, hour, minute, second, ms).getTime(),
+      execImpl: async (bin, args, options) => { calls.push({ bin, args }); assert.equal(options.shell, false); return { stdout: '{}' }; },
+    });
+    assert.equal(calls.length, 1); assert.equal(calls[0].bin, 'todoit');
+    assert.deepEqual(calls[0].args.slice(0, 2), ['api', 'add']);
+    assert.deepEqual(JSON.parse(calls[0].args[2]), { kind: 'todo', title: 'Synthetic evening task', due });
+  }
+});
+
+test('an explicit todoit due date is preserved without consulting the default clock', async () => {
+  let payload;
+  await secretaryTool(['todoit-add', '--title', 'Synthetic scheduled task', '--when', 'Friday'], {
+    env: {}, now: () => assert.fail('explicit due date must not use the default clock'),
+    execImpl: async (_bin, args) => { payload = JSON.parse(args[2]); return { stdout: '{}' }; },
+  });
+  assert.equal(payload.due, 'Friday');
+});
