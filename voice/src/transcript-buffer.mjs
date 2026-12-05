@@ -74,7 +74,7 @@ export class TranscriptBuffer {
   }
 
   assembleForDelegation(offsetMs, { lookbackMs = Infinity, afterMs = -Infinity, includeUserTurns = false,
-    maxWindowMs = this.maxWindowMs, canvasTitles = [] } = {}) {
+    maxWindowMs = this.maxWindowMs } = {}) {
     if (!Number.isFinite(offsetMs) || (lookbackMs !== Infinity && !Number.isFinite(lookbackMs)) || lookbackMs < 0
         || (afterMs !== -Infinity && !Number.isFinite(afterMs))) {
       throw new RangeError('Invalid transcript assembly window');
@@ -111,7 +111,7 @@ export class TranscriptBuffer {
     const echoed = new Set();
     if (this.canvasTainted) {
       for (const turn of candidates) {
-        if (isPureCanvasCommand(turn.text, canvasTitles)) continue;
+        if (isPureCanvasCommand(turn.text)) continue;
         const narration = segments.filter(out => out.source === 'narration' && turn.segments.some(input =>
           input.endMs >= out.startMs - 200 && input.startMs <= out.endMs + 3000));
         const tokens = answerTokens(turn.text), outputTokens = new Set(answerTokens(segmentText(narration)));

@@ -242,8 +242,6 @@ export class VoiceBridge {
     this.emptyDelegations = 0; this.transcriptRejectReasons = new Set();
     /** @type {import('./canvas-context.ts').CanvasContextMetadata | null} */
     this.canvasContext = null;
-    /** @type {string[]} */
-    this.canvasTitles = [];
     /** @type {{ seq: number, text: string, expiresAtMs: number } | null} */
     this.echoCaption = null;
     this.echoCaptionSeq = 0; this.reportedEchoSeqs = new Set();
@@ -258,7 +256,6 @@ export class VoiceBridge {
   onCanvasState(state, manifest = null) {
     this.canvasContext = canvasContextMetadata({ id: state?.activeCanvasId, page: state?.page,
       total: manifest?.pages?.length, tainted: this.canvasTainted });
-    this.canvasTitles = manifest?.pages?.map(page => page.title) ?? [];
   }
 
   // All future narrator sends must enter here, before emit can synchronously
@@ -633,7 +630,7 @@ export class VoiceBridge {
   speech(pending) {
     const speech = this.transcript.assembleForDelegation(pending.offsetMs,
       { afterMs: Math.max(pending.afterMs, this.consumedThroughMs), includeUserTurns: true,
-        maxWindowMs: pending.settings?.transcriptWindowMs, canvasTitles: this.canvasTitles });
+        maxWindowMs: pending.settings?.transcriptWindowMs });
     if (speech.echoDroppedSeqs?.some(seq => !this.reportedEchoSeqs.has(seq))) {
       for (const seq of speech.echoDroppedSeqs) this.reportedEchoSeqs.add(seq);
       // Only retained transcript seqs can recur; bound the caption dedup cache.
