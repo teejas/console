@@ -1743,3 +1743,49 @@ test('queuing a delayed grounded receipt does not erase its already armed handof
   f.bridge.onAudioActivity({ role: 'user', active: false }); f.time.advance(1500);
   assert.match(f.events[0].content, /couldn't confirm that hand-off was recorded/);
 });
+
+test('bridge.record mirrors lifecycle events to OTLP with N5 error_class rules, sideband counter, and OTLP-only superseded', () => {
+  const telemetry = telemetryProbe();
+  const f = fixture({
+    telemetry,
+    transport: request => {
+      request.onProgress?.({ phase: 'blocked', kind: 'permission' });
+      return { status: 'sent' };
+    },
+  });
+  const req = ask(f, 'Check deploy status?', 'd-n5', 1000);
+  f.bridge.onHookReply({ id: req.requestId, message: 'Deploy is healthy.' });
+  // N5: request.finished has details.outcome = 'answered', which must NEVER become error_class.
+  const finished = telemetry.logs.find(([name]) => name === 'request.finished');
+  assert.ok(finished);
+  assert.equal(finished[1].error_class, undefined);
+  assert.equal(finished[1]['voice.request_id'], req.requestId);
+  // blocked maps details.kind -> error_class.
+  const blocked = telemetry.logs.find(([name]) => name === 'blocked');
+  assert.ok(blocked);
+  assert.equal(blocked[1].error_class, 'permission');
+  // reply_draining is emitted by recordReplyEvent as reply.draining, NOT double-emitted as reply_draining.
+  f.time.advance(2500);
+  assert.ok(telemetry.logs.some(([name]) => name === 'reply.draining'));
+  assert.equal(telemetry.logs.some(([name]) => name === 'reply_draining'), false);
+  // sideband_send_failed emits both log and counter.
+  const origSend = f.bridge.sendSideband;
+  f.bridge.sendSideband = () => { throw new Error('ws down'); };
+  f.bridge.emit('session.thinking.append', null, 'Ping');
+  f.bridge.sendSideband = origSend;
+  assert.ok(telemetry.logs.some(([name]) => name === 'sideband_send_failed'));
+  assert.ok(telemetry.counters.some(([name]) => name === 'sideband_send_failed'));
+  // superseded emits OTLP-only log without adding a JSONL superseded row.
+  const req2 = ask(f, 'Start another check', 'd-sup', 4000);
+  f.bridge.retire('superseded');
+  assert.ok(telemetry.logs.some(([name, attrs]) => name === 'superseded' && attrs['voice.request_id'] === req2.requestId));
+  assert.equal(f.logs.some(row => row.event === 'superseded'), false);
+  // question.completed omits error_class on answered and sets it on non-answered.
+  f.bridge.questions.start({ sessionId: 's', terminalId: 't', interactivePid: 1, toolUseId: 'tu-1', questionsHash: 'a'.repeat(64), voiceRequestId: 'v-q-1' },
+    [{ header: 'Go', question: 'Proceed?', options: [{ label: 'Yes', description: 'Run' }, { label: 'No', description: 'Stop' }] }], 10_000);
+  f.bridge.questions.cancel('timeout');
+  const qLog = telemetry.logs.find(([name]) => name === 'question.completed');
+  assert.ok(qLog);
+  assert.equal(qLog[1].error_class, 'timeout');
+  assert.equal(qLog[1]['voice.request_id'], 'v-q-1');
+});

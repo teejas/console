@@ -474,6 +474,7 @@ export class CanvasStore {
     maxCanvases = MAX_OPEN_CANVASES,
     rateLimit = {},
     stateRateLimit = {},
+    telemetry = null,
     initialize = true,
   }) {
     if (!stateDir) throw new Error('CanvasStore requires stateDir');
@@ -482,6 +483,7 @@ export class CanvasStore {
     this.now = now;
     this.ttlMs = ttlMs;
     this.maxCanvases = maxCanvases;
+    this.telemetry = telemetry;
     this.rateLimiter = new TokenBucket({ ...rateLimit, now });
     this.stateRateLimiter = new TokenBucket({
       burst: STATE_RATE_LIMIT_BURST,
@@ -585,6 +587,7 @@ export class CanvasStore {
   }
 
   emit(event, data) {
+    this.telemetry?.log?.(`canvas.${event.replace(/-/g, '_')}`, { 'queue.depth': this.canvases.size });
     for (const listener of this.listeners) {
       try { listener({ event, data }); } catch {}
     }

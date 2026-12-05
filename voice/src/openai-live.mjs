@@ -8,6 +8,7 @@ export class UpstreamError extends Error {
     super(safeMessage);
     this.name = 'UpstreamError';
     this.status = status;
+    this.errorClass = details.errorClass;
     Object.assign(this, details);
   }
 
@@ -87,15 +88,15 @@ export async function createLiveWebRTCSession({ apiKey, mode, sdp, config, fetch
 }
 
 export function attachSideband({ sessionId, apiKey, onEvent = () => {}, onClose = () => {},
-  onError = () => {}, onAudioActivity = null, WebSocketImpl = WebSocket, sessionStarted = false }) {
+  onError = () => {}, onParseError = (_errorClass) => {}, onAudioActivity = null, WebSocketImpl = WebSocket, sessionStarted = false }) {
   const socket = new WebSocketImpl(`wss://api.openai.com/v1/live/sessions/${encodeURIComponent(sessionId)}/attach`,
     { headers: { Authorization: `Bearer ${apiKey}` } });
   let opened = false, started = sessionStarted, disposed = false, closed = false, closing = false, closeSent = false;
   const seen = new Set();
   let readyResolve, readyReject;
   const ready = new Promise((resolve, reject) => { readyResolve = resolve; readyReject = reject; });
-  const failure = () => new UpstreamError(502, 'Voice sideband connection failed');
-  const timer = setTimeout(() => { readyReject(failure()); onError(failure()); dispose(); }, 10_000);
+  const failure = (errorClass = 'sideband_ws_error') => new UpstreamError(502, 'Voice sideband connection failed', { errorClass });
+  const timer = setTimeout(() => { const err = failure('sideband_timeout'); readyReject(err); onError(err); dispose(); }, 10_000);
   function send(event) {
     if (disposed || closed || !started || socket.readyState !== 1) return false;
     socket.send(JSON.stringify(event));
@@ -110,14 +111,14 @@ export function attachSideband({ sessionId, apiKey, onEvent = () => {}, onClose 
   function dispose() {
     if (disposed) return;
     disposed = true; clearTimeout(timer);
-    if (!opened) readyReject(failure());
+    if (!opened) readyReject(failure('sideband_disposed'));
     try { socket.close(); } catch {}
   }
   socket.addEventListener('open', () => { opened = true; clearTimeout(timer); readyResolve(); if (closing && started) requestClose(); });
   socket.addEventListener('message', message => {
     if (disposed) return;
     let event;
-    try { event = JSON.parse(message.data); } catch { return; }
+    try { event = JSON.parse(message.data); } catch { onParseError('invalid_json'); return; }
     if (!event || typeof event.type !== 'string') return;
     if (event.type === 'session.input_audio.append' || event.type === 'session.output_audio.delta') {
       if (onAudioActivity) {
@@ -145,11 +146,11 @@ export function attachSideband({ sessionId, apiKey, onEvent = () => {}, onClose 
   });
   socket.addEventListener('error', () => {
     if (disposed) return;
-    clearTimeout(timer); readyReject(failure()); onError(failure());
+    clearTimeout(timer); const err = failure('sideband_ws_error'); readyReject(err); onError(err);
   });
   socket.addEventListener('close', event => {
     clearTimeout(timer);
-    if (!opened) readyReject(failure());
+    if (!opened) readyReject(failure('sideband_ws_error'));
     onClose({ code: event.code });
   });
   return { socket, ready, send, requestClose, dispose };

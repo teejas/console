@@ -97,6 +97,8 @@ test('schema rejects dishonest entries', () => {
     { ...covered, id: 'd', signal: undefined },
     { ...covered, id: 'd' },
     { ...pending, id: 'e', status: 'partial' },
+    { id: 'f', component: 'c', kind: 'k', source: 's', status: 'exempt', reason: 'short' },
+    { id: 'g', component: 'c', kind: 'k', source: 's', status: 'exempt', reason: 'valid long exempt reason', signal: { type: 'log', name: 'x' } },
   ] };
   assert.deepEqual(checkSchema(bad), [
     'entry "a": pending needs a reason',
@@ -104,17 +106,22 @@ test('schema rejects dishonest entries', () => {
     'entry "c": covered needs a known scenario',
     'entry "d": covered needs signal {type, name}',
     'entry "d": duplicate id',
-    'entry "e": status must be covered or pending',
+    'entry "e": status must be covered, pending, or exempt',
+    'entry "f": exempt needs a reason',
+    'entry "g": exempt must not claim a scenario, signal, or target',
   ]);
   assert.deepEqual(checkSchema(manifest), []);
 });
 
-test('covered-to-pending downgrades and covered removals fail unless acknowledged', () => {
+test('covered-to-pending/exempt downgrades and covered removals fail unless acknowledged', () => {
   const points = enumerateAll({ executor });
   const id = manifest.entries.find(e => e.status === 'covered').id;
   const downgraded = { ...manifest, entries: manifest.entries.map(e => e.id === id
     ? { id, component: e.component, kind: e.kind, source: e.source, status: 'pending', reason: 'temporarily unwired' } : e) };
   assert.deepEqual(checkDowngrades(manifest, downgraded, points), [`downgrade covered -> pending: ${id}`]);
+  const exempted = { ...manifest, entries: manifest.entries.map(e => e.id === id
+    ? { id, component: e.component, kind: e.kind, source: e.source, status: 'exempt', reason: 'trying to bypass ratchet' } : e) };
+  assert.deepEqual(checkDowngrades(manifest, exempted, points), [`downgrade covered -> exempt: ${id}`]);
   const removed = { ...manifest, entries: manifest.entries.filter(e => e.id !== id) };
   assert.deepEqual(checkDowngrades(manifest, removed, points), [`covered entry removed while code still exists: ${id}`]);
   const acknowledged = { ...downgraded, allowed_downgrades: [{ id, reason: 'exporter replaced; tracked separately' }] };

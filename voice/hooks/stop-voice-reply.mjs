@@ -1,4 +1,5 @@
 import { watcherHookContext, mergeHookContext } from '../src/orch-watch.mjs';
+import { emitHookError } from '../src/hook-telemetry.mjs';
 import { pathToFileURL } from 'node:url';
 import { voiceEnv, voiceStateDir } from '../src/config.mjs';
 import { effectiveState, readInbox, sameSession } from '../src/inbox.mjs';
@@ -10,12 +11,14 @@ const failureTypes = new Set(['rate_limit', 'authentication_failed', 'oauth_org_
   'max_output_tokens', 'cloud_credential_error', 'unknown']);
 
 async function stopVoiceOnly({ input, env = process.env, fetchImpl = fetch, now = Date.now,
-  identityImpl = hookIdentity, signal = hookSignal(), ...options }) {
+  identityImpl = hookIdentity, signal = hookSignal(), telemetry = null, ...options }) {
+  let identity = null;
+  let lastRequestId = null;
   try {
     env = voiceEnv(env);
     const hookEvent = input?.hook_event_name;
     if (!isTopLevelHook(input) || !['Stop', 'StopFailure'].includes(hookEvent)) return false;
-    const identity = await withinDeadline(() => identityImpl({ input, env, ...options, signal }), signal);
+    identity = await withinDeadline(() => identityImpl({ input, env, ...options, signal }), signal);
     if (!identity) return false;
     const failed = hookEvent === 'StopFailure';
     let reply = null, answered = false;
@@ -45,6 +48,7 @@ async function stopVoiceOnly({ input, env = process.env, fetchImpl = fetch, now 
       }
     }
     if (reply || updates.length) {
+      lastRequestId = reply?.id ?? updates[0]?.id ?? null;
       const replyBody = reply ? { ...reply, spokenText: spokenReply(reply.message) } : null;
       // Existing orch hooks must still speak to a pre-Phase-2 server during pull.
       const payload = env.VOICE_ORCH_TERMINAL !== 'secretary' && replyBody && !updates.length
@@ -52,17 +56,26 @@ async function stopVoiceOnly({ input, env = process.env, fetchImpl = fetch, now 
         : { ...identity, hookEvent, orch_session_id: input.session_id, ...(replyBody ? { reply: replyBody } : {}), updates };
       const result = await hookPost('stop', payload, { env, fetchImpl, signal });
       answered = result.ok;
+      if (!result.ok) {
+        await emitHookError({ errorClass: 'stop_post_failed', identity, requestId: lastRequestId, env, telemetry, now });
+      }
     }
     if (!failed && !input.stop_hook_active && pendingFlag(env)) {
       const result = await hookPost('claim', { ...identity, hookEvent: 'Stop' }, { env, fetchImpl, signal });
       if (result.ok && result.entry) return reminder(result.entry, 'Stop');
+      if (!result.ok) {
+        await emitHookError({ errorClass: 'claim_post_failed', identity, env, telemetry, now });
+      }
       // A successful claim with no entry already recorded Stop idle state on the server.
       if (result.ok && env.VOICE_ORCH_TERMINAL !== 'secretary') return answered;
       // With no continuation, secretary state is the last POST in the hook.
     }
     try { await hookPost('state', { ...identity, hookEvent }, { env, fetchImpl, signal }); } catch {}
     return answered;
-  } catch { return false; }
+  } catch {
+    if (identity) await emitHookError({ errorClass: 'stop_hook_error', identity, requestId: lastRequestId, env, telemetry, now });
+    return false;
+  }
 }
 
 /** @param {any} options */

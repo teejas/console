@@ -6,6 +6,7 @@ import { createJsonlLogger } from '../voice/src/log.mjs';
 import { ORCH_SIGNALS } from '../orch-telemetry/src/telemetry.mjs';
 import { orchLifecycleScenario, orchFaultScenario, watcherStaleScenario } from './orch-scenarios.mjs';
 import { chmodSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { InboxDelivery } from '../voice/src/inbox-delivery.mjs';
 import { SessionSocketTransport } from '../voice/src/session-socket-transport.mjs';
 import { registerSecretarySocket } from '../voice/hooks/register-secretary-socket.mjs';
@@ -28,14 +29,18 @@ import { createAppServer } from '../voice/src/server.mjs';
 import { loadConfig } from '../voice/src/config.mjs';
 import { DEFAULT_SETTINGS } from '../voice/src/settings-schema.mjs';
 import { VoiceInbox, readInbox } from '../voice/src/inbox.mjs';
+import { OrchestratorTransport } from '../voice/src/orchestrator-transport.mjs';
+import { CanvasStore, createCanvasHandler } from '../voice/src/canvas.mjs';
 import { stopVoiceReply } from '../voice/hooks/stop-voice-reply.mjs';
+import { injectVoiceInbox } from '../voice/hooks/inject-voice-inbox.mjs';
+import { voiceAsk } from '../voice/hooks/voice-ask.mjs';
 
 export const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const manifestPath = 'observability/instrumentation.json';
 /**
  * @typedef {{ id: string, component: string, kind: string, source: string }} Point
  * @typedef {{ type: 'span' | 'counter' | 'log', name: string, attributes?: Record<string, string | number | boolean> }} Signal
- * @typedef {Point & { status: 'covered' | 'pending', scenario?: string, signal?: Signal, reason?: string, target?: Signal }} Entry
+ * @typedef {Point & { status: 'covered' | 'pending' | 'exempt', scenario?: string, signal?: Signal, reason?: string, target?: Signal }} Entry
  * @typedef {{ version: number, description?: string, allowed_downgrades?: { id: string, reason: string }[], entries: Entry[] }} Manifest
  * @typedef {{ states: string[], phases: string[], quarantine: string[] }} ExecutorPoints
  * @typedef {{ type: string, name: string | undefined, record: any }} Received
@@ -319,7 +324,10 @@ export function checkSchema(manifest) {
       if (typeof e.reason !== 'string' || e.reason.length < 10) errors.push(`${at}: pending needs a reason`);
       if (e.scenario || e.signal) errors.push(`${at}: pending must not claim a scenario or signal; use target`);
       if (e.target && (!SIGNAL_TYPES.has(e.target.type) || !signalName.test(e.target.name ?? ''))) errors.push(`${at}: invalid target`);
-    } else errors.push(`${at}: status must be covered or pending`);
+    } else if (e.status === 'exempt') {
+      if (typeof e.reason !== 'string' || e.reason.length < 10) errors.push(`${at}: exempt needs a reason`);
+      if (e.scenario || e.signal || e.target) errors.push(`${at}: exempt must not claim a scenario, signal, or target`);
+    } else errors.push(`${at}: status must be covered, pending, or exempt`);
   }
   for (const d of manifest.allowed_downgrades ?? []) {
     if (typeof d?.id !== 'string' || typeof d?.reason !== 'string' || d.reason.length < 10) errors.push('allowed_downgrades needs {id, reason}');
@@ -355,7 +363,7 @@ export function checkDowngrades(base, current, points) {
   for (const e of base.entries ?? []) {
     if (e.status !== 'covered' || allowed.has(e.id)) continue;
     const after = now.get(e.id);
-    if (after?.status === 'pending') errors.push(`downgrade covered -> pending: ${e.id}`);
+    if (after?.status === 'pending' || after?.status === 'exempt') errors.push(`downgrade covered -> ${after.status}: ${e.id}`);
     else if (!after && live.has(e.id)) errors.push(`covered entry removed while code still exists: ${e.id}`);
   }
   return errors;
@@ -831,6 +839,265 @@ async function serverCrashScenario(env) {
   }
 }
 
+/** @param {NodeJS.ProcessEnv} env */
+async function sessionLifecycleScenario(env) {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'console-monitoring-session-'));
+  const token = 'fake-monitoring-session-token';
+  writeFileSync(path.join(stateDir, 'hook-token'), token, { mode: 0o600 });
+  const identity = { sessionId: 'fake-orch-session', terminalId: 'fake-terminal', interactivePid: process.pid };
+  let sessionCount = 0;
+  let autoClose = true;
+  /** @type {any} */
+  let socket;
+  class FakeSideband extends EventTarget {
+    readyState = 0;
+    constructor() {
+      super(); socket = this;
+      queueMicrotask(() => { this.readyState = 1; this.dispatchEvent(new Event('open')); this.emit({ type: 'session.started' }); });
+    }
+    emit(event) { this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(event) })); }
+    emitRaw(text) { this.dispatchEvent(new MessageEvent('message', { data: text })); }
+    send(text) {
+      if (JSON.parse(text).type === 'session.close' && autoClose) {
+        queueMicrotask(() => this.emit({ type: 'session.closed', reason: 'close_requested', usage: { seconds: 30 } }));
+      }
+    }
+    close() { this.readyState = 3; }
+  }
+  const telemetry = createTelemetry({ env });
+  const server = createAppServer({
+    readManagedTerminalsImpl: async () => [],
+    config: { ...loadConfig({ PORT: '0', VOICE_MODE: 'client', VOICE_STATE_DIR: stateDir,
+      VOICE_SETTINGS_PATH: path.join(stateDir, 'settings.json'), VOICE_ORCH_TERMINAL: 'secretary' }), transcriptGraceMs: 0, transcriptMaxGraceMs: 0 },
+    apiKey: 'fake-monitoring-api-key', hookToken: token, telemetry,
+    sessionHeartbeatMs: 25, statusRetentionMs: 25, closeTimeoutMs: 30, closeRetryMs: 1000,
+    WebSocketImpl: /** @type {typeof WebSocket} */ (/** @type {unknown} */ (FakeSideband)),
+    readTargetImpl: async () => ({ state: 'live', address: identity.terminalId, status: { app: 'claude-code', state: 'idle' } }),
+    todoitExecFileImpl: (_bin, _args, _opts, cb) => cb(null, '[]', ''),
+    log: () => {}, readOrchestratorStatus: async () => ({ state: 'idle' }),
+    transport: { send: async () => ({ status: 'sent' }) },
+    fetchImpl: async () => new Response(JSON.stringify({ session: { id: `live_mon_sess_${++sessionCount}` },
+      transport: { type: 'webrtc', sdp: 'v=0\r\ns=fake-answer\r\n' } }), { status: 201 }),
+  });
+  const cleanup = async () => {
+    await server.shutdown();
+    await new Promise(resolve => { server.close(() => resolve(undefined)); server.closeAllConnections(); });
+    rmSync(stateDir, { recursive: true, force: true });
+  };
+  try {
+    server.listen(0, '127.0.0.1'); await once(server, 'listening');
+    const port = /** @type {import('node:net').AddressInfo} */ (server.address()).port;
+    const origin = `http://127.0.0.1:${port}`;
+    // Session 1: open, heartbeat, sideband parse error, hook state transition, clean close, usage, prune.
+    const created1 = await fetch(`${origin}/api/session`, { method: 'POST', headers: { Origin: origin }, body: JSON.stringify({ sdp: 'v=0\r\ns=fake-offer\r\n' }) });
+    assert.equal(created1.status, 201); await created1.arrayBuffer();
+    await new Promise(resolve => setTimeout(resolve, 60));
+    socket.emitRaw('{not-json');
+    await (await fetch(`${origin}/internal/hook/state`, { method: 'POST', headers: { Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ ...identity, hookEvent: 'UserPromptSubmit' }) })).arrayBuffer();
+    await (await fetch(`${origin}/internal/hook/state`, { method: 'POST', headers: { Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ ...identity, hookEvent: 'Stop' }) })).arrayBuffer();
+    await (await fetch(`${origin}/internal/hook/claim`, { method: 'POST', headers: { Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ ...identity, hookEvent: 'Stop' }) })).arrayBuffer();
+    await (await fetch(`${origin}/api/history`)).arrayBuffer();
+    await (await fetch(`${origin}/api/todoit`)).arrayBuffer();
+    // Non-200 checks for quiet routes so every route emits http.request cleanly.
+    for (const quietPath of ['/', '/api/inbox', '/api/assets/version', '/api/assets/events']) {
+      const resp = await fetch(`${origin}${quietPath}`, { method: 'POST', headers: { Origin: origin } });
+      assert.equal(resp.status, 405); await resp.arrayBuffer();
+    }
+    assert.equal((await fetch(`${origin}/api/session/missing/status`)).status, 404);
+    assert.equal((await fetch(`${origin}/internal/hook/state`, { method: 'POST', body: '{}' })).status, 403);
+    const closed1 = await fetch(`${origin}/api/session/live_mon_sess_1/close`, { method: 'POST', headers: { Origin: origin } });
+    assert.equal(closed1.status, 200); await closed1.arrayBuffer();
+    await new Promise(resolve => setTimeout(resolve, 50));
+
+    // Session 2: sideband error + unconfirmed close.
+    autoClose = false;
+    const created2 = await fetch(`${origin}/api/session`, { method: 'POST', headers: { Origin: origin }, body: JSON.stringify({ sdp: 'v=0\r\ns=fake-offer\r\n' }) });
+    assert.equal(created2.status, 201); await created2.arrayBuffer();
+    socket.dispatchEvent(new Event('error'));
+    await new Promise(resolve => setTimeout(resolve, 80));
+    await telemetry.flush();
+    return cleanup;
+  } catch (error) { await cleanup(); throw error; }
+}
+
+/** @param {NodeJS.ProcessEnv} env */
+async function bridgeEventsScenario(env) {
+  const telemetry = createTelemetry({ env });
+  let now = 1000;
+  let throwSideband = false;
+  let writePendingCalls = 0;
+  let throwClearPending = true;
+  /** @type {(() => void)[]} */
+  const dueTimers = [];
+  const bridge = new VoiceBridge(/** @type {any} */ ({
+    sessionId: 'fake-bridge-events', telemetry, now: () => now, config: { sessionStartMs: 0, transcriptGraceMs: 0, transcriptMaxGraceMs: 0 },
+    setTimer: (fn, ms) => { if (ms === 0) dueTimers.push(fn); return fn; }, clearTimer: fn => { const i = dueTimers.indexOf(fn); if (i >= 0) dueTimers.splice(i, 1); },
+    writePendingRequest: () => { if (++writePendingCalls >= 2) throw new Error('write fail'); },
+    clearPendingRequest: () => { if (throwClearPending) throw new Error('clear fail'); },
+    sendSideband: () => { if (throwSideband) throw new Error('sideband fail'); },
+    sendToOrchestrator: request => {
+      request.onProgress?.({ phase: 'blocked', kind: 'permission' });
+      return { status: 'busy', reason: 'working', completion: Promise.resolve({ status: 'sent' }) };
+    },
+  }));
+  const runZeroTimers = () => { while (dueTimers.length) dueTimers.shift()(); };
+  // transcript_rejected + empty_transcript + transcript_stalled (fires on 3rd empty delegation)
+  bridge.onSidebandEvent({ type: 'session.input_transcript.delta', event_id: 'bad-ts', start_ms: -1, end_ms: 10, delta: 'bad' });
+  bridge.dispatch({ delegationId: 'd-empty-1', offsetMs: 0, afterMs: -Infinity, settings: DEFAULT_SETTINGS });
+  bridge.dispatch({ delegationId: 'd-empty-2', offsetMs: 100, afterMs: -Infinity, settings: DEFAULT_SETTINGS });
+  bridge.dispatch({ delegationId: 'd-empty-3', offsetMs: 150, afterMs: -Infinity, settings: DEFAULT_SETTINGS });
+  // delegation_received -> sent, busy, blocked, pending_write_failed, follow_up_queued, hook_rejected, withdrawn, pending_clear_failed, sideband_send_failed
+  bridge.onSidebandEvent({ type: 'session.input_transcript.delta', event_id: 'u1', start_ms: 100, end_ms: 200, delta: 'Check build status.' });
+  bridge.onSidebandEvent({ type: 'session.delegation.created', event_id: 'del1', offset_ms: 200, delegation: { id: 'del1', target: 'client' } });
+  runZeroTimers();
+  await new Promise(resolve => setImmediate(resolve));
+  bridge.onSidebandEvent({ type: 'session.input_transcript.delta', event_id: 'u2', start_ms: 300, end_ms: 400, delta: 'Also check logs.' });
+  bridge.onSidebandEvent({ type: 'session.delegation.created', event_id: 'del2', offset_ms: 400, delegation: { id: 'del2', target: 'client' } });
+  runZeroTimers();
+  bridge.onHookReply({ id: 'v-unknown', message: 'Unknown reply.' });
+  bridge.onSidebandEvent({ type: 'session.input_transcript.delta', event_id: 'u3', start_ms: 500, end_ms: 600, delta: 'Never mind.' });
+  bridge.onSidebandEvent({ type: 'session.delegation.created', event_id: 'del3', offset_ms: 600, delegation: { id: 'del3', target: 'client' } });
+  runZeroTimers();
+  throwSideband = true;
+  bridge.emit('session.thinking.append', null, 'Synthetic ping');
+  throwSideband = false;
+  // question.completed
+  bridge.questions.start({ sessionId: 's', terminalId: 't', interactivePid: 42, toolUseId: 'tu1', questionsHash: 'a'.repeat(64), voiceRequestId: 'v-q1' },
+    [{ header: 'Deploy', question: 'Ship now?', options: [{ label: 'Yes', description: 'Go' }, { label: 'No', description: 'Hold' }] }], 10_000);
+  bridge.questions.cancel('declined');
+  await telemetry.flush();
+  return async () => { bridge.onSidebandEvent({ type: 'session.closed' }); await telemetry.close(); };
+}
+
+/** @param {NodeJS.ProcessEnv} env */
+async function inboxTransportScenario(env) {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'console-monitoring-inbox-'));
+  const telemetry = createTelemetry({ env });
+  let now = 1000;
+  const inbox = new VoiceInbox({ stateDir, now: () => now, telemetry });
+  let step = 0;
+  const transport = new OrchestratorTransport({
+    telemetry,
+    execFileImpl: /** @type {any} */ ((_bin, args, _opts, cb) => {
+      if (args[0] === 'get') {
+        step++;
+        if (step === 1) return cb(null, JSON.stringify({ state: 'live', status: { app: 'claude-code', state: 'working' } }), '');
+        if (step === 2) return cb(null, JSON.stringify({ state: 'live', status: { app: 'claude-code', state: 'blocked', kind: 'permission' } }), '');
+        return cb(null, JSON.stringify({ state: 'live', status: { app: 'claude-code', state: 'idle' } }), '');
+      }
+      if (step === 3) return cb(null, JSON.stringify({ turn: 1 }), '');
+      const err = Object.assign(new Error('timeout'), { killed: true, code: 'ETIMEDOUT' });
+      cb(err, '', '');
+    }),
+  });
+  /** @type {(() => void) | null} */
+  let timerFn = null;
+  const delivery = new InboxDelivery({
+    inbox, transport, telemetry, now: () => now,
+    getSettings: () => ({ ...DEFAULT_SETTINGS, orchTransport: 'hc', ackWaitMs: 50 }),
+    setTimer: fn => { timerFn = fn; return 1; }, clearTimer: () => {},
+  });
+  try {
+    const id = 'v-inbox-1';
+    inbox.create({ id, sessionId: 'call', targetName: 'orch', transcript: 'Fake request' });
+    await delivery.poll(); // busy -> transport.busy + inbox.delivery.requeued
+    await delivery.poll(); // blocked -> transport.blocked + inbox.delivery.requeued
+    await delivery.poll(); // sent -> transport.sending + transport.sent + inbox.delivered + orch.delivery
+    inbox.ack(id, { sessionId: 'orch-s', terminalId: 'orch', interactivePid: 42 });
+    inbox.answer(id, { replyText: 'Done', spokenText: 'Done' });
+    // Second request: unconfirmed -> withdrawn
+    inbox.create({ id: 'v-inbox-2', sessionId: 'call', targetName: 'orch', transcript: 'Timeout request' });
+    const unconfirmedPoll = delivery.poll();
+    await new Promise(resolve => setTimeout(resolve, 25));
+    if (timerFn) timerFn();
+    await unconfirmedPoll;
+    // Third request: expired
+    inbox.create({ id: 'v-inbox-3', sessionId: 'call', targetName: 'orch', transcript: 'Expire request' });
+    now += DEFAULT_SETTINGS.pendingTtlMs + 1;
+    inbox.expire();
+    await telemetry.flush();
+    return async () => { delivery.close(); await telemetry.close(); rmSync(stateDir, { recursive: true, force: true }); };
+  } catch (error) { delivery.close(); await telemetry.close(); rmSync(stateDir, { recursive: true, force: true }); throw error; }
+}
+
+/** @param {NodeJS.ProcessEnv} env */
+async function settingsCanvasHooksScenario(env) {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'console-monitoring-sc-'));
+  const token = 'fake-monitoring-sc-token';
+  writeFileSync(path.join(stateDir, 'hook-token'), token, { mode: 0o600 });
+  writeFileSync(path.join(stateDir, 'canvas-token'), token, { mode: 0o600 });
+  const identity = { sessionId: 'fake-orch-session', terminalId: 'fake-terminal', interactivePid: process.pid };
+  const telemetry = createTelemetry({ env });
+  const canvasStore = new CanvasStore({ stateDir, telemetry, initialize: false });
+  const server = createAppServer({
+    readManagedTerminalsImpl: async () => [],
+    config: loadConfig({ PORT: '0', VOICE_MODE: 'client', VOICE_STATE_DIR: stateDir,
+      VOICE_SETTINGS_PATH: path.join(stateDir, 'settings.json'), VOICE_ORCH_TERMINAL: 'secretary' }),
+    apiKey: 'fake-monitoring-api-key', hookToken: token, canvasToken: token, canvasStore, telemetry, log: () => {},
+    readTargetImpl: async () => ({ state: 'live', address: identity.terminalId, status: { app: 'claude-code', state: 'idle' } }),
+    transport: { send: async () => ({ status: 'sent' }) },
+  });
+  const actionHandler = createCanvasHandler({ store: canvasStore, canvasToken: token, heartbeatMs: 0,
+    actionSink: async () => ({ ok: true }), authorizeClient: () => ({ ok: true }) });
+  const actionServer = http.createServer((req, res) => { void actionHandler.handleRequest(req, res, new URL(req.url, 'http://localhost').pathname); });
+  const cleanup = async () => {
+    actionHandler.closeAllStreams();
+    if (actionServer.listening) await new Promise(resolve => { actionServer.close(() => resolve(undefined)); actionServer.closeAllConnections(); });
+    await server.shutdown();
+    await new Promise(resolve => { server.close(() => resolve(undefined)); server.closeAllConnections(); });
+    rmSync(stateDir, { recursive: true, force: true });
+  };
+  try {
+    server.listen(0, '127.0.0.1'); await once(server, 'listening');
+    actionServer.listen(0, '127.0.0.1'); await once(actionServer, 'listening');
+    const port = /** @type {import('node:net').AddressInfo} */ (server.address()).port;
+    const actionPort = /** @type {import('node:net').AddressInfo} */ (actionServer.address()).port;
+    const origin = `http://127.0.0.1:${port}`;
+    // Settings changed + rejected
+    assert.equal((await fetch(`${origin}/api/settings`, { method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ answerTimeoutMs: 65_000 }) })).status, 200);
+    assert.equal((await fetch(`${origin}/api/settings`, { method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ answerTimeoutMs: -1 }) })).status, 400);
+    // Canvas routes + all 4 canvas events
+    const hAuth = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+    assert.equal((await fetch(`${origin}/internal/canvas/render`, { method: 'POST', headers: hAuth,
+      body: JSON.stringify({ id: 'mon-c1', title: 'Monitor', html: '<p>Synthetic</p>' }) })).status, 200);
+    assert.equal((await fetch(`${origin}/internal/canvas/set-data`, { method: 'POST', headers: hAuth,
+      body: JSON.stringify({ id: 'mon-c1', data: { count: 1 } }) })).status, 200);
+    assert.equal((await fetch(`${origin}/internal/canvas`, { headers: { Authorization: `Bearer ${token}` } })).status, 200);
+    assert.equal((await fetch(`${origin}/api/canvas`)).status, 200);
+    assert.equal((await fetch(`${origin}/api/canvas/state`, { method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 'mon-c1', htmlRevision: 1, page: null, navSeq: 1, autoNarrate: false }) })).status, 200);
+    assert.equal((await fetch(`${origin}/api/canvas/mon-c1/action`, { method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'send_to_orch', payload: { ok: true }, htmlRevision: 1, nonce: randomUUID() }) })).status, 503);
+    assert.equal((await fetch(`http://127.0.0.1:${actionPort}/api/canvas/mon-c1/action`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'send_to_orch', payload: { ok: true }, htmlRevision: 1, nonce: randomUUID() }) })).status, 200);
+    assert.equal((await fetch(`${origin}/internal/canvas/action-status`, { method: 'POST', headers: hAuth,
+      body: JSON.stringify({ canvasId: 'mon-c1', actionId: 'act_missing', status: 'delivered' }) })).status, 400);
+    await new Promise((resolve, reject) => {
+      const req = http.get({ host: '127.0.0.1', port, path: '/api/canvas/events', headers: { Host: 'evil.example' } }, res => {
+        res.resume(); res.once('end', () => { assert.equal(res.statusCode, 403); resolve(undefined); });
+      });
+      req.once('error', reject);
+    });
+    assert.equal((await fetch(`${origin}/internal/canvas/close`, { method: 'POST', headers: hAuth,
+      body: JSON.stringify({ id: 'mon-c1' }) })).status, 200);
+    // Question endpoints + voiceAsk hook + injectVoiceInbox hook
+    const qInput = { session_id: identity.sessionId, hook_event_name: 'PreToolUse', tool_name: 'AskUserQuestion', tool_use_id: 'tu-mon',
+      tool_input: { questions: [{ header: 'Ship', question: 'Deploy now?', multiSelect: false, options: [{ label: 'Yes', description: 'Go' }, { label: 'No', description: 'Hold' }] }] } };
+    await voiceAsk({ input: qInput, env: { ...env, VOICE_STATE_DIR: stateDir, PORT: String(port) }, identityImpl: async () => identity });
+    assert.equal((await fetch(`${origin}/internal/question/q-00000000-0000-4000-8000-000000000001/wait`, { method: 'POST', headers: hAuth,
+      body: JSON.stringify({ ...identity, hookEvent: 'PreToolUse', toolName: 'AskUserQuestion', toolUseId: 'tu-mon', questionsHash: 'a'.repeat(64) }) })).status, 409);
+    await injectVoiceInbox({ input: { session_id: identity.sessionId, hook_event_name: 'UserPromptSubmit', prompt: '[voice:v-missing] hi' },
+      env: { ...env, VOICE_STATE_DIR: stateDir, PORT: String(port) }, identityImpl: async () => identity });
+    await telemetry.flush();
+    return cleanup;
+  } catch (error) { await cleanup(); throw error; }
+}
+
 // Each scenario drives real code with the given environment.
 /** @type {Record<string, (env: NodeJS.ProcessEnv) => void | (() => void | Promise<void>) | Promise<void | (() => void | Promise<void>)>>} */
 export const scenarios = {
@@ -845,6 +1112,10 @@ export const scenarios = {
   'watcher-stale': env => watcherStaleScenario(env),
   'voice-server-lifecycle': env => serverLifecycleScenario(env),
   'voice-server-crash': env => serverCrashScenario(env),
+  'voice-session-lifecycle': env => sessionLifecycleScenario(env),
+  'voice-bridge-events': env => bridgeEventsScenario(env),
+  'voice-inbox-transport': env => inboxTransportScenario(env),
+  'voice-settings-canvas-hooks': env => settingsCanvasHooksScenario(env),
   'voice-tailnet-auth-denied': env => tailnetScenario(env, 'denied'),
   'voice-tailnet-whois-failed': env => tailnetScenario(env, 'failed'),
   'voice-tls-cert-expiring': env => tailnetScenario(env, 'expiring'),
@@ -934,7 +1205,8 @@ export async function run({ env = process.env } = {}) {
     errors.push(...results.filter(r => !r.ok).map(r => `${r.id}: ${r.error}`));
   } finally { await receiver.close(); }
   const covered = manifest.entries.filter(e => e.status === 'covered').length;
-  return { covered, total: manifest.entries.length, enumerated: points.length, baseRef: base.ref, baseNote: base.note, errors, points, manifest };
+  const exempt = manifest.entries.filter(e => e.status === 'exempt').length;
+  return { covered, exempt, total: manifest.entries.length, enumerated: points.length, baseRef: base.ref, baseNote: base.note, errors, points, manifest };
 }
 
 /** @param {string[]} argv */
@@ -950,14 +1222,20 @@ async function main(argv) {
   const result = await run();
   const byComponent = new Map();
   for (const e of result.manifest.entries) {
-    const c = byComponent.get(e.component) ?? { covered: 0, total: 0 };
-    c.total++; if (e.status === 'covered') c.covered++;
+    const c = byComponent.get(e.component) ?? { covered: 0, total: 0, exempt: 0 };
+    if (e.status === 'exempt') { c.exempt++; }
+    else { c.total++; if (e.status === 'covered') c.covered++; }
     byComponent.set(e.component, c);
   }
-  for (const [name, c] of [...byComponent].sort()) process.stdout.write(`${name.padEnd(22)} ${c.covered}/${c.total}\n`);
+  for (const [name, c] of [...byComponent].sort()) {
+    const suffix = c.exempt ? ` (${c.exempt} exempt)` : '';
+    process.stdout.write(`${name.padEnd(22)} ${c.covered}/${c.total}${suffix}\n`);
+  }
   process.stdout.write(`downgrade baseline: ${result.baseNote}\n`);
-  const percent = result.total ? (100 * result.covered / result.total).toFixed(2) : '0.00';
-  process.stdout.write(`monitoring coverage: ${result.covered}/${result.total} covered (${percent}%)\n`);
+  const activeTotal = result.total - result.exempt;
+  const percent = activeTotal ? (100 * result.covered / activeTotal).toFixed(2) : '0.00';
+  const exemptNote = result.exempt ? `, ${result.exempt} exempt` : '';
+  process.stdout.write(`monitoring coverage: ${result.covered}/${activeTotal} covered (${percent}%${exemptNote})\n`);
   for (const e of result.errors) process.stderr.write(`FAIL ${e}\n`);
   if (result.errors.length) process.exitCode = 1;
 }

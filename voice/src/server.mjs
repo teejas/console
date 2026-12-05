@@ -154,14 +154,14 @@ export function loadTailnetTlsCredentials(config, { now = Date.now } = {}) {
  * @param {{ config: any, apiKey: string, fetchImpl?: typeof fetch, WebSocketImpl?: typeof WebSocket,
  *   transport?: any, bridgeSetTimer?: any, bridgeClearTimer?: any, hcExecFileImpl?: any, deliverySetTimer?: any, deliveryClearTimer?: any, readTargetImpl?: any, socketTransport?: any, hookToken?: string, canvasToken?: string, canvasStore?: CanvasStore,
  *   todoitExecFileImpl?: any, dashboardAssets?: DashboardAssets, watcherHeartbeatPath?: string, stateDir?: string, now?: () => number,
- *   closeTimeoutMs?: number, closeRetryMs?: number, statusRetentionMs?: number, serverHeartbeatMs?: number, hookIdleSettleMs?: any,
+ *   closeTimeoutMs?: number, closeRetryMs?: number, statusRetentionMs?: number, serverHeartbeatMs?: number, sessionHeartbeatMs?: number, hookIdleSettleMs?: any,
  *   screenStabilityMs?: any, readOrchestratorStatus?: any, readManagedTerminalsImpl?: any, log?: (entry: any) => void,
  *   telemetry?: ReturnType<typeof createTelemetry>, tailnetWhois?: import('./tailnet-whois.mjs').TailnetWhois,
  *   allowLoopbackTlsForTest?: boolean }} options
  */
 export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketImpl = WebSocket,
   transport, bridgeSetTimer, bridgeClearTimer, hcExecFileImpl, deliverySetTimer, deliveryClearTimer, readTargetImpl, socketTransport, hookToken, canvasToken, canvasStore, todoitExecFileImpl, dashboardAssets = new DashboardAssets({ file: indexUrl }), watcherHeartbeatPath = process.env.ORCH_WATCH_HEARTBEAT_PATH, stateDir = config.stateDir, now = Date.now, closeTimeoutMs = 10_000,
-  closeRetryMs = 10_000, statusRetentionMs = 30_000, serverHeartbeatMs = 60_000, hookIdleSettleMs, screenStabilityMs, readOrchestratorStatus, readManagedTerminalsImpl,
+  closeRetryMs = 10_000, statusRetentionMs = 30_000, serverHeartbeatMs = 60_000, sessionHeartbeatMs = 60_000, hookIdleSettleMs, screenStabilityMs, readOrchestratorStatus, readManagedTerminalsImpl,
   telemetry = createTelemetry(), log = createJsonlLogger(config, { telemetry }), tailnetWhois, allowLoopbackTlsForTest = false }) {
   if (config.host !== '127.0.0.1') throw new Error('Server must bind to 127.0.0.1');
   if (config.tailnetTls?.enabled && !isTailscaleIpv4(config.tailnetTls.bindHost)
@@ -185,9 +185,9 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
   const token = clientMode ? (hookToken ?? ensureHookToken(stateDir)) : null;
   const canvasEnabled = clientMode || Boolean(canvasStore);
   const resolvedCanvasToken = canvasEnabled ? (canvasToken ?? ensureCanvasToken(stateDir)) : null;
-  const resolvedCanvasStore = canvasEnabled ? (canvasStore ?? new CanvasStore({ stateDir, now, initialize: false })) : null;
+  const resolvedCanvasStore = canvasEnabled ? (canvasStore ?? new CanvasStore({ stateDir, now, telemetry, initialize: false })) : null;
   const settings = new VoiceSettings({ file: config.settingsPath, defaults: Object.freeze({ ...DEFAULT_SETTINGS, orchTransport: config.orchTransport ?? 'hc' }),
-    log: entry => log({ ts: new Date().toISOString(), ...entry }) });
+    telemetry, log: entry => log({ ts: new Date().toISOString(), ...entry }) });
   const getSettings = () => Object.freeze({ ...settings.snapshot(),
     ...(hookIdleSettleMs === undefined ? {} : { settleMs: hookIdleSettleMs }),
     ...(screenStabilityMs === undefined ? {} : { stabilityGapMs: screenStabilityMs }) });
@@ -265,6 +265,11 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     if (prevState !== state) {
       log({ ts: new Date().toISOString(), event: 'orch.hook_state', sessionId: active?.id ?? null,
         status: 200, ms: 0, state, hookEvent, ...safeAttributes({ 'orch.session_id': sessionId }) });
+      telemetry.log('orch.hook_state', {
+        'orch.session_id': sessionId,
+        ...(active?.id ? { 'voice.session_id': active.id } : {}),
+        'orch.state': state,
+      });
     }
     return state;
   };
@@ -278,10 +283,10 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     hcBin: config.hcBin, terminal: config.orchestratorTerminal,
     redactValues: [apiKey, token, resolvedCanvasToken, stateDir],
     ...(hcExecFileImpl ? { execFileImpl: hcExecFileImpl } : {}),
-    isHookIdle,
+    isHookIdle, telemetry,
   })) : null;
   const inbox = clientMode ? new VoiceInbox({ stateDir, now, pendingTtlMs: getSettings().pendingTtlMs,
-    deliveredTtlMs: config.inboxDeliveredTtlMs, escalationUpdateTtlMs: config.escalationUpdateTtlMs, initialize: false }) : null;
+    deliveredTtlMs: config.inboxDeliveredTtlMs, escalationUpdateTtlMs: config.escalationUpdateTtlMs, telemetry, initialize: false }) : null;
   const requestAttributes = id => {
     const entry = inbox?.entries.get(id);
     return safeAttributes({ 'voice.request_id': id, correlation_id: entry?.correlation_id ?? id,
@@ -403,26 +408,84 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     delivery.onSocketRegistered(reg);
   }
 
+  const normalSessionCloseReasons = new Set(['closed', 'close_requested', 'remote_hangup', 'server_shutdown']);
+  const lastStopWithoutReplyAt = new Map();
+
+  function checkStopWithoutReply(body) {
+    if (!inbox || body?.hookEvent !== 'Stop') return;
+    const ts = now();
+    for (const entry of inbox.entries.values()) {
+      if (entry.targetName !== config.orchestratorTerminal || !['delivered', 'acked'].includes(inbox.state(entry))) continue;
+      if (entry.orchSessionId && !sameSession(entry, body)) continue;
+      const last = lastStopWithoutReplyAt.get(entry.id);
+      if (last !== undefined && ts - last < 60_000) continue;
+      lastStopWithoutReplyAt.set(entry.id, ts);
+      if (lastStopWithoutReplyAt.size > 200) lastStopWithoutReplyAt.delete(lastStopWithoutReplyAt.keys().next().value);
+      telemetry.log('hook.stop_without_reply', {
+        ...requestAttributes(entry.id),
+        'orch.session_id': body.sessionId,
+        error_class: 'stop_without_reply',
+      }, { traceparent: entry.traceparent });
+      telemetry.counter?.('hook.stop_without_reply', 1, { error_class: 'stop_without_reply' });
+    }
+  }
+
+  function sessionDurationMs(session) {
+    return Number.isFinite(session.startedAtMs) ? Math.max(0, now() - session.startedAtMs) : 0;
+  }
+
+  function emitSessionClose(session, confirmed, statusCode = confirmed ? 200 : 504) {
+    if (confirmed && session.closeConfirmedLogged) return;
+    if (!confirmed && session.closeUnconfirmedLogged) return;
+    if (confirmed) session.closeConfirmedLogged = true;
+    else session.closeUnconfirmedLogged = true;
+    telemetry.log('session.close', {
+      correlation_id: session.id,
+      'voice.session_id': session.id,
+      duration_ms: sessionDurationMs(session),
+      'session.close_confirmed': Boolean(confirmed),
+      'http.status_code': statusCode,
+    });
+  }
+
   function recordUsage(session) {
     if (session.usageLogged || !Number.isFinite(session.usageSeconds) || session.usageSeconds < 0) return;
     session.usageLogged = true;
+    const reason = session.reason || 'closed';
+    const estUsd = Math.round(session.usageSeconds / 60 * config.liveUsdPerMinute * 1e8) / 1e8;
     log({ ts: new Date().toISOString(), event: 'session.usage', sessionId: session.id,
-      reason: session.reason || 'closed', usageSeconds: session.usageSeconds,
-      estUsd: Math.round(session.usageSeconds / 60 * config.liveUsdPerMinute * 1e8) / 1e8 });
+      reason, usageSeconds: session.usageSeconds, estUsd });
+    telemetry.log('session.usage', {
+      correlation_id: session.id,
+      'voice.session_id': session.id,
+      usage_seconds: session.usageSeconds,
+      cost_usd: estUsd,
+      ...(!normalSessionCloseReasons.has(reason) ? { error_class: reason } : {}),
+    });
   }
 
   function forgetSession(session) {
     recordUsage(session);
     clearTimeout(session.capTimer); clearTimeout(session.retryTimer); clearTimeout(session.pruneTimer);
+    clearInterval(session.heartbeatTimer); session.heartbeatTimer = null;
     const key = encodeURIComponent(session.id);
     if (sessions.get(key) === session) {
       sessions.delete(key);
-      record('session.pruned', session.id, session.confirmed ? 200 : 504);
+      const status = session.confirmed ? 200 : 504;
+      record('session.pruned', session.id, status);
+      telemetry.log('session.pruned', {
+        correlation_id: session.id,
+        'voice.session_id': session.id,
+        duration_ms: sessionDurationMs(session),
+        'session.close_confirmed': Boolean(session.confirmed),
+        'http.status_code': status,
+      });
     }
   }
 
   function finishSession(session, confirmed) {
     clearTimeout(session.capTimer); clearTimeout(session.retryTimer); clearTimeout(session.pruneTimer);
+    clearInterval(session.heartbeatTimer); session.heartbeatTimer = null;
     session.alerts?.stop();
     for (const [id, pending] of updateSpans) if (pending.sessionId === session.id) {
       pending.span.end({ 'event.name': 'deferred_on_close' }); updateSpans.delete(id);
@@ -433,6 +496,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     session.sideband?.dispose(); session.sideband = null;
     if (active === session) active = null;
     if (session.confirmed) {
+      emitSessionClose(session, true, 200);
       recordUsage(session);
       // Briefly retain ended status for the browser's one-second poll.
       if (stopping) forgetSession(session);
@@ -446,6 +510,9 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
   function openSideband(session) {
     session.sideband = attachSideband({ sessionId: session.id, apiKey, WebSocketImpl, sessionStarted: session.started,
       onAudioActivity: sample => session.bridge?.onAudioActivity(sample),
+      onParseError: errorClass => {
+        telemetry.counter?.('sideband_parse_error', 1, { error_class: errorClass || 'invalid_json' });
+      },
       onEvent: event => {
         if (event.type === 'session.started') { session.started = true; session.alerts?.start(); queueMicrotask(() => surfacePriorSessionReplies({ includeSameSession: true })); }
         if (Number.isFinite(event.usage?.seconds) && event.usage.seconds >= 0) session.usageSeconds = event.usage.seconds;
@@ -458,12 +525,29 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
           session.resolveClosed(true); finishSession(session, true);
         }
       },
-      onError: () => {
+      onError: error => {
+        const errorClass = error?.errorClass || 'sideband_ws_error';
         record('sideband.error', session.id, 502);
+        telemetry.log('sideband.error', {
+          correlation_id: session.id,
+          'voice.session_id': session.id,
+          'http.status_code': 502,
+          error_class: errorClass,
+        });
         if (active === session && !session.closing) void closeSession(session, 'sideband_lost');
       },
-      onClose: () => {
-        if (active === session && !session.confirmed && !session.closing) void closeSession(session, 'sideband_lost');
+      onClose: (/** @type {{ code?: number }} */ event = {}) => {
+        const { code } = event;
+        if (active === session && !session.confirmed && !session.closing) {
+          const errorClass = Number.isInteger(code) && code >= 1000 && code <= 4999 ? `close_${code}` : 'close_unknown';
+          telemetry.log('sideband.error', {
+            correlation_id: session.id,
+            'voice.session_id': session.id,
+            'http.status_code': 502,
+            error_class: errorClass,
+          });
+          void closeSession(session, 'sideband_lost');
+        }
       },
     });
     return session.sideband.ready;
@@ -479,7 +563,14 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
       session.closeAttempts++;
       session.closing = true; session.reason ||= reason;
       clearTimeout(session.capTimer); clearTimeout(session.retryTimer);
+      clearInterval(session.heartbeatTimer); session.heartbeatTimer = null;
       record('session.close_requested', session.id);
+      telemetry.log('session.close_requested', {
+        correlation_id: session.id,
+        'voice.session_id': session.id,
+        duration_ms: sessionDurationMs(session),
+        'session.close_confirmed': false,
+      });
       session.bridge?.onSidebandEvent({ type: 'session.closed' });
       const attempt = (async () => {
         if (!session.sideband || session.sideband.socket.readyState !== 1) {
@@ -495,6 +586,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
       const confirmed = session.confirmed || result;
       clearTimeout(timer); finishSession(session, confirmed);
       record(confirmed ? 'session.closed' : 'session.close_unconfirmed', session.id, confirmed ? 200 : 504);
+      if (!confirmed) emitSessionClose(session, false, 504);
       // Keep failed closure retryable without retaining a dead active bridge.
       const remaining = session.retryDeadlineMs - now();
       if (!confirmed && remaining <= 0) forgetSession(session);
@@ -509,7 +601,8 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
 
   async function attachSession(id, sessionStartMs, inputMode) {
     const session = { id, confirmed: false, closing: false, ended: false, started: false,
-      closeAttempts: 0, retryDeadlineMs: sessionStartMs + config.maxSessionMs };
+      startedAtMs: sessionStartMs, inputMode, closeConfirmedLogged: false, closeUnconfirmedLogged: false,
+      heartbeatTimer: null, closeAttempts: 0, retryDeadlineMs: sessionStartMs + config.maxSessionMs };
     session.whenClosed = new Promise(resolve => { session.resolveClosed = resolve; });
     session.bridge = new VoiceBridge({ sessionId: id, config: { ...config, sessionStartMs, inputMode }, getSettings, now,
       telemetry, requestAttributes,
@@ -571,6 +664,24 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
       await closeSession(session, 'setup_failed');
       throw new UpstreamError(502, 'Voice sideband connection failed');
     }
+    telemetry.log('session.open', {
+      correlation_id: session.id,
+      'voice.session_id': session.id,
+      duration_ms: sessionDurationMs(session),
+      'session.close_confirmed': false,
+      input_mode: session.inputMode,
+    });
+    session.heartbeatTimer = setInterval(() => {
+      if (session.ended || session.closing) return;
+      telemetry.log('session.heartbeat', {
+        correlation_id: session.id,
+        'voice.session_id': session.id,
+        duration_ms: sessionDurationMs(session),
+        'session.close_confirmed': false,
+        input_mode: session.inputMode,
+      });
+    }, sessionHeartbeatMs);
+    session.heartbeatTimer.unref?.();
   }
 
   function activeDesktopSession() {
@@ -819,10 +930,12 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
                   interactivePid: body.interactivePid, socketPath: body.socketPath }); } catch {}
               }
             }
+            checkStopWithoutReply(body);
             const state = recordOrchEvent(body.hookEvent, { ...body, stopMs });
             json(res, 200, { ok: true, state }); return;
           }
           if (pathname.endsWith('/claim')) {
+            checkStopWithoutReply(body);
             const entry = delivery.claim(body);
             recordOrchEvent(entry && body.hookEvent === 'Stop' ? 'Stop-claim' : body.hookEvent, { ...body, stopMs, ...(entry ? { voiceRequestId: entry.id } : {}) });
             json(res, 200, { ok: true, entry }); return;
@@ -854,6 +967,13 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
           if (entry && ['delivered', 'acked'].includes(inbox.state(entry)) && entry.orchSessionId
               && body.terminalId === entry.terminalId && typeof body.sessionId === 'string' && !sameSession(entry, body)) {
             inbox.withdraw(entry.id, 'orch_session_changed');
+            telemetry.log('request.lost', {
+              ...requestAttributes(entry.id),
+              'voice.session_id': entry.sessionId,
+              'orch.session_id': body.sessionId,
+              error_class: 'orch_session_changed',
+            }, { traceparent: entry.traceparent });
+            telemetry.counter?.('request.lost', 1, { error_class: 'orch_session_changed' });
             if (active?.bridge?.inFlight?.requestId === entry.id) {
               active.bridge.retire('session_changed'); active.bridge.scheduleFollowUp();
             }
@@ -1032,6 +1152,10 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
         buildSessionPayload({ mode: config.mode, sdp, config });
         if (stopping) { json(res, 503, { error: 'Server is shutting down' }); return; }
         if (creating) { json(res, 409, { error: 'Session creation already in progress' }); return; }
+        const createStartMs = now();
+        const createSpan = telemetry.startSpan?.('voice.session.create', {
+          attributes: { 'voice.mode': config.mode, input_mode: inputMode },
+        });
         creating = (async () => {
           if (clientMode && !await closeSession()) throw new RequestError(503, 'Previous session closure is unconfirmed');
           const sessionStartMs = now();
@@ -1042,8 +1166,25 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
         })();
         try {
           const result = await creating;
-          if (clientMode && (stopping || res.destroyed)) { await closeSession(); if (!res.destroyed) json(res, 503, { error: 'Session closed during setup' }); }
-          else json(res, 201, result);
+          if (clientMode && (stopping || res.destroyed)) {
+            await closeSession();
+            createSpan?.end({ ...(sessionId ? { 'voice.session_id': sessionId, correlation_id: sessionId } : {}),
+              'http.status_code': 503, duration_ms: Math.max(0, now() - createStartMs), error_class: 'session_closed_during_setup' });
+            if (!res.destroyed) json(res, 503, { error: 'Session closed during setup' });
+          } else {
+            createSpan?.end({ 'voice.session_id': sessionId, correlation_id: sessionId,
+              'http.status_code': 201, duration_ms: Math.max(0, now() - createStartMs) });
+            json(res, 201, result);
+          }
+        } catch (error) {
+          const errStatus = error instanceof RequestError ? (error.status || 400)
+            : error instanceof UpstreamError ? (error.status === 504 ? 504 : 502) : 500;
+          const errClass = error instanceof UpstreamError
+            ? (error.status === 504 ? 'upstream_timeout' : (error.errorClass ?? 'upstream_error'))
+            : error instanceof RequestError ? httpStatusErrorClass(errStatus) : 'internal_error';
+          createSpan?.end({ ...(sessionId ? { 'voice.session_id': sessionId, correlation_id: sessionId } : {}),
+            'http.status_code': errStatus, duration_ms: Math.max(0, now() - createStartMs), error_class: errClass });
+          throw error;
         } finally { creating = null; }
       }
     } catch (error) {

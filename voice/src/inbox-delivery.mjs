@@ -198,6 +198,13 @@ export class InboxDelivery {
     this.inbox.withdraw(entry.id, reason);
     this.log({ event: 'inbox.withdrawn', requestId: entry.id, status: 'error', reason,
       hc: result.hc ?? lastProgress?.hc });
+    this.telemetry?.log?.('inbox.delivery.withdrawn', {
+      'voice.request_id': entry.id,
+      correlation_id: entry.correlation_id ?? entry.id,
+      'executor.transport': entry.deliveryMethod ?? this.getSettings().orchTransport,
+      error_class: reason,
+      ...(Number.isFinite(entry.createdAtMs) ? { duration_ms: Math.max(0, this.now() - entry.createdAtMs) } : {}),
+    }, { traceparent: this.delivering?.deliverySpan?.traceparent ?? entry.traceparent });
     this.waiters.get(entry.id)?.finish({ ...result, status: 'error', reason });
   }
 
@@ -219,7 +226,18 @@ export class InboxDelivery {
     if (!entry) return;
     const controller = new AbortController();
     const settings = this.waiters.get(entry.id)?.request.settings ?? entry.settings ?? this.getSettings();
-    this.delivering = { id: entry.id, controller };
+    const pollStartedAtMs = this.now();
+    const deliverySpan = this.telemetry?.startSpan?.('orch.delivery', {
+      parent: entry.traceparent,
+      attributes: {
+        'voice.request_id': entry.id,
+        correlation_id: entry.correlation_id ?? entry.id,
+        'executor.transport': this.getSettings().orchTransport,
+      },
+    });
+    this.delivering = { id: entry.id, controller, deliverySpan };
+    let deliveryOutcome = 'failed';
+    let deliveryErrorClass;
     /** @type {any} */
     let lastProgress;
     try {
@@ -229,6 +247,7 @@ export class InboxDelivery {
       const request = { requestId: entry.id,
         text: `[voice:${entry.id}] ${preview}`, retry: false,
         signal: controller.signal, preSendTimeoutMs: settings.presendMs, settings,
+        traceparent: deliverySpan?.traceparent ?? entry.traceparent,
         deadlineMs: this.waiters.get(entry.id)?.request.deadlineMs,
         onProgress: event => {
           lastProgress = event;
@@ -248,13 +267,18 @@ export class InboxDelivery {
       }
       const result = targetDown ? { status: 'target_down' } : this.getSettings().orchTransport === 'hc' || !this.socketTransport
         ? await this.transport.send(request) : await this.sendSocket(entry, request, settings) ?? await this.transport.send(request);
-      if (this.closed) return;
-      if (result.status === 'socket_acked') this.delivered(entry, result.terminalState);
+      if (this.closed) { deliveryOutcome = 'closed'; return; }
+      if (result.status === 'socket_acked') {
+        deliveryOutcome = 'sent';
+        this.delivered(entry, result.terminalState);
+      }
       else if (result.status === 'target_down' || (this.queueWhenTargetDown && result.reason === 'orchestrator_unavailable')) {
+        deliveryOutcome = 'queued'; deliveryErrorClass = 'target_down';
         this.onNotice('offline', entry);
         this.waiters.get(entry.id)?.queued({ status: 'busy', terminalState: 'unavailable', reason: 'target_down' });
       }
       else if (result.status === 'sent' || ['acked', 'answered'].includes(this.inbox.state(entry))) {
+        deliveryOutcome = 'sent';
         this.inbox.deliver(entry.id, 'hc-send');
         this.delivered(this.inbox.entries.get(entry.id), 'idle');
       }
@@ -262,31 +286,59 @@ export class InboxDelivery {
         // hc may have typed the request before timing out. Keep it delivered,
         // reserve the queue, and accept only proof for this exact ID. Never resend.
         this.log({ event: 'inbox.unconfirmed', requestId: entry.id, reason: result.reason, hc: result.hc });
+        this.telemetry?.log?.('inbox.delivery.unconfirmed', {
+          'voice.request_id': entry.id,
+          correlation_id: entry.correlation_id ?? entry.id,
+          'executor.transport': this.inbox.entries.get(entry.id)?.deliveryMethod ?? 'hc-send',
+          ...(typeof result.reason === 'string' ? { error_class: result.reason } : {}),
+          duration_ms: Math.max(0, this.now() - pollStartedAtMs),
+        }, { traceparent: deliverySpan?.traceparent ?? entry.traceparent });
         this.waiters.get(entry.id)?.request.onProgress?.({ phase: 'unconfirmed', reason: result.reason, hc: result.hc });
         const confirmed = await this.waitForAck(entry, controller.signal, settings.ackWaitMs);
-        if (this.closed) return;
-        if (confirmed) this.delivered(entry, 'idle');
-        else this.failed(entry, result, lastProgress);
+        if (this.closed) { deliveryOutcome = 'closed'; return; }
+        if (confirmed) { deliveryOutcome = 'sent'; this.delivered(entry, 'idle'); }
+        else { deliveryOutcome = 'failed'; deliveryErrorClass = result.reason; this.failed(entry, result, lastProgress); }
       }
       else if (['busy', 'blocked'].includes(result.status) || result.reason === 'presend_timeout') {
         // A refused status race or pre-send timeout means hc typed nothing.
         // Allow a hook or later poll to retry; never roll back an acked request.
+        const requeueReason = result.reason ?? lastProgress?.terminalState ?? result.status;
+        deliveryOutcome = 'requeued'; deliveryErrorClass = requeueReason;
         this.inbox.requeue(entry.id);
         this.log({ event: 'inbox.requeued', requestId: entry.id, status: result.status,
-          reason: result.reason ?? lastProgress?.terminalState ?? result.status,
+          reason: requeueReason,
           hc: result.hc ?? lastProgress?.hc,
           ...(result.kind ? { kind: result.kind } : {}) });
+        this.telemetry?.log?.('inbox.delivery.requeued', {
+          'voice.request_id': entry.id,
+          correlation_id: entry.correlation_id ?? entry.id,
+          'executor.transport': this.getSettings().orchTransport,
+          ...(typeof requeueReason === 'string' ? { error_class: requeueReason } : {}),
+          duration_ms: Math.max(0, this.now() - pollStartedAtMs),
+        }, { traceparent: deliverySpan?.traceparent ?? entry.traceparent });
         this.waiters.get(entry.id)?.queued({ ...result, status: result.status === 'error' ? 'busy' : result.status,
           terminalState: result.status === 'busy' ? 'working' : result.status === 'blocked' ? 'blocked' : undefined });
       } else if (result.status === 'error') {
         // An unconfirmed send must not be blindly repeated. Preserve history.
+        deliveryOutcome = 'failed'; deliveryErrorClass = result.reason ?? 'delivery_failed';
         this.failed(entry, result, lastProgress);
       }
     } catch {
       if (!this.closed) {
+        deliveryOutcome = 'failed'; deliveryErrorClass = 'delivery_failed';
         this.failed(entry, { status: 'error', reason: 'delivery_failed' }, lastProgress);
+      } else {
+        deliveryOutcome = 'closed';
       }
-    } finally { controller.abort(); this.clearTimer(this.delivering?.stopTimer); this.delivering = null; }
+    } finally {
+      deliverySpan?.end({
+        'event.name': deliveryOutcome,
+        'executor.transport': this.inbox.entries.get(entry.id)?.deliveryMethod ?? this.getSettings().orchTransport,
+        duration_ms: Math.max(0, this.now() - pollStartedAtMs),
+        ...(typeof deliveryErrorClass === 'string' ? { error_class: deliveryErrorClass } : {}),
+      });
+      controller.abort(); this.clearTimer(this.delivering?.stopTimer); this.delivering = null;
+    }
   }
 
   close() {

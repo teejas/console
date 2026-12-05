@@ -71,12 +71,13 @@ export class OrchestratorTransport {
   constructor({ hcBin = 'hc', terminal = 'orch', execFileImpl = execFile,
     retryMs = 2000, screenStabilityMs = DEFAULT_SETTINGS.stabilityGapMs,
     requestTimeoutMs = DEFAULT_SETTINGS.requestTimeoutMs, sendTimeoutMs = DEFAULT_SETTINGS.sendMs,
-    redactValues = [], isHookIdle = () => false } = {}) {
+    redactValues = [], isHookIdle = () => false, telemetry = null } = {}) {
     Object.assign(this, { hcBin, terminal, execFileImpl, retryMs, screenStabilityMs, requestTimeoutMs, sendTimeoutMs, redactValues, isHookIdle });
+    this.telemetry = telemetry;
     this.pending = new Map();
   }
 
-  async send({ requestId, text, signal, deadlineMs, preSendTimeoutMs, onProgress, retry = true, settings }) {
+  async send({ requestId, text, signal, deadlineMs, preSendTimeoutMs, onProgress, retry = true, settings, traceparent = undefined }) {
     if (typeof requestId !== 'string' || !/^[A-Za-z0-9_-]+$/.test(requestId)
         || typeof text !== 'string' || !text.trim() || Buffer.byteLength(text) > 64 * 1024) {
       return { status: 'error', reason: 'invalid_request' };
@@ -86,7 +87,7 @@ export class OrchestratorTransport {
     const deadline = Math.min(Date.now() + (settings?.requestTimeoutMs ?? this.requestTimeoutMs), deadlineMs ?? Infinity);
     const combined = AbortSignal.any([controller.signal, AbortSignal.timeout(Math.max(0, deadline - Date.now())), ...(signal ? [signal] : [])]);
     const request = { requestId, text, signal: combined, deadlineMs: deadline, preSendTimeoutMs: preSendTimeoutMs ?? settings?.presendMs ?? DEFAULT_SETTINGS.presendMs, onProgress,
-      settings, sendTimeoutMs: settings?.sendMs ?? this.sendTimeoutMs,
+      settings, traceparent, sendTimeoutMs: settings?.sendMs ?? this.sendTimeoutMs,
       screenStabilityMs: settings?.stabilityGapMs ?? this.screenStabilityMs,
       overallSignal: combined, overallDeadlineMs: deadline,
       redactValues: [...this.redactValues, text] };
@@ -122,6 +123,14 @@ export class OrchestratorTransport {
 
   progress(request, phase, hc, terminalState, kind) {
     request.last = { phase, hc, terminalState, ...(kind ? { kind } : {}) };
+    this.telemetry?.log?.(`transport.${phase}`, {
+      'voice.request_id': request.requestId,
+      correlation_id: request.requestId,
+      'executor.transport': 'hc-send',
+      ...(Number.isFinite(hc?.elapsedMs) ? { duration_ms: Math.max(0, hc.elapsedMs) } : {}),
+      ...(phase === 'blocked' && typeof kind === 'string' ? { error_class: kind }
+        : phase === 'busy' && typeof terminalState === 'string' ? { error_class: terminalState } : {}),
+    }, request.traceparent ? { traceparent: request.traceparent } : undefined);
     try { request.onProgress?.(request.last); } catch {}
   }
 

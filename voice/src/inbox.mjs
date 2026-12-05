@@ -43,11 +43,12 @@ export function sameSession(entry, identity) {
 }
 
 export class VoiceInbox {
-  constructor({ stateDir, now = Date.now, pendingTtlMs = PENDING_TTL_MS, deliveredTtlMs = DELIVERED_TTL_MS, escalationUpdateTtlMs = 14_400_000, initialize = true }) {
+  constructor({ stateDir, now = Date.now, pendingTtlMs = PENDING_TTL_MS, deliveredTtlMs = DELIVERED_TTL_MS, escalationUpdateTtlMs = 14_400_000, telemetry = null, initialize = true }) {
     this.stateDir = stateDir;
     this.now = now;
     this.pendingTtlMs = pendingTtlMs;
     this.deliveredTtlMs = deliveredTtlMs; this.escalationUpdateTtlMs = escalationUpdateTtlMs;
+    this.telemetry = telemetry;
     ensureStateDirectory(stateDir);
     this.file = path.join(stateDir, 'inbox.jsonl');
     this.flag = path.join(stateDir, 'pending.flag');
@@ -77,10 +78,22 @@ export class VoiceInbox {
       fchmodSync(fd, 0o600);
       writeFileSync(fd, `${JSON.stringify(event)}\n`);
     } finally { closeSync(fd); }
+    const prevState = event.op === 'create' ? null : this.entries.get(event.id)?.state ?? null;
     if (event.op === 'create') this.entries.set(event.id, { ...event });
     else Object.assign(this.entries.get(event.id), event);
     this.syncFlag();
-    return this.entries.get(event.id);
+    const entry = this.entries.get(event.id);
+    if (this.telemetry && entry && (event.op === 'create' || prevState !== event.state)) {
+      this.telemetry.log?.(`inbox.${event.state}`, {
+        'voice.request_id': entry.id,
+        correlation_id: entry.correlation_id ?? entry.id,
+        ...(entry.deliveryMethod ? { 'executor.transport': entry.deliveryMethod } : {}),
+        ...(entry.orchSessionId ? { 'orch.session_id': entry.orchSessionId } : {}),
+        ...(event.state === 'withdrawn' && typeof event.reason === 'string' ? { error_class: event.reason } : {}),
+        ...(Number.isFinite(entry.createdAtMs) ? { duration_ms: Math.max(0, this.now() - entry.createdAtMs) } : {}),
+      }, entry.traceparent ? { traceparent: entry.traceparent } : undefined);
+    }
+    return entry;
   }
 
   transition(id, state, fields = {}) {

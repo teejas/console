@@ -19,6 +19,7 @@ import { injectVoiceInbox } from '../hooks/inject-voice-inbox.mjs';
 import { checkInbox } from '../bin/inbox-check.mjs';
 import { readInbox, VoiceInbox } from '../src/inbox.mjs';
 import { createTelemetry, parseTraceparent, SAFE_ATTRIBUTE_KEYS } from '../src/telemetry.mjs';
+import { emitHookError } from '../src/hook-telemetry.mjs';
 
 const apiKey = 'obviously-fake-openai-key-not-a-credential';
 const hookToken = 'obviously-fake-server-hook-token';
@@ -115,9 +116,9 @@ async function fixture(t, options = {}) {
   }
   let transportClosed = false;
   const server = createAppServer({ readManagedTerminalsImpl: options.readManagedTerminalsImpl ?? (async () => []), config, apiKey, stateDir, now: options.now,
-    closeTimeoutMs: 50, WebSocketImpl: options.WebSocketImpl || RecoveringWebSocket,
+    closeTimeoutMs: options.closeTimeoutMs ?? 50, WebSocketImpl: options.WebSocketImpl || RecoveringWebSocket,
     closeRetryMs: options.closeRetryMs, statusRetentionMs: options.statusRetentionMs,
-    serverHeartbeatMs: options.serverHeartbeatMs,
+    serverHeartbeatMs: options.serverHeartbeatMs, sessionHeartbeatMs: options.sessionHeartbeatMs,
     hookIdleSettleMs: options.hookIdleSettleMs, screenStabilityMs: options.screenStabilityMs,
     deliverySetTimer: options.deliverySetTimer, deliveryClearTimer: options.deliveryClearTimer,
     bridgeSetTimer: options.bridgeSetTimer, bridgeClearTimer: options.bridgeClearTimer,
@@ -1864,4 +1865,162 @@ test('server.crash flushes both log and counter within the 2 s deadline even whe
   assert.match(stderrChunks.join(''), /hung-call crash/);
   assert.equal(crashLogAtExit, true, 'server.crash log must flush before exit');
   assert.equal(crashMetricAtExit, true, 'server.crash counter must flush before exit');
+});
+
+test('session lifecycle exports voice.session.create, session.{open,heartbeat,close_requested,close,usage,pruned}, and sideband errors', async t => {
+  const sink = await mockTelemetry(t);
+  let failCreate = false;
+  const f = await fixture(t, {
+    telemetry: sink.telemetry,
+    sessionHeartbeatMs: 25,
+    statusRetentionMs: 25,
+    fetchImpl: async () => {
+      if (failCreate) throw new Error('upstream failure');
+      return new Response(JSON.stringify({ session: { id: 'live_sess_otlp' }, transport: { type: 'webrtc', sdp: answer } }), { status: 201 });
+    },
+  });
+  assert.equal((await f.create('ptt')).status, 201);
+  await until(sink.bus, () => sink.logs.some(r => spanAttributes(r)['event.name'] === 'session.heartbeat'));
+  const client = f.upstream.clients[0];
+  // Malformed sideband JSON triggers sideband_parse_error counter without crashing.
+  client.socket.write(frame(Buffer.from('{not-valid-json')));
+  await until(sink.bus, () => sink.metrics.some(m => m.name === 'sideband_parse_error'));
+  // Close with abnormal reason 'session_limit' -> session.usage includes error_class: 'session_limit'.
+  client.send({ type: 'session.closed', reason: 'session_limit', usage: { seconds: 60 } });
+  await until(sink.bus, () => sink.logs.some(r => spanAttributes(r)['event.name'] === 'session.pruned'));
+  await sink.flush();
+
+  const createSpan = sink.spans.find(s => s.name === 'voice.session.create');
+  assert.ok(createSpan);
+  const createAttrs = spanAttributes(createSpan);
+  assert.equal(createAttrs['voice.session_id'], 'live_sess_otlp');
+  assert.equal(createAttrs['http.status_code'], 201);
+  assert.equal(createAttrs.input_mode, 'ptt');
+
+  const logRows = sink.logs.map(spanAttributes);
+  const openRow = logRows.find(a => a['event.name'] === 'session.open');
+  assert.ok(openRow);
+  assert.equal(openRow.correlation_id, 'live_sess_otlp');
+  assert.equal(openRow['session.close_confirmed'], false);
+  assert.equal(openRow.input_mode, 'ptt');
+
+  const beatRow = logRows.find(a => a['event.name'] === 'session.heartbeat');
+  assert.ok(beatRow);
+  assert.equal(beatRow.correlation_id, 'live_sess_otlp');
+  assert.equal(beatRow['session.close_confirmed'], false);
+
+  const closeRows = logRows.filter(a => a['event.name'] === 'session.close' && a['voice.session_id'] === 'live_sess_otlp');
+  assert.equal(closeRows.length, 1);
+  assert.equal(closeRows[0]['session.close_confirmed'], true);
+
+  const usageRow = logRows.find(a => a['event.name'] === 'session.usage');
+  assert.ok(usageRow);
+  assert.equal(usageRow.usage_seconds, 60);
+  assert.ok(usageRow.cost_usd > 0);
+  assert.equal(usageRow.error_class, 'session_limit');
+
+  const prunedRow = logRows.find(a => a['event.name'] === 'session.pruned');
+  assert.ok(prunedRow);
+  assert.equal(prunedRow['session.close_confirmed'], true);
+
+  // Upstream failure during POST /api/session ends voice.session.create with error_class.
+  failCreate = true;
+  assert.equal((await f.create()).status, 502);
+  await sink.flush();
+  assert.ok(sink.spans.some(s => s.name === 'voice.session.create' && spanAttributes(s).error_class === 'upstream_error'));
+});
+
+test('orch.hook_state dedupes transitions, orch_session_changed emits request.lost, and Stop without reply emits hook.stop_without_reply before claim', async t => {
+  const sink = await mockTelemetry(t);
+  const f = await fixture(t, { telemetry: sink.telemetry });
+  assert.equal((await f.create()).status, 201);
+  const req1 = await f.delegate();
+  // Transition working -> duplicate working (deduped) -> idle.
+  const postState = hookEvent => fetch(`${f.url}/internal/hook/state`, {
+    method: 'POST', headers: { Authorization: `Bearer ${hookToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...orchIdentity, hookEvent }),
+  });
+  assert.equal((await postState('UserPromptSubmit')).status, 200);
+  assert.equal((await postState('PostToolUse')).status, 200);
+  // Claim with Stop while req1 is still delivered/unanswered triggers hook.stop_without_reply BEFORE claim!
+  const claimResp = await fetch(`${f.url}/internal/hook/claim`, {
+    method: 'POST', headers: { Authorization: `Bearer ${hookToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...orchIdentity, hookEvent: 'Stop' }),
+  });
+  assert.equal(claimResp.status, 200);
+  // Acknowledge req1 with orchIdentity, then send Stop from a DIFFERENT sessionId -> request.lost.
+  assert.equal((await fetch(`${f.url}/internal/hook/ack`, {
+    method: 'POST', headers: { Authorization: `Bearer ${hookToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...orchIdentity, id: req1.requestId, hookEvent: 'UserPromptSubmit' }),
+  })).status, 200);
+  assert.equal((await f.hook({ id: req1.requestId, message: 'Lost turn', sessionId: 'new-orch-session' })).status, 409);
+  await sink.flush();
+
+  const logRows = sink.logs.map(spanAttributes);
+  const hookStates = logRows.filter(a => a['event.name'] === 'orch.hook_state' && a['orch.session_id'] === orchIdentity.sessionId);
+  assert.deepEqual(hookStates.map(a => a['orch.state']), ['working', 'idle', 'working']);
+  assert.ok(logRows.some(a => a['event.name'] === 'hook.stop_without_reply' && a['voice.request_id'] === req1.requestId && a.error_class === 'stop_without_reply'));
+  assert.ok(sink.metrics.some(m => m.name === 'hook.stop_without_reply'));
+  assert.ok(logRows.some(a => a['event.name'] === 'request.lost' && a['voice.request_id'] === req1.requestId && a.error_class === 'orch_session_changed'));
+  assert.ok(sink.metrics.some(m => m.name === 'request.lost'));
+});
+
+test('emitHookError silently no-ops when identity is null and enforces a 60 s per-class rate limit', async t => {
+  const sink = await mockTelemetry(t);
+  let clock = 1_000_000;
+  assert.equal(await emitHookError({ errorClass: 'test_null_id', identity: null, telemetry: sink.telemetry, now: () => clock }), false);
+  assert.equal(await emitHookError({ errorClass: 'test_rate_cls', identity: orchIdentity, requestId: 'v-hook-1', telemetry: sink.telemetry, now: () => clock }), true);
+  clock += 30_000;
+  assert.equal(await emitHookError({ errorClass: 'test_rate_cls', identity: orchIdentity, requestId: 'v-hook-2', telemetry: sink.telemetry, now: () => clock }), false);
+  clock += 30_000;
+  assert.equal(await emitHookError({ errorClass: 'test_rate_cls', identity: orchIdentity, requestId: 'v-hook-3', telemetry: sink.telemetry, now: () => clock }), true);
+  await sink.flush();
+
+  const errLogs = sink.logs.map(spanAttributes).filter(a => a['event.name'] === 'hook.error' && a.error_class === 'test_rate_cls');
+  assert.equal(errLogs.length, 2);
+  assert.deepEqual(errLogs.map(a => a['voice.request_id']), ['v-hook-1', 'v-hook-3']);
+  assert.equal(sink.logs.map(spanAttributes).some(a => a.error_class === 'test_null_id'), false);
+  assert.ok(sink.metrics.some(m => m.name === 'hook.error'));
+});
+
+test('orch.delivery span joins voice.request trace, and settings/canvas OTLP export zero values or HTML', async t => {
+  const sink = await mockTelemetry(t);
+  const f = await fixture(t, {
+    telemetry: sink.telemetry,
+    hcExecFileImpl: (_bin, args, _opts, cb) => {
+      if (args[0] === 'get') return cb(null, JSON.stringify({ state: 'live', address: 'fake-orch', status: { app: 'claude-code', state: 'idle' } }), '');
+      return cb(null, JSON.stringify({ turn: 1 }), '');
+    },
+  });
+  assert.equal((await f.create()).status, 201);
+  const client = f.upstream.clients[0];
+  client.send({ type: 'session.input_transcript.delta', event_id: 'u-deliv', start_ms: 1000, end_ms: 1100, delta: 'Run tests.' });
+  client.send({ type: 'session.delegation.created', event_id: 'd-deliv', offset_ms: 1100, delegation: { id: 'd-deliv', type: 'delegation', target: 'client' } });
+  await until(sink.bus, () => sink.spans.some(s => s.name === 'orch.delivery'));
+  assert.equal((await fetch(`${f.url}/api/settings`, {
+    method: 'POST', headers: { Origin: f.url, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ answerTimeoutMs: 77_000 }),
+  })).status, 200);
+  const canvasToken = readFileSync(path.join(f.stateDir, 'canvas-token'), 'utf8').trim();
+  assert.equal((await fetch(`${f.url}/internal/canvas/render`, {
+    method: 'POST', headers: { Authorization: `Bearer ${canvasToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: 'priv-c1', title: 'SecretCanvasTitle', html: '<p>SECRET_CANVAS_HTML</p>' }),
+  })).status, 200);
+  await sink.flush();
+
+  const deliverySpan = sink.spans.find(s => s.name === 'orch.delivery');
+  assert.ok(deliverySpan);
+  const reqId = spanAttributes(deliverySpan)['voice.request_id'];
+  const entry = readInbox(f.stateDir).get(reqId);
+  const ctx = parseTraceparent(entry.traceparent);
+  assert.equal(deliverySpan.traceId, ctx.traceId);
+  assert.equal(deliverySpan.parentSpanId, ctx.spanId);
+  assert.ok(sink.logs.map(spanAttributes).some(a => a['event.name'] === 'transport.sent' && a['voice.request_id'] === reqId));
+  assert.ok(sink.logs.map(spanAttributes).some(a => a['event.name'] === 'inbox.delivered' && a['voice.request_id'] === reqId));
+  assert.ok(sink.logs.map(spanAttributes).some(a => a['event.name'] === 'settings.changed' && a['executor.transport'] === 'hc'));
+  assert.ok(sink.logs.map(spanAttributes).some(a => a['event.name'] === 'canvas.render' && a['queue.depth'] === 1));
+  const wire = JSON.stringify(withoutTranscriptBodies(sink.payloads));
+  for (const forbidden of ['SECRET_CANVAS_HTML', 'SecretCanvasTitle', 'priv-c1', '77000']) {
+    assert.equal(wire.includes(forbidden), false, `leaked ${forbidden}`);
+  }
 });

@@ -202,7 +202,7 @@ export class VoiceBridge {
     this.questions = new QuestionSession({ now, setTimer, clearTimer, floor: this.floor,
       sessionStartMs: this.config.sessionStartMs ?? now(),
       enqueueNotice: notice => this.enqueueNotice(notice), dropNotice: key => this.dropNotice(key),
-      log: entry => this.record(entry.event, null, entry) });
+      log: entry => this.record(entry.event, entry.requestId ?? null, entry) });
     this.seenIds = new Set(); this.supersededIds = new Set(); this.deliveredIds = new Set();
     this.retiredReasons = new Map(); this.followUps = []; this.followUpTimer = null;
     /** @type {any[]} */
@@ -249,6 +249,28 @@ export class VoiceBridge {
       : this.replyOutbox.find(item => item.kind === 'reply' && item.id === requestId)?.deliverySpan ?? null;
     try { this.log({ event, sessionId: this.sessionId, requestId: requestId ?? null,
       ...(span ? { trace_id: span.traceId, span_id: span.spanId, correlation_id: requestId } : {}), ...details }); } catch {}
+    if (this.telemetry && !['reply_draining', 'reply_requeued', 'reply_dropped'].includes(event)) {
+      // N5: error_class comes strictly from details.reason (or details.kind on blocked/error), never details.outcome.
+      const errorClass = typeof details.reason === 'string' ? details.reason
+        : (event === 'blocked' && typeof details.kind === 'string' ? details.kind : undefined);
+      const durationMs = Number.isFinite(details.duration_ms) ? details.duration_ms
+        : (Number.isFinite(details.ms) ? Math.max(0, details.ms) : undefined);
+      const queueDepth = Number.isFinite(details.queueDepth) ? details.queueDepth
+        : (Number.isFinite(details['queue.depth']) ? details['queue.depth'] : undefined);
+      const attrs = {
+        'voice.session_id': this.sessionId,
+        ...(requestId ? { ...this.requestAttributes(requestId), 'voice.request_id': requestId, correlation_id: requestId }
+          : { correlation_id: this.sessionId }),
+        input_mode: this.inputMode,
+        outbox_depth: Number.isFinite(details.outbox_depth) ? details.outbox_depth : this.replyOutbox.length,
+        ...(durationMs !== undefined ? { duration_ms: durationMs } : {}),
+        ...(queueDepth !== undefined ? { 'queue.depth': queueDepth } : {}),
+        ...(errorClass ? { error_class: errorClass } : {}),
+      };
+      const traceparent = span?.traceparent ?? (requestId ? this.requestTraceparent.get(requestId) : undefined);
+      this.telemetry.log?.(event, attrs, traceparent ? { traceparent } : undefined);
+      if (event === 'sideband_send_failed') this.telemetry.counter?.('sideband_send_failed', 1);
+    }
   }
 
   emit(type, delegationId, content, eventId) {
@@ -320,6 +342,16 @@ export class VoiceBridge {
     this.inFlight = null;
     this.clearTimer(active.stillTimer); this.clearTimer(active.timeoutTimer);
     if (reason) { this.supersededIds.add(active.requestId); this.retiredReasons.set(active.requestId, reason); }
+    if (reason === 'superseded') {
+      this.telemetry?.log?.('superseded', {
+        ...this.requestAttributes(active.requestId),
+        'voice.session_id': this.sessionId,
+        'voice.request_id': active.requestId,
+        correlation_id: active.requestId,
+        input_mode: this.inputMode,
+        duration_ms: Math.max(0, this.now() - active.startedAtMs),
+      }, active.span?.traceparent ? { traceparent: active.span.traceparent } : undefined);
+    }
     this.retireRequest?.(active.requestId, reason);
     active.controller.abort(); this.clearPending();
     return active;

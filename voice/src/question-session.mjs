@@ -172,7 +172,8 @@ export class QuestionSession {
     this.clearTimer(q.timer); this.clearTimer(q.turnTimer); this.dropNotice(q.qid);
     q.result = { qid: q.qid, toolUseId: q.toolUseId, questionsHash: q.questionsHash, outcome: reason,
       ...(reason === 'answered' ? { answers: { [q.questions[0].question]: q.questions[0].options[q.selected].label } } : {}) };
-    this.log({ event: 'question.completed', qid: q.qid, outcome: reason, ms: this.now() - q.createdAtMs });
+    this.log({ event: 'question.completed', qid: q.qid, requestId: q.voiceRequestId ?? null,
+      outcome: reason, ...(reason !== 'answered' ? { reason } : {}), ms: this.now() - q.createdAtMs });
     for (const resolve of q.waiters) resolve(q.result);
     q.waiters.clear();
   }

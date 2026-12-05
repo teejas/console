@@ -8,56 +8,112 @@
       "component": "voice.http",
       "kind": "route",
       "source": "voice/src/canvas.mjs",
-      "status": "pending",
-      "reason": "HTTP route has no OTLP span or log; telemetry producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-settings-canvas-hooks",
+      "signal": {
+        "type": "log",
+        "name": "http.request",
+        "attributes": {
+          "http.route": "/internal/canvas",
+          "http.status_code": 200
+        }
+      }
     },
     {
       "id": "voice.http.GET /api/canvas",
       "component": "voice.http",
       "kind": "route",
       "source": "voice/src/canvas.mjs",
-      "status": "pending",
-      "reason": "HTTP route has no OTLP span or log; telemetry producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-settings-canvas-hooks",
+      "signal": {
+        "type": "log",
+        "name": "http.request",
+        "attributes": {
+          "http.route": "/api/canvas",
+          "http.status_code": 200
+        }
+      }
     },
     {
       "id": "voice.http.GET /api/canvas/events",
       "component": "voice.http",
       "kind": "route",
       "source": "voice/src/canvas.mjs",
-      "status": "pending",
-      "reason": "HTTP route has no OTLP span or log; telemetry producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-settings-canvas-hooks",
+      "signal": {
+        "type": "log",
+        "name": "http.request",
+        "attributes": {
+          "http.route": "/api/canvas/events",
+          "http.status_code": 403
+        }
+      }
     },
     {
       "id": "voice.http.POST /internal/canvas/render",
       "component": "voice.http",
       "kind": "route",
       "source": "voice/src/canvas.mjs",
-      "status": "pending",
-      "reason": "HTTP route has no OTLP span or log; telemetry producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-settings-canvas-hooks",
+      "signal": {
+        "type": "log",
+        "name": "http.request",
+        "attributes": {
+          "http.route": "/internal/canvas/render",
+          "http.status_code": 200
+        }
+      }
     },
     {
       "id": "voice.http.POST /internal/canvas/set-data",
       "component": "voice.http",
       "kind": "route",
       "source": "voice/src/canvas.mjs",
-      "status": "pending",
-      "reason": "HTTP route has no OTLP span or log; telemetry producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-settings-canvas-hooks",
+      "signal": {
+        "type": "log",
+        "name": "http.request",
+        "attributes": {
+          "http.route": "/internal/canvas/set-data",
+          "http.status_code": 200
+        }
+      }
     },
     {
       "id": "voice.http.POST /internal/canvas/close",
       "component": "voice.http",
       "kind": "route",
       "source": "voice/src/canvas.mjs",
-      "status": "pending",
-      "reason": "HTTP route has no OTLP span or log; telemetry producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-settings-canvas-hooks",
+      "signal": {
+        "type": "log",
+        "name": "http.request",
+        "attributes": {
+          "http.route": "/internal/canvas/close",
+          "http.status_code": 200
+        }
+      }
     },
     {
       "id": "voice.http.GET /",
       "component": "voice.http",
       "kind": "route",
       "source": "voice/src/server.mjs",
-      "status": "pending",
-      "reason": "HTTP route has no OTLP span or log; telemetry producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-session-lifecycle",
+      "signal": {
+        "type": "log",
+        "name": "http.request",
+        "attributes": {
+          "http.route": "/",
+          "http.status_code": 405
+        }
+      }
     },
     {
       "id": "voice.http.GET /api/health",
@@ -81,40 +137,80 @@
       "component": "voice.http",
       "kind": "route",
       "source": "voice/src/server.mjs",
-      "status": "pending",
-      "reason": "HTTP route has no OTLP span or log; telemetry producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-session-lifecycle",
+      "signal": {
+        "type": "log",
+        "name": "http.request",
+        "attributes": {
+          "http.route": "/api/history",
+          "http.status_code": 200
+        }
+      }
     },
     {
       "id": "voice.http.GET /api/inbox",
       "component": "voice.http",
       "kind": "route",
       "source": "voice/src/server.mjs",
-      "status": "pending",
-      "reason": "HTTP route has no OTLP span or log; telemetry producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-session-lifecycle",
+      "signal": {
+        "type": "log",
+        "name": "http.request",
+        "attributes": {
+          "http.route": "/api/inbox",
+          "http.status_code": 405
+        }
+      }
     },
     {
       "id": "voice.http.GET /api/todoit",
       "component": "voice.http",
       "kind": "route",
       "source": "voice/src/server.mjs",
-      "status": "pending",
-      "reason": "HTTP route has no OTLP span or log; telemetry producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-session-lifecycle",
+      "signal": {
+        "type": "log",
+        "name": "http.request",
+        "attributes": {
+          "http.route": "/api/todoit",
+          "http.status_code": 200
+        }
+      }
     },
     {
       "id": "voice.http.GET /api/assets/version",
       "component": "voice.http",
       "kind": "route",
       "source": "voice/src/server.mjs",
-      "status": "pending",
-      "reason": "HTTP route has no OTLP span or log; telemetry producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-session-lifecycle",
+      "signal": {
+        "type": "log",
+        "name": "http.request",
+        "attributes": {
+          "http.route": "/api/assets/version",
+          "http.status_code": 405
+        }
+      }
     },
     {
       "id": "voice.http.GET /api/assets/events",
       "component": "voice.http",
       "kind": "route",
       "source": "voice/src/server.mjs",
-      "status": "pending",
-      "reason": "HTTP route has no OTLP span or log; telemetry producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-session-lifecycle",
+      "signal": {
+        "type": "log",
+        "name": "http.request",
+        "attributes": {
+          "http.route": "/api/assets/events",
+          "http.status_code": 405
+        }
+      }
     },
     {
       "id": "voice.http.POST /api/session",
@@ -138,8 +234,16 @@
       "component": "voice.http",
       "kind": "route",
       "source": "voice/src/server.mjs",
-      "status": "pending",
-      "reason": "HTTP route has no OTLP span or log; telemetry producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-session-lifecycle",
+      "signal": {
+        "type": "log",
+        "name": "http.request",
+        "attributes": {
+          "http.route": "/internal/hook/claim",
+          "http.status_code": 200
+        }
+      }
     },
     {
       "id": "voice.http.POST /internal/hook/ack",
@@ -179,8 +283,16 @@
       "component": "voice.http",
       "kind": "route",
       "source": "voice/src/server.mjs",
-      "status": "pending",
-      "reason": "HTTP route has no OTLP span or log; telemetry producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-session-lifecycle",
+      "signal": {
+        "type": "log",
+        "name": "http.request",
+        "attributes": {
+          "http.route": "/internal/hook/state",
+          "http.status_code": 403
+        }
+      }
     },
     {
       "id": "voice.http.GET /api/settings",
@@ -204,24 +316,48 @@
       "component": "voice.http",
       "kind": "route",
       "source": "voice/src/server.mjs",
-      "status": "pending",
-      "reason": "HTTP route has no OTLP span or log; telemetry producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-settings-canvas-hooks",
+      "signal": {
+        "type": "log",
+        "name": "http.request",
+        "attributes": {
+          "http.route": "/api/settings",
+          "http.status_code": 200
+        }
+      }
     },
     {
       "id": "voice.http.POST /api/session/:id/close",
       "component": "voice.http",
       "kind": "route",
       "source": "voice/src/server.mjs",
-      "status": "pending",
-      "reason": "HTTP route has no OTLP span or log; telemetry producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-session-lifecycle",
+      "signal": {
+        "type": "log",
+        "name": "http.request",
+        "attributes": {
+          "http.route": "/api/session/:id/close",
+          "http.status_code": 200
+        }
+      }
     },
     {
       "id": "voice.http.GET /api/session/:id/status",
       "component": "voice.http",
       "kind": "route",
       "source": "voice/src/server.mjs",
-      "status": "pending",
-      "reason": "HTTP route has no OTLP span or log; telemetry producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-session-lifecycle",
+      "signal": {
+        "type": "log",
+        "name": "http.request",
+        "attributes": {
+          "http.route": "/api/session/:id/status",
+          "http.status_code": 404
+        }
+      }
     },
     {
       "id": "voice.delivery.answer_spoken",
@@ -243,24 +379,42 @@
       "component": "voice.delivery",
       "kind": "delivery_transition",
       "source": "voice/src/bridge.mjs",
-      "status": "pending",
-      "reason": "Application lifecycle point has no OTLP span or log; producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-bridge-events",
+      "signal": {
+        "type": "log",
+        "name": "blocked",
+        "attributes": {
+          "error_class": "permission"
+        }
+      }
     },
     {
       "id": "voice.delivery.busy",
       "component": "voice.delivery",
       "kind": "delivery_transition",
       "source": "voice/src/bridge.mjs",
-      "status": "pending",
-      "reason": "Application lifecycle point has no OTLP span or log; producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-bridge-events",
+      "signal": {
+        "type": "log",
+        "name": "busy",
+        "attributes": {
+          "error_class": "delivery_retry"
+        }
+      }
     },
     {
       "id": "voice.delivery.delegation_received",
       "component": "voice.delivery",
       "kind": "delivery_transition",
       "source": "voice/src/bridge.mjs",
-      "status": "pending",
-      "reason": "Application lifecycle point has no OTLP span or log; producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-bridge-events",
+      "signal": {
+        "type": "log",
+        "name": "delegation_received"
+      }
     },
     {
       "id": "voice.delivery.delivery_failed",
@@ -309,8 +463,12 @@
       "component": "voice.delivery",
       "kind": "delivery_transition",
       "source": "voice/src/bridge.mjs",
-      "status": "pending",
-      "reason": "Application lifecycle point has no OTLP span or log; producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-bridge-events",
+      "signal": {
+        "type": "log",
+        "name": "follow_up_queued"
+      }
     },
     {
       "id": "voice.delivery.hook_accepted",
@@ -333,24 +491,36 @@
       "component": "voice.delivery",
       "kind": "delivery_transition",
       "source": "voice/src/bridge.mjs",
-      "status": "pending",
-      "reason": "Application lifecycle point has no OTLP span or log; producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-bridge-events",
+      "signal": {
+        "type": "log",
+        "name": "hook_rejected"
+      }
     },
     {
       "id": "voice.delivery.pending_clear_failed",
       "component": "voice.delivery",
       "kind": "delivery_transition",
       "source": "voice/src/bridge.mjs",
-      "status": "pending",
-      "reason": "Application lifecycle point has no OTLP span or log; producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-bridge-events",
+      "signal": {
+        "type": "log",
+        "name": "pending_clear_failed"
+      }
     },
     {
       "id": "voice.delivery.pending_write_failed",
       "component": "voice.delivery",
       "kind": "delivery_transition",
       "source": "voice/src/bridge.mjs",
-      "status": "pending",
-      "reason": "Application lifecycle point has no OTLP span or log; producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-bridge-events",
+      "signal": {
+        "type": "log",
+        "name": "pending_write_failed"
+      }
     },
     {
       "id": "voice.delivery.reply_draining",
@@ -423,16 +593,24 @@
       "component": "voice.delivery",
       "kind": "delivery_transition",
       "source": "voice/src/bridge.mjs",
-      "status": "pending",
-      "reason": "Application lifecycle point has no OTLP span or log; producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-bridge-events",
+      "signal": {
+        "type": "log",
+        "name": "sent"
+      }
     },
     {
       "id": "voice.delivery.sideband_send_failed",
       "component": "voice.delivery",
       "kind": "delivery_transition",
       "source": "voice/src/bridge.mjs",
-      "status": "pending",
-      "reason": "Application lifecycle point has no OTLP span or log; producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-bridge-events",
+      "signal": {
+        "type": "counter",
+        "name": "sideband_send_failed"
+      }
     },
     {
       "id": "voice.delivery.timeout",
@@ -454,24 +632,39 @@
       "component": "voice.delivery",
       "kind": "delivery_transition",
       "source": "voice/src/bridge.mjs",
-      "status": "pending",
-      "reason": "Application lifecycle point has no OTLP span or log; producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-bridge-events",
+      "signal": {
+        "type": "log",
+        "name": "transcript_rejected"
+      }
     },
     {
       "id": "voice.delivery.transcript_stalled",
       "component": "voice.delivery",
       "kind": "delivery_transition",
       "source": "voice/src/bridge.mjs",
-      "status": "pending",
-      "reason": "Application lifecycle point has no OTLP span or log; producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-bridge-events",
+      "signal": {
+        "type": "log",
+        "name": "transcript_stalled",
+        "attributes": {
+          "error_class": "no_new_user_delta"
+        }
+      }
     },
     {
       "id": "voice.delivery.withdrawn",
       "component": "voice.delivery",
       "kind": "delivery_transition",
       "source": "voice/src/bridge.mjs",
-      "status": "pending",
-      "reason": "Application lifecycle point has no OTLP span or log; producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-bridge-events",
+      "signal": {
+        "type": "log",
+        "name": "withdrawn"
+      }
     },
     {
       "id": "voice.session.hook.orch_session_id_invalid",
@@ -506,8 +699,15 @@
       "component": "voice.session",
       "kind": "session_transition",
       "source": "voice/src/server.mjs",
-      "status": "pending",
-      "reason": "Application lifecycle point has no OTLP span or log; producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-session-lifecycle",
+      "signal": {
+        "type": "log",
+        "name": "orch.hook_state",
+        "attributes": {
+          "orch.state": "working"
+        }
+      }
     },
     {
       "id": "voice.session.request.completed",
@@ -581,19 +781,29 @@
       "component": "voice.session",
       "kind": "session_transition",
       "source": "voice/src/server.mjs",
-      "status": "pending",
-      "reason": "Application lifecycle point has no OTLP span or log; producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-session-lifecycle",
+      "signal": {
+        "type": "log",
+        "name": "session.close_requested",
+        "attributes": {
+          "session.close_confirmed": false
+        }
+      }
     },
     {
       "id": "voice.session.session.close_unconfirmed",
       "component": "voice.session",
       "kind": "session_transition",
       "source": "voice/src/server.mjs",
-      "status": "pending",
-      "reason": "Application lifecycle point has no OTLP span or log; producer wiring is pending.",
-      "target": {
+      "status": "covered",
+      "scenario": "voice-session-lifecycle",
+      "signal": {
         "type": "log",
-        "name": "session.close"
+        "name": "session.close",
+        "attributes": {
+          "session.close_confirmed": false
+        }
       }
     },
     {
@@ -601,11 +811,14 @@
       "component": "voice.session",
       "kind": "session_transition",
       "source": "voice/src/server.mjs",
-      "status": "pending",
-      "reason": "Application lifecycle point has no OTLP span or log; producer wiring is pending.",
-      "target": {
+      "status": "covered",
+      "scenario": "voice-session-lifecycle",
+      "signal": {
         "type": "log",
-        "name": "session.close"
+        "name": "session.close",
+        "attributes": {
+          "session.close_confirmed": true
+        }
       }
     },
     {
@@ -613,19 +826,29 @@
       "component": "voice.session",
       "kind": "session_transition",
       "source": "voice/src/server.mjs",
-      "status": "pending",
-      "reason": "Application lifecycle point has no OTLP span or log; producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-session-lifecycle",
+      "signal": {
+        "type": "log",
+        "name": "session.pruned",
+        "attributes": {
+          "session.close_confirmed": true
+        }
+      }
     },
     {
       "id": "voice.session.session.usage",
       "component": "voice.session",
       "kind": "session_transition",
       "source": "voice/src/server.mjs",
-      "status": "pending",
-      "reason": "Application lifecycle point has no OTLP span or log; producer wiring is pending.",
-      "target": {
+      "status": "covered",
+      "scenario": "voice-session-lifecycle",
+      "signal": {
         "type": "log",
-        "name": "session.usage"
+        "name": "session.usage",
+        "attributes": {
+          "usage_seconds": 30
+        }
       }
     },
     {
@@ -633,16 +856,23 @@
       "component": "voice.session",
       "kind": "session_transition",
       "source": "voice/src/server.mjs",
-      "status": "pending",
-      "reason": "Application lifecycle point has no OTLP span or log; producer wiring is pending."
+      "status": "exempt",
+      "reason": "One-time migration startup warning logged locally; exempt from OTLP export per telemetry-primary plan."
     },
     {
       "id": "voice.session.sideband.error",
       "component": "voice.session",
       "kind": "session_transition",
       "source": "voice/src/server.mjs",
-      "status": "pending",
-      "reason": "Application lifecycle point has no OTLP span or log; producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-session-lifecycle",
+      "signal": {
+        "type": "log",
+        "name": "sideband.error",
+        "attributes": {
+          "error_class": "sideband_ws_error"
+        }
+      }
     },
     {
       "id": "voice.alerts.orchestrator.blocked",
@@ -697,152 +927,237 @@
       "component": "voice.hook",
       "kind": "hook",
       "source": "voice/hooks/inject-voice-inbox.mjs",
-      "status": "pending",
-      "reason": "Application lifecycle point has no OTLP span or log; producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-settings-canvas-hooks",
+      "signal": {
+        "type": "log",
+        "name": "hook.error",
+        "attributes": {
+          "error_class": "ack_post_failed"
+        }
+      }
     },
     {
       "id": "voice.inbox.state.acked",
       "component": "voice.inbox.state",
       "kind": "state_entered",
       "source": "voice/src/inbox.mjs",
-      "status": "pending",
-      "reason": "Durable inbox transitions persist private JSONL state without an OTLP signal."
+      "status": "covered",
+      "scenario": "voice-inbox-transport",
+      "signal": {
+        "type": "log",
+        "name": "inbox.acked"
+      }
     },
     {
       "id": "voice.inbox.state.answered",
       "component": "voice.inbox.state",
       "kind": "state_entered",
       "source": "voice/src/inbox.mjs",
-      "status": "pending",
-      "reason": "Durable inbox transitions persist private JSONL state without an OTLP signal."
+      "status": "covered",
+      "scenario": "voice-inbox-transport",
+      "signal": {
+        "type": "log",
+        "name": "inbox.answered"
+      }
     },
     {
       "id": "voice.inbox.state.delivered",
       "component": "voice.inbox.state",
       "kind": "state_entered",
       "source": "voice/src/inbox.mjs",
-      "status": "pending",
-      "reason": "Durable inbox transitions persist private JSONL state without an OTLP signal."
+      "status": "covered",
+      "scenario": "voice-inbox-transport",
+      "signal": {
+        "type": "log",
+        "name": "inbox.delivered"
+      }
     },
     {
       "id": "voice.inbox.state.expired",
       "component": "voice.inbox.state",
       "kind": "state_entered",
       "source": "voice/src/inbox.mjs",
-      "status": "pending",
-      "reason": "Durable inbox transitions persist private JSONL state without an OTLP signal."
+      "status": "covered",
+      "scenario": "voice-inbox-transport",
+      "signal": {
+        "type": "log",
+        "name": "inbox.expired"
+      }
     },
     {
       "id": "voice.inbox.state.pending",
       "component": "voice.inbox.state",
       "kind": "state_entered",
       "source": "voice/src/inbox.mjs",
-      "status": "pending",
-      "reason": "Durable inbox transitions persist private JSONL state without an OTLP signal."
+      "status": "covered",
+      "scenario": "voice-inbox-transport",
+      "signal": {
+        "type": "log",
+        "name": "inbox.pending"
+      }
     },
     {
       "id": "voice.inbox.state.withdrawn",
       "component": "voice.inbox.state",
       "kind": "state_entered",
       "source": "voice/src/inbox.mjs",
-      "status": "pending",
-      "reason": "Durable inbox transitions persist private JSONL state without an OTLP signal."
+      "status": "covered",
+      "scenario": "voice-inbox-transport",
+      "signal": {
+        "type": "log",
+        "name": "inbox.withdrawn"
+      }
     },
     {
       "id": "voice.inbox.delivery.inbox.requeued",
       "component": "voice.inbox.delivery",
       "kind": "delivery_transition",
       "source": "voice/src/inbox-delivery.mjs",
-      "status": "pending",
-      "reason": "Inbox delivery writes private JSONL diagnostics without an OTLP signal."
+      "status": "covered",
+      "scenario": "voice-inbox-transport",
+      "signal": {
+        "type": "log",
+        "name": "inbox.delivery.requeued"
+      }
     },
     {
       "id": "voice.inbox.delivery.inbox.unconfirmed",
       "component": "voice.inbox.delivery",
       "kind": "delivery_transition",
       "source": "voice/src/inbox-delivery.mjs",
-      "status": "pending",
-      "reason": "Inbox delivery writes private JSONL diagnostics without an OTLP signal."
+      "status": "covered",
+      "scenario": "voice-inbox-transport",
+      "signal": {
+        "type": "log",
+        "name": "inbox.delivery.unconfirmed"
+      }
     },
     {
       "id": "voice.inbox.delivery.inbox.withdrawn",
       "component": "voice.inbox.delivery",
       "kind": "delivery_transition",
       "source": "voice/src/inbox-delivery.mjs",
-      "status": "pending",
-      "reason": "Inbox delivery writes private JSONL diagnostics without an OTLP signal."
+      "status": "covered",
+      "scenario": "voice-inbox-transport",
+      "signal": {
+        "type": "log",
+        "name": "inbox.delivery.withdrawn"
+      }
     },
     {
       "id": "voice.canvas.close",
       "component": "voice.canvas",
       "kind": "canvas_transition",
       "source": "voice/src/canvas.mjs",
-      "status": "pending",
-      "reason": "Canvas changes emit local SSE events without an OTLP span or log."
+      "status": "covered",
+      "scenario": "voice-settings-canvas-hooks",
+      "signal": {
+        "type": "log",
+        "name": "canvas.close"
+      }
     },
     {
       "id": "voice.canvas.render",
       "component": "voice.canvas",
       "kind": "canvas_transition",
       "source": "voice/src/canvas.mjs",
-      "status": "pending",
-      "reason": "Canvas changes emit local SSE events without an OTLP span or log."
+      "status": "covered",
+      "scenario": "voice-settings-canvas-hooks",
+      "signal": {
+        "type": "log",
+        "name": "canvas.render"
+      }
     },
     {
       "id": "voice.canvas.set-data",
       "component": "voice.canvas",
       "kind": "canvas_transition",
       "source": "voice/src/canvas.mjs",
-      "status": "pending",
-      "reason": "Canvas changes emit local SSE events without an OTLP span or log."
+      "status": "covered",
+      "scenario": "voice-settings-canvas-hooks",
+      "signal": {
+        "type": "log",
+        "name": "canvas.set_data"
+      }
     },
     {
       "id": "voice.transport.blocked",
       "component": "voice.transport",
       "kind": "delivery_phase",
       "source": "voice/src/orchestrator-transport.mjs",
-      "status": "pending",
-      "reason": "Transport progress callbacks do not emit an OTLP span or log."
+      "status": "covered",
+      "scenario": "voice-inbox-transport",
+      "signal": {
+        "type": "log",
+        "name": "transport.blocked",
+        "attributes": {
+          "error_class": "permission"
+        }
+      }
     },
     {
       "id": "voice.transport.busy",
       "component": "voice.transport",
       "kind": "delivery_phase",
       "source": "voice/src/orchestrator-transport.mjs",
-      "status": "pending",
-      "reason": "Transport progress callbacks do not emit an OTLP span or log."
+      "status": "covered",
+      "scenario": "voice-inbox-transport",
+      "signal": {
+        "type": "log",
+        "name": "transport.busy"
+      }
     },
     {
       "id": "voice.transport.sending",
       "component": "voice.transport",
       "kind": "delivery_phase",
       "source": "voice/src/orchestrator-transport.mjs",
-      "status": "pending",
-      "reason": "Transport progress callbacks do not emit an OTLP span or log."
+      "status": "covered",
+      "scenario": "voice-inbox-transport",
+      "signal": {
+        "type": "log",
+        "name": "transport.sending"
+      }
     },
     {
       "id": "voice.transport.sent",
       "component": "voice.transport",
       "kind": "delivery_phase",
       "source": "voice/src/orchestrator-transport.mjs",
-      "status": "pending",
-      "reason": "Transport progress callbacks do not emit an OTLP span or log."
+      "status": "covered",
+      "scenario": "voice-inbox-transport",
+      "signal": {
+        "type": "log",
+        "name": "transport.sent"
+      }
     },
     {
       "id": "voice.settings.settings.changed",
       "component": "voice.settings",
       "kind": "settings_transition",
       "source": "voice/src/settings.mjs",
-      "status": "pending",
-      "reason": "Settings changes and rejections write private JSONL diagnostics without an OTLP signal."
+      "status": "covered",
+      "scenario": "voice-settings-canvas-hooks",
+      "signal": {
+        "type": "log",
+        "name": "settings.changed"
+      }
     },
     {
       "id": "voice.settings.settings.rejected",
       "component": "voice.settings",
       "kind": "settings_transition",
       "source": "voice/src/settings.mjs",
-      "status": "pending",
-      "reason": "Settings changes and rejections write private JSONL diagnostics without an OTLP signal."
+      "status": "covered",
+      "scenario": "voice-settings-canvas-hooks",
+      "signal": {
+        "type": "log",
+        "name": "settings.rejected",
+        "attributes": {
+          "error_class": "validation"
+        }
+      }
     },
     {
       "id": "voice.telemetry.counter",
@@ -1399,32 +1714,63 @@
       "component": "voice.http",
       "kind": "route",
       "source": "voice/src/server.mjs",
-      "status": "pending",
-      "reason": "Question outcomes are recorded in the private JSONL log; OTLP wiring is pending."
+      "status": "covered",
+      "scenario": "voice-settings-canvas-hooks",
+      "signal": {
+        "type": "log",
+        "name": "http.request",
+        "attributes": {
+          "http.route": "/internal/question",
+          "http.status_code": 409
+        }
+      }
     },
     {
       "id": "voice.http.POST /internal/question/:qid/wait",
       "component": "voice.http",
       "kind": "route",
       "source": "voice/src/server.mjs",
-      "status": "pending",
-      "reason": "Question outcomes are recorded in the private JSONL log; OTLP wiring is pending."
+      "status": "covered",
+      "scenario": "voice-settings-canvas-hooks",
+      "signal": {
+        "type": "log",
+        "name": "http.request",
+        "attributes": {
+          "http.route": "/internal/question/:qid/wait",
+          "http.status_code": 409
+        }
+      }
     },
     {
       "id": "voice.hook.voiceAsk",
       "component": "voice.hook",
       "kind": "hook",
       "source": "voice/hooks/voice-ask.mjs",
-      "status": "pending",
-      "reason": "Question outcomes are recorded in the private JSONL log; OTLP wiring is pending."
+      "status": "covered",
+      "scenario": "voice-settings-canvas-hooks",
+      "signal": {
+        "type": "log",
+        "name": "http.request",
+        "attributes": {
+          "http.route": "/internal/question",
+          "http.request.method": "POST"
+        }
+      }
     },
     {
       "id": "voice.question.question.completed",
       "component": "voice.question",
       "kind": "question_transition",
       "source": "voice/src/question-session.mjs",
-      "status": "pending",
-      "reason": "Question outcomes are recorded in the private JSONL log; OTLP wiring is pending."
+      "status": "covered",
+      "scenario": "voice-bridge-events",
+      "signal": {
+        "type": "log",
+        "name": "question.completed",
+        "attributes": {
+          "error_class": "declined"
+        }
+      }
     },
     {
       "id": "voice.transcript",
@@ -1447,24 +1793,44 @@
       "component": "voice.http",
       "kind": "route",
       "source": "voice/src/canvas.mjs",
-      "status": "pending",
-      "reason": "HTTP route has no OTLP span or log; telemetry producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-settings-canvas-hooks",
+      "signal": {
+        "type": "log",
+        "name": "http.request",
+        "attributes": {
+          "http.route": "/api/canvas/:id/action",
+          "http.status_code": 503
+        }
+      }
     },
     {
       "id": "voice.http.POST /internal/canvas/action-status",
       "component": "voice.http",
       "kind": "route",
       "source": "voice/src/canvas.mjs",
-      "status": "pending",
-      "reason": "HTTP route has no OTLP span or log; telemetry producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-settings-canvas-hooks",
+      "signal": {
+        "type": "log",
+        "name": "http.request",
+        "attributes": {
+          "http.route": "/internal/canvas/action-status",
+          "http.status_code": 400
+        }
+      }
     },
     {
       "id": "voice.canvas.action-status",
       "component": "voice.canvas",
       "kind": "canvas_transition",
       "source": "voice/src/canvas.mjs",
-      "status": "pending",
-      "reason": "Canvas action status is broadcast over SSE; OTLP producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-settings-canvas-hooks",
+      "signal": {
+        "type": "log",
+        "name": "canvas.action_status"
+      }
     },
     {
       "id": "voice.http.POST /internal/escalation-result",
@@ -1499,8 +1865,16 @@
       "component": "voice.http",
       "kind": "route",
       "source": "voice/src/canvas.mjs",
-      "status": "pending",
-      "reason": "HTTP route has no OTLP span or log; telemetry producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-settings-canvas-hooks",
+      "signal": {
+        "type": "log",
+        "name": "http.request",
+        "attributes": {
+          "http.route": "/api/canvas/state",
+          "http.status_code": 200
+        }
+      }
     },
     {
       "id": "voice.delivery.escalation_unrecorded",

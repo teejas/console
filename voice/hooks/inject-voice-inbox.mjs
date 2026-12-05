@@ -1,15 +1,18 @@
 import { watcherHookContext, mergeHookContext } from '../src/orch-watch.mjs';
+import { emitHookError } from '../src/hook-telemetry.mjs';
 import { voiceEnv } from '../src/config.mjs';
 import { pathToFileURL } from 'node:url';
 import { hookIdentity, hookPost, pendingFlag, readHookInput, reminder, hookSignal, withinDeadline, isTopLevelHook } from './hook-client.mjs';
 
-async function injectVoiceOnly({ input, env = process.env, identityImpl = hookIdentity, signal = hookSignal(), ...options }) {
+async function injectVoiceOnly({ input, env = process.env, identityImpl = hookIdentity, signal = hookSignal(), now = Date.now, telemetry = null, ...options }) {
+  let identity = null;
+  let lastRequestId = null;
   try {
     env = voiceEnv(env);
     if (!isTopLevelHook(input)) return null;
     const hookEvent = input.hook_event_name;
     if (!['UserPromptSubmit', 'PostToolUse', 'PostToolUseFailure', 'Stop'].includes(hookEvent)) return null;
-    const identity = await withinDeadline(() => identityImpl({ input, env, ...options, signal }), signal);
+    identity = await withinDeadline(() => identityImpl({ input, env, ...options, signal }), signal);
     if (!identity) return null;
     if (hookEvent === 'UserPromptSubmit') {
       const prompt = typeof input.prompt === 'string'
@@ -19,9 +22,13 @@ async function injectVoiceOnly({ input, env = process.env, identityImpl = hookId
         await hookPost('state', { ...identity, hookEvent, ...(env.CLAUDE_CODE_MESSAGING_SOCKET ? { socketPath: env.CLAUDE_CODE_MESSAGING_SOCKET } : {}) }, { env, ...options, signal });
         return null;
       }
+      lastRequestId = match[1];
       const result = await hookPost('ack', { ...identity, hookEvent, id: match[1] }, { env, ...options, signal });
       if (!result.valid && result.state === 'withdrawn' && result.reason === 'socket_unacked') {
         return { decision: 'block', reason: 'Voice request was already withdrawn; do not execute it.' };
+      }
+      if (!result.ok) {
+        await emitHookError({ errorClass: 'ack_post_failed', identity, requestId: lastRequestId, env, telemetry, now });
       }
       return result.ok && result.valid ? reminder(result.entry, hookEvent) : null;
     }
@@ -30,8 +37,14 @@ async function injectVoiceOnly({ input, env = process.env, identityImpl = hookId
       return null;
     }
     const result = await hookPost('claim', { ...identity, hookEvent, ...(env.CLAUDE_CODE_MESSAGING_SOCKET ? { socketPath: env.CLAUDE_CODE_MESSAGING_SOCKET } : {}) }, { env, ...options, signal });
+    if (!result.ok) {
+      await emitHookError({ errorClass: 'claim_post_failed', identity, env, telemetry, now });
+    }
     return result.ok ? reminder(result.entry, hookEvent) : null;
-  } catch { return null; }
+  } catch {
+    if (identity) await emitHookError({ errorClass: 'inject_hook_error', identity, requestId: lastRequestId, env, telemetry, now });
+    return null;
+  }
 }
 
 // Resolve the existing top-level interactive identity once for both hook clients.

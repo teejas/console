@@ -20,9 +20,9 @@ export function readSettingsFile(file, { previous = DEFAULT_SETTINGS, defaults =
 }
 
 export class VoiceSettings {
-  constructor({ file, log = () => {}, debounceMs = 150, defaults = DEFAULT_SETTINGS }) {
+  constructor({ file, log = () => {}, debounceMs = 150, defaults = DEFAULT_SETTINGS, telemetry = null }) {
     this.file = path.resolve(file); this.log = log; this.debounceMs = debounceMs;
-    this.defaults = defaults; this.values = defaults; this.closed = false; this.listeners = new Set();
+    this.defaults = defaults; this.values = defaults; this.telemetry = telemetry; this.closed = false; this.listeners = new Set();
     this.reload(); this.startWatching();
   }
 
@@ -32,10 +32,11 @@ export class VoiceSettings {
 
   reportRejected(source, error) {
     // Fixed reasons and schema keys only: never log file contents or paths.
-    this.log({ event: 'settings.rejected', source,
-      reason: error instanceof SettingsValidationError ? 'validation' : error instanceof SyntaxError ? 'invalid_json' : 'unsafe_or_unreadable_file',
+    const reason = error instanceof SettingsValidationError ? 'validation' : error instanceof SyntaxError ? 'invalid_json' : 'unsafe_or_unreadable_file';
+    this.log({ event: 'settings.rejected', source, reason,
       ...(error instanceof SettingsValidationError ? { errors: Object.fromEntries(
         Object.entries(error.errors).filter(([key]) => Object.hasOwn(DEFAULT_SETTINGS, key) || key === 'settings')) } : {}) });
+    this.telemetry?.log?.('settings.rejected', { error_class: reason });
   }
 
   swap(values, source) {
@@ -44,6 +45,7 @@ export class VoiceSettings {
     if (!Object.keys(changes).length) return;
     this.values = values;
     this.log({ event: 'settings.changed', source, changes });
+    this.telemetry?.log?.('settings.changed', { 'executor.transport': values.orchTransport });
     for (const listener of this.listeners) listener(values);
   }
 
