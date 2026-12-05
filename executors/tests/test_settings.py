@@ -97,3 +97,20 @@ class SettingsTests(unittest.TestCase):
                       {'mini_path': '/srv/repo', 'laptop_path': 'bad\npath'}):
             with self.subTest(value=value), self.assertRaisesRegex(ExecutorError, 'REPOSITORY_PATHS_INVALID'):
                 repositories_from_settings({'repository_paths': {'fixture': value}})
+
+    def test_worktree_policies_parse_per_repository_and_do_not_alias_the_config(self):
+        from executors.transports import repositories_from_settings
+        from executors.worktrees import WorktreePolicy
+        value = {'mini_path': '/srv/controller/repo', 'laptop_path': 'repos/repo',
+                 'worktree': {'mode': 'claude-dir', 'copy_includes': True}}
+        settings = {'repository_paths': {'fixture': value}, 'wt_bin': '/opt/tools/wt'}
+        repo = repositories_from_settings(settings)['fixture']
+        self.assertEqual(repo.worktree, WorktreePolicy('claude-dir', True))
+        value['worktree']['mode'] = 'wt'
+        self.assertEqual(repo.worktree.mode, 'claude-dir')
+        for policy in ({'mode': 'claude-hook'}, {'mode': 'git', 'hook': 'script'},
+                       {'mode': 'wt', 'copy_includes': True}, {'copy_includes': 'yes'}, []):
+            with self.subTest(policy=policy), self.assertRaisesRegex(ExecutorError, 'REPOSITORY_PATHS_INVALID'):
+                repositories_from_settings({'repository_paths': {'fixture': {**value, 'worktree': policy}}})
+        with self.assertRaisesRegex(ExecutorError, 'REPOSITORY_PATHS_INVALID'):
+            repositories_from_settings({'repository_paths': {'fixture': {'mini_path': '/srv/repo'}}, 'wt_bin': '~/bin/wt'})

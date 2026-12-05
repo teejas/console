@@ -16,6 +16,9 @@
       "machines": {
         "local": "/absolute/path/to/console",
         "workstation": "src/console"
+      },
+      "worktree": {
+        "mode": "git"
       }
     }
   },
@@ -25,5 +28,6 @@
   },
   "git_author_name": "<AUTHOR_NAME>",
   "git_author_email": "user@example.com",
-  "default_target": "local"
+  "default_target": "local",
+  "wt_bin": "/absolute/path/to/wt"
 }

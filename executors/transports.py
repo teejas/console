@@ -21,12 +21,18 @@ from .exec_runner import (ExecutorError, GIT_FLAGS, Git, MAX_REPORT, RunResult, 
                           local_telemetry_environment, private_write, valid_traceparent,
                           validate_executor_settings, validate_harness_bins, verify_trust)
 
+from .worktrees import WorktreeManager, WorktreePolicy, validate_wt_bin
+
 
 @dataclasses.dataclass(frozen=True)
 class Repository:
     mini_path: Path
     laptop_path: str | None = None  # Relative to the target HOME, or absolute.
     machines: dict[str, str] = dataclasses.field(default_factory=dict)
+    worktree: WorktreePolicy = dataclasses.field(default_factory=WorktreePolicy)
+
+    def __post_init__(self):
+        object.__setattr__(self, 'worktree', WorktreePolicy.from_value(self.worktree))
 
     def path_for(self, target, laptop_machine=None):
         if target in self.machines:
@@ -43,6 +49,7 @@ def repositories_from_settings(settings):
     if not isinstance(paths, dict):
         raise ExecutorError('REPOSITORY_PATHS_REQUIRED')
     try:
+        validate_wt_bin(settings.get('wt_bin'))
         repositories = {}
         for name, value in paths.items():
             if not isinstance(value, dict) or not isinstance(value.get('mini_path'), str) or not value['mini_path']:
@@ -58,7 +65,7 @@ def repositories_from_settings(settings):
                 absolute_remote('/', path)
             if laptop_path is not None:
                 absolute_remote('/', laptop_path)
-            repositories[name] = Repository(mini_path, laptop_path, dict(machines))
+            repositories[name] = Repository(mini_path, laptop_path, dict(machines), WorktreePolicy.from_value(value.get('worktree')))
         return repositories
     except (ExecutorError, KeyError, TypeError, ValueError):
         raise ExecutorError('REPOSITORY_PATHS_INVALID') from None
@@ -283,6 +290,8 @@ class HcTransport(InteractiveTransport):
         self.store = StateStore(state_root or Path.home() / '.local/state/executors/runs')
         self.handoff = Path(handoff_root or Path.home() / 'handoff/executors')
         self.home = None
+        validate_wt_bin(self.settings.get('wt_bin'))
+        self.worktrees = WorktreeManager(self)
 
     def harness_bin(self, harness: str) -> str:
         return self.harness_bins.get(harness, harness)
@@ -366,29 +375,13 @@ class HcTransport(InteractiveTransport):
 
     def paths(self, task):
         home = self.resolve_home()
-        repo = absolute_remote(home, self.repositories[task.repo].path_for(self.machine, self.settings.get('laptop_machine')))
-        worktree = absolute_remote(home, f'.worktrees/{task.repo}/{task.branch}')
-        # Store brief.md and report.md inside the worktree (.exec/, excluded via
-        # git info/exclude) so interactive harnesses never need --add-dir.
-        out = absolute_remote(home, f'.worktrees/{task.repo}/{task.branch}/.exec')
-        return repo, worktree, out
+        repository = self.repositories[task.repo]
+        repo = absolute_remote(home, repository.path_for(self.machine, self.settings.get('laptop_machine')))
+        worktree = self.worktrees.path(task.repo, task.branch, repo, home, repository.worktree)
+        return repo, worktree, worktree + '/.exec' if worktree is not None else None
 
     def ensure_worktree_exclude(self, worktree: str):
-        exclude = self.remote_git(worktree, 'rev-parse', '--path-format=absolute', '--git-path', 'info/exclude').stdout.decode().strip()
-        if not exclude.startswith('/') or any(ch in exclude for ch in '\0\n\r~') or '..' in PurePosixPath(exclude).parts:
-            raise ExecutorError('INVALID_REMOTE_PATH')
-        response = self.hc('file', 'read', *self.on_args, exclude, check=False)
-        if response.returncode == 0:
-            existing = response.stdout.decode('utf-8', 'replace')
-        elif response.returncode == 3:
-            existing = ''
-        else:
-            raise ExecutorError('HC_FAILED')
-        lines = [line.strip() for line in existing.splitlines()]
-        if '/.exec/' in lines or '.exec/' in lines:
-            return
-        prefix = existing if (not existing or existing.endswith('\n')) else existing + '\n'
-        self.hc('file', 'write', *self.on_args, exclude, input=(prefix + '/.exec/\n').encode('utf-8'))
+        self.worktrees.ensure_exclude(worktree)
 
     def verify_main_checkout_trusted(self, harness: str, main_checkout: str):
         if harness == 'opencode':
@@ -483,7 +476,8 @@ class HcTransport(InteractiveTransport):
         # be reconciled, never turned into a second launch.
         try:
             self.store.update(task.run_id, 'starting', expected='queued',
-                              worktree=worktree, repo_path=repo, out=out, name=name,
+                              worktree=worktree, repo_path=repo, out=out, name=name, worktree_mode=repository.worktree.mode,
+                              worktree_unverified=repository.worktree.mode == 'wt',
                               harness_bin=binary, started_at=iso_now(), turn_advanced=False,
                               reported=False, worktree_created=False, out_created=False,
                               agent_status=None, primed=False, prime_error=None, send_disabled=False,
@@ -498,9 +492,11 @@ class HcTransport(InteractiveTransport):
                 remote = Git(repo)
                 remote.run = lambda *args, input=None, check=True: self.remote_git(repo, *args, check=check)
                 verify_trust(task, remote, settings=self.settings)
-            self.remote_git(repo, 'worktree', 'add', '-b', task.branch, worktree, task.base_sha)
-            self.store.update(task.run_id, worktree_created=True)
+            worktree = self.worktrees.create(task, repo, self.resolve_home(), repository.worktree)
+            out = worktree + '/.exec'
+            self.store.update(task.run_id, worktree_created=True, worktree=worktree, out=out, worktree_unverified=False)
             self.ensure_worktree_exclude(worktree)
+            self.worktrees.copy_includes(task, repo, worktree, repository.worktree)
             brief_path = out + '/brief.md'
             self.exec('mkdir', '-p', '-m', '0700', out)
             self.store.update(task.run_id, out_created=True)
@@ -555,10 +551,11 @@ class HcTransport(InteractiveTransport):
             if error.code == 'HARNESS_NOT_FOUND':
                 raise
             if error.code in {'UNTRUSTED_REF', 'DIRTY_WORKTREE', 'HARNESS_NOT_SUPPORTED',
-                              'OPENCODE_ASK_PERMISSIONS', 'OPENCODE_PERMISSIONS_UNAVAILABLE', 'OPENCODE_AGENT_NOT_FOUND'}:
+                              'OPENCODE_ASK_PERMISSIONS', 'OPENCODE_PERMISSIONS_UNAVAILABLE', 'OPENCODE_AGENT_NOT_FOUND',
+                              'UNSAFE_WORKTREE_PATH', 'WT_WORKTREE_MISMATCH', 'WORKTREE_INCLUDE_INVALID', 'UNSAFE_WORKTREE_INCLUDE'}:
                 self.store.update(task.run_id, 'failed', error_code=error.code)
                 raise
-            self.store.update(task.run_id, 'outcome_unknown')
+            self.store.update(task.run_id, 'outcome_unknown', **({'error_code': error.code} if error.code == 'WT_FAILED' else {}))
         except (ValueError, KeyError):
             self.store.update(task.run_id, 'outcome_unknown')
         handle = self.store.handle(task.run_id, settings=self.settings)
@@ -1149,20 +1146,10 @@ class HcTransport(InteractiveTransport):
             return
         worktree_created = state.get('worktree_created', bool(state.get('worktree')))
         branch = state['task'].get('branch')
+        if state.get('worktree_unverified'):
+            raise ExecutorError('WORKTREE_UNVERIFIED')
         if worktree_created:
-            if not isinstance(branch, str) or not branch.startswith('exec/'):
-                raise ExecutorError('REFUSE_NON_EXEC_BRANCH')
-            if not state.get('worktree'):
-                raise ExecutorError('GIT_FAILED', 'Missing worktree path')
-            dirty = self.remote_git(state['worktree'], 'status', '--porcelain', '--untracked-files=normal', check=False)
-            if dirty.returncode != 0:
-                raise ExecutorError('GIT_FAILED', dirty.stderr.decode('utf-8', 'replace').strip())
-            if dirty.stdout.strip():
-                files = dirty.stdout.decode('utf-8', 'replace').strip()
-                raise ExecutorError(
-                    'DIRTY_WORKTREE',
-                    f"Worktree {state['worktree']} has uncommitted changes; commit or discard them before cleanup:\n{files}",
-                )
+            self.worktrees.check_cleanup(state)
         terminal = state.get('terminal')
         if not terminal and no_terminal_unknown:
             # If a launch drop actually created a terminal, kill/rm it before
@@ -1192,17 +1179,7 @@ class HcTransport(InteractiveTransport):
             if self.hc('rm', terminal, check=False).returncode not in (0, 3):
                 raise ExecutorError('HC_FAILED')
         if worktree_created:
-            if state.get('worktree'):
-                remove_resp = self.remote_git(state['repo_path'], 'worktree', 'remove', state['worktree'], check=False)
-                if remove_resp.returncode:
-                    detail = remove_resp.stderr.decode('utf-8', 'replace').strip()
-                    if 'modified or untracked' in detail.lower() or 'dirty' in detail.lower():
-                        raise ExecutorError(
-                            'DIRTY_WORKTREE',
-                            f"Worktree {state['worktree']} has uncommitted changes; commit or discard them before cleanup: {detail}",
-                        )
-                    raise ExecutorError('GIT_FAILED', detail)
-            self.remote_git(state['repo_path'], 'branch', '-D', branch)
+            self.worktrees.remove(state['repo_path'], state['worktree'], branch)
         self.store.update(handle.run_id, cleaned=True)
 
 

@@ -32,6 +32,15 @@ class FakeHC:
         self.machine = machine
         self.main_checkout = MAIN_CHECKOUT
         self.worktree_status_code = 0
+        self.worktree_branches = {}
+        self.wt_heads = {}
+        self.wt_path = None
+        self.wt_head = BASE
+        self.wt_branch = None
+        self.wt_code = 0
+        self.wt_stdout = None
+        self.include_text = b'config/local.env\n'
+        self.copy_code = 0
         self.calls = []
         self.online = True
         self.remote_home = LAPTOP_HOME + '\n'
@@ -76,6 +85,24 @@ class FakeHC:
             command = args[args.index('--') + 1:]
             if command == ['printenv', 'HOME']:
                 return completed(argv, stdout=self.remote_home.encode())
+            if command[:3] == ['python3', '-I', '-c']:
+                if command[3].startswith('def checked_worktree_path('):
+                    from executors.worktrees import checked_worktree_path
+                    try:
+                        path = checked_worktree_path(*json.loads(command[4]))
+                        return completed(argv, stdout=json.dumps(path).encode())
+                    except (ValueError, OSError):
+                        return completed(argv, 1)
+                if command[3].startswith('def copy_worktree_includes('):
+                    return completed(argv, self.copy_code)
+            if command and command[0] == '/usr/bin/env' and 'new' in command:
+                branch = command[command.index('new') + 1]
+                path = self.wt_path or self.remote_home.strip() + '/.worktrees/console/exec-' + branch[5:]
+                self.worktree_branches[path] = self.wt_branch or branch
+                self.wt_heads[path] = self.wt_head
+                output = self.wt_stdout if self.wt_stdout is not None else (path + '\n').encode()
+                return completed(argv, self.wt_code, output)
+
             if command[-2:] == ['agent', 'list']:
                 text = self.agent_list_text
                 if text is None:
@@ -83,13 +110,22 @@ class FakeHC:
                                    for name, rules in self.opencode_agents.items())
                 return completed(argv, self.agent_list_code, text.encode(), b'agent list unavailable' if self.agent_list_code else b'')
             if command[0] == 'git':
+                cwd = args[args.index('--cwd') + 1] if '--cwd' in args else ''
+                if 'worktree' in command and 'add' in command:
+                    index = command.index('-b')
+                    self.worktree_branches[command[index + 2]] = command[index + 1]
+                if command[-2:] == ['branch', '--show-current']:
+                    return completed(argv, stdout=(self.worktree_branches.get(cwd, '') + '\n').encode())
+                if 'show' in command and command[-1].endswith(':.worktreeinclude'):
+                    return completed(argv, 0 if self.include_text is not None else 128, self.include_text or b'')
                 if 'merge-base' in command:
                     return completed(argv, 0 if self.remote_ancestor else 1)
                 if 'status' in command:
                     cwd = args[args.index('--cwd') + 1] if '--cwd' in args else ''
-                    if '/.worktrees/' in cwd and self.worktree_status_code:
+                    is_worktree = '/.worktrees/' in cwd or '/.claude/worktrees/' in cwd or cwd in self.worktree_branches
+                    if is_worktree and self.worktree_status_code:
                         return completed(argv, self.worktree_status_code, stderr=b'fatal: cannot inspect worktree\n')
-                    dirty = self.worktree_dirty if '/.worktrees/' in cwd else self.remote_dirty
+                    dirty = self.worktree_dirty if is_worktree else self.remote_dirty
                     return completed(argv, stdout=b' M uncommitted.py\n' if dirty else b'')
                 if 'worktree' in command and 'remove' in command and self.worktree_remove_dirty:
                     return completed(argv, 128, stderr=b"fatal: worktree contains modified or untracked files, use --force to delete it\n")
@@ -98,7 +134,7 @@ class FakeHC:
                 if 'rev-parse' in command and 'info/exclude' in command:
                     return completed(argv, stdout=f'{self.main_checkout}/.git/info/exclude\n'.encode())
                 if 'rev-parse' in command:
-                    return completed(argv, stdout=(self.remote_head + '\n').encode())
+                    return completed(argv, stdout=(self.wt_heads.get(cwd, self.remote_head) + '\n').encode())
                 if 'diff' in command and '--stat' in command:
                     return completed(argv, stdout=self.remote_diff_stat)
                 return completed(argv)
@@ -315,7 +351,8 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(len(fetches), 2)
         self.assertTrue(all(BASE in argv and '--timeout' in argv and 'core.hooksPath=/dev/null' in argv for argv in fetches))
         for argv in calls:
-            self.assertFalse(any('~' in part for part in argv), argv)
+            source_index = argv.index('-c') + 1 if 'python3' in argv and '-c' in argv else -1
+            self.assertFalse(any('~' in part for i, part in enumerate(argv) if i != source_index), argv)
             for flag in ('--cwd', '--add-dir'):
                 if flag in argv:
                     value = argv[argv.index(flag) + 1]
