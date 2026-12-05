@@ -125,10 +125,15 @@ function runAlertSql(alertName, rows, nowUs = Date.now() * 1000) {
   const alert = alertByName.get(alertName);
   assert.ok(alert, `unknown alert ${alertName}`);
   assert.equal(typeof alert.enabled, 'boolean');
+  return runSql(alert.query_condition.sql, rows, nowUs);
+}
+
+function runSql(query, rows, nowUs = Date.now() * 1000) {
   const db = new DatabaseSync(':memory:');
   try {
     db.function('oo_now_epoch', () => Math.floor(nowUs / 1_000_000));
     db.function('now', () => nowUs);
+    db.function('histogram', (ts, _interval) => Math.floor(Number(ts) / 86400000000) * 86400000000);
     db.function('date_format', ts => new Date(Math.floor(Number(ts) / 1000)).toISOString().slice(0, 10));
     db.function('to_char', ts => new Date(Math.floor(Number(ts) / 1000)).toISOString().slice(0, 10));
     const colDefs = TABLE_COLUMNS.map(col => `"${col}"`).join(', ');
@@ -143,7 +148,7 @@ function runAlertSql(alertName, rows, nowUs = Date.now() * 1000) {
         return value;
       }));
     }
-    const sql = alert.query_condition.sql.replace(/extract\s*\(\s*epoch\s+FROM\s+now\s*\(\s*\)\s*\)/gi, 'oo_now_epoch()');
+    const sql = query.replace(/extract\s*\(\s*epoch\s+FROM\s+now\s*\(\s*\)\s*\)/gi, 'oo_now_epoch()');
     return db.prepare(sql).all();
   } finally {
     db.close();
@@ -764,4 +769,22 @@ test('Incident #6: escalation e2e waterfall shares one trace_id and triggers voi
   assert.equal(latencyHits.length, 1);
   assert.equal(latencyHits[0].voice_request_id, req.requestId);
   assertPrivacyAndCardinality(receiver);
+});
+
+test('daily voice spend counts cumulative snapshots once and applies final usage corrections', () => {
+  const dashboard = JSON.parse(readFileSync(path.join(obsDir, 'definitions/voice-latency-spend.json'), 'utf8'));
+  const query = dashboard.tabs[0].panels.find(panel => panel.id === 'Panel_console_4').queries[0].query;
+  const day = 86400000000, base = 20000 * day;
+  const row = (id, at, seconds, idle, event = 'session.heartbeat') => ({ _timestamp: at, service_name: 'console-voice', event_name: event, voice_session_id: id, usage_seconds: seconds, idle_seconds: idle, cost_usd: seconds / 60 * 0.05 });
+  const result = runSql(query, [
+    row('a', base + 1, 30, 20), row('a', base + 2, 25, 15, 'session.usage'),
+    row('b', base + 3, 40, 10), row('b', base + day + 1, 50, 15), row('b', base + day + 2, 60, 20, 'session.usage'),
+  ]);
+  assert.equal(result.length, 2);
+  assert.ok(Math.abs(Number(result[0].billed_minutes) - 65 / 60) < 1e-10);
+  assert.ok(Math.abs(Number(result[0].estimated_usd) - 65 / 60 * 0.05) < 1e-10);
+  assert.ok(Math.abs(Number(result[0].idle_share_pct) - 100 * 25 / 65) < 1e-10);
+  assert.ok(Math.abs(Number(result[1].billed_minutes) - 20 / 60) < 1e-10);
+  assert.ok(Math.abs(Number(result[1].estimated_usd) - 20 / 60 * 0.05) < 1e-10);
+  assert.ok(Math.abs(Number(result[1].idle_share_pct) - 50) < 1e-10);
 });

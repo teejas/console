@@ -331,7 +331,7 @@
           "queryType": "sql",
           "queries": [
             {
-              "query": "SELECT histogram(_timestamp, '1 day') AS day, sum(usage_delta) / 60.0 AS billed_minutes, sum(cost_delta) AS estimated_usd, 100.0 * sum(idle_delta) / nullif(sum(usage_delta), 0) AS idle_share_pct FROM (SELECT _timestamp, greatest(usage_seconds - coalesce(lag(usage_seconds) OVER (PARTITION BY voice_session_id ORDER BY _timestamp), 0), 0) AS usage_delta, greatest(cost_usd - coalesce(lag(cost_usd) OVER (PARTITION BY voice_session_id ORDER BY _timestamp), 0), 0) AS cost_delta, greatest(idle_seconds - coalesce(lag(idle_seconds) OVER (PARTITION BY voice_session_id ORDER BY _timestamp), 0), 0) AS idle_delta FROM console WHERE service_name = 'console-voice' AND event_name IN ('session.heartbeat', 'session.usage')) GROUP BY day ORDER BY day",
+              "query": "SELECT histogram(_timestamp, '1 day') AS day, sum(usage_delta) / 60.0 AS billed_minutes, sum(cost_delta) AS estimated_usd, 100.0 * sum(idle_delta) / nullif(sum(usage_delta), 0) AS idle_share_pct FROM (SELECT _timestamp, usage_seconds - coalesce(lag(usage_seconds) OVER (PARTITION BY voice_session_id ORDER BY _timestamp), 0) AS usage_delta, cost_usd - coalesce(lag(cost_usd) OVER (PARTITION BY voice_session_id ORDER BY _timestamp), 0) AS cost_delta, idle_seconds - coalesce(lag(idle_seconds) OVER (PARTITION BY voice_session_id ORDER BY _timestamp), 0) AS idle_delta FROM console WHERE service_name = 'console-voice' AND event_name IN ('session.heartbeat', 'session.usage')) GROUP BY day ORDER BY day",
               "vrlFunctionQuery": "",
               "customQuery": true,
               "fields": {
