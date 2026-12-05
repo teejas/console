@@ -818,14 +818,26 @@ test('server stop: typed-binding 409 guards, StopFailure/voice-tag on typed stay
   const created = await f2.postTyped({ text: 'First typed', clientNonce: randomUUID() });
   const t1 = created.body.id;
   await f2.waitUntil(() => readInbox(f2.stateDir).get(t1)?.state === 'delivered');
-  assert.equal((await f2.hook('stop', { ...identity, hookEvent: 'Stop', id: t1, message: 'Too early', matchedBy: 'typed-binding' })).status, 409);
+  const earlyRes = await f2.hook('stop', { ...identity, hookEvent: 'Stop', id: t1, message: 'Too early', matchedBy: 'typed-binding' });
+  assert.equal(earlyRes.status, 409);
+  assert.equal(earlyRes.body.error, 'No matching active typed request');
+  assert.equal(readInbox(f2.stateDir).get(t1).state, 'delivered');
 
   assert.equal((await f2.hook('ack', { ...identity, promptId: 'prompt-1', hookEvent: 'UserPromptSubmit', id: t1 })).status, 200);
-  assert.equal((await f2.hook('stop', { ...identity, promptId: 'prompt-other', hookEvent: 'Stop', id: t1, message: 'Wrong prompt', matchedBy: 'typed-binding' })).status, 409);
-  assert.equal((await f2.hook('stop', { ...identity, sessionId: 'foreign-session', hookEvent: 'Stop', id: t1, message: 'Wrong sess', matchedBy: 'typed-binding' })).status, 409);
+  const wrongPromptRes = await f2.hook('stop', { ...identity, promptId: 'prompt-other', hookEvent: 'Stop', id: t1, message: 'Wrong prompt', matchedBy: 'typed-binding' });
+  assert.equal(wrongPromptRes.status, 409);
+  assert.equal(wrongPromptRes.body.error, 'No matching active typed request');
+  assert.equal(readInbox(f2.stateDir).get(t1).state, 'acked');
+
+  const foreignRes = await f2.hook('stop', { ...identity, sessionId: 'foreign-session', hookEvent: 'Stop', id: t1, message: 'Wrong sess', matchedBy: 'typed-binding' });
+  assert.equal(foreignRes.status, 409);
+  assert.equal(foreignRes.body.error, 'No matching active typed request');
+  assert.equal(readInbox(f2.stateDir).get(t1).state, 'acked');
 
   f2.clock += 1_800_001;
-  assert.equal((await f2.hook('stop', { ...identity, hookEvent: 'Stop', id: t1, message: 'Expired', matchedBy: 'typed-binding' })).status, 409);
+  const expiredRes = await f2.hook('stop', { ...identity, hookEvent: 'Stop', id: t1, message: 'Expired', matchedBy: 'typed-binding' });
+  assert.equal(expiredRes.status, 409);
+  assert.equal(expiredRes.body.error, 'No matching active typed request');
 
   const created2 = await f2.postTyped({ text: 'Second typed', clientNonce: randomUUID() });
   const t2 = created2.body.id;
@@ -945,7 +957,7 @@ test('typed message handler enforces 10-minute nonce TTL, 1000-nonce capacity ca
 
   const earliestTs = clock;
   const retainedNonces = [ttlNonce];
-  clock += 1000;
+  clock += 1001;
   for (let i = 1; i < MAX_TYPED_NONCES; i += 1) {
     const nonce = randomUUID();
     retainedNonces.push(nonce);
@@ -962,6 +974,29 @@ test('typed message handler enforces 10-minute nonce TTL, 1000-nonce capacity ca
   assert.equal(capped.res.body.retryAfterSec, expectedRetryAfter);
   assert.equal(capped.res.headers['Retry-After'], String(expectedRetryAfter));
   assert.equal(events.at(-1).attrs['typed.outcome'], 'rate_limited');
+
+  const partialDir = mkdtempSync(path.join(os.tmpdir(), 'voice-typed-partial-'));
+  t.after(() => rmSync(partialDir, { recursive: true, force: true }));
+  let partialClock = 50_000;
+  const partialHandler = createTypedMessageHandler({
+    config: { typedTailnet: false },
+    inbox: new VoiceInbox({ stateDir: partialDir, now: () => partialClock }),
+    delivery: { poll: () => {} },
+    now: () => partialClock,
+    isClientMode: () => true,
+    isStopping: () => false,
+    rateLimit: { burst: 1 },
+  });
+  const sendPartial = body => partialHandler.handle(makeReq(), {
+    listener: 'loopback',
+    authResult: { ok: true, via: 'localhost' },
+    readJson: async () => body,
+  });
+  assert.equal((await sendPartial({ text: 'one', clientNonce: randomUUID() })).status, 202);
+  partialClock += 5000;
+  const partialLimited = await sendPartial({ text: 'two', clientNonce: randomUUID() });
+  assert.equal(partialLimited.status, 429);
+  assert.equal(partialLimited.body.retryAfterSec, 5);
 
   const replayAtCap = await send({ text: 'replay at cap', clientNonce: retainedNonces[1] });
   assert.equal(replayAtCap.res.status, 202);

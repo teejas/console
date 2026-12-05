@@ -1283,7 +1283,7 @@ test('PR 5 R3 B4/N2: late watcher delivered callback never overwrites canceled/a
   assert.equal((await actions.submit('chess', body({ payload: m400 }))).status, 'rejected');
 });
 
-test('/internal/canvas/wait cleans up activeWaiters on HTTP disconnect, enforces cross-canvas sessionId conflict, and respects afterActionId', async t => {
+test('/internal/canvas/wait cleans up activeWaiters on HTTP disconnect, enforces cross-canvas sessionId conflict, and respects afterActionId', { timeout: 10_000 }, async t => {
   const dir = tempDir(t);
   const store = new CanvasStore({ stateDir: dir });
   const chessA = store.render({
@@ -1347,7 +1347,7 @@ test('/internal/canvas/wait cleans up activeWaiters on HTTP disconnect, enforces
     headers: { ...hAuth, Connection: 'close' },
   });
   droppedReq.on('error', () => {});
-  droppedReq.end(JSON.stringify({ id: 'chess-a', timeoutMs: 20_000, sessionId: 'sess-shared' }));
+  droppedReq.end(JSON.stringify({ id: 'chess-a', timeoutMs: 25_000, sessionId: 'sess-shared' }));
   await firstWait.registered;
 
   const crossCanvasConflict = await fetch(`${base}/internal/canvas/wait`, {
@@ -1367,7 +1367,11 @@ test('/internal/canvas/wait cleans up activeWaiters on HTTP disconnect, enforces
     headers: hAuth,
     body: JSON.stringify({ id: 'chess-a', timeoutMs: 20_000, sessionId: 'sess-shared' }),
   });
-  await secondWait.registered;
+  const wait2Outcome = await Promise.race([
+    secondWait.registered.then(() => ({ registered: true })),
+    wait2Promise.then(res => ({ registered: false, status: res.status })),
+  ]);
+  assert.equal(wait2Outcome.registered, true, `expected second wait to register, got HTTP ${wait2Outcome.status}`);
 
   const move1 = {
     v: 1, type: 'chess.move', instanceId: chessA.instanceId, eventId: randomUUID(),
@@ -1400,7 +1404,11 @@ test('/internal/canvas/wait cleans up activeWaiters on HTTP disconnect, enforces
     headers: hAuth,
     body: JSON.stringify({ id: 'chess-a', afterActionId: sub1.actionId, timeoutMs: 20_000 }),
   });
-  await thirdWait.registered;
+  const wait3Outcome = await Promise.race([
+    thirdWait.registered.then(() => ({ registered: true })),
+    afterWaitPromise.then(res => ({ registered: false, status: res.status })),
+  ]);
+  assert.equal(wait3Outcome.registered, true, `expected afterActionId wait to register, got HTTP ${wait3Outcome.status}`);
 
   store.setData({ id: 'chess-a', data: { gameId: 'g-a', ply: 2, turn: 'w', playerSide: 'w', lastEventId: move1.eventId } });
   const move2 = {

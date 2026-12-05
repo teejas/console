@@ -62,9 +62,9 @@ export function validateTypedBody(body) {
  */
 export function createTypedMessageHandler({
   config, inbox, delivery, now = Date.now, telemetry = null, isClientMode, isStopping,
-  rateLimit = { burst: 3, opsPerWindow: 6, windowMs: 60_000 },
+  rateLimit = {},
 }) {
-  const bucket = new TokenBucket({ ...rateLimit, now });
+  const bucket = new TokenBucket({ burst: 3, opsPerWindow: 6, windowMs: 60_000, ...rateLimit, now });
   /** @type {Map<string, { id: string, expiresAtMs: number }>} */
   const nonces = new Map();
 
