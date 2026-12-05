@@ -39,7 +39,12 @@ test('poison receipts are quarantined individually while valid delivery, alerts,
   const inbox = path.join(dir, 'report-inbox');
   const bad = [JSON.stringify({ ...receipt, message: '' }), JSON.stringify({ ...receipt, target: 'other' }), '{', 'null',
     JSON.stringify({ ...receipt, taskId: '../invalid' }), JSON.stringify(receipt), 'x'.repeat(MAX_RECEIPT_BYTES + 1)];
-  bad.forEach((body, i) => writeFileSync(path.join(inbox, `${i.toString(16).padStart(24, '0')}.json`), body, { mode: i === 5 ? 0o644 : 0o600 }));
+  bad.forEach((body, i) => {
+    const file = path.join(inbox, `${i.toString(16).padStart(24, '0')}.json`);
+    writeFileSync(file, body, { mode: 0o600 });
+    // The deliberately insecure fixture must not depend on the caller's umask.
+    if (i === 5) chmodSync(file, 0o644);
+  });
   const target = path.join(dir, 'untouched.txt'); writeFileSync(target, 'untouched fixture', { mode: 0o600 });
   symlinkSync(target, path.join(inbox, 'eeeeeeeeeeeeeeeeeeeeeeee.json'));
   queueReceipt(receipt, { env: { ORCH_WATCH_STATE_DIR: dir } });
