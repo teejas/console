@@ -27,14 +27,15 @@ def checked_handoff_cwd(cwd, roots):
     raise ValueError('Planning directory is outside the allowed roots')
 
 
-def planner_run_directory(cwd, run_id, operation, root, expected_out=None):
+def planner_run_directory(cwd, run_id, operation, root, expected_out, max_report):
     """Operate through directory FDs; links cannot redirect namespace cleanup."""
     import base64
     import os
     from pathlib import Path, PurePosixPath
     import stat
     import uuid
-    if str(uuid.UUID(run_id)) != run_id or operation not in ('prepare', 'check', 'remove', 'report'):
+    if (str(uuid.UUID(run_id)) != run_id or operation not in ('prepare', 'check', 'remove', 'report')
+            or type(max_report) is not int or max_report <= 0):
         raise ValueError('Invalid planner operation')
     project = Path(cwd)
     allowed = Path(root)
@@ -86,8 +87,8 @@ def planner_run_directory(cwd, run_id, operation, root, expected_out=None):
                     with os.fdopen(descriptor, 'rb') as report:
                         if not stat.S_ISREG(os.fstat(report.fileno()).st_mode):
                             raise ValueError('Planner report changed during collection')
-                        data = report.read(524289)
-                    if len(data) > 524288:
+                        data = report.read(max_report + 1)
+                    if len(data) > max_report:
                         return {'out': out, 'too_large': True}
                     return {'out': out, 'report_b64': base64.b64encode(data).decode('ascii')}
                 if operation == 'remove':
@@ -148,7 +149,7 @@ class PlanningManager:
     def directory(self, state, run_id, operation):
         code = ('UNSAFE_REPORT_PATH' if operation == 'report' else
                 'UNSAFE_PLANNER_PATH' if operation == 'prepare' else 'UNSAFE_CLEANUP_PATH')
-        value = self.call(planner_run_directory, [state['cwd'], run_id, operation, state['handoff_root'], state['out']],
+        value = self.call(planner_run_directory, [state['cwd'], run_id, operation, state['handoff_root'], state['out'], MAX_REPORT],
                           cwd=state['cwd'], error_code=code)
         if value.get('out') != state['out']:
             raise ExecutorError(code)

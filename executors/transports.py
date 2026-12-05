@@ -452,6 +452,14 @@ class HcTransport(InteractiveTransport):
             return
         raise ExecutorError('HARNESS_NOT_SUPPORTED')
 
+    def reject_queued(self, task, error):
+        try:
+            self.store.update(task.run_id, 'failed', expected='queued', error_code=error.code)
+        except ExecutorError as conflict:
+            if conflict.code != 'STATE_CONFLICT':
+                raise
+        raise error
+
     def start(self, task, *, auto_prime=None, prime_timeout_s=None):
         task = TaskSpec.from_dict(task.to_dict())
         should_prime = self.auto_prime if auto_prime is None else auto_prime
@@ -464,10 +472,7 @@ class HcTransport(InteractiveTransport):
         if task.target is not None and task.target != self.target:
             raise ExecutorError('RUN_TARGET_MISMATCH')
         repository = None
-        if planner:
-            if not self.settings.get('allowed_handoff_roots'):
-                raise ExecutorError('CWD_NOT_ALLOWED')
-        else:
+        if not planner:
             if task.repo not in self.repositories:
                 raise ExecutorError('UNTRUSTED_REF')
             repository = self.repositories[task.repo]
@@ -479,10 +484,19 @@ class HcTransport(InteractiveTransport):
             verify_trust(task, Git(controller_path, self.command), fresh=True, settings=self.settings)
         state = self.store.create(task, transport='hc', target=self.machine)
         self.require_run_target(state)
-        if state['state'] != 'queued' or not self.connected():
+        if state['state'] != 'queued':
+            return self.store.handle(task.run_id, settings=self.settings)
+        if planner and not self.settings.get('allowed_handoff_roots'):
+            self.reject_queued(task, ExecutorError('CWD_NOT_ALLOWED'))
+        if not self.connected():
             return self.store.handle(task.run_id, settings=self.settings)
         if planner:
-            approved = self.planning.validate(task.cwd)
+            try:
+                approved = self.planning.validate(task.cwd)
+            except ExecutorError as error:
+                if error.code == 'CWD_NOT_ALLOWED':
+                    self.reject_queued(task, error)
+                raise
             cwd = approved['cwd']; handoff_root = approved['root']
             repo = worktree = None
             out = cwd + '/.exec/' + task.run_id
@@ -1114,6 +1128,8 @@ class HcTransport(InteractiveTransport):
         planner = task.get('no_worktree') is True
         base_sha = task.get('base_sha')
         if planner:
+            if not state.get('out_created'):
+                raise ExecutorError('REPORT_MISSING')
             raw_report = self.planning.read_report(state, handle.run_id)
             head_sha = diff_stat = None
         else:

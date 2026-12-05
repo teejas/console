@@ -104,9 +104,13 @@ class PlannerTransportTests(HcTransportFixture, unittest.TestCase):
         for cwd in (self.allowed, outside, self.allowed / 'missing', linked):
             transport, fake, spec = self.prepare(cwd=cwd)
             self.error('CWD_NOT_ALLOWED', transport.start, spec)
+            self.assertEqual(transport.store.read(spec.run_id)['state'], 'failed')
+            self.assertEqual(transport.store.read(spec.run_id)['error_code'], 'CWD_NOT_ALLOWED')
+            self.error('REPORT_MISSING', transport.collect, transport.store.handle(spec.run_id))
             self.assertFalse(any(argv[1] == 'run' for argv, _ in fake.calls)); self.assertFalse(fake.git.calls)
         transport, fake, spec = self.prepare(roots=[])
         self.error('CWD_NOT_ALLOWED', transport.start, spec)
+        self.assertEqual(transport.store.read(spec.run_id)['state'], 'failed')
         self.assertEqual(fake.calls, []); self.assertFalse(fake.git.calls)
 
     def test_preparation_refuses_namespace_links_and_existing_run_directories(self):
@@ -212,7 +216,7 @@ class PlannerDirectoryTests(unittest.TestCase):
         self.spec = planner_task(str(self.project))
 
     def operation(self, name, expected=None):
-        return planner_run_directory(str(self.project), self.spec.run_id, name, str(self.allowed), expected)
+        return planner_run_directory(str(self.project), self.spec.run_id, name, str(self.allowed), expected, MAX_REPORT)
 
     def test_strict_root_preparation_idempotent_remove_and_sibling_preservation(self):
         result = checked_handoff_cwd(str(self.project), [str(self.allowed)])
@@ -234,10 +238,26 @@ class PlannerDirectoryTests(unittest.TestCase):
         with self.assertRaises(ValueError): self.operation('report', str(out))
 
     def test_helper_rejects_bad_ids_out_paths_and_noncanonical_project_links(self):
-        with self.assertRaises(ValueError): planner_run_directory(str(self.project), '../other', 'remove', str(self.allowed))
+        with self.assertRaises(ValueError): planner_run_directory(str(self.project), '../other', 'remove', str(self.allowed), None, MAX_REPORT)
         self.operation('prepare')
         with self.assertRaises(ValueError): self.operation('check', str(self.project))
         alias = self.allowed / 'alias'; alias.symlink_to(self.project, target_is_directory=True)
-        with self.assertRaises(ValueError): planner_run_directory(str(alias), self.spec.run_id, 'remove', str(self.allowed))
+        with self.assertRaises(ValueError): planner_run_directory(str(alias), self.spec.run_id, 'remove', str(self.allowed), None, MAX_REPORT)
         with self.assertRaises(ValueError): checked_handoff_cwd('relative', [str(self.allowed)])
         with self.assertRaises(ValueError): checked_handoff_cwd(str(self.project), [])
+
+    def test_report_helper_honors_the_controller_supplied_shared_limit(self):
+        from executors.planning import PlanningManager
+        from test_transport import completed
+        import base64
+        value = self.operation('prepare'); out = Path(value['out'])
+        (out / 'report.md').write_bytes(b'123456789')
+        result = planner_run_directory(str(self.project), self.spec.run_id, 'report', str(self.allowed), str(out), 8)
+        self.assertTrue(result['too_large'])
+        (out / 'report.md').write_bytes(b'12345678')
+        result = planner_run_directory(str(self.project), self.spec.run_id, 'report', str(self.allowed), str(out), 8)
+        self.assertEqual(base64.b64decode(result['report_b64']), b'12345678')
+        transport = Mock(); transport.exec.return_value = completed([], stdout=json.dumps({'out': str(out)}).encode())
+        manager = PlanningManager(transport)
+        manager.directory({'cwd': str(self.project), 'handoff_root': str(self.allowed), 'out': str(out)}, self.spec.run_id, 'check')
+        self.assertEqual(json.loads(transport.exec.call_args.args[-1])[-1], MAX_REPORT)
