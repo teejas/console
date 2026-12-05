@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DEFAULT_PANEL_WIDTH, MAX_PANEL_WIDTH, MIN_PANEL_WIDTH } from './canvas-layout.mjs';
+import { isValidCanvasId } from './canvas-security.mjs';
 
 export const DEFAULT_SHORTCUT = 'CommandOrControl+Alt+Shift+M';
 export const DEFAULT_PTT = Object.freeze({ modifier: 'either', holdDelayMs: 180, doubleTapMs: 300, maxHoldMs: 60000 });
@@ -10,6 +11,97 @@ export const DEFAULT_MICROPHONE = Object.freeze({ deviceId: 'default' });
 export const validMicrophoneId = id => typeof id === 'string' && id.length > 0 && id.length <= 1024 && !/[\u0000-\u001f\u007f]/.test(id) && id.trim() === id;
 
 export const DEFAULT_APPEARANCE = Object.freeze({ translucency: 0.7 });
+export const MAX_CANVAS_GEOMETRY_ENTRIES = 64;
+export const CANVAS_GEOMETRY_TTL_MS = 90 * 24 * 60 * 60 * 1000;
+const MIN_GEOMETRY_SIZE = 360;
+const MAX_GEOMETRY_SIZE = 8000;
+const MIN_GEOMETRY_COORD = -16000;
+const MAX_GEOMETRY_COORD = 16000;
+const GEOMETRY_KEYS = new Set(['x', 'y', 'width', 'height', 'displayId', 'maximized', 'updatedAtMs']);
+
+function isCanonicalAllowedOrigin(value) {
+  if (typeof value !== 'string') return false;
+  let url;
+  try { url = new URL(value); } catch { return false; }
+  return value === url.origin && !url.username && !url.password
+    && (url.protocol === 'https:' || (url.protocol === 'http:' && url.hostname === '127.0.0.1'));
+}
+
+export function canvasGeometryKey(origin, canvasId) {
+  if (!isCanonicalAllowedOrigin(origin) || !isValidCanvasId(canvasId)) return null;
+  return `${origin}::${canvasId}`;
+}
+
+function parseCanvasGeometryEntry(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Invalid canvas window geometry.');
+  for (const key of Object.keys(raw)) {
+    if (!GEOMETRY_KEYS.has(key)) throw new Error('Invalid canvas window geometry.');
+  }
+  const { x, y, width, height, displayId = null, maximized = false, updatedAtMs } = raw;
+  if (![x, y, width, height].every(Number.isInteger)) throw new Error('Invalid canvas window geometry.');
+  if (width < MIN_GEOMETRY_SIZE || width > MAX_GEOMETRY_SIZE || height < MIN_GEOMETRY_SIZE || height > MAX_GEOMETRY_SIZE) {
+    throw new Error('Invalid canvas window geometry.');
+  }
+  if (x < MIN_GEOMETRY_COORD || x > MAX_GEOMETRY_COORD || y < MIN_GEOMETRY_COORD || y > MAX_GEOMETRY_COORD) {
+    throw new Error('Invalid canvas window geometry.');
+  }
+  if (displayId !== null && !Number.isSafeInteger(displayId)) throw new Error('Invalid canvas window geometry.');
+  if (typeof maximized !== 'boolean') throw new Error('Invalid canvas window geometry.');
+  if (!Number.isSafeInteger(updatedAtMs) || updatedAtMs < 0) throw new Error('Invalid canvas window geometry.');
+  return Object.freeze({ x, y, width, height, displayId, maximized, updatedAtMs });
+}
+
+export function parseCanvasWindowGeometry(input) {
+  if (input === undefined) return undefined;
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Invalid canvas window geometry.');
+  const entries = Object.entries(input);
+  if (entries.length > MAX_CANVAS_GEOMETRY_ENTRIES) throw new Error('Invalid canvas window geometry.');
+  const out = {};
+  for (const [key, raw] of entries) {
+    const sep = key.lastIndexOf('::');
+    if (sep <= 0) throw new Error('Invalid canvas window geometry.');
+    const origin = key.slice(0, sep);
+    const canvasId = key.slice(sep + 2);
+    if (canvasGeometryKey(origin, canvasId) !== key) throw new Error('Invalid canvas window geometry.');
+    out[key] = parseCanvasGeometryEntry(raw);
+  }
+  return Object.freeze(out);
+}
+
+export function getCanvasWindowGeometry(windowGeometry, { origin = '', canvasId = '', now = Date.now() } = {}) {
+  const key = canvasGeometryKey(origin, canvasId);
+  if (!key || !windowGeometry || !Object.hasOwn(windowGeometry, key)) return null;
+  const entry = windowGeometry[key];
+  if (!entry || now - entry.updatedAtMs > CANVAS_GEOMETRY_TTL_MS) return null;
+  return entry;
+}
+
+export function upsertCanvasWindowGeometry(windowGeometry, { origin = '', canvasId = '', bounds = null, displayId = null, maximized = false, now = Date.now() } = {}) {
+  const key = canvasGeometryKey(origin, canvasId);
+  if (!key || !bounds) return windowGeometry ? { ...windowGeometry } : {};
+  const entry = parseCanvasGeometryEntry({
+    x: Math.round(bounds.x),
+    y: Math.round(bounds.y),
+    width: Math.min(MAX_GEOMETRY_SIZE, Math.max(MIN_GEOMETRY_SIZE, Math.round(bounds.width))),
+    height: Math.min(MAX_GEOMETRY_SIZE, Math.max(MIN_GEOMETRY_SIZE, Math.round(bounds.height))),
+    displayId: Number.isSafeInteger(displayId) ? displayId : null,
+    maximized: Boolean(maximized),
+    updatedAtMs: Math.max(0, Math.floor(now)),
+  });
+  const kept = [];
+  if (windowGeometry && typeof windowGeometry === 'object') {
+    for (const [existingKey, existing] of Object.entries(windowGeometry)) {
+      if (existingKey === key) continue;
+      if (existing && now - existing.updatedAtMs <= CANVAS_GEOMETRY_TTL_MS) {
+        kept.push([existingKey, existing]);
+      }
+    }
+  }
+  kept.push([key, entry]);
+  kept.sort((a, b) => b[1].updatedAtMs - a[1].updatedAtMs);
+  const bounded = kept.slice(0, MAX_CANVAS_GEOMETRY_ENTRIES);
+  return Object.freeze(Object.fromEntries(bounded));
+}
 
 export function defaultConfigPath(env = process.env) {
   return env.CONSOLE_DESKTOP_CONFIG || join(homedir(), '.config', 'console-desktop', 'config.json');
@@ -111,7 +203,7 @@ export function parseConfig(value) {
   const appearance = Object.freeze({ translucency: Math.round(rawTranslucency * 100) / 100 });
   const canvasInput = value.canvas === undefined ? {} : value.canvas;
   if (!canvasInput || typeof canvasInput !== 'object' || Array.isArray(canvasInput)
-      || Object.keys(canvasInput).some(key => !['panelWidth', 'restoreWidth', 'fullScreen'].includes(key))) throw new Error('Invalid canvas settings.');
+      || Object.keys(canvasInput).some(key => !['panelWidth', 'restoreWidth', 'fullScreen', 'windowGeometry'].includes(key))) throw new Error('Invalid canvas settings.');
   const requestedWidth = canvasInput.panelWidth === undefined ? DEFAULT_PANEL_WIDTH : canvasInput.panelWidth;
   // Accept widths written by the previous 280 px minimum, then migrate them.
   const panelWidth = Number.isInteger(requestedWidth) && requestedWidth >= 280 ? Math.max(MIN_PANEL_WIDTH, requestedWidth) : requestedWidth;
@@ -124,7 +216,13 @@ export function parseConfig(value) {
   }
   const fullScreen = canvasInput.fullScreen;
   if (fullScreen !== undefined && typeof fullScreen !== 'boolean') throw new Error('Invalid canvas full-screen mode.');
-  const canvas = Object.freeze({ panelWidth, ...(fullScreen === undefined ? {} : { fullScreen }), ...(restoreWidth === undefined ? {} : { restoreWidth }) });
+  const windowGeometry = parseCanvasWindowGeometry(canvasInput.windowGeometry);
+  const canvas = Object.freeze({
+    panelWidth,
+    ...(fullScreen === undefined ? {} : { fullScreen }),
+    ...(restoreWidth === undefined ? {} : { restoreWidth }),
+    ...(windowGeometry === undefined ? {} : { windowGeometry }),
+  });
   return Object.freeze({ allowedOrigin: url.origin, muteShortcut, ptt: Object.freeze(ptt), appearance, devReload, canvas, microphone });
 }
 

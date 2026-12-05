@@ -23,6 +23,10 @@
   const expandBtn = document.getElementById('expandButton');
   const tabBarEl = document.getElementById('tabBar');
   const detachedListEl = document.getElementById('detachedList');
+  const crashFallbackEl = document.getElementById('crashFallback');
+  const crashRetryBtn = /** @type {HTMLButtonElement | null} */ (document.getElementById('crashRetryButton'));
+  const crashReattachBtn = /** @type {HTMLButtonElement | null} */ (document.getElementById('crashReattachButton'));
+  const crashCloseBtn = /** @type {HTMLButtonElement | null} */ (document.getElementById('crashCloseButton'));
   const stageEl = document.getElementById('stage');
   const resizeHandle = document.getElementById('resizeHandle');
   let captureEl = null;
@@ -30,6 +34,7 @@
   const fullScreenIcon = document.getElementById('fullScreenIcon');
 
   let hostRole = 'attached';
+  let crashed = false;
   let canvases = [];
   let detached = [];
   let selectedId = null;
@@ -86,10 +91,22 @@
   }
 
   function reportActiveState() {
-    if (hostRole === 'detached') return;
     expirePendingNavigation();
     const active = findCanvas(selectedId);
-    if (active?.preparing) return;
+    if (crashed || active?.preparing || active?.moving) return;
+    if (hostRole === 'detached') {
+      if (!active) return; // Detached host never emits null to avoid stomping other windows.
+      if (pendingNavigation && pendingNavigation.id === active.id && pendingNavigation.htmlRevision === active.htmlRevision) return;
+      const knownPage = active.hasManifest ? (pageByKey.get(recoveryKey(active)) ?? null) : null;
+      sendStateReport({
+        id: active.id,
+        htmlRevision: active.htmlRevision,
+        page: knownPage,
+        navSeq: null,
+        autoNarrate: false,
+      });
+      return;
+    }
     if (collapsed || !active) {
       clearPendingPageReport();
       sendStateReport({ id: null, htmlRevision: null, page: null, navSeq: null, autoNarrate: false });
@@ -331,9 +348,9 @@
 
   function syncFrame() {
     const active = findCanvas(selectedId);
-    if (!active || collapsed) {
+    if (!active || collapsed || crashed) {
       stopHeartbeat();
-      if (!active && mountedFrame) {
+      if ((!active || crashed) && mountedFrame) {
         if (preparedFrames.size === 0) stageEl.replaceChildren();
         else removeIframe(mountedFrame.iframe);
         mountedFrame = null;
@@ -540,8 +557,10 @@
       }
       if (reloadBtn) {
         reloadBtn.hidden = false;
-        reloadBtn.disabled = !active || Boolean(active.moving || active.preparing);
+        reloadBtn.disabled = !active || crashed || Boolean(active.moving || active.preparing);
       }
+      if (crashFallbackEl) crashFallbackEl.hidden = !crashed;
+      stageEl.hidden = crashed;
     } else {
       railCountEl.textContent = String(canvases.length + detached.length);
       panelEl.hidden = collapsed;
@@ -560,6 +579,8 @@
         detachBtn.disabled = !active || Boolean(active.moving);
       }
       if (reattachBtn) reattachBtn.hidden = true;
+      if (crashFallbackEl) crashFallbackEl.hidden = true;
+      stageEl.hidden = false;
     }
   }
 
@@ -639,6 +660,7 @@
     }
     if (update.type === 'snapshot') {
       hostRole = update.hostRole === 'detached' ? 'detached' : 'attached';
+      crashed = hostRole === 'detached' && update.crashed === true;
       canvases = [...update.canvases];
       detached = Array.isArray(update.detached) ? [...update.detached] : [];
       collapsed = hostRole === 'detached' ? false : update.collapsed;
@@ -700,6 +722,18 @@
   reattachBtn?.addEventListener('click', () => {
     const active = findCanvas(selectedId);
     if (active && !active.moving && !active.preparing) api.reattachCanvas?.(active.id);
+  });
+  crashRetryBtn?.addEventListener('click', () => {
+    const active = findCanvas(selectedId);
+    if (active) api.retryCanvas?.(active.id);
+  });
+  crashReattachBtn?.addEventListener('click', () => {
+    const active = findCanvas(selectedId);
+    if (active) api.reattachCanvas?.(active.id);
+  });
+  crashCloseBtn?.addEventListener('click', () => {
+    const active = findCanvas(selectedId);
+    if (active) api.closeCanvas?.(active.id);
   });
   collapseBtn.addEventListener('click', () => api.setCollapsed(true));
   expandBtn.addEventListener('click', () => api.setCollapsed(false));

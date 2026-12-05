@@ -3,7 +3,22 @@ import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { appearanceMetrics, DEFAULT_APPEARANCE, DEFAULT_MICROPHONE, DEFAULT_PTT, DEFAULT_SHORTCUT, loadConfig, mergeSettings, parseConfig, saveConfig } from '../src/config.mjs';
+import {
+  appearanceMetrics,
+  CANVAS_GEOMETRY_TTL_MS,
+  canvasGeometryKey,
+  DEFAULT_APPEARANCE,
+  DEFAULT_MICROPHONE,
+  DEFAULT_PTT,
+  DEFAULT_SHORTCUT,
+  getCanvasWindowGeometry,
+  loadConfig,
+  MAX_CANVAS_GEOMETRY_ENTRIES,
+  mergeSettings,
+  parseConfig,
+  saveConfig,
+  upsertCanvasWindowGeometry,
+} from '../src/config.mjs';
 
 test('config is explicit, frozen and defaults muteShortcut, ptt, appearance and devReload', () => {
   const config = parseConfig({ allowedOrigin: 'https://voice.example' });
@@ -203,5 +218,51 @@ test('microphone defaults and selection persist through unrelated settings updat
     { deviceId: 'bad\nvalue' }, { deviceId: ' spaced' }, { deviceId: 'valid', extra: true }]) {
     assert.throws(() => parseConfig({ ...base, microphone }));
     assert.throws(() => mergeSettings(base, { microphone }));
+  }
+});
+
+test('canvas window geometry is bounded to 64 entries and 90-day expiry, rejects content/wasOpen fields, and survives mergeSettings', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'canvas-geom-config-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const origin = 'https://voice.example';
+  const now = 1_800_000_000_000;
+  let geom = {};
+  for (let i = 0; i < MAX_CANVAS_GEOMETRY_ENTRIES + 5; i++) {
+    geom = upsertCanvasWindowGeometry(geom, {
+      origin,
+      canvasId: `board-${i}`,
+      bounds: { x: 100 + i, y: 120, width: 640, height: 700 },
+      displayId: 2,
+      maximized: i % 2 === 0,
+      now: now + i * 1000,
+    });
+  }
+  assert.equal(Object.keys(geom).length, MAX_CANVAS_GEOMETRY_ENTRIES, 'cache capped at 64 entries');
+  assert.equal(getCanvasWindowGeometry(geom, { origin, canvasId: 'board-0', now: now + 70_000 }), null, 'oldest evicted');
+  const latest = getCanvasWindowGeometry(geom, { origin, canvasId: 'board-68', now: now + 70_000 });
+  assert.deepEqual(latest, { x: 168, y: 120, width: 640, height: 700, displayId: 2, maximized: true, updatedAtMs: now + 68_000 });
+  assert.equal(getCanvasWindowGeometry(geom, { origin, canvasId: 'board-68', now: now + 68_000 + CANVAS_GEOMETRY_TTL_MS + 1 }), null, 'expires after 90 days');
+
+  const file = join(dir, 'config.json');
+  const saved = saveConfig(file, { allowedOrigin: origin, canvas: { panelWidth: 620, windowGeometry: geom } });
+  assert.equal(Object.keys(saved.canvas.windowGeometry).length, MAX_CANVAS_GEOMETRY_ENTRIES);
+  const merged = mergeSettings(loadConfig(file), { appearance: { translucency: 0.4 } });
+  assert.deepEqual(merged.canvas.windowGeometry, saved.canvas.windowGeometry);
+
+  const validKey = canvasGeometryKey(origin, 'chess');
+  const validEntry = { x: 50, y: 60, width: 640, height: 700, displayId: 1, maximized: false, updatedAtMs: now };
+  for (const badGeometry of [
+    null, [],
+    { 'bad-key': validEntry },
+    { 'http://evil.example::chess': validEntry },
+    { [`${origin}::UPPER`]: validEntry },
+    { [validKey]: { ...validEntry, html: '<p>no</p>' } },
+    { [validKey]: { ...validEntry, data: { move: 'e4' } } },
+    { [validKey]: { ...validEntry, wasOpen: true } },
+    { [validKey]: { ...validEntry, width: 359 } },
+    { [validKey]: { ...validEntry, height: 9000 } },
+    { [validKey]: { ...validEntry, maximized: 'yes' } },
+  ]) {
+    assert.throws(() => parseConfig({ allowedOrigin: origin, canvas: { windowGeometry: badGeometry } }));
   }
 });

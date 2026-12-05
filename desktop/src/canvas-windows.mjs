@@ -6,31 +6,149 @@ import {
   isValidCanvasInstanceId,
   parseCanvasFrameUrl,
 } from './canvas-security.mjs';
+import { CANVAS_NAVIGATION_TIMEOUT_MS, validateCanvasStatePayload } from './canvas-view.mjs';
 
 export const DEFAULT_DETACHED_WIDTH = 640;
 export const DEFAULT_DETACHED_HEIGHT = 700;
 export const MIN_DETACHED_WIDTH = 360;
 export const MIN_DETACHED_HEIGHT = 360;
 export const CANVAS_TRANSFER_TIMEOUT_MS = 3000;
+export const DETACHED_CRASH_WINDOW_MS = 30_000;
+export const MAX_DETACHED_CRASH_RECOVERIES = 3;
+export const GEOMETRY_SAVE_DEBOUNCE_MS = 400;
 
-export function computeDetachedInitialBounds({ parentWindow = null, screen = null, offsetIndex = 0 } = {}) {
-  let workArea = null;
+function isValidWorkArea(workArea) {
+  return !!workArea && Number.isFinite(workArea.x) && Number.isFinite(workArea.y)
+    && Number.isFinite(workArea.width) && Number.isFinite(workArea.height)
+    && workArea.width > 0 && workArea.height > 0;
+}
+
+export function clampDetachedBounds(bounds, workArea) {
+  if (!isValidWorkArea(workArea)) {
+    return {
+      x: Number.isFinite(bounds?.x) ? Math.round(bounds.x) : 0,
+      y: Number.isFinite(bounds?.y) ? Math.round(bounds.y) : 0,
+      width: Number.isFinite(bounds?.width) ? Math.max(MIN_DETACHED_WIDTH, Math.round(bounds.width)) : DEFAULT_DETACHED_WIDTH,
+      height: Number.isFinite(bounds?.height) ? Math.max(MIN_DETACHED_HEIGHT, Math.round(bounds.height)) : DEFAULT_DETACHED_HEIGHT,
+    };
+  }
+  const areaX = Math.floor(workArea.x);
+  const areaY = Math.floor(workArea.y);
+  const areaW = Math.max(1, Math.floor(workArea.width));
+  const areaH = Math.max(1, Math.floor(workArea.height));
+  const minW = Math.min(MIN_DETACHED_WIDTH, areaW);
+  const minH = Math.min(MIN_DETACHED_HEIGHT, areaH);
+  const reqW = Number.isFinite(bounds?.width) ? Math.round(bounds.width) : DEFAULT_DETACHED_WIDTH;
+  const reqH = Number.isFinite(bounds?.height) ? Math.round(bounds.height) : DEFAULT_DETACHED_HEIGHT;
+  const width = Math.min(areaW, Math.max(minW, reqW));
+  const height = Math.min(areaH, Math.max(minH, reqH));
+  const maxX = areaX + Math.max(0, areaW - width);
+  const maxY = areaY + Math.max(0, areaH - height);
+  const reqX = Number.isFinite(bounds?.x) ? Math.round(bounds.x) : Math.round(areaX + (areaW - width) / 2);
+  const reqY = Number.isFinite(bounds?.y) ? Math.round(bounds.y) : Math.round(areaY + (areaH - height) / 2);
+  return {
+    x: Math.min(maxX, Math.max(areaX, reqX)),
+    y: Math.min(maxY, Math.max(areaY, reqY)),
+    width,
+    height,
+  };
+}
+
+function overlapArea(a, b) {
+  const x1 = Math.max(a.x, b.x);
+  const y1 = Math.max(a.y, b.y);
+  const x2 = Math.min(a.x + a.width, b.x + b.width);
+  const y2 = Math.min(a.y + a.height, b.y + b.height);
+  return x2 > x1 && y2 > y1 ? (x2 - x1) * (y2 - y1) : 0;
+}
+
+function centerDistanceSq(a, b) {
+  const ax = a.x + a.width / 2;
+  const ay = a.y + a.height / 2;
+  const bx = b.x + b.width / 2;
+  const by = b.y + b.height / 2;
+  return (ax - bx) ** 2 + (ay - by) ** 2;
+}
+
+export function resolveTargetDisplay({ screen = null, savedDisplayId = null, bounds = null, parentWindow = null } = {}) {
+  if (!screen) return null;
+  let allDisplays = null;
+  try {
+    const raw = screen.getAllDisplays?.();
+    if (Array.isArray(raw)) {
+      allDisplays = raw.filter(display => isValidWorkArea(display?.workArea));
+    }
+  } catch {}
+  if (allDisplays && allDisplays.length > 0) {
+    if (savedDisplayId !== null && savedDisplayId !== undefined) {
+      const exact = allDisplays.find(display => display.id === savedDisplayId);
+      if (exact) return exact;
+    }
+    if (bounds && Number.isFinite(bounds.x) && Number.isFinite(bounds.y)
+        && Number.isFinite(bounds.width) && Number.isFinite(bounds.height)) {
+      let bestOverlap = null;
+      let bestArea = 0;
+      for (const display of allDisplays) {
+        const area = overlapArea(bounds, display.workArea);
+        if (area > bestArea) { bestArea = area; bestOverlap = display; }
+      }
+      if (bestOverlap) return bestOverlap;
+      let nearest = allDisplays[0];
+      let bestDist = centerDistanceSq(bounds, nearest.workArea);
+      for (let i = 1; i < allDisplays.length; i++) {
+        const dist = centerDistanceSq(bounds, allDisplays[i].workArea);
+        if (dist < bestDist) { bestDist = dist; nearest = allDisplays[i]; }
+      }
+      return nearest;
+    }
+  }
+  try {
+    if (parentWindow && !parentWindow.isDestroyed?.() && typeof parentWindow.getBounds === 'function') {
+      const match = screen.getDisplayMatching?.(parentWindow.getBounds());
+      if (isValidWorkArea(match?.workArea)) return match;
+    }
+    const primary = screen.getPrimaryDisplay?.();
+    if (isValidWorkArea(primary?.workArea)) return primary;
+  } catch {}
+  return allDisplays?.[0] ?? null;
+}
+
+export function computeDetachedInitialBounds({ parentWindow = null, screen = null, savedGeometry = null, offsetIndex = 0 } = {}) {
   let parentBounds = null;
   try {
     if (parentWindow && !parentWindow.isDestroyed?.() && typeof parentWindow.getBounds === 'function') {
       parentBounds = parentWindow.getBounds();
     }
-    if (screen) {
-      if (parentBounds && typeof screen.getDisplayMatching === 'function') {
-        workArea = screen.getDisplayMatching(parentBounds)?.workArea || null;
-      }
-      if (!workArea && typeof screen.getPrimaryDisplay === 'function') {
-        workArea = screen.getPrimaryDisplay()?.workArea || null;
-      }
-    }
   } catch {}
-  if (!workArea || !Number.isFinite(workArea.width) || !Number.isFinite(workArea.height)
-      || workArea.width <= 0 || workArea.height <= 0) {
+
+  if (savedGeometry) {
+    const targetDisplay = resolveTargetDisplay({
+      screen,
+      savedDisplayId: savedGeometry.displayId ?? null,
+      bounds: savedGeometry,
+      parentWindow,
+    });
+    const clamped = targetDisplay?.workArea
+      ? clampDetachedBounds(savedGeometry, targetDisplay.workArea)
+      : { x: savedGeometry.x, y: savedGeometry.y, width: savedGeometry.width, height: savedGeometry.height };
+    return {
+      ...clamped,
+      displayId: Number.isSafeInteger(targetDisplay?.id) ? targetDisplay.id : (savedGeometry.displayId ?? null),
+      maximized: savedGeometry.maximized === true,
+      preferred: {
+        x: savedGeometry.x,
+        y: savedGeometry.y,
+        width: savedGeometry.width,
+        height: savedGeometry.height,
+        displayId: savedGeometry.displayId ?? null,
+        maximized: savedGeometry.maximized === true,
+      },
+    };
+  }
+
+  const targetDisplay = resolveTargetDisplay({ screen, parentWindow });
+  const workArea = targetDisplay?.workArea || null;
+  if (!isValidWorkArea(workArea)) {
     return { width: DEFAULT_DETACHED_WIDTH, height: DEFAULT_DETACHED_HEIGHT };
   }
   const width = Math.min(DEFAULT_DETACHED_WIDTH, Math.max(1, Math.floor(workArea.width)));
@@ -42,13 +160,12 @@ export function computeDetachedInitialBounds({ parentWindow = null, screen = nul
   const preferredY = parentBounds && Number.isFinite(parentBounds.y)
     ? Math.round(parentBounds.y + 36 + step)
     : Math.round(workArea.y + (workArea.height - height) / 2 + step);
-  const maxX = workArea.x + Math.max(0, Math.floor(workArea.width) - width);
-  const maxY = workArea.y + Math.max(0, Math.floor(workArea.height) - height);
+  const clamped = clampDetachedBounds({ x: preferredX, y: preferredY, width, height }, workArea);
   return {
-    x: Math.min(maxX, Math.max(Math.floor(workArea.x), preferredX)),
-    y: Math.min(maxY, Math.max(Math.floor(workArea.y), preferredY)),
-    width,
-    height,
+    ...clamped,
+    displayId: Number.isSafeInteger(targetDisplay?.id) ? targetDisplay.id : null,
+    maximized: false,
+    preferred: { ...clamped, displayId: Number.isSafeInteger(targetDisplay?.id) ? targetDisplay.id : null, maximized: false },
   };
 }
 
@@ -77,11 +194,19 @@ export function createCanvasWindowManager({
   BaseWindowClass,
   WebContentsViewClass,
   screen = null,
+  powerMonitor = null,
   preloadPath,
   transferTimeoutMs = CANVAS_TRANSFER_TIMEOUT_MS,
+  crashWindowMs = DETACHED_CRASH_WINDOW_MS,
+  maxCrashRecoveries = MAX_DETACHED_CRASH_RECOVERIES,
+  geometrySaveDebounceMs = GEOMETRY_SAVE_DEBOUNCE_MS,
+  getSavedGeometry = /** @type {((id: string) => any) | null} */ (null),
+  onSaveGeometry = /** @type {((entry: any) => void) | null} */ (null),
+  onWindowsChange = /** @type {(() => void) | null} */ (null),
   createWindow = null,
   onRevealAttached = null,
   onLog = /** @type {(entry: string) => void} */ (_entry => {}),
+  now = Date.now,
   setTimer = setTimeout,
   clearTimer = clearTimeout,
 }) {
@@ -93,6 +218,50 @@ export function createCanvasWindowManager({
   function resolvePinned(id, fallback) {
     const match = manager.visibleCanvases().find(item => item.id === id);
     return match ? match.pinned : fallback;
+  }
+
+  function isShellEligible(shell) {
+    if (!shell || shell.destroyed || !shell.committed || shell.crashedFallback) return false;
+    const win = shell.window;
+    if (!win || win.isDestroyed?.() || win.isMinimized?.()) return false;
+    if (typeof win.isVisible === 'function' && win.isVisible() === false) return false;
+    return manager.isOwner(shell.webContents, shell.canvasId);
+  }
+
+  function clearShellPendingNavigation(shell) {
+    if (!shell) return;
+    clearTimer(shell.navigationTimer);
+    shell.navigationTimer = undefined;
+    shell.pendingNavigation = null;
+  }
+
+  function flushGeometrySave(shell) {
+    if (!shell || !shell.geometryDirty) return;
+    clearTimer(shell.geometryTimer);
+    shell.geometryTimer = undefined;
+    shell.geometryDirty = false;
+    if (!shell.preferredGeometry || typeof onSaveGeometry !== 'function') return;
+    const { x, y, width, height, displayId, maximized } = shell.preferredGeometry;
+    if (![x, y, width, height].every(Number.isFinite)) return;
+    try {
+      onSaveGeometry({
+        id: shell.canvasId,
+        bounds: { x: Math.round(x), y: Math.round(y), width: Math.round(width), height: Math.round(height) },
+        displayId: Number.isSafeInteger(displayId) ? displayId : null,
+        maximized: Boolean(maximized),
+      });
+    } catch {}
+  }
+
+  function scheduleGeometrySave(shell) {
+    if (!shell || shell.destroyed || !shell.committed || typeof onSaveGeometry !== 'function') return;
+    shell.geometryDirty = true;
+    clearTimer(shell.geometryTimer);
+    shell.geometryTimer = setTimer(() => {
+      shell.geometryTimer = undefined;
+      flushGeometrySave(shell);
+    }, geometrySaveDebounceMs);
+    shell.geometryTimer?.unref?.();
   }
 
   function shellSnapshotPayload(shell) {
@@ -109,6 +278,8 @@ export function createCanvasWindowManager({
       preparing,
       transferGeneration: preparing ? shell.transferGeneration : null,
     }] : [];
+    const nav = shell.pendingNavigation && record && shell.pendingNavigation.htmlRevision === record.htmlRevision
+      ? { navigation: { type: 'navigate', ...shell.pendingNavigation } } : {};
     return {
       type: 'snapshot',
       hostRole: 'detached',
@@ -116,11 +287,13 @@ export function createCanvasWindowManager({
       detached: [],
       activeId: list[0]?.id ?? null,
       collapsed: false,
+      crashed: Boolean(shell.crashedFallback),
       panelWidth: bounds.width,
       preferredWidth: bounds.width,
       fullScreen: false,
       windowWidth: bounds.width,
       dragging: false,
+      ...nav,
     };
   }
 
@@ -129,26 +302,57 @@ export function createCanvasWindowManager({
     return sendHostUpdate(shell.webContents, shellSnapshotPayload(shell));
   }
 
-  function destroyShell(shell) {
-    if (!shell || shell.destroyed) return;
-    shell.destroyed = true;
-    shell.closingProgrammatically = true;
-    if (shells.get(shell.canvasId) === shell) shells.delete(shell.canvasId);
+  function clearSubframeRecoveriesFor(id) {
+    const prefix = `${id}:`;
+    for (const key of [...subframeRecoveries.keys()]) {
+      if (key.startsWith(prefix)) subframeRecoveries.delete(key);
+    }
+  }
+
+  function detachShellView(shell) {
+    if (!shell?.view) return;
+    const oldView = shell.view;
+    const oldWc = shell.webContents;
     shell.unregisterHost();
-    const win = shell.window;
-    const wc = shell.webContents;
+    shell.unregisterHost = () => {};
+    shell.view = null;
+    shell.webContents = null;
     try {
-      if (win && !win.isDestroyed?.()) {
-        win.removeListener?.('resize', shell.onResize);
-        win.contentView?.removeChildView?.(shell.view);
+      if (shell.window && !shell.window.isDestroyed?.()) {
+        shell.window.contentView?.removeChildView?.(oldView);
       }
     } catch {}
     try {
-      if (wc && !wc.isDestroyed?.()) wc.close?.();
+      if (oldWc && !oldWc.isDestroyed?.()) oldWc.close?.();
     } catch {}
+  }
+
+  function destroyShell(shell) {
+    if (!shell || shell.destroyed) return;
+    flushGeometrySave(shell);
+    clearTimer(shell.geometryTimer);
+    shell.geometryTimer = undefined;
+    clearTimer(shell.recoveryTimer);
+    shell.recoveryTimer = undefined;
+    clearShellPendingNavigation(shell);
+    clearSubframeRecoveriesFor(shell.canvasId);
+    shell.destroyed = true;
+    shell.closingProgrammatically = true;
+    if (shells.get(shell.canvasId) === shell) shells.delete(shell.canvasId);
+    const win = shell.window;
+    detachShellView(shell);
     try {
-      if (win && !win.isDestroyed?.()) win.close?.();
+      if (win && !win.isDestroyed?.()) {
+        for (const [eventName, fn] of shell.windowListeners || []) {
+          win.removeListener?.(eventName, fn);
+        }
+        win.close?.();
+      }
     } catch {}
+    if (!destroyed) {
+      manager.reportDetachedState(shell.canvasId, { eligible: false });
+      onWindowsChange?.();
+    }
   }
 
   function clearActiveTransfer(id, generation = null) {
@@ -199,6 +403,8 @@ export function createCanvasWindowManager({
     if (shell.window.isMinimized?.()) shell.window.restore?.();
     shell.window.show?.();
     shell.window.focus?.();
+    manager.reportDetachedState(shell.canvasId, { eligible: isShellEligible(shell), focused: true });
+    onWindowsChange?.();
     return true;
   }
 
@@ -219,6 +425,177 @@ export function createCanvasWindowManager({
     onLog(`canvas detached iframe recovery id=${shell.canvasId} reason=${reason}`);
     return sendHostUpdate(shell.webContents, { type: 'recover-frame', id: shell.canvasId });
   }
+
+  function mountDetachedView(shell, { crashed = false, isInitialPrepare = false } = {}) {
+    if (shell.destroyed || destroyed || shell.window.isDestroyed?.()) return null;
+    detachShellView(shell);
+    const id = shell.canvasId;
+    const view = new WebContentsViewClass({
+      webPreferences: {
+        session: manager.getSession(),
+        preload: preloadPath,
+        contextIsolation: true,
+        sandbox: true,
+        nodeIntegration: false,
+        webSecurity: true,
+        allowRunningInsecureContent: false,
+        webviewTag: false,
+      },
+    });
+    const wc = view.webContents;
+    view.setBackgroundColor?.('#0f151e');
+    installCanvasViewGuards(wc, { hasCanvasId: cid => cid === id && !shell.crashedFallback && manager.canLoadFrame(wc, cid) });
+
+    shell.crashedFallback = Boolean(crashed);
+    shell.view = view;
+    shell.webContents = wc;
+
+    const unregister = manager.registerHost(wc, {
+      snapshot: event => {
+        if (!isTrustedCanvasIpc(event, wc)) throw new Error('Untrusted canvas frame');
+        return shellSnapshotPayload(shell);
+      },
+      pin: (event, payload) => {
+        if (!isTrustedCanvasIpc(event, wc) || payload?.id !== id || !manager.isOwner(wc, id)) return;
+        manager.togglePin(id);
+      },
+      close: (event, payload) => {
+        if (!isTrustedCanvasIpc(event, wc) || payload?.id !== id || !manager.isOwner(wc, id)) return;
+        manager.dismiss(id);
+      },
+      collapse: () => {},
+      resize: () => {},
+      state: (event, payload) => {
+        if (!isTrustedCanvasIpc(event, wc) || !shell.committed || shell.crashedFallback) return;
+        const parsed = validateCanvasStatePayload(payload, cid => (cid === id && manager.isOwner(wc, cid) ? manager.getRecord(cid) : null));
+        if (!parsed) return;
+        if (parsed.id === null) return; // Ignore detached background null/blur reports.
+        const retiredByManualState = shell.pendingNavigation !== null && parsed.navSeq === null;
+        if (retiredByManualState || (shell.pendingNavigation?.id === parsed.id
+            && shell.pendingNavigation.htmlRevision === parsed.htmlRevision
+            && shell.pendingNavigation.page === parsed.page
+            && shell.pendingNavigation.navSeq === parsed.navSeq)) {
+          clearShellPendingNavigation(shell);
+        }
+        manager.reportDetachedState(id, {
+          eligible: isShellEligible(shell),
+          page: parsed.page,
+          navSeq: parsed.navSeq,
+          autoNarrate: parsed.autoNarrate,
+          fromStateIpc: true,
+          force: retiredByManualState,
+        });
+      },
+    }, { role: 'detached', canvasId: id });
+    shell.unregisterHost = unregister;
+
+    if (!isInitialPrepare && shell.committed) {
+      manager.rebindDetachedHost(id, wc, { frameBlocked: Boolean(crashed) });
+    }
+
+    shell.window.contentView?.addChildView?.(view);
+    const size = getWindowDimensions(shell.window);
+    view.setBounds({ x: 0, y: 0, width: size.width, height: size.height });
+    view.setVisible?.(true);
+
+    wc.on('did-finish-load', () => {
+      if (shell.destroyed || destroyed || shell.webContents !== wc) return;
+      publishShellSnapshot(shell);
+      if (shell.committed) {
+        manager.reportDetachedState(id, { eligible: isShellEligible(shell) });
+      }
+    });
+    wc.on('did-fail-load', (_event, code, _description, validatedURL, isMainFrame) => {
+      if (shell.destroyed || destroyed || shell.webContents !== wc || code === -3) return;
+      if (!shell.committed) {
+        rollbackTransfer(id, shell.transferGeneration, `load_failed_${code}`);
+        return;
+      }
+      if (!isMainFrame) {
+        const parsed = parseCanvasFrameUrl(validatedURL);
+        if (parsed?.id === id) requestDetachedSubframeRecovery(shell, `did_fail_load_${code}`);
+      }
+    });
+    wc.on('render-process-gone', (_event, details) => {
+      if (shell.destroyed || destroyed || shell.webContents !== wc) return;
+      const reason = details?.reason || 'unknown';
+      onLog(`canvas detached renderer gone id=${id} reason=${reason}`);
+      if (!shell.committed) {
+        rollbackTransfer(id, shell.transferGeneration, `renderer_gone_${reason}`);
+        return;
+      }
+      detachShellView(shell);
+      manager.reportDetachedState(id, { eligible: false });
+      const ts = now();
+      shell.crashTimestamps = shell.crashTimestamps.filter(t => ts - t <= crashWindowMs);
+      if (shell.crashTimestamps.length >= maxCrashRecoveries) {
+        onLog(`canvas detached crash recovery cap reached id=${id}`);
+        mountDetachedView(shell, { crashed: true });
+        return;
+      }
+      shell.crashTimestamps.push(ts);
+      const delayMs = shell.crashTimestamps.length === 1 ? 0 : Math.min(5000, (shell.crashTimestamps.length - 1) * 500);
+      clearTimer(shell.recoveryTimer);
+      shell.recoveryTimer = setTimer(() => {
+        shell.recoveryTimer = undefined;
+        if (!shell.destroyed && !destroyed) mountDetachedView(shell, { crashed: false });
+      }, delayMs);
+      shell.recoveryTimer?.unref?.();
+    });
+
+    void Promise.resolve(wc.loadURL(CANVAS_HOST_URL)).catch(() => {
+      if (!shell.committed && !shell.destroyed && shell.webContents === wc) {
+        rollbackTransfer(id, shell.transferGeneration, 'load_rejected');
+      }
+    });
+    return wc;
+  }
+
+  function reconcileShellBounds(shell) {
+    if (!shell || shell.destroyed || !shell.committed || shell.window.isDestroyed?.()) return false;
+    const win = shell.window;
+    if (win.isFullScreen?.() || win.isSimpleFullScreen?.()) return false;
+    const preferred = shell.preferredGeometry || win.getNormalBounds?.() || win.getBounds?.();
+    if (!preferred) return false;
+    const targetDisplay = resolveTargetDisplay({
+      screen,
+      savedDisplayId: preferred.displayId ?? null,
+      bounds: preferred,
+      parentWindow,
+    });
+    if (!targetDisplay?.workArea) return false;
+    const clamped = clampDetachedBounds(preferred, targetDisplay.workArea);
+    const current = win.getBounds?.();
+    const changed = !current || current.x !== clamped.x || current.y !== clamped.y
+      || current.width !== clamped.width || current.height !== clamped.height;
+    if (!changed) return false;
+    shell.applyingClamp = true;
+    try {
+      if (win.isMaximized?.()) win.unmaximize?.();
+      win.setBounds?.(clamped);
+      const size = getWindowDimensions(win);
+      shell.view?.setBounds?.({ x: 0, y: 0, width: size.width, height: size.height });
+    } finally {
+      shell.applyingClamp = false;
+    }
+    return true;
+  }
+
+  function reconcileDisplayBounds() {
+    if (destroyed) return 0;
+    let moved = 0;
+    for (const shell of shells.values()) {
+      if (reconcileShellBounds(shell)) moved++;
+    }
+    return moved;
+  }
+
+  const onDisplayEvent = () => { reconcileDisplayBounds(); };
+  const displayEvents = ['display-removed', 'display-metrics-changed', 'display-added'];
+  if (screen) {
+    for (const name of displayEvents) screen.on?.(name, onDisplayEvent);
+  }
+  powerMonitor?.on?.('resume', onDisplayEvent);
 
   function detach(id) {
     if (destroyed || !isValidCanvasId(id)) return Promise.resolve({ ok: false, status: 'rejected', reason: 'invalid_id' });
@@ -252,10 +629,10 @@ export function createCanvasWindowManager({
     activeTransfers.set(id, { generation: transfer.generation, direction: 'detach', timer, resolve: resolveTransfer, promise });
 
     let win = null;
-    let view = null;
-    let unregisterHost = () => {};
+    let shell = null;
     try {
-      const bounds = computeDetachedInitialBounds({ parentWindow, screen, offsetIndex: shells.size });
+      const savedGeometry = typeof getSavedGeometry === 'function' ? getSavedGeometry(id) : null;
+      const bounds = /** @type {any} */ (computeDetachedInitialBounds({ parentWindow, screen, savedGeometry, offsetIndex: shells.size }));
       const windowOptions = {
         width: bounds.width,
         height: bounds.height,
@@ -268,27 +645,74 @@ export function createCanvasWindowManager({
         titleBarStyle: 'hiddenInset',
       };
       win = createWindow ? createWindow(windowOptions) : new BaseWindowClass(windowOptions);
-      view = new WebContentsViewClass({
-        webPreferences: {
-          session: manager.getSession(),
-          preload: preloadPath,
-          contextIsolation: true,
-          sandbox: true,
-          nodeIntegration: false,
-          webSecurity: true,
-          allowRunningInsecureContent: false,
-          webviewTag: false,
-        },
-      });
-      const wc = view.webContents;
-      view.setBackgroundColor?.('#0f151e');
-      installCanvasViewGuards(wc, { hasCanvasId: cid => cid === id && manager.canLoadFrame(wc, cid) });
 
-      const onResize = () => {
+      const preferred = bounds.preferred || {
+        x: Number.isFinite(bounds.x) ? bounds.x : 0,
+        y: Number.isFinite(bounds.y) ? bounds.y : 0,
+        width: bounds.width,
+        height: bounds.height,
+        displayId: bounds.displayId ?? null,
+        maximized: false,
+      };
+      shell = {
+        canvasId: id,
+        window: win,
+        view: null,
+        webContents: null,
+        unregisterHost: () => {},
+        windowListeners: [],
+        closingProgrammatically: false,
+        committed: false,
+        transferGeneration: transfer.generation,
+        destroyed: false,
+        applyingClamp: false,
+        preferredGeometry: { ...preferred },
+        restoreMaximized: Boolean(bounds.maximized),
+        geometryDirty: false,
+        geometryTimer: undefined,
+        crashTimestamps: [],
+        recoveryTimer: undefined,
+        crashedFallback: false,
+        pendingNavigation: null,
+        navigationTimer: undefined,
+      };
+
+      const recordUserGeometry = (maximized) => {
+        if (shell.applyingClamp || !shell.committed || shell.destroyed || destroyed) return;
+        if (win.isMinimized?.() || win.isFullScreen?.() || win.isSimpleFullScreen?.()) return;
+        if (maximized === undefined && win.isMaximized?.()) return;
+        const normal = win.getNormalBounds?.() || win.getBounds?.();
+        if (!normal || ![normal.x, normal.y, normal.width, normal.height].every(Number.isFinite)) return;
+        const displayId = resolveTargetDisplay({ screen, bounds: normal })?.id ?? shell.preferredGeometry?.displayId ?? null;
+        if (maximized === true) {
+          shell.preferredGeometry = {
+            ...(shell.preferredGeometry || { x: normal.x, y: normal.y, width: normal.width, height: normal.height }),
+            displayId,
+            maximized: true,
+          };
+        } else {
+          shell.preferredGeometry = {
+            x: Math.round(normal.x),
+            y: Math.round(normal.y),
+            width: Math.round(normal.width),
+            height: Math.round(normal.height),
+            displayId,
+            maximized: false,
+          };
+        }
+        scheduleGeometrySave(shell);
+      };
+
+      const listenWin = (eventName, fn) => {
+        shell.windowListeners.push([eventName, fn]);
+        win.on?.(eventName, fn);
+      };
+
+      listenWin('resize', () => {
         if (shell.destroyed || win.isDestroyed?.()) return;
         const size = getWindowDimensions(win);
-        view.setBounds({ x: 0, y: 0, width: size.width, height: size.height });
-        sendHostUpdate(wc, {
+        shell.view?.setBounds?.({ x: 0, y: 0, width: size.width, height: size.height });
+        sendHostUpdate(shell.webContents, {
           type: 'layout',
           panelWidth: size.width,
           preferredWidth: size.width,
@@ -296,75 +720,41 @@ export function createCanvasWindowManager({
           windowWidth: size.width,
           dragging: false,
         });
-      };
-
-      const shell = {
-        canvasId: id,
-        window: win,
-        view,
-        webContents: wc,
-        unregisterHost: () => unregisterHost(),
-        onResize,
-        closingProgrammatically: false,
-        committed: false,
-        transferGeneration: transfer.generation,
-        destroyed: false,
-      };
-
-      unregisterHost = manager.registerHost(wc, {
-        snapshot: event => {
-          if (!isTrustedCanvasIpc(event, wc)) throw new Error('Untrusted canvas frame');
-          return shellSnapshotPayload(shell);
-        },
-        pin: (event, payload) => {
-          if (!isTrustedCanvasIpc(event, wc) || payload?.id !== id || !manager.isOwner(wc, id)) return;
-          manager.togglePin(id);
-        },
-        close: (event, payload) => {
-          if (!isTrustedCanvasIpc(event, wc) || payload?.id !== id || !manager.isOwner(wc, id)) return;
-          manager.dismiss(id);
-        },
-        collapse: () => {},
-        resize: () => {},
-        state: () => {},
-      }, { role: 'detached', canvasId: id });
-
-      const hostGeneration = manager.getHostGeneration(wc);
-      if (!manager.setTransferTarget(id, transfer.generation, { targetHostId: wc.id, targetGeneration: hostGeneration })) {
-        destroyShell(shell);
-        rollbackTransfer(id, transfer.generation, 'stale_transfer');
-        return promise;
-      }
-
-      shells.set(id, shell);
-      win.contentView?.addChildView?.(view);
-      const initialSize = getWindowDimensions(win);
-      view.setBounds({ x: 0, y: 0, width: initialSize.width, height: initialSize.height });
-      view.setVisible?.(true);
-      win.on?.('resize', onResize);
-
-      wc.on('did-finish-load', () => {
-        if (shell.destroyed || destroyed) return;
-        publishShellSnapshot(shell);
+        recordUserGeometry();
       });
-      wc.on('did-fail-load', (_event, code, _description, validatedURL, isMainFrame) => {
-        if (shell.destroyed || destroyed || code === -3) return;
-        if (!shell.committed) {
-          rollbackTransfer(id, shell.transferGeneration, `load_failed_${code}`);
-          return;
-        }
-        if (!isMainFrame) {
-          const parsed = parseCanvasFrameUrl(validatedURL);
-          if (parsed?.id === id) requestDetachedSubframeRecovery(shell, `did_fail_load_${code}`);
-        }
+      listenWin('move', () => { recordUserGeometry(); });
+      listenWin('maximize', () => { recordUserGeometry(true); });
+      listenWin('unmaximize', () => { recordUserGeometry(false); });
+      listenWin('leave-full-screen', () => { reconcileShellBounds(shell); });
+      listenWin('focus', () => {
+        if (shell.destroyed || !shell.committed || destroyed) return;
+        manager.reportDetachedState(id, { eligible: isShellEligible(shell), focused: true });
+        onWindowsChange?.();
       });
-      wc.on('render-process-gone', (_event, details) => {
-        if (shell.destroyed || destroyed) return;
-        const reason = details?.reason || 'unknown';
-        onLog(`canvas detached renderer gone id=${id} reason=${reason}`);
-        if (!shell.committed) rollbackTransfer(id, shell.transferGeneration, `renderer_gone_${reason}`);
+      listenWin('blur', () => {
+        if (!shell.destroyed && shell.committed && !destroyed) onWindowsChange?.();
       });
-      win.on?.('close', event => {
+      listenWin('minimize', () => {
+        if (shell.destroyed || !shell.committed || destroyed) return;
+        manager.reportDetachedState(id, { eligible: false });
+        onWindowsChange?.();
+      });
+      listenWin('hide', () => {
+        if (shell.destroyed || !shell.committed || destroyed) return;
+        manager.reportDetachedState(id, { eligible: false });
+        onWindowsChange?.();
+      });
+      listenWin('restore', () => {
+        if (shell.destroyed || !shell.committed || destroyed) return;
+        manager.reportDetachedState(id, { eligible: isShellEligible(shell) });
+        onWindowsChange?.();
+      });
+      listenWin('show', () => {
+        if (shell.destroyed || !shell.committed || destroyed) return;
+        manager.reportDetachedState(id, { eligible: isShellEligible(shell) });
+        onWindowsChange?.();
+      });
+      listenWin('close', event => {
         if (shell.closingProgrammatically || destroyed) return;
         if (!shell.committed) {
           rollbackTransfer(id, shell.transferGeneration, 'window_closed');
@@ -372,25 +762,53 @@ export function createCanvasWindowManager({
         }
         // Native close returns the canvas to the main window without surfacing a hidden main window.
         event?.preventDefault?.();
+        const attached = manager.getAttachedHost();
+        if (!attached || attached.contents.getURL?.() !== CANVAS_HOST_URL) {
+          // Main host is mid-recovery: return directly so Cmd-W is never swallowed.
+          manager.attachDirect(id, { revealMain: false });
+          destroyShell(shell);
+          return;
+        }
         void reattach(id, { revealMain: false });
       });
-      win.on?.('closed', () => {
+      listenWin('closed', () => {
         if (shell.destroyed) return;
+        flushGeometrySave(shell);
+        clearTimer(shell.geometryTimer);
+        shell.geometryTimer = undefined;
+        clearTimer(shell.recoveryTimer);
+        shell.recoveryTimer = undefined;
+        clearShellPendingNavigation(shell);
+        clearSubframeRecoveriesFor(id);
+        const wasCommitted = shell.committed;
+        const pendingGen = shell.transferGeneration;
+        const wasProgrammatic = shell.closingProgrammatically;
         shell.destroyed = true;
         if (shells.get(id) === shell) shells.delete(id);
-        shell.unregisterHost();
-        if (!wc.isDestroyed?.()) wc.close?.();
+        detachShellView(shell);
+        if (destroyed || wasProgrammatic) return;
+        if (!wasCommitted && pendingGen) {
+          rollbackTransfer(id, pendingGen, 'window_destroyed');
+        } else if (wasCommitted && manager.getPresentation(id)?.placement === 'detached') {
+          // A window destroyed without a close event returns the canvas instead of stranding it.
+          manager.attachDirect(id, { revealMain: false });
+        }
+        onWindowsChange?.();
       });
 
-      void Promise.resolve(wc.loadURL(CANVAS_HOST_URL)).catch(() => {
-        if (!shell.committed && !shell.destroyed) {
-          rollbackTransfer(id, shell.transferGeneration, 'load_rejected');
-        }
-      });
+      shells.set(id, shell);
+      const wc = mountDetachedView(shell, { crashed: false, isInitialPrepare: true });
+      const hostGeneration = manager.getHostGeneration(wc);
+      if (!wc || !manager.setTransferTarget(id, transfer.generation, { targetHostId: wc.id, targetGeneration: hostGeneration })) {
+        destroyShell(shell);
+        rollbackTransfer(id, transfer.generation, 'stale_transfer');
+        return promise;
+      }
     } catch {
-      try { unregisterHost(); } catch {}
-      try { if (view?.webContents && !view.webContents.isDestroyed?.()) view.webContents.close?.(); } catch {}
-      try { if (win && !win.isDestroyed?.()) win.close?.(); } catch {}
+      if (shell) destroyShell(shell);
+      else {
+        try { if (win && !win.isDestroyed?.()) win.close?.(); } catch {}
+      }
       rollbackTransfer(id, transfer.generation, 'window_create_failed');
     }
     return promise;
@@ -496,6 +914,10 @@ export function createCanvasWindowManager({
         shell.transferGeneration = null;
         shell.window.setTitle?.(committed.record.title);
         publishShellSnapshot(shell);
+        if (shell.restoreMaximized) {
+          shell.applyingClamp = true;
+          try { shell.window.maximize?.(); } finally { shell.applyingClamp = false; }
+        }
         focusShell(shell);
       }
       entry?.resolve({ ok: true, status: 'detached' });
@@ -505,6 +927,22 @@ export function createCanvasWindowManager({
       entry?.resolve({ ok: true, status: 'reattached' });
     }
   }
+
+  function applyDetachedNavigate(payload) {
+    if (destroyed || !isValidCanvasId(payload?.id)) return false;
+    const shell = shells.get(payload.id);
+    if (!shell || shell.destroyed || !shell.committed || shell.crashedFallback) return false;
+    if (!manager.isOwner(shell.webContents, payload.id)) return false;
+    clearShellPendingNavigation(shell);
+    shell.pendingNavigation = { id: payload.id, htmlRevision: payload.htmlRevision, page: payload.page, navSeq: payload.navSeq };
+    shell.navigationTimer = setTimer(() => { clearShellPendingNavigation(shell); }, CANVAS_NAVIGATION_TIMEOUT_MS);
+    shell.navigationTimer?.unref?.();
+    // Never steal native focus or create windows when navigating a detached canvas.
+    sendHostUpdate(shell.webContents, { type: 'navigate', ...shell.pendingNavigation });
+    return true;
+  }
+
+  manager.setDetachedNavigateHandler(applyDetachedNavigate);
 
   manager.setPlacementHandlers({
     detach(host, payload) {
@@ -523,6 +961,17 @@ export function createCanvasWindowManager({
     focus(host, payload) {
       if (host.role !== 'attached' || !isValidCanvasId(payload?.id)) return;
       focus(payload.id);
+    },
+    retry(host, payload) {
+      if (host.role !== 'detached' || !isValidCanvasId(payload?.id) || host.canvasId !== payload.id) return;
+      const shell = shells.get(payload.id);
+      if (!shell || shell.destroyed || !shell.committed || !shell.crashedFallback) return;
+      if (!manager.isOwner(host.contents, payload.id)) return;
+      shell.crashTimestamps = [];
+      shell.crashedFallback = false;
+      manager.setHostFrameBlocked(host.contents, false);
+      publishShellSnapshot(shell);
+      manager.reportDetachedState(payload.id, { eligible: isShellEligible(shell) });
     },
     'transfer-ready': handleTransferReady,
     prepareFailed(host, id, reason) {
@@ -551,7 +1000,7 @@ export function createCanvasWindowManager({
     if (change.type === 'set-data') {
       const record = change.record;
       const shell = shells.get(record.id);
-      if (shell && shell.committed && manager.isOwner(shell.webContents, record.id)) {
+      if (shell && shell.committed && !shell.crashedFallback && manager.isOwner(shell.webContents, record.id)) {
         sendHostUpdate(shell.webContents, {
           type: 'set-data',
           id: record.id,
@@ -579,8 +1028,10 @@ export function createCanvasWindowManager({
           abortLocalTransfer(id, null, 'cancelled', 'instance_replaced');
           destroyShell(shell);
         } else if (shell.committed && manager.isOwner(shell.webContents, id)) {
+          if (change.prev && change.record.htmlRevision > change.prev.htmlRevision) clearShellPendingNavigation(shell);
           shell.window.setTitle?.(change.record.title);
           publishShellSnapshot(shell);
+          onWindowsChange?.();
         }
       }
       return;
@@ -632,13 +1083,31 @@ export function createCanvasWindowManager({
     detach,
     reattach,
     focus,
+    reconcileDisplayBounds,
     getDetachedIds() {
       return [...shells.values()].filter(shell => shell.committed && !shell.destroyed).map(shell => shell.canvasId);
+    },
+    getDetachedWindows() {
+      return [...shells.values()]
+        .filter(shell => shell.committed && !shell.destroyed)
+        .map(shell => ({
+          id: shell.canvasId,
+          title: manager.getRecord(shell.canvasId)?.title || shell.canvasId,
+          focused: Boolean(shell.window.isFocused?.()),
+        }));
     },
     getShell(id) {
       const shell = shells.get(id);
       return shell && !shell.destroyed
-        ? { canvasId: shell.canvasId, window: shell.window, view: shell.view, committed: shell.committed } : null;
+        ? {
+            canvasId: shell.canvasId,
+            window: shell.window,
+            view: shell.view,
+            committed: shell.committed,
+            crashedFallback: shell.crashedFallback,
+            preferredGeometry: shell.preferredGeometry ? { ...shell.preferredGeometry } : null,
+          }
+        : null;
     },
     getFocusedCanvasId() {
       for (const shell of shells.values()) {
@@ -649,7 +1118,7 @@ export function createCanvasWindowManager({
     reloadAssets() {
       if (destroyed) return;
       for (const shell of shells.values()) {
-        if (!shell.destroyed && !shell.webContents.isDestroyed?.()) {
+        if (!shell.destroyed && shell.webContents && !shell.webContents.isDestroyed?.()) {
           shell.webContents.reloadIgnoringCache?.();
         }
       }
@@ -657,7 +1126,12 @@ export function createCanvasWindowManager({
     destroy() {
       if (destroyed) return;
       destroyed = true;
+      if (screen) {
+        for (const name of displayEvents) screen.removeListener?.(name, onDisplayEvent);
+      }
+      powerMonitor?.removeListener?.('resume', onDisplayEvent);
       unsubscribeManager();
+      manager.setDetachedNavigateHandler(null);
       manager.setPlacementHandlers(null);
       for (const [id, entry] of [...activeTransfers.entries()]) {
         clearTimer(entry.timer);

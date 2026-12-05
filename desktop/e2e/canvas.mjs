@@ -117,8 +117,9 @@ try {
   assert.equal(await host.locator('#detachedList .detached-item').count(), 0, 'placeholder removed after reattach');
   assert.deepEqual(await application.evaluate(() => globalThis.canvasFixture.windows.getDetachedIds()), []);
 
-  // Inject destination load failure and verify source recovers cleanly
-  await application.evaluate(() => { globalThis.canvasFixture.failNextDetachedLoad = true; });
+  // Inject destination load failure and verify fast rollback (< 2 s, load failure reason, not 3 s timeout)
+  await application.evaluate(() => { globalThis.canvasFixture.logs.length = 0; globalThis.canvasFixture.failNextDetachedLoad = true; });
+  const failStartMs = Date.now();
   await host.getByRole('button', { name: 'Detach canvas', exact: true }).dispatchEvent('click');
   await until(() => application.evaluate(({ BaseWindow }) => {
     const pres = globalThis.canvasFixture.manager.getPresentation('chess');
@@ -127,12 +128,79 @@ try {
       && pres?.transfer === null
       && BaseWindow.getAllWindows().length === 1;
   }), 'detach rollback after injected destination load failure');
+  const failElapsedMs = Date.now() - failStartMs;
+  const rollbackLogs = await application.evaluate(() => globalThis.canvasFixture.logs);
+  assert.ok(failElapsedMs < 2000, `expected fast rollback (< 2000 ms), took ${failElapsedMs} ms`);
+  assert.ok(rollbackLogs.some(line => /reason=load_(?:failed|rejected)/.test(line)), `expected fast load rollback reason, got: ${rollbackLogs.join('; ')}`);
   const recoveredBlocked = await host.locator('iframe[src^="app://canvas-frame/chess?"]').evaluate(el => el.inert || el.hasAttribute('data-moving'));
   assert.equal(recoveredBlocked, false, 'source frame re-enabled after rollback');
   assert.equal(await host.frameLocator('iframe[src^="app://canvas-frame/chess?"]').locator('[data-bind]').textContent(), 'e2e4 e7e5');
   assert.equal(await host.getByRole('button', { name: 'Detach canvas', exact: true }).isDisabled(), false);
 
-  console.log('PASS: PR 1 on-demand invariants + PR 2 detach/reattach with canonical data and destination-failure rollback');
+  // PR 3: Native close returns board to hidden main without surfacing it
+  await application.evaluate(() => { globalThis.canvasFixture.mainWindow.hide(); });
+  await host.getByRole('button', { name: 'Detach canvas', exact: true }).dispatchEvent('click');
+  await until(async () => (await application.evaluate(({ BaseWindow }) => BaseWindow.getAllWindows().length)) === 2, 'second detach for native close');
+  await application.evaluate(() => { globalThis.canvasFixture.windows.getShell('chess').window.close(); });
+  await until(async () => (await application.evaluate(({ BaseWindow }) => BaseWindow.getAllWindows().length)) === 1, 'native close returns board and closes shell');
+  await until(async () => (await host.frameLocator('iframe[src^="app://canvas-frame/chess?"]').locator('[data-bind]').textContent()) === 'e2e4 e7e5', 'native close preserves canonical data');
+  assert.equal(await application.evaluate(() => globalThis.canvasFixture.mainWindow.isVisible()), false, 'native close keeps hidden main window hidden');
+
+  // PR 3: Inject screen removal while detached window is on secondary display -> relocates to reachable primary bounds, and persists geometry
+  await application.evaluate(() => {
+    globalThis.canvasFixture.setDisplays([
+      { id: 1, workArea: { x: 0, y: 25, width: 1200, height: 800 } },
+      { id: 2, workArea: { x: 1200, y: 25, width: 1200, height: 800 } },
+    ]);
+  });
+  await host.getByRole('button', { name: 'Detach canvas', exact: true }).dispatchEvent('click');
+  let detachedForLifecycle;
+  await until(async () => {
+    const count = await application.evaluate(({ BaseWindow }) => BaseWindow.getAllWindows().length);
+    const pages = application.context().pages().filter(page => page.url() === 'app://canvas-host/' && page !== host);
+    detachedForLifecycle = pages[0] || null;
+    return count === 2 && !!detachedForLifecycle;
+  }, 'detach for screen removal and close checks');
+  await application.evaluate(() => {
+    const win = globalThis.canvasFixture.windows.getShell('chess').window;
+    win.setBounds({ x: 1400, y: 120, width: 640, height: 700 });
+  });
+  await until(() => application.evaluate(() => Boolean(globalThis.canvasFixture.getConfig().canvas.windowGeometry?.['http://127.0.0.1:4799::chess'])), 'persisted detached geometry');
+  const relocatedBounds = await application.evaluate(() => {
+    globalThis.canvasFixture.removeDisplay(2);
+    return globalThis.canvasFixture.windows.getShell('chess').window.getBounds();
+  });
+  assert.ok(relocatedBounds.x >= 0 && relocatedBounds.x + relocatedBounds.width <= 1200, `x reachable after display removal: ${JSON.stringify(relocatedBounds)}`);
+  assert.ok(relocatedBounds.y >= 25 && relocatedBounds.y + relocatedBounds.height <= 825, `y reachable after display removal: ${JSON.stringify(relocatedBounds)}`);
+
+  // PR 3: Explicit Close canvas in detached window removes it locally (does not reattach)
+  await detachedForLifecycle.getByRole('button', { name: 'Close Chess', exact: true }).dispatchEvent('click');
+  await until(async () => (await application.evaluate(({ BaseWindow }) => BaseWindow.getAllWindows().length)) === 1, 'explicit close destroys detached shell');
+  assert.equal(await host.locator('iframe[src^="app://canvas-frame/chess?"]').count(), 0, 'explicit close does not return board to main');
+  assert.equal(await application.evaluate(() => globalThis.canvasFixture.manager.getPresentation('chess')), null);
+
+  // PR 3: Server close wins race against an in-flight transfer
+  await post('render', { id: 'race', title: 'Race', html: '<p>Race</p>' });
+  await until(async () => (await application.evaluate(() => Boolean(globalThis.canvasFixture.manager.getPresentation('race')))), 'race canvas opened');
+  const raceResultPromise = application.evaluate(() => globalThis.canvasFixture.windows.detach('race'));
+  await post('close', { id: 'race' });
+  const raceResult = await raceResultPromise;
+  assert.equal(raceResult.ok, false, 'server close cancels in-flight transfer');
+  await until(async () => (await application.evaluate(({ BaseWindow }) => BaseWindow.getAllWindows().length === 1 && !globalThis.canvasFixture.manager.getPresentation('race'))), 'server close leaves zero race windows or presentations');
+
+  // PR 3: Relaunch against the same server records + saved detached geometry opens zero canvases
+  await application.close();
+  application = null;
+  application = await electron.launch({ timeout: 30_000, executablePath: require('electron'), args: [fileURLToPath(new URL('./canvas-app.mjs', import.meta.url))], env });
+  await until(() => application.evaluate(() => globalThis.canvasFixture?.snapshots >= 1), 'relaunch initial stream snapshot');
+  let relaunchHost;
+  await until(() => { relaunchHost = application.context().pages().find(page => page.url() === 'app://canvas-host/'); return !!relaunchHost; }, 'relaunch host page');
+  assert.equal(await application.evaluate(({ BaseWindow }) => BaseWindow.getAllWindows().length), 1, 'relaunch opens no detached windows');
+  assert.equal(await relaunchHost.locator('iframe').count(), 0, 'relaunch opens zero frames despite server records + saved geometry');
+  assert.deepEqual(await application.evaluate(() => globalThis.canvasFixture.manager.getOpenCanvases()), []);
+  assert.ok(await application.evaluate(() => Boolean(globalThis.canvasFixture.getConfig().canvas.windowGeometry?.['http://127.0.0.1:4799::chess'])), 'saved geometry persists across relaunch without auto-opening');
+
+  console.log('PASS: PR 1 on-demand + PR 2 detach/return/fast-rollback + PR 3 native close/dismiss/race/display-removal/relaunch');
 } catch (error) {
   if (application) {
     console.error('Fixture pages:', application.context().pages().map(page => page.url()));

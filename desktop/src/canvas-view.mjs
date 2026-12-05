@@ -328,6 +328,32 @@ export function createCanvasClient({
   });
 }
 
+export function validateCanvasStatePayload(payload, getOwnedRecord) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
+  for (const key of Object.keys(payload)) {
+    if (key !== 'id' && key !== 'htmlRevision' && key !== 'page' && key !== 'navSeq' && key !== 'autoNarrate') return null;
+  }
+  const autoNarrate = payload.autoNarrate === undefined ? false : payload.autoNarrate;
+  if (typeof autoNarrate !== 'boolean') return null;
+  if (payload.id === null) {
+    if ((payload.htmlRevision !== undefined && payload.htmlRevision !== null)
+        || (payload.page !== undefined && payload.page !== null)
+        || (payload.navSeq !== undefined && payload.navSeq !== null)) return null;
+    return { id: null, htmlRevision: null, page: null, navSeq: null, autoNarrate: false, record: null };
+  }
+  if (!isValidCanvasId(payload.id)) return null;
+  const record = getOwnedRecord(payload.id);
+  if (!record) return null;
+  if (!Number.isSafeInteger(payload.htmlRevision) || payload.htmlRevision !== record.htmlRevision) return null;
+  const page = payload.page === undefined ? null : payload.page;
+  if (page !== null) {
+    if (!Number.isSafeInteger(page) || page < 1 || !record.hasManifest || page > record.pageCount) return null;
+  }
+  const navSeq = payload.navSeq === undefined ? null : payload.navSeq;
+  if (navSeq !== null && (!Number.isSafeInteger(navSeq) || navSeq < 0)) return null;
+  return { id: record.id, htmlRevision: record.htmlRevision, page, navSeq, autoNarrate, record };
+}
+
 // App-scoped ownership and transport registration. Hosts own only their presentation.
 export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = loadCanvasHostAssets }) {
   const canvases = new Map();
@@ -335,10 +361,18 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
   const localPins = new Map();
   const listeners = new Set();
   const hosts = new Map();
-  const placementChannels = new Set(['detach', 'reattach', 'focus', 'transfer-ready']);
+  const placementChannels = new Set(['detach', 'reattach', 'focus', 'transfer-ready', 'retry']);
   const channels = ['collapse', 'resize', 'pin', 'close', 'state', ...placementChannels];
   const ipcListeners = new Map();
+  const pageByKey = new Map();
+  const detachedNarration = new Map();
   let placementHandlers = null;
+  let detachedNavigateHandler = null;
+  let stateObserver = null;
+  let focusSeq = 0;
+  let attachedWindowVisible = true;
+  let attachedNarration = { eligible: false, activeId: null, focusSeq: 0, navSeq: null, autoNarrate: false };
+  let currentTarget = null;
   let hostAssets = new Map();
   let initPromise;
   let destroyed = false;
@@ -346,12 +380,57 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
   let nextPlacementGeneration = 0;
   let attachedHost = null;
 
+  function pageKey(record) {
+    return `${record.id}:${record.instanceId ?? 'legacy'}:${record.htmlRevision}`;
+  }
+  function isTargetEligible(target) {
+    if (!target) return false;
+    if (target.kind === 'attached') {
+      return attachedNarration.eligible && attachedWindowVisible && !!attachedNarration.activeId
+        && presentations.get(attachedNarration.activeId)?.placement === 'attached'
+        && canvases.has(attachedNarration.activeId);
+    }
+    const entry = detachedNarration.get(target.id);
+    return !!entry?.eligible && presentations.get(target.id)?.placement === 'detached' && canvases.has(target.id);
+  }
+  function pickBestEligibleTarget() {
+    const candidates = [];
+    if (isTargetEligible({ kind: 'attached' })) {
+      candidates.push({ target: { kind: 'attached' }, seq: attachedNarration.focusSeq });
+    }
+    for (const [id, entry] of detachedNarration.entries()) {
+      if (isTargetEligible({ kind: 'detached', id })) {
+        candidates.push({ target: { kind: 'detached', id }, seq: entry.focusSeq });
+      }
+    }
+    candidates.sort((a, b) => b.seq - a.seq);
+    return candidates[0]?.target ?? null;
+  }
+  function computeArbitratedState() {
+    if (!isTargetEligible(currentTarget)) currentTarget = pickBestEligibleTarget();
+    if (!currentTarget) return { id: null, htmlRevision: null, page: null, navSeq: null, autoNarrate: false };
+    if (currentTarget.kind === 'attached') {
+      const record = canvases.get(attachedNarration.activeId);
+      const page = record?.hasManifest ? (pageByKey.get(pageKey(record)) ?? null) : null;
+      return { id: record.id, htmlRevision: record.htmlRevision, page, navSeq: attachedNarration.navSeq, autoNarrate: attachedNarration.autoNarrate };
+    }
+    const entry = detachedNarration.get(currentTarget.id);
+    const record = canvases.get(currentTarget.id);
+    const page = record?.hasManifest ? (pageByKey.get(pageKey(record)) ?? null) : null;
+    return { id: record.id, htmlRevision: record.htmlRevision, page, navSeq: entry.navSeq, autoNarrate: entry.autoNarrate };
+  }
+  function emitArbitratedState({ force = false } = {}) {
+    if (destroyed || !stateObserver) return;
+    stateObserver(computeArbitratedState(), { force });
+  }
+
   function notify(change) {
     for (const listener of listeners) listener(change);
   }
   function remove(id) {
     presentations.delete(id);
     localPins.delete(id);
+    detachedNarration.delete(id);
     canvases.delete(id);
   }
   function trustedHost(event) {
@@ -373,6 +452,8 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
     return rev === null || record.htmlRevision === rev;
   }
   function canLoadFrame(contents, id, rev = null) {
+    const host = hosts.get(contents?.id);
+    if (!host || host.contents !== contents || host.frameBlocked) return false;
     const record = presentations.has(id) ? canvases.get(id) : undefined;
     if (!record || (rev !== null && record.htmlRevision !== rev)) return false;
     return isOwner(contents, id) || isTransferTarget(contents, id, rev);
@@ -423,10 +504,156 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
     getOpenCanvases() { return visibleCanvases().map(({ id, htmlRevision }) => ({ id, htmlRevision })); },
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
     setPlacementHandlers(handlers) { placementHandlers = handlers || null; },
+    setDetachedNavigateHandler(handler) { detachedNavigateHandler = typeof handler === 'function' ? handler : null; },
+    routeDetachedNavigate(payload) {
+      return detachedNavigateHandler ? detachedNavigateHandler(payload) : false;
+    },
+    setStateObserver(observer) { stateObserver = typeof observer === 'function' ? observer : null; },
+    getCachedPage(record) {
+      return record?.hasManifest ? (pageByKey.get(pageKey(record)) ?? null) : null;
+    },
+    getNarrationTarget() { return currentTarget ? { ...currentTarget } : null; },
+    getNarrationState() { return computeArbitratedState(); },
+    reportAttachedWindow({ visible = undefined, focused = false } = {}) {
+      if (destroyed) return;
+      if (typeof visible === 'boolean') attachedWindowVisible = visible;
+      if (focused) {
+        if (isTargetEligible({ kind: 'attached' })) {
+          attachedNarration.focusSeq = ++focusSeq;
+          currentTarget = { kind: 'attached' };
+          emitArbitratedState();
+        }
+        // When the dashboard gains focus while no attached canvas is eligible, retain the last eligible target.
+        return;
+      }
+      if (currentTarget?.kind === 'attached' && !isTargetEligible(currentTarget)) {
+        emitArbitratedState();
+      } else if (!currentTarget && isTargetEligible({ kind: 'attached' })) {
+        attachedNarration.focusSeq = Math.max(attachedNarration.focusSeq, ++focusSeq);
+        currentTarget = { kind: 'attached' };
+        emitArbitratedState();
+      }
+    },
+    reportAttachedState({ eligible = false, activeId = null, page = undefined, navSeq = null, autoNarrate = false, fromStateIpc = false, force = false } = {}) {
+      if (destroyed) return;
+      if (activeId && page !== undefined) {
+        const record = canvases.get(activeId);
+        if (record?.hasManifest) {
+          if (page === null) pageByKey.delete(pageKey(record));
+          else pageByKey.set(pageKey(record), page);
+        }
+      }
+      attachedNarration = {
+        eligible: Boolean(eligible),
+        activeId,
+        focusSeq: attachedNarration.focusSeq,
+        navSeq,
+        autoNarrate,
+      };
+      if (fromStateIpc) {
+        if (activeId === null) {
+          // Ignore background null/blur reports when a detached window is the active target.
+          if (currentTarget?.kind === 'detached' && isTargetEligible(currentTarget)) return;
+          if (currentTarget?.kind === 'attached') currentTarget = null;
+          emitArbitratedState({ force });
+          return;
+        }
+        if (isTargetEligible({ kind: 'attached' })) {
+          if (!currentTarget || currentTarget.kind === 'attached' || !isTargetEligible(currentTarget)) {
+            attachedNarration.focusSeq = ++focusSeq;
+            currentTarget = { kind: 'attached' };
+            emitArbitratedState({ force });
+          } else if (force) {
+            emitArbitratedState({ force: true });
+          }
+        }
+        return;
+      }
+      if (currentTarget?.kind === 'attached' && !isTargetEligible(currentTarget)) {
+        emitArbitratedState({ force });
+      } else if (force && (!currentTarget || currentTarget.kind === 'attached')) {
+        emitArbitratedState({ force: true });
+      }
+    },
+    reportDetachedState(id, { eligible = undefined, focused = false, page = undefined, navSeq = undefined, autoNarrate = undefined, fromStateIpc = false, force = false } = {}) {
+      if (destroyed || !isValidCanvasId(id)) return;
+      const record = canvases.get(id);
+      if (record && page !== undefined && record.hasManifest) {
+        if (page === null) pageByKey.delete(pageKey(record));
+        else pageByKey.set(pageKey(record), page);
+      }
+      const prev = detachedNarration.get(id) || { eligible: false, focusSeq: 0, navSeq: null, autoNarrate: false };
+      const next = {
+        eligible: eligible === undefined ? prev.eligible : Boolean(eligible),
+        focusSeq: focused ? ++focusSeq : prev.focusSeq,
+        navSeq: navSeq === undefined ? prev.navSeq : navSeq,
+        autoNarrate: autoNarrate === undefined ? prev.autoNarrate : autoNarrate,
+      };
+      if (!next.eligible && !presentations.has(id)) detachedNarration.delete(id);
+      else detachedNarration.set(id, next);
+      if (focused && isTargetEligible({ kind: 'detached', id })) {
+        currentTarget = { kind: 'detached', id };
+        emitArbitratedState({ force });
+        return;
+      }
+      if (fromStateIpc) {
+        if (currentTarget?.kind === 'detached' && currentTarget.id === id && isTargetEligible(currentTarget)) {
+          emitArbitratedState({ force });
+        } else if (!currentTarget && isTargetEligible({ kind: 'detached', id })) {
+          next.focusSeq = Math.max(next.focusSeq, ++focusSeq);
+          currentTarget = { kind: 'detached', id };
+          emitArbitratedState({ force });
+        }
+        return;
+      }
+      if (currentTarget?.kind === 'detached' && currentTarget.id === id && !isTargetEligible(currentTarget)) {
+        emitArbitratedState({ force });
+      } else if (!currentTarget && isTargetEligible({ kind: 'detached', id })) {
+        next.focusSeq = Math.max(next.focusSeq, ++focusSeq);
+        currentTarget = { kind: 'detached', id };
+        emitArbitratedState({ force });
+      }
+    },
     notifyPrepareFailed(contents, id, reason) {
       const host = hosts.get(contents?.id);
       if (!host || host.contents !== contents) return;
       placementHandlers?.prepareFailed?.(host, id, reason);
+    },
+    attachDirect(id, { revealMain = false } = {}) {
+      if (destroyed) return false;
+      const presentation = presentations.get(id), record = canvases.get(id);
+      if (!presentation || !record) return false;
+      presentation.placement = 'attached';
+      presentation.ownerHostId = attachedHost?.contents.id ?? null;
+      presentation.ownerGeneration = attachedHost?.generation ?? null;
+      presentation.placementGeneration = ++nextPlacementGeneration;
+      presentation.transfer = null;
+      detachedNarration.delete(id);
+      notify({ type: 'transfer-commit', id, direction: 'reattach', revealMain: Boolean(revealMain), record });
+      if (currentTarget?.kind === 'detached' && currentTarget.id === id) {
+        currentTarget = null;
+        emitArbitratedState();
+      }
+      return true;
+    },
+    rebindDetachedHost(id, contents, { frameBlocked = false } = {}) {
+      if (destroyed) return false;
+      const presentation = presentations.get(id);
+      const host = hosts.get(contents?.id);
+      if (!presentation || presentation.placement !== 'detached' || !host || host.contents !== contents || host.role !== 'detached') {
+        return false;
+      }
+      host.frameBlocked = Boolean(frameBlocked);
+      presentation.ownerHostId = contents.id;
+      presentation.ownerGeneration = host.generation;
+      presentation.placementGeneration = ++nextPlacementGeneration;
+      return true;
+    },
+    setHostFrameBlocked(contents, blocked) {
+      const host = hosts.get(contents?.id);
+      if (!host || host.contents !== contents) return false;
+      host.frameBlocked = Boolean(blocked);
+      return true;
     },
     beginTransfer(id, { direction = '', targetHostId = null, targetGeneration = null, revealMain = false } = {}) {
       if (destroyed) return null;
@@ -476,6 +703,7 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
       presentation.ownerGeneration = targetHost.generation;
       presentation.placementGeneration = transfer.generation;
       presentation.transfer = null;
+      if (transfer.direction === 'reattach') detachedNarration.delete(id);
       notify({
         type: 'transfer-commit',
         id,
@@ -483,6 +711,10 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
         revealMain: transfer.revealMain,
         record,
       });
+      if (transfer.direction === 'reattach' && currentTarget?.kind === 'detached' && currentTarget.id === id) {
+        currentTarget = null;
+        emitArbitratedState();
+      }
       return { ok: true, direction: transfer.direction, revealMain: transfer.revealMain, record };
     },
     rollbackTransfer(id, generation, reason = 'failed') {
@@ -498,7 +730,17 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
       const host = { contents, handlers, role, canvasId, generation: ++nextHostGeneration };
       hosts.set(contents.id, host);
       if (role === 'attached') {
-        if (attachedHost && attachedHost.contents.id !== contents.id) hosts.delete(attachedHost.contents.id);
+        const prevAttached = attachedHost;
+        if (prevAttached) {
+          if (prevAttached.contents.id !== contents.id) hosts.delete(prevAttached.contents.id);
+          notify({
+            type: 'host-removed',
+            role: 'attached',
+            hostId: prevAttached.contents.id,
+            generation: prevAttached.generation,
+            canvasId: null,
+          });
+        }
         attachedHost = host;
         for (const presentation of presentations.values()) {
           if (presentation.placement !== 'attached') continue;
@@ -569,6 +811,7 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
         if (prev && prev.instanceId !== record.instanceId) {
           presentations.delete(record.id);
           localPins.delete(record.id);
+          detachedNarration.delete(record.id);
         } else if (prev && prev.instanceId === record.instanceId && record.htmlRevision > prev.htmlRevision) {
           const presentation = presentations.get(record.id);
           if (presentation?.transfer) presentation.transfer = null;
@@ -579,6 +822,7 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
       }
       for (const id of canvases.keys()) if (!seen.has(id)) remove(id);
       notify({ type: 'snapshot' });
+      if (currentTarget && !isTargetEligible(currentTarget)) emitArbitratedState();
     },
     applyRender(raw, evictedId = null) {
       if (destroyed) return;
@@ -593,6 +837,7 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
         const prevPresentation = presentations.get(record.id);
         if (prevPresentation?.transfer) abortedTransfer = { ...prevPresentation.transfer };
         localPins.delete(record.id);
+        detachedNarration.delete(record.id);
         presentations.delete(record.id);
       } else if (prev && prev.instanceId === record.instanceId && record.htmlRevision > prev.htmlRevision) {
         const currentPresentation = presentations.get(record.id);
@@ -614,6 +859,7 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
         });
       }
       notify({ type: 'render', record, prev, evictedId: evicted, abortedTransfer });
+      if (currentTarget && !isTargetEligible(currentTarget)) emitArbitratedState();
     },
     applySetData(payload) {
       if (destroyed || !isValidCanvasId(payload?.id)) return;
@@ -631,17 +877,23 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
     },
     applyClose(id) {
       if (destroyed || !isValidCanvasId(id)) return;
+      const hadTarget = currentTarget !== null;
       remove(id);
       notify({ type: 'close', id });
+      if (hadTarget && !isTargetEligible(currentTarget)) emitArbitratedState();
     },
     applyMissing() {
       if (destroyed) return;
-      canvases.clear(); presentations.clear(); localPins.clear();
+      canvases.clear(); presentations.clear(); localPins.clear(); detachedNarration.clear();
+      currentTarget = null;
       notify({ type: 'missing' });
     },
     dismiss(id) {
       if (destroyed || !presentations.delete(id)) return;
+      const hadTarget = currentTarget !== null;
+      detachedNarration.delete(id);
       notify({ type: 'close', id });
+      if (hadTarget && !isTargetEligible(currentTarget)) emitArbitratedState();
     },
     togglePin(id) {
       const record = manager.getRecord(id);
@@ -657,7 +909,11 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
       if (destroyed) return;
       destroyed = true;
       placementHandlers = null;
+      detachedNavigateHandler = null;
+      stateObserver = null;
+      currentTarget = null;
       hosts.clear(); listeners.clear(); canvases.clear(); presentations.clear(); localPins.clear();
+      pageByKey.clear(); detachedNarration.clear();
       if (ipcListeners.size) {
         ipcMain.removeHandler?.('canvas:snapshot');
         for (const [channel, listener] of ipcListeners) ipcMain.removeListener(`canvas:${channel}`, listener);
@@ -747,9 +1003,11 @@ export function createCanvasViewController({
 
   function isCurrentStateStillValid() {
     if (!currentState) return false;
-    if (currentState.id === null) return collapsed || visibleCanvases().length === 0;
-    if (collapsed) return false;
-    const record = canvases.get(currentState.id);
+    if (currentState.id === null) return manager.getNarrationState().id === null;
+    const presentation = manager.getPresentation(currentState.id);
+    if (!presentation) return false;
+    if (presentation.placement === 'attached' && collapsed) return false;
+    const record = manager.getRecord(currentState.id);
     if (!record || record.instanceId !== currentStateInstanceId || record.htmlRevision !== currentState.htmlRevision) return false;
     if (currentState.page !== null && (!record.hasManifest || currentState.page > record.pageCount)) return false;
     return true;
@@ -768,9 +1026,9 @@ export function createCanvasViewController({
     stateRetryTimer?.unref?.();
   }
 
-  function emitState(next, { force = false, isRetry = false } = {}) {
+  function emitState(next, { force = false, isRetry = false, allowRetry = true } = {}) {
     currentState = next;
-    currentStateInstanceId = next.id === null ? null : canvases.get(next.id)?.instanceId;
+    currentStateInstanceId = next.id === null ? null : manager.getRecord(next.id)?.instanceId ?? null;
     const key = JSON.stringify([currentStateInstanceId, next]);
     if (!force && (key === syncedStateKey || key === inFlightStateKey)) return;
     clearStateRetry();
@@ -782,7 +1040,7 @@ export function createCanvasViewController({
       inFlightStateKey = null;
       if (ok === false) {
         syncedStateKey = null;
-        scheduleStateRetry(generation);
+        if (allowRetry) scheduleStateRetry(generation);
       } else {
         syncedStateKey = key;
         stateRetryCount = 0;
@@ -803,8 +1061,20 @@ export function createCanvasViewController({
     }
   }
 
+  function syncAttachedEligibility({ force = false } = {}) {
+    const list = visibleCanvases();
+    const eligible = !collapsed && list.length > 0 && Boolean(activeId) && list.some(item => item.id === activeId);
+    manager.reportAttachedState({
+      eligible,
+      activeId: eligible ? activeId : null,
+      fromStateIpc: false,
+      force,
+    });
+  }
+
   function clearStateIfEmpty() {
-    if (collapsed || visibleCanvases().length === 0) {
+    syncAttachedEligibility();
+    if ((collapsed || visibleCanvases().length === 0) && manager.getNarrationTarget() === null) {
       emitState({ id: null, htmlRevision: null, page: null, navSeq: null, autoNarrate: false });
     }
   }
@@ -1079,6 +1349,24 @@ export function createCanvasViewController({
   }
 
   const onResize = () => updateLayout();
+  const onParentFocus = () => {
+    syncAttachedEligibility();
+    manager.reportAttachedWindow({ visible: true, focused: true });
+  };
+  const onParentShow = () => {
+    syncAttachedEligibility();
+    manager.reportAttachedWindow({ visible: true, focused: false });
+  };
+  const onParentHide = () => {
+    manager.reportAttachedWindow({ visible: false, focused: false });
+  };
+  const onParentMinimize = () => {
+    manager.reportAttachedWindow({ visible: false, focused: false });
+  };
+  const onParentRestore = () => {
+    syncAttachedEligibility();
+    manager.reportAttachedWindow({ visible: true, focused: false });
+  };
   const windowEvents = ['resize', 'move', 'maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen', 'restore'];
   const displayEvents = ['display-metrics-changed', 'display-removed'];
   const handleSnapshotIpc = event => {
@@ -1092,8 +1380,10 @@ export function createCanvasViewController({
     const retired = collapsed && pendingNavigation !== null;
     if (retired) clearPendingNavigation();
     publishSnapshot();
-    if (retired) emitState({ id: null, htmlRevision: null, page: null, navSeq: null, autoNarrate: false }, { force: true });
-    else clearStateIfEmpty();
+    syncAttachedEligibility({ force: retired });
+    if (!retired && collapsed && manager.getNarrationTarget() === null) {
+      emitState({ id: null, htmlRevision: null, page: null, navSeq: null, autoNarrate: false });
+    }
   };
   const handleResizeIpc = (event, payload) => {
     if (!isTrustedCanvasIpc(event, view?.webContents) || collapsed || visibleCanvases().length === 0) return;
@@ -1129,47 +1419,38 @@ export function createCanvasViewController({
   };
   const handlePinIpc = (event, payload) => {
     if (!isTrustedCanvasIpc(event, view?.webContents)) return;
-    if (!isValidCanvasId(payload?.id) || !canvases.has(payload.id)) return;
+    if (!isValidCanvasId(payload?.id) || !manager.isOwner(view?.webContents, payload.id)) return;
     manager.togglePin(payload.id);
   };
   const handleCloseIpc = (event, payload) => {
     if (!isTrustedCanvasIpc(event, view?.webContents)) return;
-    if (!isValidCanvasId(payload?.id) || !canvases.has(payload.id)) return;
+    if (!isValidCanvasId(payload?.id) || !manager.isOwner(view?.webContents, payload.id)) return;
     manager.dismiss(payload.id);
   };
   const handleStateIpc = (event, payload) => {
     if (!isTrustedCanvasIpc(event, view?.webContents)) return;
-    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return;
-    for (const key of Object.keys(payload)) {
-      if (key !== 'id' && key !== 'htmlRevision' && key !== 'page' && key !== 'navSeq' && key !== 'autoNarrate') return;
-    }
-    const autoNarrate = payload.autoNarrate === undefined ? false : payload.autoNarrate;
-    if (typeof autoNarrate !== 'boolean') return;
-    if (payload.id === null) {
-      if ((payload.htmlRevision !== undefined && payload.htmlRevision !== null)
-          || (payload.page !== undefined && payload.page !== null)
-          || (payload.navSeq !== undefined && payload.navSeq !== null)) return;
+    const parsed = validateCanvasStatePayload(payload, id => (manager.isOwner(view?.webContents, id) ? manager.getRecord(id) : null));
+    if (!parsed) return;
+    if (parsed.id === null) {
       const retired = pendingNavigation !== null;
       clearPendingNavigation();
-      emitState({ id: null, htmlRevision: null, page: null, navSeq: null, autoNarrate: false }, { force: retired });
+      manager.reportAttachedState({ eligible: false, activeId: null, fromStateIpc: true, force: retired });
       return;
     }
     if (collapsed) return;
-    if (!isValidCanvasId(payload.id)) return;
-    const record = canvases.get(payload.id);
-    if (!record) return;
-    if (!Number.isSafeInteger(payload.htmlRevision) || payload.htmlRevision !== record.htmlRevision) return;
-    const page = payload.page === undefined ? null : payload.page;
-    if (page !== null) {
-      if (!Number.isSafeInteger(page) || page < 1 || !record.hasManifest || page > record.pageCount) return;
-    }
-    const navSeq = payload.navSeq === undefined ? null : payload.navSeq;
-    if (navSeq !== null && (!Number.isSafeInteger(navSeq) || navSeq < 0)) return;
-    activeId = record.id;
-    const retiredByManualState = pendingNavigation !== null && navSeq === null;
-    if (retiredByManualState || (pendingNavigation?.id === record.id && pendingNavigation.htmlRevision === record.htmlRevision
-        && pendingNavigation.page === page && pendingNavigation.navSeq === navSeq)) clearPendingNavigation();
-    emitState({ id: record.id, htmlRevision: record.htmlRevision, page, navSeq, autoNarrate }, { force: retiredByManualState });
+    activeId = parsed.id;
+    const retiredByManualState = pendingNavigation !== null && parsed.navSeq === null;
+    if (retiredByManualState || (pendingNavigation?.id === parsed.id && pendingNavigation.htmlRevision === parsed.htmlRevision
+        && pendingNavigation.page === parsed.page && pendingNavigation.navSeq === parsed.navSeq)) clearPendingNavigation();
+    manager.reportAttachedState({
+      eligible: true,
+      activeId: parsed.id,
+      page: parsed.page,
+      navSeq: parsed.navSeq,
+      autoNarrate: parsed.autoNarrate,
+      fromStateIpc: true,
+      force: retiredByManualState,
+    });
   };
 
   return Object.freeze({
@@ -1179,6 +1460,13 @@ export function createCanvasViewController({
       await manager.init();
       if (destroyed) return;
       containerView = parentWindow.contentView;
+      manager.setStateObserver((next, opts) => {
+        if (!destroyed) emitState(next, opts);
+      });
+      manager.reportAttachedWindow({
+        visible: typeof parentWindow.isVisible === 'function' ? parentWindow.isVisible() !== false : true,
+        focused: false,
+      });
       unsubscribeManager = manager.subscribe(change => {
         if (change.type === 'host-removed') return;
         if (change.type === 'render' && change.prev?.instanceId !== change.record.instanceId) clearPendingNavigation();
@@ -1220,6 +1508,11 @@ export function createCanvasViewController({
         }
       });
       parentWindow.on('blur', cancelDrag);
+      parentWindow.on('focus', onParentFocus);
+      parentWindow.on('show', onParentShow);
+      parentWindow.on('hide', onParentHide);
+      parentWindow.on('minimize', onParentMinimize);
+      parentWindow.on('restore', onParentRestore);
       voiceView.webContents.on('did-finish-load', onVoiceLoad);
       for (const name of windowEvents) parentWindow.on(name, onResize);
       for (const name of displayEvents) screen.on(name, onResize);
@@ -1228,13 +1521,35 @@ export function createCanvasViewController({
     applySnapshot: manager.applySnapshot,
     applyRender: manager.applyRender,
     applyNavigate(payload) {
-      if (destroyed || !payload || typeof payload !== 'object' || Array.isArray(payload)) return;
-      if (Object.keys(payload).some(key => !['id', 'htmlRevision', 'page', 'navSeq'].includes(key))) return;
-      if (!isValidCanvasId(payload.id) || !Number.isSafeInteger(payload.htmlRevision)) return;
-      const record = canvases.get(payload.id);
-      if (!record?.hasManifest || record.htmlRevision !== payload.htmlRevision
+      if (destroyed || !payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        return { ok: false, error: 'invalid_navigation' };
+      }
+      if (Object.keys(payload).some(key => !['id', 'htmlRevision', 'page', 'navSeq'].includes(key))) {
+        return { ok: false, error: 'invalid_navigation' };
+      }
+      if (!isValidCanvasId(payload.id) || !Number.isSafeInteger(payload.htmlRevision)) {
+        return { ok: false, error: 'invalid_navigation' };
+      }
+      const record = manager.getRecord(payload.id);
+      const presentation = manager.getPresentation(payload.id);
+      if (!record || !presentation) return { ok: false, error: 'canvas_not_open' };
+      if (!record.hasManifest || record.htmlRevision !== payload.htmlRevision
           || !Number.isSafeInteger(payload.page) || payload.page < 1 || payload.page > record.pageCount
-          || !Number.isSafeInteger(payload.navSeq) || payload.navSeq <= lastNavigationSeq) return;
+          || !Number.isSafeInteger(payload.navSeq) || payload.navSeq <= lastNavigationSeq) {
+        return { ok: false, error: 'invalid_navigation' };
+      }
+      if (presentation.placement === 'detached') {
+        const routed = manager.routeDetachedNavigate({
+          id: record.id,
+          htmlRevision: record.htmlRevision,
+          page: payload.page,
+          navSeq: payload.navSeq,
+        });
+        if (!routed) return { ok: false, error: 'canvas_not_open' };
+        lastNavigationSeq = payload.navSeq;
+        return { ok: true, placement: 'detached' };
+      }
+      if (!canvases.has(record.id)) return { ok: false, error: 'canvas_not_open' };
       lastNavigationSeq = payload.navSeq;
       clearPendingNavigation();
       pendingNavigation = { id: record.id, htmlRevision: record.htmlRevision, page: payload.page, navSeq: payload.navSeq };
@@ -1245,6 +1560,7 @@ export function createCanvasViewController({
       collapsed = false;
       publishSnapshot();
       sendToHost({ type: 'navigate', id: record.id, htmlRevision: record.htmlRevision, page: payload.page, navSeq: payload.navSeq });
+      return { ok: true, placement: 'attached' };
     },
     applySetData: manager.applySetData,
     applyClose: manager.applyClose,
@@ -1257,6 +1573,12 @@ export function createCanvasViewController({
       if (wc && !wc.isDestroyed?.()) { cancelDrag(); wc.reloadIgnoringCache?.(); }
     },
     checkSubframeHealth,
+    clearStateForShutdown() {
+      if (destroyed) return;
+      if (currentState && currentState.id !== null) {
+        emitState({ id: null, htmlRevision: null, page: null, navSeq: null, autoNarrate: false }, { allowRetry: false });
+      }
+    },
     revealCanvas(id) {
       if (destroyed || !canvases.has(id)) return false;
       activeId = id;
@@ -1268,6 +1590,8 @@ export function createCanvasViewController({
         parentWindow.focus?.();
       }
       publishSnapshot();
+      syncAttachedEligibility();
+      manager.reportAttachedWindow({ visible: true, focused: true });
       return true;
     },
     getView() { return view; },
@@ -1285,7 +1609,13 @@ export function createCanvasViewController({
       stateSyncGeneration += 1;
       stopSubframeMonitor();
       if (initialized) {
+        manager.setStateObserver(null);
         parentWindow.removeListener('blur', cancelDrag);
+        parentWindow.removeListener('focus', onParentFocus);
+        parentWindow.removeListener('show', onParentShow);
+        parentWindow.removeListener('hide', onParentHide);
+        parentWindow.removeListener('minimize', onParentMinimize);
+        parentWindow.removeListener('restore', onParentRestore);
         voiceView.webContents.removeListener('did-finish-load', onVoiceLoad);
         for (const name of windowEvents) parentWindow.removeListener(name, onResize);
         for (const name of displayEvents) screen.removeListener(name, onResize);

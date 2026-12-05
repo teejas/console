@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "total": 49,
+  "total": 48,
   "diagnostics": [
     {
       "file": "desktop/scripts/helper-build.cjs",
@@ -24,7 +24,7 @@
       "file": "desktop/src/canvas-view.mjs",
       "rule": "TS2554",
       "message": "Expected 0 arguments, but got 1.",
-      "count": 7
+      "count": 6
     },
     {
       "file": "desktop/src/canvas-view.mjs",

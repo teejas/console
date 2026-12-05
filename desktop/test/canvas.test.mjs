@@ -39,10 +39,14 @@ import {
 } from '../src/canvas-view.mjs';
 import {
   CANVAS_TRANSFER_TIMEOUT_MS,
+  clampDetachedBounds,
   computeDetachedInitialBounds,
   createCanvasWindowManager,
   DEFAULT_DETACHED_HEIGHT,
   DEFAULT_DETACHED_WIDTH,
+  DETACHED_CRASH_WINDOW_MS,
+  GEOMETRY_SAVE_DEBOUNCE_MS,
+  resolveTargetDisplay,
 } from '../src/canvas-windows.mjs';
 import { DEFAULT_PANEL_WIDTH, MIN_PANEL_WIDTH, normalizePanelWidth } from '../src/canvas-layout.mjs';
 import { loadConfig, mergeSettings, saveConfig } from '../src/config.mjs';
@@ -492,7 +496,7 @@ test('preload-canvas exposes frozen M3a host bridge without actions/patch and st
   assert.equal(Object.isFrozen(bridge), true);
   assert.deepEqual(Object.keys(bridge).sort(), [
     'closeCanvas', 'detachCanvas', 'focusCanvas', 'getSnapshot', 'onCanvasUpdate',
-    'reattachCanvas', 'reportState', 'reportTransferReady', 'setCollapsed', 'setPanelWidth', 'togglePin',
+    'reattachCanvas', 'reportState', 'reportTransferReady', 'retryCanvas', 'setCollapsed', 'setPanelWidth', 'togglePin',
   ]);
   assert.equal('sendAction' in bridge, false, 'M3a preload must not expose M3b actions');
 
@@ -585,6 +589,8 @@ test('preload-canvas exposes frozen M3a host bridge without actions/patch and st
   bridge.reattachCanvas('');
   bridge.focusCanvas('todos');
   bridge.focusCanvas('../bad');
+  bridge.retryCanvas('todos');
+  bridge.retryCanvas('BAD');
   bridge.reportTransferReady({ id: 'todos', instanceId: INSTANCE_A, htmlRevision: 1, transferGeneration: 2 });
   bridge.reportTransferReady({ id: 'todos', instanceId: null, htmlRevision: 1, transferGeneration: 3 });
   for (const bad of [
@@ -614,6 +620,7 @@ test('preload-canvas exposes frozen M3a host bridge without actions/patch and st
     ['canvas:detach', { id: 'todos' }],
     ['canvas:reattach', { id: 'todos' }],
     ['canvas:focus', { id: 'todos' }],
+    ['canvas:retry', { id: 'todos' }],
     ['canvas:transfer-ready', { id: 'todos', instanceId: INSTANCE_A, htmlRevision: 1, transferGeneration: 2 }],
     ['canvas:transfer-ready', { id: 'todos', instanceId: null, htmlRevision: 1, transferGeneration: 3 }],
     ['canvas:state', { id: 'todos', htmlRevision: 1, page: 2, navSeq: 1, autoNarrate: false }],
@@ -2153,27 +2160,44 @@ async function windowedFixture(options = {}) {
       super();
       this.options = opts;
       this.bounds = { x: opts.x ?? 100, y: opts.y ?? 100, width: opts.width, height: opts.height };
+      this.normalBounds = { ...this.bounds };
       this.title = opts.title || '';
       this.contentView = new FakeView();
       this.visible = Boolean(opts.show);
       this.destroyed = false;
       this.minimized = false;
+      this.maximized = false;
+      this.fullScreen = false;
       this.focusedFlag = false;
       this.shows = 0;
       this.focuses = 0;
       this.restores = 0;
+      this.maximizes = 0;
       this.closes = 0;
       detachedWindows.push(this);
     }
     getBounds() { return { ...this.bounds }; }
+    getNormalBounds() { return { ...this.normalBounds }; }
     getContentBounds() { return { ...this.bounds }; }
+    setBounds(next) {
+      this.bounds = { ...next };
+      if (!this.maximized && !this.fullScreen) this.normalBounds = { ...next };
+      this.emit('move');
+      this.emit('resize');
+    }
     setTitle(t) { this.title = t; }
     isDestroyed() { return this.destroyed; }
+    isVisible() { return this.visible; }
     isMinimized() { return this.minimized; }
+    isMaximized() { return this.maximized; }
+    isFullScreen() { return this.fullScreen; }
+    isSimpleFullScreen() { return false; }
     isFocused() { return this.focusedFlag; }
-    restore() { this.minimized = false; this.restores++; }
-    show() { this.visible = true; this.shows++; }
-    focus() { this.focusedFlag = true; this.focuses++; }
+    maximize() { this.maximized = true; this.maximizes++; this.emit('maximize'); }
+    unmaximize() { this.maximized = false; this.emit('unmaximize'); }
+    restore() { this.minimized = false; this.restores++; this.emit('restore'); }
+    show() { this.visible = true; this.shows++; this.emit('show'); }
+    focus() { this.focusedFlag = true; this.focuses++; this.emit('focus'); }
     close() {
       this.closes++;
       let prevented = false;
@@ -2937,4 +2961,464 @@ test('detached window lifecycle covers IPC role guards, resize, subframe recover
   assert.deepEqual(await fx3.windows.detach('board'), { ok: false, status: 'rolled_back', reason: 'load_rejected' });
   assert.equal(fx3.manager.getPresentation('board').placement, 'attached');
   assert.equal(origRegister, fx2.manager.registerHost);
+});
+
+test('display clamp with fake screen API relocates off-screen windows, keeps preferred geometry across transient shrinks, and debounces user saves', async t => {
+  const clock = fakeTimers();
+  let displays = [
+    { id: 1, workArea: { x: 0, y: 25, width: 1440, height: 875 } },
+    { id: 2, workArea: { x: 1440, y: 25, width: 1920, height: 1055 } },
+  ];
+  const fakeScreen = Object.assign(new EventEmitter(), {
+    getAllDisplays: () => displays,
+    getPrimaryDisplay: () => displays[0],
+    getDisplayMatching: bounds => resolveTargetDisplay({ screen: { getAllDisplays: () => displays }, bounds }),
+  });
+  const powerMonitor = new EventEmitter();
+  const saved = [];
+  const savedGeometryById = new Map([
+    ['chess', { x: 1800, y: 120, width: 760, height: 820, displayId: 2, maximized: true }],
+  ]);
+  const fx = await windowedFixture({
+    screen: fakeScreen,
+    windowOptions: {
+      powerMonitor,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+      geometrySaveDebounceMs: GEOMETRY_SAVE_DEBOUNCE_MS,
+      getSavedGeometry: id => savedGeometryById.get(id) || null,
+      onSaveGeometry: entry => saved.push(JSON.parse(JSON.stringify(entry))),
+    },
+  });
+  t.after(() => fx.cleanup());
+
+  // Saved geometry never opens a canvas on its own
+  fx.manager.applySnapshot([identifiedRecord({ id: 'chess', instanceId: INSTANCE_A, title: 'Chess', revision: 1 })]);
+  assert.equal(fx.detachedWindows.length, 0);
+
+  // Explicit detach consults saved display + maximized state (never fullscreen)
+  fx.manager.applyRender(identifiedRecord({ id: 'chess', instanceId: INSTANCE_A, title: 'Chess', htmlRevision: 2, revision: 2 }));
+  const dp = fx.windows.detach('chess');
+  const shell = fx.windows.getShell('chess');
+  assert.equal(shell.window.bounds.x, 1800);
+  assert.equal(shell.window.bounds.width, 760);
+  fx.completeDetach('chess', shell);
+  await dp;
+  assert.equal(shell.window.maximized, true, 'restores saved maximized state on commit');
+  assert.equal(saved.length, 0, 'restoring saved geometry does not trigger redundant write');
+
+  // User unmaximizes, moves and resizes -> debounced persistence fires once after 400 ms
+  shell.window.unmaximize();
+  shell.window.bounds = { x: 1700, y: 150, width: 700, height: 750 };
+  shell.window.normalBounds = { ...shell.window.bounds };
+  shell.window.emit('move');
+  shell.window.emit('resize');
+  clock.advance(GEOMETRY_SAVE_DEBOUNCE_MS - 1);
+  assert.equal(saved.length, 0);
+  clock.advance(1);
+  assert.equal(saved.length, 1);
+  assert.deepEqual(saved[0], {
+    id: 'chess',
+    bounds: { x: 1700, y: 150, width: 700, height: 750 },
+    displayId: 2,
+    maximized: false,
+  });
+
+  // Display 2 is removed -> window relocates to display 1 reachable workArea without overwriting preferredGeometry
+  displays = [{ id: 1, workArea: { x: 0, y: 25, width: 1000, height: 600 } }];
+  fakeScreen.emit('display-removed');
+  const clamped = shell.window.getBounds();
+  assert.ok(clamped.x >= 0 && clamped.x + clamped.width <= 1000, 'relocated horizontally within remaining display');
+  assert.ok(clamped.y >= 25 && clamped.y + clamped.height <= 625, 'relocated vertically within remaining display');
+  assert.equal(clamped.height, 600, 'transiently clamped to smaller display height');
+  assert.equal(fx.windows.getShell('chess').preferredGeometry.height, 750, 'preferred height preserved across transient shrink');
+  assert.equal(saved.length, 1, 'display clamp must not overwrite persisted user preference');
+
+  // Fullscreen resize is ignored; wake / leave-full-screen relocates cleanly
+  shell.window.fullScreen = true;
+  shell.window.bounds = { x: 0, y: 0, width: 2000, height: 1200 };
+  shell.window.emit('resize');
+  clock.advance(GEOMETRY_SAVE_DEBOUNCE_MS);
+  assert.equal(saved.length, 1, 'fullscreen bounds never saved as normal geometry');
+  shell.window.fullScreen = false;
+  powerMonitor.emit('resume');
+  assert.ok(shell.window.getBounds().height <= 600);
+
+  // Direct clampDetachedBounds sanity check on tiny workArea
+  assert.deepEqual(clampDetachedBounds({ x: 9999, y: -500, width: 640, height: 700 }, { x: 0, y: 25, width: 300, height: 280 }),
+    { x: 0, y: 25, width: 300, height: 280 });
+});
+
+test('detached renderer crash recovery uses bounded backoff and shows trusted Retry/Reattach/Close controls after 3 recoveries in 30s', async t => {
+  const clock = fakeTimers();
+  let fakeNow = 10_000;
+  const fx = await windowedFixture({
+    windowOptions: {
+      now: () => fakeNow,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+    },
+  });
+  t.after(() => fx.cleanup());
+  fx.manager.applyRender(identifiedRecord({ id: 'chess', instanceId: INSTANCE_A, title: 'Chess', revision: 1 }));
+  const dp = fx.windows.detach('chess');
+  fx.completeDetach('chess');
+  await dp;
+
+  // Crash 1 -> immediate recovery (0 ms), revokes old host
+  let oldWc = fx.windows.getShell('chess').view.webContents;
+  oldWc.emit('render-process-gone', {}, { reason: 'crashed' });
+  assert.equal(oldWc.isDestroyed(), true);
+  assert.throws(() => fx.ipcMain.invoke('canvas:snapshot', { sender: oldWc, senderFrame: oldWc.mainFrame }), /Untrusted/);
+  clock.advance(0);
+  let currentWc = fx.windows.getShell('chess').view.webContents;
+  assert.notEqual(currentWc, oldWc);
+  assert.equal(fx.windows.getShell('chess').crashedFallback, false);
+
+  // Crash 2 -> 500 ms backoff
+  fakeNow += 1000;
+  currentWc.emit('render-process-gone', {}, { reason: 'crashed' });
+  clock.advance(499);
+  assert.equal(fx.windows.getShell('chess').view, null);
+  clock.advance(1);
+  currentWc = fx.windows.getShell('chess').view.webContents;
+  assert.ok(currentWc);
+
+  // Crash 3 -> 1000 ms backoff
+  fakeNow += 1000;
+  currentWc.emit('render-process-gone', {}, { reason: 'crashed' });
+  clock.advance(999);
+  assert.equal(fx.windows.getShell('chess').view, null);
+  clock.advance(1);
+  currentWc = fx.windows.getShell('chess').view.webContents;
+  assert.ok(currentWc);
+  assert.equal(fx.windows.getShell('chess').crashedFallback, false);
+
+  // Crash 4 within 30 s -> enters trusted crash-fallback mode (Retry / Reattach / Close, no iframe)
+  fakeNow += 1000;
+  currentWc.emit('render-process-gone', {}, { reason: 'crashed' });
+  assert.equal(fx.windows.getShell('chess').crashedFallback, true);
+  const fallbackWc = fx.windows.getShell('chess').view.webContents;
+  const fallbackSnap = fx.ipcMain.invoke('canvas:snapshot', { sender: fallbackWc, senderFrame: fallbackWc.mainFrame });
+  assert.equal(fallbackSnap.crashed, true);
+  assert.equal(fx.allowed({ webContentsId: fallbackWc.id, url: 'app://canvas-frame/chess?rev=1' }), false, 'fallback mode blocks frame reload until user retries');
+
+  // Trusted Retry clears crash cap and re-enables the frame
+  fx.sendFrom(fallbackWc, 'canvas:retry', { id: 'chess' });
+  assert.equal(fx.windows.getShell('chess').crashedFallback, false);
+  const retriedSnap = fx.ipcMain.invoke('canvas:snapshot', { sender: fallbackWc, senderFrame: fallbackWc.mainFrame });
+  assert.equal(retriedSnap.crashed, false);
+
+  // Verify crash window resets after 30 s
+  fakeNow += DETACHED_CRASH_WINDOW_MS + 100;
+  fallbackWc.emit('render-process-gone', {}, { reason: 'crashed' });
+  clock.advance(0);
+  assert.equal(fx.windows.getShell('chess').crashedFallback, false);
+});
+
+test('focus and narration arbitration tracks native focus, retains target on dashboard focus, ignores background nulls, and caches pages per instance/rev', async t => {
+  const emitted = [];
+  const fx = await windowedFixture({
+    controllerOptions: { onStateChange: s => emitted.push(JSON.parse(JSON.stringify(s))) },
+  });
+  t.after(() => fx.cleanup());
+  const mainWc = fx.controller.getView().webContents;
+  fx.manager.applyRender(identifiedRecord({ id: 'notes', instanceId: INSTANCE_A, title: 'Notes', htmlRevision: 1, revision: 1, hasManifest: true, pageCount: 5 }));
+  fx.manager.applyRender(identifiedRecord({ id: 'chess', instanceId: INSTANCE_B, title: 'Chess', htmlRevision: 1, revision: 1, hasManifest: true, pageCount: 6 }));
+
+  // Attached Notes reports page 2
+  fx.sendFrom(mainWc, 'canvas:state', { id: 'notes', htmlRevision: 1, page: 2, navSeq: null, autoNarrate: false });
+  assert.deepEqual(emitted.at(-1), { id: 'notes', htmlRevision: 1, page: 2, navSeq: null, autoNarrate: false });
+
+  // Detach Chess -> detached window gets focus -> arbitration switches to Chess
+  const dp = fx.windows.detach('chess');
+  const chessShell = fx.windows.getShell('chess');
+  fx.completeDetach('chess', chessShell);
+  await dp;
+  assert.equal(emitted.at(-1).id, 'chess');
+
+  // Detached Chess reports page 4
+  fx.sendFrom(chessShell.view.webContents, 'canvas:state', { id: 'chess', htmlRevision: 1, page: 4, navSeq: null, autoNarrate: false });
+  assert.deepEqual(emitted.at(-1), { id: 'chess', htmlRevision: 1, page: 4, navSeq: null, autoNarrate: false });
+
+  // Background null report from main host is ignored while Chess is active
+  const beforeBgNull = emitted.length;
+  fx.sendFrom(mainWc, 'canvas:state', { id: null, htmlRevision: null, page: null, navSeq: null, autoNarrate: false });
+  assert.equal(emitted.length, beforeBgNull, 'background host null must not clear active detached target');
+
+  // Background null report from detached host is also ignored
+  fx.sendFrom(chessShell.view.webContents, 'canvas:state', { id: null, htmlRevision: null, page: null, navSeq: null, autoNarrate: false });
+  assert.equal(emitted.length, beforeBgNull);
+
+  // Focusing main window with attached Notes visible switches back to Notes at its cached page 2
+  fx.win.emit('focus');
+  assert.deepEqual(emitted.at(-1), { id: 'notes', htmlRevision: 1, page: 2, navSeq: null, autoNarrate: false });
+
+  // Background detached Chess page flip updates cache without overwriting Notes
+  const beforeBgPage = emitted.length;
+  fx.sendFrom(chessShell.view.webContents, 'canvas:state', { id: 'chess', htmlRevision: 1, page: 5, navSeq: null, autoNarrate: false });
+  assert.equal(emitted.length, beforeBgPage, 'background detached page flip must not overwrite focused main');
+
+  // Re-focusing detached Chess immediately reports its cached page 5
+  chessShell.window.focus();
+  assert.deepEqual(emitted.at(-1), { id: 'chess', htmlRevision: 1, page: 5, navSeq: null, autoNarrate: false });
+
+  // Collapsing main panel then focusing dashboard retains Chess (last eligible target)
+  fx.sendFrom(mainWc, 'canvas:collapse', { collapsed: true });
+  const beforeDashFocus = emitted.length;
+  fx.win.emit('focus');
+  assert.equal(emitted.length, beforeDashFocus, 'focusing dashboard with no eligible attached canvas retains last eligible target');
+  assert.equal(fx.manager.getNarrationState().id, 'chess');
+
+  // Expanding main panel, then minimizing Chess falls back deterministically to Notes (cached page 2)
+  fx.sendFrom(mainWc, 'canvas:collapse', { collapsed: false });
+  chessShell.window.minimized = true;
+  chessShell.window.emit('minimize');
+  assert.deepEqual(emitted.at(-1), { id: 'notes', htmlRevision: 1, page: 2, navSeq: null, autoNarrate: false });
+
+  // Hiding main window with no eligible detached canvas left clears state ONCE
+  fx.win.emit('hide');
+  assert.deepEqual(emitted.at(-1), { id: null, htmlRevision: null, page: null, navSeq: null, autoNarrate: false });
+
+  // Restoring Chess makes it active again; shutdown clears once
+  chessShell.window.restore();
+  assert.deepEqual(emitted.at(-1), { id: 'chess', htmlRevision: 1, page: 5, navSeq: null, autoNarrate: false });
+  const beforeShutdown = emitted.length;
+  fx.controller.clearStateForShutdown();
+  fx.controller.clearStateForShutdown();
+  assert.equal(emitted.length, beforeShutdown + 1, 'shutdown clears active target once');
+  assert.equal(emitted.at(-1).id, null);
+});
+
+test('navigate rejects closed/never-opened canvases with canvas_not_open and routes to detached owner without stealing focus', async t => {
+  const fx = await windowedFixture();
+  t.after(() => fx.cleanup());
+  fx.manager.applySnapshot([
+    identifiedRecord({ id: 'stored', instanceId: INSTANCE_A, htmlRevision: 1, revision: 1, hasManifest: true, pageCount: 4 }),
+  ]);
+  assert.deepEqual(fx.controller.applyNavigate({ id: 'stored', htmlRevision: 1, page: 2, navSeq: 1 }), { ok: false, error: 'canvas_not_open' });
+  assert.equal(fx.detachedWindows.length, 0);
+  assert.deepEqual(fx.manager.getOpenCanvases(), []);
+
+  fx.manager.applyRender(identifiedRecord({ id: 'deck', instanceId: INSTANCE_B, title: 'Deck', htmlRevision: 1, revision: 1, hasManifest: true, pageCount: 4 }));
+  const dp = fx.windows.detach('deck');
+  const shell = fx.windows.getShell('deck');
+  fx.completeDetach('deck', shell);
+  await dp;
+  const focusesBefore = shell.window.focuses;
+  const navResult = fx.controller.applyNavigate({ id: 'deck', htmlRevision: 1, page: 3, navSeq: 1 });
+  assert.deepEqual(navResult, { ok: true, placement: 'detached' });
+  assert.equal(shell.window.focuses, focusesBefore, 'navigate must not steal native focus');
+  assert.deepEqual(shell.view.webContents.sent.at(-1)[1], { type: 'navigate', id: 'deck', htmlRevision: 1, page: 3, navSeq: 1 });
+
+  // After local dismiss, navigate returns canvas_not_open and does not reopen
+  fx.sendFrom(shell.view.webContents, 'canvas:close', { id: 'deck' });
+  assert.deepEqual(fx.controller.applyNavigate({ id: 'deck', htmlRevision: 1, page: 2, navSeq: 2 }), { ok: false, error: 'canvas_not_open' });
+  assert.deepEqual(fx.manager.getOpenCanvases(), []);
+});
+
+test('carry-over fixes: Cmd-W during main recovery, host replacement rollback, destroy without close, and single IPC/protocol registration count', async t => {
+  const clock = fakeTimers();
+  let protocolRegistrations = 0;
+  const fx = await windowedFixture({
+    windowOptions: { setTimer: clock.setTimer, clearTimer: clock.clearTimer, transferTimeoutMs: 3000 },
+  });
+  t.after(() => fx.cleanup());
+  const origHandle = fx.session.protocol.handle;
+  fx.session.protocol.handle = (...args) => { protocolRegistrations++; return origHandle(...args); };
+
+  // Count IPC registrations across multiple detach/reattach cycles: must remain exactly 1 per channel
+  const expectedChannels = ['collapse', 'resize', 'pin', 'close', 'state', 'detach', 'reattach', 'focus', 'transfer-ready', 'retry'];
+  for (const ch of expectedChannels) assert.equal(fx.ipcMain.listenerCount(`canvas:${ch}`), 1, `single listener for canvas:${ch}`);
+
+  fx.manager.applyRender(identifiedRecord({ id: 'chess', instanceId: INSTANCE_A, title: 'Chess', revision: 1 }));
+  fx.manager.applyRender(identifiedRecord({ id: 'notes', instanceId: INSTANCE_B, title: 'Notes', revision: 1 }));
+  for (const id of ['chess', 'notes']) {
+    const dp = fx.windows.detach(id);
+    fx.completeDetach(id);
+    await dp;
+  }
+  assert.equal(protocolRegistrations, 0, 'detaching windows never re-registers protocol');
+  for (const ch of expectedChannels) assert.equal(fx.ipcMain.listenerCount(`canvas:${ch}`), 1);
+
+  // 1. Replacing main host during an in-flight reattach rolls back IMMEDIATELY (before 3 s timeout)
+  const reattachPromise = fx.windows.reattach('chess');
+  const replacementWc = makeMockContents(888);
+  const revokeReplacement = fx.manager.registerHost(replacementWc, { snapshot: () => ({}) }, { role: 'attached' });
+  assert.deepEqual(await reattachPromise, { ok: false, status: 'rolled_back', reason: 'attached_host_removed' });
+  assert.equal(clock.size, 0, 'rolled back immediately without waiting for 3 s timeout');
+
+  // 2. Native close (Cmd-W) while main host is mid-recovery (URL not CANVAS_HOST_URL) returns directly instead of swallowing close
+  replacementWc.setURL('about:blank');
+  const chessShell = fx.windows.getShell('chess');
+  chessShell.window.close();
+  assert.equal(chessShell.window.destroyed, true, 'detached window closes immediately during main recovery');
+  assert.equal(fx.manager.getPresentation('chess').placement, 'attached', 'canvas safely returned to attached placement');
+  revokeReplacement();
+
+  // 3. A detached window destroyed without emitting 'close' (closed directly) returns canvas instead of stranding it
+  const notesShell = fx.windows.getShell('notes');
+  notesShell.window.destroyed = true;
+  notesShell.window.emit('closed');
+  assert.equal(fx.manager.getPresentation('notes').placement, 'attached', 'orphaned window destruction returns canvas');
+  assert.equal(fx.windows.getShell('notes'), null);
+});
+
+test('canvas-host crash fallback mounts no iframe and wires trusted Retry, Reattach, and Close controls', async () => {
+  class SimpleEl {
+    constructor(tag = 'div', id = '') {
+      this.tag = tag; this.id = id; this.className = ''; this.hidden = false; this.disabled = false;
+      this.inert = false; this.textContent = ''; this.title = ''; this.src = ''; this.style = {};
+      this.attrs = new Map(); this.children = []; this.listeners = new Map();
+    }
+    setAttribute(k, v) { this.attrs.set(k, String(v)); }
+    getAttribute(k) { return this.attrs.get(k) ?? null; }
+    removeAttribute(k) { this.attrs.delete(k); }
+    addEventListener(type, fn) { if (!this.listeners.has(type)) this.listeners.set(type, []); this.listeners.get(type).push(fn); }
+    emit(type, ev = {}) { for (const fn of this.listeners.get(type) || []) fn(ev); }
+    append(...nodes) { this.children.push(...nodes); }
+    replaceChildren(...nodes) { this.children = [...nodes]; }
+  }
+  const byId = new Map([
+    ['panel', new SimpleEl('section', 'panel')],
+    ['collapsedRail', new SimpleEl('div', 'collapsedRail')],
+    ['railCount', new SimpleEl('span', 'railCount')],
+    ['reloadButton', new SimpleEl('button', 'reloadButton')],
+    ['detachButton', new SimpleEl('button', 'detachButton')],
+    ['reattachButton', new SimpleEl('button', 'reattachButton')],
+    ['collapseButton', new SimpleEl('button', 'collapseButton')],
+    ['expandButton', new SimpleEl('button', 'expandButton')],
+    ['tabBar', new SimpleEl('nav', 'tabBar')],
+    ['detachedList', new SimpleEl('div', 'detachedList')],
+    ['crashFallback', new SimpleEl('div', 'crashFallback')],
+    ['crashRetryButton', new SimpleEl('button', 'crashRetryButton')],
+    ['crashReattachButton', new SimpleEl('button', 'crashReattachButton')],
+    ['crashCloseButton', new SimpleEl('button', 'crashCloseButton')],
+    ['stage', new SimpleEl('main', 'stage')],
+    ['resizeHandle', new SimpleEl('div', 'resizeHandle')],
+    ['fullScreenButton', new SimpleEl('button', 'fullScreenButton')],
+    ['fullScreenIcon', new SimpleEl('path', 'fullScreenIcon')],
+  ]);
+  const calls = [];
+  const hostJsPath = fileURLToPath(new URL('../src/canvas-host.js', import.meta.url));
+  vm.runInNewContext(readFileSync(hostJsPath, 'utf8'), {
+    document: { body: new SimpleEl('body'), getElementById: id => byId.get(id) || null, createElement: tag => new SimpleEl(tag) },
+    window: {
+      consoleCanvasHost: {
+        onCanvasUpdate: () => () => {},
+        getSnapshot: async () => ({
+          type: 'snapshot', hostRole: 'detached', crashed: true,
+          canvases: [{ id: 'chess', instanceId: INSTANCE_A, revision: 1, title: 'Chess', pinned: false, htmlRevision: 1, dataRevision: 0, data: null }],
+          detached: [], activeId: 'chess', collapsed: false, panelWidth: 640, windowWidth: 640, fullScreen: false, dragging: false,
+        }),
+        setCollapsed() {}, togglePin() {}, setPanelWidth() {},
+        retryCanvas: id => calls.push(['retry', id]),
+        reattachCanvas: id => calls.push(['reattach', id]),
+        closeCanvas: id => calls.push(['close', id]),
+        reportState: s => calls.push(['state', s]),
+      },
+      innerWidth: 640, addEventListener() {},
+    },
+    setInterval: () => 0, clearInterval: () => {}, setTimeout: () => 0, clearTimeout: () => {},
+  }, { filename: hostJsPath });
+  await Promise.resolve();
+  assert.equal(byId.get('crashFallback').hidden, false);
+  assert.equal(byId.get('stage').hidden, true);
+  assert.equal(byId.get('stage').children.length, 0, 'no iframe mounted during crash fallback');
+  assert.equal(calls.some(([t]) => t === 'state'), false);
+  byId.get('crashRetryButton').emit('click');
+  byId.get('crashReattachButton').emit('click');
+  byId.get('crashCloseButton').emit('click');
+  assert.deepEqual(calls, [['retry', 'chess'], ['reattach', 'chess'], ['close', 'chess']]);
+});
+
+test('detached window edge cases cover display fallbacks, navigation ack/timeout, uncommitted close, pending geometry flush, and unavailable host', async t => {
+  // Display helper edge cases: invalid workArea, multi-display overlap & nearest selection, primary fallback
+  assert.deepEqual(clampDetachedBounds({ x: 10, y: 20, width: 200, height: 200 }, null), { x: 10, y: 20, width: 360, height: 360 });
+  const twoDisplays = [
+    { id: 1, workArea: { x: 0, y: 0, width: 1000, height: 800 } },
+    { id: 2, workArea: { x: 1000, y: 0, width: 1000, height: 800 } },
+  ];
+  assert.equal(resolveTargetDisplay({ screen: { getAllDisplays: () => twoDisplays }, bounds: { x: 1100, y: 50, width: 500, height: 500 } }).id, 2);
+  assert.equal(resolveTargetDisplay({ screen: { getAllDisplays: () => twoDisplays }, bounds: { x: 2500, y: 50, width: 500, height: 500 } }).id, 2);
+  assert.equal(resolveTargetDisplay({ screen: { getAllDisplays: () => [], getPrimaryDisplay: () => twoDisplays[0] } }).id, 1);
+
+  const clock = fakeTimers();
+  const saved = [];
+  const fx = await windowedFixture({
+    windowOptions: {
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+      geometrySaveDebounceMs: 400,
+      onSaveGeometry: entry => saved.push(entry),
+    },
+  });
+  t.after(() => fx.cleanup());
+  const mainWc = fx.controller.getView().webContents;
+
+  // Invalid/unknown IDs reject cleanly
+  assert.deepEqual(await fx.windows.detach('BAD'), { ok: false, status: 'rejected', reason: 'invalid_id' });
+  assert.deepEqual(await fx.windows.detach('missing'), { ok: false, status: 'rejected', reason: 'not_open' });
+  assert.deepEqual(await fx.windows.reattach('BAD'), { ok: false, status: 'rejected', reason: 'invalid_id' });
+  assert.deepEqual(await fx.windows.reattach('missing'), { ok: false, status: 'rejected', reason: 'not_open' });
+  assert.equal(fx.windows.focus('missing'), false);
+
+  fx.manager.applyRender(identifiedRecord({ id: 'deck', instanceId: INSTANCE_A, title: 'Deck', htmlRevision: 1, revision: 1, hasManifest: true, pageCount: 4 }));
+
+  // Uncommitted close & uncommitted destroy both roll back
+  let p = fx.windows.detach('deck');
+  fx.windows.getShell('deck').window.close();
+  assert.deepEqual(await p, { ok: false, status: 'rolled_back', reason: 'window_closed' });
+
+  p = fx.windows.detach('deck');
+  fx.windows.getShell('deck').window.emit('closed');
+  assert.deepEqual(await p, { ok: false, status: 'rolled_back', reason: 'window_destroyed' });
+
+  // Detach & commit -> getDetachedWindows, maximize/blur/hide/leave-full-screen, nav ack + timeout, IPC reattach
+  p = fx.windows.detach('deck');
+  const shell = fx.windows.getShell('deck');
+  fx.completeDetach('deck', shell);
+  await p;
+  assert.deepEqual(fx.windows.getDetachedWindows(), [{ id: 'deck', title: 'Deck', focused: true }]);
+  shell.window.emit('blur');
+  shell.window.emit('hide');
+  shell.window.emit('show');
+  shell.window.maximize();
+  shell.window.emit('leave-full-screen');
+
+  // Detached navigation ack clears pendingNavigation; unacked navigation expires at timeout
+  assert.deepEqual(fx.controller.applyNavigate({ id: 'deck', htmlRevision: 1, page: 2, navSeq: 1 }), { ok: true, placement: 'detached' });
+  fx.sendFrom(shell.view.webContents, 'canvas:state', { id: 'deck', htmlRevision: 1, page: 2, navSeq: 1, autoNarrate: false });
+  assert.deepEqual(fx.controller.applyNavigate({ id: 'deck', htmlRevision: 1, page: 3, navSeq: 2 }), { ok: true, placement: 'detached' });
+  clock.advance(2500);
+
+  // Snapshot with changed htmlRevision aborts an in-flight reattach; snapshot removing deck destroys shell & flushes pending geometry
+  const rp = fx.windows.reattach('deck');
+  fx.manager.applySnapshot([identifiedRecord({ id: 'deck', instanceId: INSTANCE_A, title: 'Deck v2', htmlRevision: 2, revision: 2, hasManifest: true, pageCount: 4 })]);
+  assert.deepEqual(await rp, { ok: false, status: 'cancelled', reason: 'snapshot_invalidated' });
+  fx.manager.applySnapshot([]);
+  assert.equal(shell.window.destroyed, true);
+  assert.ok(saved.length >= 1, 'pending geometry save flushed when shell closed');
+
+  // Reattach when main host is not loaded rolls back with attached_host_not_ready; when gone rolls back with attached_host_unavailable
+  fx.manager.applyRender(identifiedRecord({ id: 'board', instanceId: INSTANCE_B, title: 'Board', revision: 1 }));
+  const dp2 = fx.windows.detach('board');
+  const boardShell = fx.windows.getShell('board');
+  fx.completeDetach('board', boardShell);
+  await dp2;
+  mainWc.setURL('about:blank');
+  assert.deepEqual(await fx.windows.reattach('board'), { ok: false, status: 'rolled_back', reason: 'attached_host_not_ready' });
+  mainWc.markDestroyed();
+  assert.deepEqual(await fx.windows.reattach('board'), { ok: false, status: 'rolled_back', reason: 'attached_host_unavailable' });
+
+  // Reattach via IPC from main host placeholder when main host is valid
+  const fx2 = await windowedFixture();
+  t.after(() => fx2.cleanup());
+  fx2.manager.applyRender(identifiedRecord({ id: 'board', instanceId: INSTANCE_B, title: 'Board', revision: 1 }));
+  const dp3 = fx2.windows.detach('board');
+  fx2.completeDetach('board');
+  await dp3;
+  fx2.sendFrom(fx2.controller.getView().webContents, 'canvas:reattach', { id: 'board' });
+  fx2.completeReattach('board');
+  assert.equal(fx2.manager.getPresentation('board').placement, 'attached');
 });

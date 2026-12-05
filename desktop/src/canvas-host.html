@@ -27,6 +27,14 @@
       </div>
     </header>
     <div id="detachedList" class="detached-list" role="region" aria-label="Detached canvases" hidden></div>
+    <div id="crashFallback" class="crash-fallback" role="alert" hidden>
+      <p class="crash-fallback-message">Canvas renderer stopped repeatedly.</p>
+      <div class="crash-fallback-actions">
+        <button id="crashRetryButton" class="detached-action" type="button" aria-label="Retry canvas">Retry</button>
+        <button id="crashReattachButton" class="detached-action" type="button" aria-label="Reattach crashed canvas">Reattach</button>
+        <button id="crashCloseButton" class="detached-action" type="button" aria-label="Close crashed canvas">Close</button>
+      </div>
+    </div>
     <main id="stage" class="stage"></main>
   </section>
 </body>

@@ -95,6 +95,7 @@ function cleanSnapshot(payload) {
     detached: Object.freeze(detached),
     activeId,
     ...(payload.selectActive === true ? { selectActive: true } : {}),
+    ...(payload.crashed === true ? { crashed: true } : {}),
     collapsed: payload.collapsed,
     ...(navigation?.type === 'navigate' ? { navigation } : {}),
     ...cleanLayout(payload),
@@ -214,6 +215,10 @@ contextBridge.exposeInMainWorld('consoleCanvasHost', Object.freeze({
   focusCanvas(id) {
     if (typeof id !== 'string' || !CANVAS_ID_RE.test(id)) return;
     ipcRenderer.send('canvas:focus', { id });
+  },
+  retryCanvas(id) {
+    if (typeof id !== 'string' || !CANVAS_ID_RE.test(id)) return;
+    ipcRenderer.send('canvas:retry', { id });
   },
   reportTransferReady(payload) {
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return;

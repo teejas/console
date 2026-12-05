@@ -1,10 +1,10 @@
-import { app, BaseWindow, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, nativeTheme, protocol, screen, session, systemPreferences, Tray, WebContentsView } from 'electron';
+import { app, BaseWindow, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, nativeTheme, powerMonitor, protocol, screen, session, systemPreferences, Tray, WebContentsView } from 'electron';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { sanitizeMicrophones } from './microphone-devices.mjs';
-import { appearanceMetrics, defaultConfigPath, loadConfig, mergeSettings, saveConfig } from './config.mjs';
+import { appearanceMetrics, defaultConfigPath, getCanvasWindowGeometry, loadConfig, mergeSettings, saveConfig, upsertCanvasWindowGeometry } from './config.mjs';
 import { createDevReloader, isDevReloadEnabled, loadWindowBounds, saveWindowBounds } from './dev-reload.mjs';
 import { escapeHtml, installGuards, installSettingsSessionGuards, installSettingsWindowGuards, isAllowedUrl, isTrustedIpc, isTrustedSettingsIpc, OFFLINE_URL, SETTINGS_CSP, SETTINGS_URL } from './security.mjs';
 import { CANVAS_PARTITION } from './canvas-security.mjs';
@@ -142,8 +142,10 @@ async function reloadLocalWindows() {
   canvasWindows?.reloadAssets();
 }
 function relaunchForDevUpdate() {
+  state = transition(state, { type: 'quit' }).state;
   clearPttHint({ publish: false });
   clearInterval(availabilityTimer);
+  canvasController?.clearStateForShutdown();
   canvasClient?.stop();
   canvasWindows?.destroy();
   canvasController?.destroy();
@@ -345,7 +347,9 @@ function requestClose() {
   return promise;
 }
 const shutdown = createShutdown({ disconnect: () => {
+  state = transition(state, { type: 'quit' }).state;
   devReloader?.stop();
+  canvasController?.clearStateForShutdown();
   canvasClient?.stop();
   canvasWindows?.destroy();
   canvasController?.destroy();
@@ -355,7 +359,6 @@ const shutdown = createShutdown({ disconnect: () => {
   stopHelper?.();
   if (window && !window.isDestroyed() && boundsPath) saveWindowBounds(boundsPath, window.getBounds());
   if (settingsWindow && !settingsWindow.isDestroyed()) settingsWindow.close();
-  state = transition(state, { type: 'quit' }).state;
   clearInterval(availabilityTimer);
   renderTray();
   return requestClose();
@@ -479,26 +482,43 @@ if (!app.requestSingleInstanceLock()) {
       saveQueue = job.catch(() => {});
       return job;
     });
-    Menu.setApplicationMenu(Menu.buildFromTemplate([
-      { label: 'Console Desktop', submenu: [
-        { role: 'about' }, { type: 'separator' },
-        { label: 'Settings…', accelerator: 'CommandOrControl+,', click: openSettings },
-        { type: 'separator' }, { role: 'hide' }, { role: 'quit' },
-      ] },
-      { role: 'editMenu' },
-      ...(!app.isPackaged ? [{ label: 'View', submenu: [{ label: 'Toggle Developer Tools', click: () => contents()?.toggleDevTools() }] }] : []),
-      { label: 'Canvas', submenu: [
-        { label: 'Detach Canvas', click: () => {
-          const id = canvasController?.getSnapshot().activeId;
-          if (id) void canvasWindows?.detach(id);
-        } },
-        { label: 'Reattach Canvas', click: () => {
-          const id = canvasWindows?.getFocusedCanvasId() || canvasWindows?.getDetachedIds()[0];
-          if (id) void canvasWindows?.reattach(id, { revealMain: true });
-        } },
-      ] },
-      { label: 'Window', submenu: [{ label: 'Show Console Voice', click: show }, { role: 'minimize' }, { role: 'close' }] },
-    ]));
+    const refreshApplicationMenu = () => {
+      if (state.quitting) return;
+      const activeAttachedId = canvasController?.getSnapshot().activeId || null;
+      const focusedDetachedId = canvasWindows?.getFocusedCanvasId() || null;
+      const detachedItems = (canvasWindows?.getDetachedWindows() || []).map(item => ({
+        label: item.title,
+        click: () => { canvasWindows?.focus(item.id); },
+      }));
+      Menu.setApplicationMenu(Menu.buildFromTemplate([
+        { label: 'Console Desktop', submenu: [
+          { role: 'about' }, { type: 'separator' },
+          { label: 'Settings…', accelerator: 'CommandOrControl+,', click: openSettings },
+          { type: 'separator' }, { role: 'hide' }, { role: 'quit' },
+        ] },
+        { role: 'editMenu' },
+        ...(!app.isPackaged ? [{ label: 'View', submenu: [{ label: 'Toggle Developer Tools', click: () => contents()?.toggleDevTools() }] }] : []),
+        { label: 'Canvas', submenu: [
+          { label: 'Detach Canvas', enabled: Boolean(activeAttachedId), click: () => {
+            const id = canvasController?.getSnapshot().activeId;
+            if (id) void canvasWindows?.detach(id);
+          } },
+          { label: 'Reattach Canvas', enabled: Boolean(focusedDetachedId), click: () => {
+            const id = canvasWindows?.getFocusedCanvasId();
+            if (id) void canvasWindows?.reattach(id, { revealMain: true });
+          } },
+        ] },
+        { label: 'Window', submenu: [
+          { label: 'Show Console Voice', click: show },
+          { role: 'minimize' },
+          { role: 'close' },
+          ...(detachedItems.length ? [{ type: 'separator' }, ...detachedItems] : []),
+        ] },
+      ]));
+    };
+    refreshApplicationMenu();
+    window.on('focus', refreshApplicationMenu);
+    window.on('blur', refreshApplicationMenu);
     tray = new Tray(nativeImage.createFromPath(fileURLToPath(new URL('../assets/mic-offTemplate.png', import.meta.url))));
     installPttController();
     startPttHelper();
@@ -541,12 +561,22 @@ if (!app.requestSingleInstanceLock()) {
       fullScreen: config.canvas.fullScreen,
       onPanelWidthChange: (panelWidth, fullScreen) => {
         const job = saveQueue.then(() => {
-          config = saveConfig(configPath, { ...config, canvas: { panelWidth: Math.max(MIN_PANEL_WIDTH, panelWidth), fullScreen } });
+          config = saveConfig(configPath, {
+            ...config,
+            canvas: {
+              ...(config.canvas.windowGeometry ? { windowGeometry: config.canvas.windowGeometry } : {}),
+              panelWidth: Math.max(MIN_PANEL_WIDTH, panelWidth),
+              fullScreen,
+            },
+          });
         });
         saveQueue = job.catch(() => console.warn('[canvas] Could not save panel width.'));
       },
       onStateChange: state => (canvasClient ? canvasClient.reportState(state) : true),
-      onOpenChange: () => { if (canvasClient) void canvasClient.reportOpenCanvases(canvasManager.getOpenCanvases()); },
+      onOpenChange: () => {
+        if (canvasClient) void canvasClient.reportOpenCanvases(canvasManager.getOpenCanvases());
+        refreshApplicationMenu();
+      },
       preloadPath: fileURLToPath(new URL('./preload-canvas.cjs', import.meta.url)),
       ipcMain,
       getAppMetrics: () => app.getAppMetrics(),
@@ -559,7 +589,28 @@ if (!app.requestSingleInstanceLock()) {
       BaseWindowClass: BaseWindow,
       WebContentsViewClass: WebContentsView,
       screen,
+      powerMonitor,
       preloadPath: fileURLToPath(new URL('./preload-canvas.cjs', import.meta.url)),
+      getSavedGeometry: id => getCanvasWindowGeometry(config.canvas.windowGeometry, { origin: config.allowedOrigin, canvasId: id }),
+      onSaveGeometry: entry => {
+        const persist = () => {
+          const windowGeometry = upsertCanvasWindowGeometry(config.canvas.windowGeometry, {
+            origin: config.allowedOrigin,
+            canvasId: entry.id,
+            bounds: entry.bounds,
+            displayId: entry.displayId,
+            maximized: entry.maximized,
+          });
+          config = saveConfig(configPath, { ...config, canvas: { ...config.canvas, windowGeometry } });
+        };
+        if (state.quitting) {
+          try { persist(); } catch { console.warn('[canvas] Could not save window geometry.'); }
+          return;
+        }
+        const job = saveQueue.then(persist);
+        saveQueue = job.catch(() => console.warn('[canvas] Could not save window geometry.'));
+      },
+      onWindowsChange: refreshApplicationMenu,
       onRevealAttached: id => canvasController.revealCanvas(id),
       onLog: entry => console.warn(`[canvas] ${entry}`),
     });
