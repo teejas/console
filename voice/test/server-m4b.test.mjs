@@ -20,6 +20,8 @@ import { checkInbox } from '../bin/inbox-check.mjs';
 import { readInbox, VoiceInbox } from '../src/inbox.mjs';
 import { createTelemetry, parseTraceparent, SAFE_ATTRIBUTE_KEYS } from '../src/telemetry.mjs';
 import { emitHookError } from '../src/hook-telemetry.ts';
+import { gateSecretarySendMessage, recordSecretarySendMessage } from '../hooks/gate-secretary-send-message.mjs';
+import { VoiceBridge } from '../src/bridge.mjs';
 
 const apiKey = 'obviously-fake-openai-key-not-a-credential';
 const hookToken = 'obviously-fake-server-hook-token';
@@ -2084,5 +2086,171 @@ test('orch.delivery span joins voice.request trace, and settings/canvas OTLP exp
   const wire = JSON.stringify(withoutTranscriptBodies(sink.payloads));
   for (const forbidden of ['SECRET_CANVAS_HTML', 'SecretCanvasTitle', 'priv-c1', 'answerTimeoutMs']) {
     assert.equal(wire.includes(forbidden), false, `leaked ${forbidden}`);
+  }
+});
+
+test('escalation e2e emits hook join, bounded voice.escalation.orch and voice.escalation spans, escalation.completed, and paired receipt/update reply.spoken', async t => {
+  let clock = 1_700_000_000_000;
+  const sink = await mockTelemetry(t);
+  const f = await fixture(t, {
+    telemetry: sink.telemetry,
+    now: () => clock,
+    env: { VOICE_ORCH_TERMINAL: 'secretary', VOICE_BLOCKED_TERMINAL: 'orch' },
+  });
+  assert.equal((await f.create()).status, 201);
+  const req = await f.delegate();
+  const entry = readInbox(f.stateDir).get(req.requestId);
+  const rootCtx = parseTraceparent(entry.traceparent);
+  // Acknowledge request so gateSecretarySendMessage allows escalation.
+  assert.equal((await fetch(`${f.url}/internal/hook/ack`, {
+    method: 'POST', headers: { Authorization: `Bearer ${hookToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...orchIdentity, id: req.requestId, hookEvent: 'UserPromptSubmit' }),
+  })).status, 200);
+
+  // Secretary escalates to orch at +1500 ms -> hook logs join voice.request_id + escalation_dispatch_ms + traceparent.
+  clock += 1500;
+  const gateInput = {
+    session_id: orchIdentity.sessionId,
+    hook_event_name: 'PreToolUse',
+    tool_name: 'SendMessage',
+    tool_use_id: 'tu-e2e-esc',
+    tool_input: { to: 'orch', message: `[voice-escalation:${req.requestId}] Run integration suite.` },
+  };
+  const gateOut = await gateSecretarySendMessage({
+    input: gateInput,
+    env: { VOICE_STATE_DIR: f.stateDir },
+    now: () => clock,
+    telemetry: sink.telemetry,
+  });
+  assert.equal(gateOut.hookSpecificOutput.permissionDecision, 'allow');
+  assert.equal(await recordSecretarySendMessage({
+    input: { ...gateInput, hook_event_name: 'PostToolUse' },
+    env: { VOICE_STATE_DIR: f.stateDir },
+    now: () => clock,
+    telemetry: sink.telemetry,
+  }), true);
+  const escalatedAtMs = clock;
+
+  // Secretary speaks receipt -> tagged voice.reply_kind = 'receipt'.
+  clock += 500;
+  assert.equal((await f.hook({ id: req.requestId, message: 'Sent to orch.', escalationIntended: true })).status, 200);
+  const client = f.upstream.clients[0];
+  await until(f.bus, () => client.received.some(ev => ev.event_id === `ans_${req.requestId}`));
+  client.send({ type: 'session.output_transcript.delta', event_id: 'out-rcpt-e2e', start_ms: 2100, end_ms: 2300, delta: 'Sent to orch.' });
+  await until(f.bus, () => readInbox(f.stateDir).get(req.requestId).replyState === 'spoken');
+
+  // Orch completes work (+10s) and hands back to secretary -> secretary posts update (+2s).
+  clock += 10_000;
+  const handbackAtMs = clock;
+  assert.equal(recordHandback({
+    input: {
+      session_id: orchIdentity.sessionId,
+      hook_event_name: 'PostToolUse',
+      tool_name: 'SendMessage',
+      tool_input: { to: 'secretary', message: `[voice-escalation-result:${req.requestId}] All tests passed.` },
+    },
+    env: { VOICE_STATE_DIR: f.stateDir },
+    now: () => clock,
+  }), true);
+  clock += 2000;
+  assert.equal((await f.hook({ id: req.requestId, message: 'All integration tests passed.', update: true })).status, 200);
+  await until(f.bus, () => client.received.some(ev => typeof ev.event_id === 'string' && ev.event_id.startsWith('ans_update_')));
+  clock += 1000;
+  client.send({ type: 'session.output_transcript.delta', event_id: 'out-upd-e2e', start_ms: 15_000, end_ms: 15_500, delta: 'All integration tests passed.' });
+  await until(f.bus, () => readInbox(f.stateDir).get(req.requestId).updates?.[0]?.replyState === 'spoken');
+  await sink.flush();
+
+  // Verify bounded voice.escalation.orch span timestamps & traceId.
+  const orchSpan = sink.spans.find(s => s.name === 'voice.escalation.orch');
+  assert.ok(orchSpan);
+  assert.equal(orchSpan.traceId, rootCtx.traceId);
+  assert.equal(orchSpan.parentSpanId, rootCtx.spanId);
+  assert.equal(BigInt(orchSpan.startTimeUnixNano), BigInt(escalatedAtMs) * 1_000_000n);
+  assert.equal(BigInt(orchSpan.endTimeUnixNano), BigInt(handbackAtMs) * 1_000_000n);
+  assert.equal(spanAttributes(orchSpan).orch_work_ms, 10_500);
+
+  // Verify voice.escalation span starts at entry.createdAtMs and parents voice.reply.update.
+  const escSpan = sink.spans.find(s => s.name === 'voice.escalation');
+  const updSpan = sink.spans.find(s => s.name === 'voice.reply.update');
+  assert.ok(escSpan && updSpan);
+  assert.equal(escSpan.traceId, rootCtx.traceId);
+  assert.equal(BigInt(escSpan.startTimeUnixNano), BigInt(entry.createdAtMs) * 1_000_000n);
+  assert.equal(updSpan.parentSpanId, escSpan.spanId);
+
+  // Verify hook join, canonical escalation.completed, and receipt+update reply.spoken share one voice.request_id.
+  const decoded = sink.logs.map(spanAttributes);
+  const policyLog = decoded.find(a => a['event.name'] === 'secretary.message_policy');
+  assert.equal(policyLog['voice.request_id'], req.requestId);
+  assert.equal(policyLog.escalation_dispatch_ms, 1500);
+  const recordedLog = decoded.find(a => a['event.name'] === 'secretary.message_recorded');
+  assert.equal(recordedLog['voice.request_id'], req.requestId);
+  assert.equal(recordedLog.escalation_dispatch_ms, 1500);
+
+  const completed = decoded.find(a => a['event.name'] === 'escalation.completed');
+  assert.ok(completed);
+  assert.equal(completed['voice.request_id'], req.requestId);
+  assert.equal(completed.escalation_dispatch_ms, 1500);
+  assert.equal(completed.orch_work_ms, 10_500);
+  assert.equal(completed.secretary_return_ms, 2000);
+  assert.equal(completed.escalation_e2e_ms, 15_000);
+  assert.equal(completed.error_class, undefined);
+
+  const spokenReplies = decoded.filter(a => a['event.name'] === 'reply.spoken' && a['voice.request_id'] === req.requestId);
+  assert.deepEqual(spokenReplies.map(a => a['voice.reply_kind']), ['receipt', 'update']);
+
+  // F1: real OTLP reply_outbox_* metric datapoints must stay strictly low-cardinality (no output_bytes, reply.attempt, queue.depth, or IDs).
+  const replyMetrics = sink.metrics.filter(m => ['reply_outbox_enqueued', 'reply_outbox_requeued', 'reply_outbox_dropped'].includes(m.name));
+  assert.ok(replyMetrics.length > 0);
+  for (const metric of replyMetrics) {
+    for (const dp of metric.sum?.dataPoints ?? []) {
+      const keys = (dp.attributes ?? []).map(a => a.key);
+      for (const highCard of ['output_bytes', 'input_bytes', 'reply.attempt', 'queue.depth', 'voice.request_id', 'correlation_id', 'voice.session_id']) {
+        assert.equal(keys.includes(highCard), false, `${metric.name} leaked high-cardinality label ${highCard}`);
+      }
+      assert.ok(keys.includes('voice.reply_kind'), `${metric.name} should keep bounded voice.reply_kind`);
+    }
+  }
+});
+
+test('real createTelemetry OTLP export keeps reply_outbox_{enqueued,requeued,dropped} metrics strictly low-cardinality', async t => {
+  const sink = await mockTelemetry(t);
+  let clock = 1000;
+  const bridge = new VoiceBridge({
+    sessionId: 'sess-card',
+    sendSideband: () => {},
+    sendToOrch: async () => ({ delivered: true }),
+    now: () => clock,
+    setTimer: () => ({}),
+    clearTimer: () => {},
+    telemetry: sink.telemetry,
+  });
+  bridge.onSidebandEvent({ type: 'session.started' });
+  // Enqueue and drop two distinct byte lengths -> reply_outbox_enqueued + reply_outbox_dropped.
+  bridge.onAudioActivity({ role: 'user', active: true });
+  bridge.enqueueReply({ id: 'v-c1', spokenText: 'Short answer.', replyKind: 'answer' });
+  bridge.enqueueReply({ id: 'v-c2', spokenText: 'A much longer update with completely different byte length.', replyKind: 'update' });
+  bridge.dropOutboxReplyById('v-c1', 'withdrawn');
+  // Drain v-c2 then barge-in to trigger reply_outbox_requeued, then drop on close.
+  bridge.onAudioActivity({ role: 'user', active: false });
+  clock += 2000;
+  bridge.drainNext(clock);
+  bridge.onAudioActivity({ role: 'user', active: true });
+  bridge.dropOutboxReplyById('v-c2', 'withdrawn');
+  bridge.onSidebandEvent({ type: 'session.closed' });
+  await sink.flush();
+
+  const byName = new Map(sink.metrics.map(m => [m.name, m]));
+  for (const name of ['reply_outbox_enqueued', 'reply_outbox_requeued', 'reply_outbox_dropped']) {
+    const metric = byName.get(name);
+    assert.ok(metric, `expected OTLP metric ${name}`);
+    const points = metric.sum?.dataPoints ?? [];
+    assert.ok(points.length > 0);
+    for (const dp of points) {
+      const keys = (dp.attributes ?? []).map(a => a.key);
+      for (const bad of ['output_bytes', 'input_bytes', 'reply.attempt', 'queue.depth', 'voice.request_id', 'correlation_id', 'voice.session_id']) {
+        assert.equal(keys.includes(bad), false, `${name} must not export high-cardinality label ${bad}`);
+      }
+      assert.ok(keys.includes('voice.reply_kind'), `${name} should retain bounded voice.reply_kind`);
+    }
   }
 });

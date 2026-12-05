@@ -1,7 +1,7 @@
 import { inspect, promisify } from 'node:util';
 import { WatcherLiveness } from './orch-watch.mjs';
 import { todoitSink } from '../../orch-telemetry/src/sinks.mjs';
-import { wasEscalationSent, escalationHandbackTiming, recordEscalationHandback, sentEscalations } from './secretary-escalations.mjs';
+import { wasEscalationSent, escalationTimingDetails, recordEscalationHandback, sentEscalations } from './secretary-escalations.mjs';
 import { randomUUID } from 'node:crypto';
 import { SessionSocketTransport, readTarget, registerSocket, loadSocketRegistration, TESTED_CLAUDE_SOCKET_VERSIONS } from './session-socket-transport.mjs';
 import { summarizeOrchestratorStatus } from './blocked-alerts.ts';
@@ -339,6 +339,26 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
   const watcherMaintenanceTimer = watcherLiveness ? setInterval(() => { void watcherLiveness.tick(); }, 60_000) : null;
   watcherMaintenanceTimer?.unref();
 
+  function finishUpdateSpan(pending, outcome) {
+    if (!pending) return;
+    pending.span?.end({ 'event.name': outcome });
+    if (pending.escalationSpan) {
+      const e2eMs = Number.isFinite(pending.createdAtMs) ? Math.max(0, now() - pending.createdAtMs) : undefined;
+      const attrs = {
+        ...requestAttributes(pending.requestId),
+        ...(pending.escalationDispatchMs !== undefined ? { escalation_dispatch_ms: pending.escalationDispatchMs } : {}),
+        ...(pending.timing ?? {}),
+        ...(e2eMs !== undefined ? { escalation_e2e_ms: e2eMs, duration_ms: e2eMs } : {}),
+        'event.name': outcome,
+      };
+      pending.escalationSpan.end(attrs);
+      telemetry.log('escalation.completed', {
+        ...attrs,
+        ...(outcome !== 'spoken' ? { error_class: outcome } : {}),
+      }, { traceparent: pending.escalationSpan.traceparent });
+    }
+  }
+
   function queueEscalationUpdate(id, message, { direct = false, receivedAtMs = now() } = {}) {
     inbox.expire();
     const entry = inbox.entries.get(id), checkedAtMs = now();
@@ -356,12 +376,20 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
       replyText: message, spokenText: spokenReply(message), queuedAtMs: now() });
     if (!update) return { status: 409, body: { accepted: false } };
     notices.complete(id);
-    if (direct && entry.updates.length === 1) {
+    const isFirstUpdate = entry.updates.length === 1;
+    if (direct && isFirstUpdate) {
       try { recordEscalationHandback(stateDir, id, receivedAtMs, config.escalationUpdateTtlMs, { telemetry }); }
       catch { /* Optional handback bookkeeping must not prevent result delivery. */ }
     }
-    const timing = entry.updates.length === 1
-      ? escalationHandbackTiming(stateDir, id, update.queuedAtMs, config.escalationUpdateTtlMs, direct ? receivedAtMs : undefined) : {};
+    const timingDetails = isFirstUpdate
+      ? escalationTimingDetails(stateDir, id, update.queuedAtMs, config.escalationUpdateTtlMs, direct ? receivedAtMs : undefined) : {};
+    const timing = Number.isFinite(timingDetails.handbackAtMs) ? {
+      orch_handback_ms: timingDetails.handbackAtMs,
+      orch_work_ms: timingDetails.orch_work_ms,
+      secretary_return_ms: timingDetails.secretary_return_ms,
+    } : {};
+    const escalationDispatchMs = Number.isFinite(timingDetails.escalatedAtMs) && Number.isFinite(entry.createdAtMs)
+      ? Math.max(0, timingDetails.escalatedAtMs - entry.createdAtMs) : undefined;
     if (Object.keys(timing).length) {
       requestLog({ event: 'escalation.handback', requestId: id, ...timing });
       telemetry.log('escalation.handback', { ...requestAttributes(id), ...timing }, { traceparent: entry.traceparent });
@@ -370,13 +398,41 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
       requestLog({ event: 'escalation.direct_return', requestId: id, ...timing });
       telemetry.log('escalation.direct_return', { ...requestAttributes(id), ...timing }, { traceparent: entry.traceparent });
     }
-    const span = telemetry.startSpan('voice.reply.update', /** @type {any} */ ({ parent: entry.traceparent,
+    let escalationSpan = null;
+    if (isFirstUpdate) {
+      if (Number.isFinite(timingDetails.escalatedAtMs) && Number.isFinite(timingDetails.handbackAtMs)) {
+        const orchSpan = telemetry.startSpan?.('voice.escalation.orch', /** @type {any} */ ({
+          parent: entry.traceparent,
+          startTimeMs: timingDetails.escalatedAtMs,
+          attributes: { ...requestAttributes(id), duration_ms: timingDetails.orch_work_ms, orch_work_ms: timingDetails.orch_work_ms },
+        }));
+        orchSpan?.end({}, { endTimeMs: timingDetails.handbackAtMs });
+      }
+      escalationSpan = telemetry.startSpan?.('voice.escalation', /** @type {any} */ ({
+        parent: entry.traceparent,
+        ...(Number.isFinite(entry.createdAtMs) ? { startTimeMs: entry.createdAtMs } : {}),
+        attributes: {
+          ...requestAttributes(id),
+          ...(escalationDispatchMs !== undefined ? { escalation_dispatch_ms: escalationDispatchMs } : {}),
+          ...timing,
+        },
+      })) ?? null;
+    }
+    const updateParent = escalationSpan?.traceparent ?? entry.traceparent;
+    const span = telemetry.startSpan('voice.reply.update', /** @type {any} */ ({ parent: updateParent,
       attributes: { ...requestAttributes(id), ...timing } }));
+    const pendingSpan = {
+      span, escalationSpan, sessionId: entry.sessionId, requestId: id,
+      createdAtMs: entry.createdAtMs, escalationDispatchMs, timing,
+    };
     const live = active?.id === entry.sessionId && !active.closing && !active.ended && active.bridge;
-    if (live) updateSpans.set(update.updateId, { span, sessionId: entry.sessionId });
-    if (live) active.bridge.enqueueReply({ id: update.updateId, delegationId: null, spokenText: update.spokenText,
-      queuedAtMs: update.queuedAtMs, priority: 'normal', late: true, traceparent: entry.traceparent });
-    if (!live) span.end({ 'event.name': 'deferred_on_close' });
+    if (live) updateSpans.set(update.updateId, pendingSpan);
+    if (live) active.bridge.enqueueReply({
+      id: update.updateId, requestId: id, delegationId: null, spokenText: update.spokenText,
+      queuedAtMs: update.queuedAtMs, priority: 'normal', late: true,
+      traceparent: span?.traceparent ?? updateParent, replyKind: 'update',
+    });
+    if (!live) finishUpdateSpan(pendingSpan, 'deferred_on_close');
     return { status: 200, body: { ok: true, accepted: true } };
   }
 
@@ -488,7 +544,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     clearInterval(session.heartbeatTimer); session.heartbeatTimer = null;
     session.alerts?.stop();
     for (const [id, pending] of updateSpans) if (pending.sessionId === session.id) {
-      pending.span.end({ 'event.name': 'deferred_on_close' }); updateSpans.delete(id);
+      finishUpdateSpan(pending, 'deferred_on_close'); updateSpans.delete(id);
     }
     session.ended = true; session.confirmed = confirmed || session.confirmed;
     session.bridge?.onSidebandEvent({ type: 'session.closed' });
@@ -623,7 +679,8 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
         if (original) {
           inbox.markUpdateState(original.id, id, replyState);
           if (['spoken', 'speak_failed', 'stale'].includes(replyState)) {
-            updateSpans.get(id)?.span.end({ 'event.name': replyState === 'spoken' ? 'spoken' : 'speak_failed' }); updateSpans.delete(id);
+            finishUpdateSpan(updateSpans.get(id), replyState === 'spoken' ? 'spoken' : replyState === 'stale' ? 'stale' : 'speak_failed');
+            updateSpans.delete(id);
           }
         }
         else inbox.markReplyState(id, replyState, fields);
@@ -634,6 +691,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     });
     let alertSequence = 0, blockedTargetAddress = null;
     session.alerts = new BlockedAlerts({ pollMs: config.blockedPollMs,
+      telemetry, sessionId: session.id, target: config.blockedTerminal || 'orch', now,
       readStatus: async options => {
         const target = await (readTargetImpl ?? readTarget)({ hcBin: config.hcBin,
           terminal: config.blockedTerminal || 'orch', ...(hcExecFileImpl ? { execFileImpl: hcExecFileImpl } : {}), ...options });
@@ -643,16 +701,16 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
       readWorkers: options => (readManagedTerminalsImpl ?? readManagedTerminals)({ ...options, hcBin: config.hcBin,
         ...(hcExecFileImpl ? { execFileImpl: hcExecFileImpl } : {}) }),
       excludeWorkers: () => ['orch', config.blockedTerminal || 'orch', blockedTargetAddress, config.orchestratorTerminal, activeTargetAddress],
-      speakWorker: (content, address) => session.bridge?.enqueueNotice({ key: `worker:${address}`, content, priority: 'urgent' }),
+      speakWorker: (content, address) => Boolean(session.bridge?.enqueueNotice({ key: `worker:${address}`, content, priority: 'urgent' })),
       cancelWorker: address => session.bridge?.dropNotice(`worker:${address}`),
       log: entry => log({ ts: new Date().toISOString(), sessionId: session.id, ...entry }),
-      speak: (message, state, delegationId) => session.bridge?.enqueueNotice({
+      speak: (message, state, delegationId) => Boolean(session.bridge?.enqueueNotice({
         key: state === 'reminder' ? 'blocked_reminder' : 'blocked_status',
         delegationId,
         content: message,
         priority: 'urgent',
         eventId: `orch_alert_${++alertSequence}`,
-      }),
+      })),
     });
     active = session; sessions.set(encodeURIComponent(id), session);
     session.capTimer = setTimeout(() => { void closeSession(session, 'session_limit'); }, Math.max(0, session.retryDeadlineMs - now()));
@@ -1000,11 +1058,13 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
           }
           const spokenText = body.failed ? 'I hit an error — check chat for details.'
             : spokenReply(body.message, config.maxCommentaryChars);
+          const replyKind = body.escalationIntended === true || wasEscalationSent(stateDir, entry.id, now(), config.escalationUpdateTtlMs)
+            ? 'receipt' : 'answer';
           const bridge = active?.bridge;
           let result;
           if (active?.id === entry.sessionId && !active.closing && bridge?.inFlight?.requestId === entry.id
               && now() - (entry.deliveredAtMs ?? entry.createdAtMs) < bridge.inFlight.answerTimeoutMs) {
-            result = bridge.onHookReply({ id: entry.id, message: body.message, hookEvent: body.hookEvent, failed: body.failed === true });
+            result = bridge.onHookReply({ id: entry.id, message: body.message, hookEvent: body.hookEvent, failed: body.failed === true, replyKind });
             if (result.accepted && !result.deferred && body.failed) inbox.transition(entry.id, 'answered', { error: body.error || 'unknown' });
           } else {
             const priority = body.failed === true ? 'urgent' : 'normal';
@@ -1023,8 +1083,8 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
             }
             if (active?.id === entry.sessionId && !active.closing && !active.ended && active.bridge) {
               active.bridge.enqueueReply({
-                id: entry.id, delegationId: null, spokenText, priority, queuedAtMs, late: true,
-                traceparent: entry.traceparent,
+                id: entry.id, requestId: entry.id, delegationId: null, spokenText, priority, queuedAtMs, late: true,
+                traceparent: entry.traceparent, replyKind,
               });
             } else {
               surfacePriorSessionReplies();

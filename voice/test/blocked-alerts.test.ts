@@ -108,3 +108,85 @@ test('managed status reader uses role filters because ls omits labels, and proje
   await assert.rejects(readManagedTerminals({ execFileImpl: (_bin, _args, _opts, done) => done(new Error('private'), '') }), /managed_status_unavailable/);
   await assert.rejects(readManagedTerminals({ execFileImpl: (_bin, _args, _opts, done) => done(null, '{}') }), /managed_status_unavailable/);
 });
+
+test('BlockedAlerts exports voice.alert.poll, episode-deduped voice.alert.decision (primary + workers), and orchestrator.* mirrors', async () => {
+  let time = 1000, seq = 0;
+  let primaryState: OrchestratorStatus = { state: 'blocked', kind: 'permission' };
+  let throwPoll = false;
+  let allowSpeak = true;
+  let allowWorkerSpeak = true;
+  const timers = new Map<number, { fn: () => void; at: number }>();
+  const otlp: Array<{ name: string; attrs: Record<string, string | number | boolean> }> = [];
+  const telemetry = {
+    log: (name: string, attrs: Record<string, string | number | boolean> = {}) => { otlp.push({ name, attrs }); },
+  };
+  const alerts = new BlockedAlerts({
+    telemetry,
+    sessionId: 'live_alert_otlp',
+    target: 'orch',
+    now: () => time,
+    readStatus: async () => {
+      if (throwPoll) throw new Error('hc down');
+      return primaryState;
+    },
+    speak: () => allowSpeak,
+    speakWorker: () => allowWorkerSpeak,
+    excludeWorkers: () => ['orch', 'secretary'],
+    setTimer: (fn, ms) => { timers.set(++seq, { fn, at: time + ms }); return seq; },
+    clearTimer: id => { if (typeof id === 'number') timers.delete(id); },
+  });
+  const advance = (ms: number): void => {
+    const target = time + ms;
+    while (true) {
+      const next = [...timers].filter(([, v]) => v.at <= target).sort((a, b) => a[1].at - b[1].at)[0];
+      if (!next) break;
+      timers.delete(next[0]); time = next[1].at; next[1].fn();
+    }
+    time = target;
+  };
+  alerts.start(); await flush();
+  assert.ok(otlp.some(e => e.name === 'voice.alert.poll' && e.attrs['voice.announcer_target'] === 'orch' && e.attrs['console.role'] === 'orchestrator' && e.attrs['orch.state'] === 'blocked' && e.attrs['voice.alert_decision'] === 'poll_ok'));
+  assert.ok(otlp.some(e => e.name === 'orchestrator.blocked' && e.attrs['orch.dialog_kind'] === 'permission'));
+  assert.ok(otlp.some(e => e.name === 'voice.alert.decision' && e.attrs['voice.alert_target_kind'] === 'primary' && e.attrs['voice.alert_decision'] === 'sent'));
+
+  // Same state within 60 s does not spam voice.alert.poll; after 60 s emits one heartbeat poll.
+  const pollsBefore = otlp.filter(e => e.name === 'voice.alert.poll').length;
+  advance(3000); await flush();
+  assert.equal(otlp.filter(e => e.name === 'voice.alert.poll').length, pollsBefore);
+  advance(60_000); await flush();
+  assert.equal(otlp.filter(e => e.name === 'voice.alert.poll').length, pollsBefore + 1);
+
+  // onTurn sends once, dedupes replay, and drops when speak returns false.
+  alerts.onTurn('d-1');
+  alerts.onTurn('d-1');
+  allowSpeak = false;
+  alerts.onTurn('d-2');
+  allowSpeak = true;
+  assert.ok(otlp.some(e => e.name === 'orchestrator.blocked_turn'));
+  assert.ok(otlp.some(e => e.name === 'voice.alert.decision' && e.attrs['voice.alert_decision'] === 'deduped' && e.attrs.error_class === 'duplicate_delegation'));
+  assert.ok(otlp.some(e => e.name === 'voice.alert.decision' && e.attrs['voice.alert_decision'] === 'dropped' && e.attrs.error_class === 'bridge_closed'));
+
+  // Unblock clears primary; poll error records status_unavailable.
+  primaryState = { state: 'idle' };
+  advance(3000); await flush();
+  assert.ok(otlp.some(e => e.name === 'orchestrator.unblocked'));
+  assert.ok(otlp.some(e => e.name === 'voice.alert.decision' && e.attrs['voice.alert_target_kind'] === 'primary' && e.attrs['voice.alert_decision'] === 'cleared'));
+  throwPoll = true;
+  advance(3000); await flush();
+  assert.ok(otlp.some(e => e.name === 'orchestrator.status_unavailable' && e.attrs.error_class === 'status_unavailable'));
+  assert.ok(otlp.some(e => e.name === 'voice.alert.poll' && e.attrs['voice.alert_decision'] === 'poll_error' && e.attrs.error_class === 'status_unavailable'));
+
+  // Workers: excluded (once per episode), sent, deduped (once per episode), dropped, cleared.
+  const workerRow = (address: string, name = 'Task'): ManagedTerminalRow => ({ address, name, state: 'live', labels: { role: 'implementation' }, status: { state: 'blocked' } });
+  alerts.observeWorkers([workerRow('orch', 'orch'), workerRow('w1', 'Build')]);
+  alerts.observeWorkers([workerRow('orch', 'orch'), workerRow('w1', 'Build')]);
+  alerts.observeWorkers([workerRow('orch', 'orch'), workerRow('w1', 'Build')]);
+  assert.equal(otlp.filter(e => e.name === 'voice.alert.decision' && e.attrs['voice.alert_decision'] === 'excluded').length, 1);
+  assert.equal(otlp.filter(e => e.name === 'voice.alert.decision' && e.attrs['voice.alert_target_kind'] === 'worker' && e.attrs['voice.alert_decision'] === 'sent').length, 1);
+  assert.equal(otlp.filter(e => e.name === 'voice.alert.decision' && e.attrs['voice.alert_target_kind'] === 'worker' && e.attrs['voice.alert_decision'] === 'deduped').length, 1);
+  allowWorkerSpeak = false;
+  alerts.observeWorkers([{ ...workerRow('w1', 'Build'), status: { state: 'done' } }, workerRow('w2', 'Review')]);
+  assert.ok(otlp.some(e => e.name === 'voice.alert.decision' && e.attrs['voice.alert_target_kind'] === 'worker' && e.attrs['voice.alert_decision'] === 'dropped' && e.attrs.error_class === 'speak_failed'));
+  assert.ok(otlp.some(e => e.name === 'voice.alert.decision' && e.attrs['voice.alert_target_kind'] === 'worker' && e.attrs['voice.alert_decision'] === 'cleared' && e.attrs['orch.state'] === 'done'));
+  alerts.stop();
+});

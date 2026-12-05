@@ -1789,3 +1789,115 @@ test('bridge.record mirrors lifecycle events to OTLP with N5 error_class rules, 
   assert.equal(qLog[1].error_class, 'timeout');
   assert.equal(qLog[1]['voice.request_id'], 'v-q-1');
 });
+
+test('voice.transcript coalesces deltas per turn, correlates request/traceparent, and catches speaker self-answers without false positives', () => {
+  const telemetry = telemetryProbe();
+  const f = fixture({ telemetry });
+  // Coalesce multiple user deltas into one turn flushed at dispatch() with request_id + traceparent.
+  transcript(f, 'user', 'Check whether', 100, 150, 'u-c1');
+  transcript(f, 'user', 'the staging build passed.', 160, 220, 'u-c2');
+  assert.equal(telemetry.logs.filter(([name]) => name === 'voice.transcript').length, 0);
+  f.bridge.onSidebandEvent({ type: 'session.delegation.created', event_id: 'd-c1', offset_ms: 220, delegation: { id: 'd-c1', target: 'client' } });
+  f.time.advance(1200);
+  const reqId = f.requests[0].requestId;
+  const reqSpan = telemetry.spans.find(s => s.name === 'voice.request');
+  const userTranscripts = telemetry.logs.filter(([name, attrs]) => name === 'voice.transcript' && attrs['voice.turn.role'] === 'user');
+  assert.equal(userTranscripts.length, 1);
+  assert.equal(userTranscripts[0][2].body, 'Check whether the staging build passed.');
+  assert.equal(userTranscripts[0][1]['voice.request_id'], reqId);
+  assert.equal(userTranscripts[0][1].input_bytes, Buffer.byteLength('Check whether the staging build passed.', 'utf8'));
+  assert.equal(userTranscripts[0][2].traceparent, reqSpan.span.traceparent);
+
+  // R2-5 negative: scripted reassurance > 6 words while delegated must NOT emit voice.speaker_unprompted.
+  transcript(f, 'assistant', 'Still working on your last request,', 1500, 1600, 'a-reassure-1');
+  transcript(f, 'assistant', 'one moment please.', 1610, 1700, 'a-reassure-2');
+  f.bridge.onSidebandEvent({ type: 'session.output_transcript.done' });
+  assert.equal(telemetry.logs.some(([name]) => name === 'voice.speaker_unprompted'), false);
+
+  // R2-4 negative: assistant turn spoken right after an emitted notice must NOT emit voice.speaker_unprompted.
+  f.bridge.enqueueNotice({ key: 'status_notice', content: 'A custom multi word notice emitted by backend.', priority: 'urgent' });
+  f.time.advance(2000);
+  transcript(f, 'assistant', 'A custom multi word notice emitted by backend.', 3800, 4000, 'a-notice-1');
+  f.bridge.onSidebandEvent({ type: 'session.output_transcript.done' });
+  assert.equal(telemetry.logs.some(([name]) => name === 'voice.speaker_unprompted'), false);
+
+  // Positive Cause 1: unprompted > 6-word speaker self-answer while delegation is in flight.
+  transcript(f, 'assistant', 'The staging build actually already succeeded earlier', 4200, 4400, 'a-self-1');
+  transcript(f, 'assistant', 'with all checks green on main.', 4410, 4600, 'a-self-2');
+  f.bridge.onSidebandEvent({ type: 'session.output_transcript.done' });
+  const unprompted = telemetry.logs.find(([name]) => name === 'voice.speaker_unprompted');
+  assert.ok(unprompted);
+  assert.equal(unprompted[1]['voice.request_id'], reqId);
+  assert.equal(unprompted[1].error_class, 'self_answer_while_delegated');
+  assert.ok(unprompted[1].output_bytes > 40);
+  assert.ok(telemetry.counters.some(([name, v, attrs]) => name === 'voice_speaker_unprompted' && v === 1 && attrs.error_class === 'self_answer_while_delegated'));
+
+  // F2: an unprompted self-answer buffered right before drainNext emits a reply/notice must still fire voice.speaker_unprompted.
+  const req2 = ask(f, 'Check release status?', 'd-c2', 8000);
+  transcript(f, 'assistant', 'The release was already tagged and published earlier today with zero errors.', 9500, 9700, 'a-self-drain');
+  // No *.done yet — now the real reply arrives and drains immediately, flushing the buffered self-answer.
+  f.bridge.onHookReply({ id: req2.requestId, message: 'Release check complete.', replyKind: 'answer' });
+  f.time.advance(1600);
+  const unpromptedAll = telemetry.logs.filter(([name]) => name === 'voice.speaker_unprompted');
+  assert.equal(unpromptedAll.length, 2);
+  assert.equal(unpromptedAll[1][1]['voice.request_id'], req2.requestId);
+
+  // Silence timer flushes coalesced turn after 2000 ms without *.done.
+  const beforeCount = telemetry.logs.filter(([name]) => name === 'voice.transcript').length;
+  transcript(f, 'user', 'Follow up silence flush', 12000, 12100, 'u-sil');
+  f.time.advance(1999);
+  assert.equal(telemetry.logs.filter(([name]) => name === 'voice.transcript').length, beforeCount);
+  f.time.advance(1);
+  assert.equal(telemetry.logs.filter(([name]) => name === 'voice.transcript').length, beforeCount + 1);
+});
+
+test('reply.spoken and update replies preserve parent voice.request_id, voice.reply_kind, reply.attempt, output_bytes, low-cardinality counters, and floor_replaced alert drops', () => {
+  const telemetry = telemetryProbe();
+  const f = fixture({ telemetry });
+  const req = ask(f, 'Check deploy?', 'd-rk', 1000);
+  f.bridge.onHookReply({ id: req.requestId, message: 'Sent to orch.', replyKind: 'receipt' });
+  f.time.advance(1600);
+  transcript(f, 'assistant', 'Sent to orch.', 2700, 2900, 'out-rcpt');
+  const receiptSpoken = telemetry.logs.find(([name, attrs]) => name === 'reply.spoken' && attrs['voice.reply_kind'] === 'receipt');
+  assert.ok(receiptSpoken);
+  assert.equal(receiptSpoken[1]['voice.request_id'], req.requestId);
+  assert.equal(receiptSpoken[1]['reply.attempt'], 1);
+  assert.equal(receiptSpoken[1].output_bytes, Buffer.byteLength('Sent to orch.', 'utf8'));
+
+  // Escalation update with distinct updateId keeps requestId = req.requestId and replyKind = 'update'.
+  f.bridge.enqueueReply({
+    id: 'update_abc123',
+    requestId: req.requestId,
+    spokenText: 'Staging deploy finished cleanly.',
+    replyKind: 'update',
+    late: true,
+  });
+  f.time.advance(2000);
+  transcript(f, 'assistant', 'Staging deploy finished cleanly.', 5000, 5300, 'out-upd');
+  const updateSpoken = telemetry.logs.find(([name, attrs]) => name === 'reply.spoken' && attrs['voice.reply_kind'] === 'update');
+  assert.ok(updateSpoken);
+  assert.equal(updateSpoken[1]['voice.request_id'], req.requestId);
+  assert.equal(updateSpoken[1].correlation_id, req.requestId);
+  assert.equal(updateSpoken[1]['reply.attempt'], 1);
+
+  // Drop a queued reply and check reply_outbox_enqueued / reply_outbox_dropped carry ONLY low-cardinality labels (F1).
+  f.bridge.enqueueReply({ id: 'v-drop-card', spokenText: 'A reply of distinct byte length 41 chars.', replyKind: 'answer' });
+  f.bridge.dropOutboxReplyById('v-drop-card', 'withdrawn');
+  for (const [name, , attrs] of telemetry.counters.filter(([n]) => ['reply_outbox_enqueued', 'reply_outbox_dropped', 'reply_outbox_requeued'].includes(n))) {
+    assert.equal(attrs.output_bytes, undefined, `${name} must not label output_bytes`);
+    assert.equal(attrs['reply.attempt'], undefined, `${name} must not label reply.attempt`);
+    assert.equal(attrs['queue.depth'], undefined, `${name} must not label queue.depth`);
+    assert.equal(attrs['voice.request_id'], undefined, `${name} must not label voice.request_id`);
+  }
+
+  // Alert notice floor_replaced emits voice.alert.decision; closed bridge returns false without double-logging (BlockedAlerts owns bridge_closed).
+  f.bridge.onAudioActivity({ role: 'user', active: true });
+  f.bridge.enqueueNotice({ key: 'blocked_status', content: 'First blocked alert.', priority: 'urgent' });
+  f.bridge.enqueueNotice({ key: 'blocked_status', content: 'Second blocked alert.', priority: 'urgent' });
+  assert.ok(telemetry.logs.some(([name, attrs]) => name === 'voice.alert.decision'
+    && attrs['voice.alert_target_kind'] === 'primary' && attrs['voice.alert_decision'] === 'dropped' && attrs.error_class === 'floor_replaced'));
+  f.bridge.onSidebandEvent({ type: 'session.closed' });
+  const beforeClosedDrops = telemetry.logs.filter(([name, attrs]) => name === 'voice.alert.decision' && attrs['voice.alert_decision'] === 'dropped').length;
+  assert.equal(f.bridge.enqueueNotice({ key: 'worker:t4', content: 'Worker blocked.', priority: 'urgent' }), false);
+  assert.equal(telemetry.logs.filter(([name, attrs]) => name === 'voice.alert.decision' && attrs['voice.alert_decision'] === 'dropped').length, beforeClosedDrops);
+});

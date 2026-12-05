@@ -895,32 +895,65 @@
       "component": "voice.alerts",
       "kind": "alert_transition",
       "source": "voice/src/blocked-alerts.ts",
-      "status": "pending",
-      "reason": "Application lifecycle point has no OTLP span or log; producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-blocked-alerts",
+      "signal": {
+        "type": "log",
+        "name": "orchestrator.blocked",
+        "attributes": {
+          "voice.announcer_target": "orch",
+          "orch.state": "blocked",
+          "orch.dialog_kind": "permission"
+        }
+      }
     },
     {
       "id": "voice.alerts.orchestrator.blocked_turn",
       "component": "voice.alerts",
       "kind": "alert_transition",
       "source": "voice/src/blocked-alerts.ts",
-      "status": "pending",
-      "reason": "Application lifecycle point has no OTLP span or log; producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-blocked-alerts",
+      "signal": {
+        "type": "log",
+        "name": "orchestrator.blocked_turn",
+        "attributes": {
+          "voice.announcer_target": "orch",
+          "orch.state": "blocked"
+        }
+      }
     },
     {
       "id": "voice.alerts.orchestrator.status_unavailable",
       "component": "voice.alerts",
       "kind": "alert_transition",
       "source": "voice/src/blocked-alerts.ts",
-      "status": "pending",
-      "reason": "Application lifecycle point has no OTLP span or log; producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-blocked-alerts",
+      "signal": {
+        "type": "log",
+        "name": "orchestrator.status_unavailable",
+        "attributes": {
+          "voice.announcer_target": "orch",
+          "error_class": "status_unavailable"
+        }
+      }
     },
     {
       "id": "voice.alerts.orchestrator.unblocked",
       "component": "voice.alerts",
       "kind": "alert_transition",
       "source": "voice/src/blocked-alerts.ts",
-      "status": "pending",
-      "reason": "Application lifecycle point has no OTLP span or log; producer wiring is pending."
+      "status": "covered",
+      "scenario": "voice-blocked-alerts",
+      "signal": {
+        "type": "log",
+        "name": "orchestrator.unblocked",
+        "attributes": {
+          "voice.announcer_target": "orch",
+          "orch.state": "idle"
+        }
+      }
     },
     {
       "id": "voice.hook.stopVoiceReply",

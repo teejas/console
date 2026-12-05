@@ -133,14 +133,31 @@ export function recordEscalationHandback(stateDir, id, now = Date.now(), ttlMs =
   }, options);
 }
 
-export function escalationHandbackTiming(stateDir, id, now = Date.now(), ttlMs = SENT_TTL_MS, observedHandbackAtMs) {
+export function escalationTimingDetails(stateDir, id, now = Date.now(), ttlMs = SENT_TTL_MS, observedHandbackAtMs = undefined) {
   try {
     const record = readEscalations(stateDir).records.find(record => record.id === id && record.status === 'sent'
       && now >= record.atMs && now - record.atMs < ttlMs);
-    const handbackAtMs = observedHandbackAtMs ?? record?.handbackAtMs;
-    if (!record || typeof handbackAtMs !== 'number' || !Number.isFinite(handbackAtMs)
-        || handbackAtMs < record.atMs || handbackAtMs > now) return {};
-    return { orch_handback_ms: handbackAtMs, orch_work_ms: handbackAtMs - record.atMs,
-      secretary_return_ms: now - handbackAtMs };
+    if (!record) return {};
+    const handbackAtMs = observedHandbackAtMs ?? record.handbackAtMs;
+    if (typeof handbackAtMs !== 'number' || !Number.isFinite(handbackAtMs)
+        || handbackAtMs < record.atMs || handbackAtMs > now) {
+      return { escalatedAtMs: record.atMs };
+    }
+    return {
+      escalatedAtMs: record.atMs,
+      handbackAtMs,
+      orch_work_ms: handbackAtMs - record.atMs,
+      secretary_return_ms: now - handbackAtMs,
+    };
   } catch { return {}; }
+}
+
+export function escalationHandbackTiming(stateDir, id, now = Date.now(), ttlMs = SENT_TTL_MS, observedHandbackAtMs = undefined) {
+  const details = escalationTimingDetails(stateDir, id, now, ttlMs, observedHandbackAtMs);
+  if (!Number.isFinite(details.handbackAtMs)) return {};
+  return {
+    orch_handback_ms: details.handbackAtMs,
+    orch_work_ms: details.orch_work_ms,
+    secretary_return_ms: details.secretary_return_ms,
+  };
 }

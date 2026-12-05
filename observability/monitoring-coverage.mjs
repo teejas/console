@@ -25,6 +25,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createTelemetry } from '../voice/src/telemetry.mjs';
 import { VoiceBridge } from '../voice/src/bridge.mjs';
+import { BlockedAlerts } from '../voice/src/blocked-alerts.ts';
 import { createAppServer } from '../voice/src/server.mjs';
 import { loadConfig } from '../voice/src/config.mjs';
 import { DEFAULT_SETTINGS } from '../voice/src/settings-schema.ts';
@@ -513,7 +514,9 @@ async function bridgeScenario(env, outcome) {
   }));
   if (outcome === 'transcript') {
     bridge.onSidebandEvent({ type: 'session.input_transcript.delta', start_ms: 100, end_ms: 200, delta: 'Synthetic blue square question.' });
+    bridge.onSidebandEvent({ type: 'session.input_transcript.done' });
     bridge.onSidebandEvent({ type: 'session.output_transcript.delta', start_ms: 300, end_ms: 400, delta: 'Synthetic blue square reply.' });
+    bridge.onSidebandEvent({ type: 'session.output_transcript.done' });
   } else if (outcome === 'empty') {
     bridge.dispatch({ delegationId: 'fake-empty', offsetMs: 0, afterMs: -Infinity, settings: DEFAULT_SETTINGS });
   } else {
@@ -1159,6 +1162,38 @@ async function settingsCanvasHooksScenario(env) {
   } catch (error) { await cleanup(); throw error; }
 }
 
+/** @param {NodeJS.ProcessEnv} env */
+async function blockedAlertsScenario(env) {
+  const telemetry = createTelemetry({ env });
+  let pollCount = 0;
+  /** @type {(() => void) | null} */
+  let pollTimerFn = null;
+  const alerts = new BlockedAlerts({
+    telemetry,
+    sessionId: 'fake-alerts-session',
+    target: 'orch',
+    readStatus: async () => {
+      pollCount++;
+      if (pollCount === 1) return { state: 'blocked', kind: 'permission' };
+      throw new Error('hc_unavailable');
+    },
+    speak: () => true,
+    setTimer: /** @type {any} */ (fn => { pollTimerFn = fn; return 1; }),
+    clearTimer: () => {},
+  });
+  alerts.start();
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  alerts.onTurn('del-alert-1');
+  alerts.observe({ state: 'idle' });
+  if (pollTimerFn) pollTimerFn();
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  alerts.stop();
+  await telemetry.flush();
+  return () => telemetry.close();
+}
+
 // Each scenario drives real code with the given environment.
 /** @type {Record<string, (env: NodeJS.ProcessEnv) => void | (() => void | Promise<void>) | Promise<void | (() => void | Promise<void>)>>} */
 export const scenarios = {
@@ -1171,6 +1206,7 @@ export const scenarios = {
   'orch-lifecycle': async env => (await orchLifecycleScenario(env)).cleanup,
   'orch-faults': env => orchFaultScenario(env),
   'watcher-stale': env => watcherStaleScenario(env),
+  'voice-blocked-alerts': env => blockedAlertsScenario(env),
   'voice-server-lifecycle': env => serverLifecycleScenario(env),
   'voice-server-crash': env => serverCrashScenario(env),
   'voice-session-lifecycle': env => sessionLifecycleScenario(env),
