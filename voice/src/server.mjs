@@ -595,7 +595,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
       if (pathname === '/internal/escalation-result') {
         if (req.method !== 'POST') { req.resume(); json(res, 405, { error: 'Method not allowed' }, { Allow: 'POST' }); return; }
         if (!clientMode || !authorizeInternalHook(req, token).ok) {
-          req.resume(); json(res, 401, { error: 'unauthorized' }); return;
+          req.resume(); json(res, 403, { error: 'forbidden' }); return;
         }
         const parsed = escalationResultSchema.safeParse(await readJson(req));
         if (!parsed.success) { json(res, 400, { error: 'invalid_escalation_result' }); return; }

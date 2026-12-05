@@ -17,7 +17,7 @@ test('direct result schema requires only a strict ID and bounded nonempty outcom
 test('escalation-reply sends only to authenticated loopback and returns fixed acceptance/rejection/failure outcomes', async () => {
   for (const [status, body, code, output] of [[200, { accepted: true }, 0, 'accepted'],
     [200, { accepted: true, duplicate: true }, 0, 'accepted'], [200, { accepted: false }, 1, 'escalation_reply_failed'],
-    [409, { private: 'PRIVATE_BODY' }, 3, 'not_accepted'], [401, {}, 1, 'escalation_reply_failed'], [500, {}, 1, 'escalation_reply_failed']]) {
+    [409, { private: 'PRIVATE_BODY' }, 3, 'not_accepted'], [401, {}, 1, 'escalation_reply_failed'], [403, {}, 1, 'escalation_reply_failed'], [500, {}, 1, 'escalation_reply_failed']]) {
     const answer = await escalationReply([result.id, result.message], { env: { PORT: '12345', VOICE_STATE_DIR: '/fixture/state' },
       loadToken: file => { assert.equal(file, '/fixture/state/hook-token'); return 'fixture-token'; },
       fetchImpl: async (url, init) => {
@@ -43,4 +43,14 @@ test('invalid inputs, token/port failures, transport errors and malformed succes
   }
   const cli = spawnSync(process.execPath, ['voice/bin/escalation-reply.mjs', '--unknown'], { encoding: 'utf8' });
   assert.equal(cli.status, 1); assert.equal(cli.stdout, ''); assert.equal(cli.stderr, 'escalation_reply_failed\n');
+});
+
+
+test('result text rejects canvas-forbidden controls and format characters before trimming', () => {
+  for (const character of ['\u0085', '\u2028', '\u2029', '\u200b', '\u200d', '\u202e', '\u2066', '\ufeff', '\n', '\t']) {
+    for (const message of [character + result.message, result.message + character, 'Synthetic' + character + 'outcome.']) {
+      assert.equal(escalationResultSchema.safeParse({ ...result, message }).success, false);
+    }
+  }
+  assert.equal(escalationResultSchema.parse({ ...result, message: '  Synthetic outcome.  ' }).message, 'Synthetic outcome.');
 });

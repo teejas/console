@@ -72,7 +72,10 @@ the voice-deploy checkout and the same VOICE_STATE_DIR and PORT as the server. S
 the result is durably accepted, including an already accepted exact duplicate;
 it does not mean audio playback was confirmed. Exit 3 (not_accepted) means the
 ID is not eligible: check the sent record, original secretary receipt, update
-window and three-update cap before trying again. Never invent a replacement ID.
+window and three-update cap. On exit 3 / HTTP 409, retry the exact same verified
+ID and unchanged text once after about five seconds, allowing a late secretary
+receipt to settle. If it is still rejected, stop and report the problem instead
+of retrying further. Never invent a replacement ID.
 Exit 1 is a transport/config/validation failure. A timeout is uncertain; an exact
 same-ID, same-text retry is idempotent. Do not repeat the underlying task.
 

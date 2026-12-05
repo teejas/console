@@ -592,8 +592,8 @@ underlying action on a timeout.
 Direct results use the existing floor-gated reply outbox, cancel queued progress,
 and preserve the original request trace. First-result timing is measured from
 server receipt to durable queue and logged as escalation.direct_return with
-allowlisted numeric handback fields. Result text stays in the private inbox and
-voice channel. Post-call results are retained and surface silently in a later
+allowlisted numeric handback fields. The direct-return event exports no result text; spoken output follows the
+existing voice.transcript export policy. Post-call results are retained and surface silently in a later
 call. The legacy secretary update path remains supported for rollback. The
 operator applies templates/orch-escalations.md after deploying the new server;
 this build does not install instructions or restart services.

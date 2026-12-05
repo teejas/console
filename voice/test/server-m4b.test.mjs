@@ -1435,9 +1435,9 @@ test('direct escalation result authenticates and validates before accepting only
     headers: { Authorization: `Bearer ${hookToken}`, 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body) });
   const value = { id: 'v-unknown', message: 'Synthetic outcome.' };
   const get = await fetch(`${f.url}/internal/escalation-result`); assert.equal(get.status, 405); assert.equal(get.headers.get('allow'), 'POST');
-  assert.equal((await post(value, { Authorization: '' })).status, 401);
-  assert.equal((await post(value, { Authorization: 'Bearer wrong' })).status, 401);
-  assert.equal((await post(value, { 'X-Forwarded-For': '192.0.2.1' })).status, 401);
+  assert.equal((await post(value, { Authorization: '' })).status, 403);
+  assert.equal((await post(value, { Authorization: 'Bearer wrong' })).status, 403);
+  assert.equal((await post(value, { 'X-Forwarded-For': '192.0.2.1' })).status, 403);
   for (const patch of [{ id: 'bad' }, { message: '' }, { message: 'x'.repeat(1401) }, { terminalId: 'secretary' }, { agent_id: 'child' }]) {
     assert.equal((await post({ ...value, ...patch })).status, 400);
   }
