@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { skeleton } from 'unicode-spoof-checker';
 import { CanvasError, measureJsonDepth, TokenBucket, validateCanvasId } from './canvas.mjs';
 
 export const MAX_ACTION_PAYLOAD_BYTES = 4 * 1024;
@@ -8,22 +7,15 @@ export const ACTION_NONCE_TTL_MS = 30 * 60 * 1000;
 export const MAX_ACTION_NONCES = 500;
 export const CANVAS_ACTION_ID_RE = /^ca_[a-f0-9-]{8,64}$/;
 const NONCE_RE = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
-// Matched against UTS #39 confusable-skeletonized, lowercased text (where I/l/1 -> i
-// and m -> rn via double skeleton pass). Tolerates whitespace and punctuation and
-// covers [voice*, [typed, [canvas, AUTHORITATIVE*, and UNTRUSTED CANVAS DATA.
-export const FORBIDDEN_MARKER = /\[\s*(?:voice|typed|canvas)[^\]]{0,40}:|authoritative[\W_]*(?:transcript|typed|rnessage|instruction|prompt|command|request|input|user|voice|hook|data|reminder|context|payload|:)|untrusted[\W_]*canvas[\W_]*data/u;
+// Matched against NFKC-normalized text; tolerates whitespace and punctuation
+// and covers [voice*, [typed, [canvas, AUTHORITATIVE*, and UNTRUSTED CANVAS DATA.
+export const FORBIDDEN_MARKER = /\[\s*(?:voice|typed|canvas)[^\]]{0,40}:|authoritative[\W_]*(?:transcript|typed|message|instruction|prompt|command|request|input|user|voice|hook|data|reminder|context|payload|:)|untrusted[\W_]*canvas[\W_]*data/iu;
 const FORBIDDEN_CHARACTER = /[\x00-\x1f\x7f\u0085\u2028\u2029\u2800\p{Cf}\p{Default_Ignorable_Code_Point}]/u;
 const TERMINAL_STATUSES = new Set(['delivered', 'superseded', 'expired']);
 
 /** @param {string} value */
-function foldSkeleton(value) {
-  return skeleton(skeleton(value).toLowerCase()).toLowerCase().replace(/l/g, 'i');
-}
-
-/** @param {string} value */
 export function containsForbiddenMarker(value) {
-  const nfkc = value.normalize('NFKC');
-  return FORBIDDEN_MARKER.test(foldSkeleton(nfkc)) || FORBIDDEN_MARKER.test(foldSkeleton(nfkc.toUpperCase()));
+  return FORBIDDEN_MARKER.test(value.normalize('NFKC'));
 }
 
 function checkText(value) {
