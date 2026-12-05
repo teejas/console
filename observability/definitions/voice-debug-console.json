@@ -1,0 +1,288 @@
+{
+  "version": 5,
+  "dashboardId": "",
+  "title": "Voice Debug Console",
+  "description": "Primary debugging surface for Console Voice and Console Desktop. Local-only OpenObserve SQL panels covering config, transcripts, escalations, announcer decisions, HTTP/hooks/inbox, and client audio/crash errors.",
+  "role": "",
+  "owner": "",
+  "created": "2026-12-05T00:00:00.000Z",
+  "tabs": [
+    {
+      "tabId": "default",
+      "name": "Debug Console",
+      "panels": [
+        {
+          "id": "Panel_debug_0",
+          "type": "table",
+          "title": "Server Config, Routing/Announcer Targets & Heartbeat Age",
+          "description": "Startup config, 60 s heartbeats, settings changes, stops, crashes, and telemetry drops.",
+          "config": {
+            "show_legends": false,
+            "legends_position": null,
+            "decimals": 2,
+            "wrap_table_cells": false
+          },
+          "queryType": "sql",
+          "queries": [
+            {
+              "query": "SELECT _timestamp, event_name, service_version, voice_mode, voice_delivery_target, voice_announcer_target, executor_transport, voice_max_session_ms, voice_telemetry_enabled, voice_tailnet_tls_enabled, voice_session_active, queue_depth, error_class FROM console WHERE service_name = 'console-voice' AND event_name IN ('server.start', 'server.heartbeat', 'settings.changed', 'server.stop', 'server.crash', 'telemetry.dropped') ORDER BY _timestamp DESC LIMIT 100",
+              "vrlFunctionQuery": "",
+              "customQuery": true,
+              "fields": {
+                "stream": "console",
+                "stream_type": "logs",
+                "x": [
+                  { "label": "_timestamp", "alias": "_timestamp", "column": "_timestamp", "color": null },
+                  { "label": "event_name", "alias": "event_name", "column": "event_name", "color": null },
+                  { "label": "service_version", "alias": "service_version", "column": "service_version", "color": null },
+                  { "label": "voice_mode", "alias": "voice_mode", "column": "voice_mode", "color": null },
+                  { "label": "voice_delivery_target", "alias": "voice_delivery_target", "column": "voice_delivery_target", "color": null },
+                  { "label": "voice_announcer_target", "alias": "voice_announcer_target", "column": "voice_announcer_target", "color": null },
+                  { "label": "executor_transport", "alias": "executor_transport", "column": "executor_transport", "color": null },
+                  { "label": "voice_max_session_ms", "alias": "voice_max_session_ms", "column": "voice_max_session_ms", "color": null },
+                  { "label": "voice_telemetry_enabled", "alias": "voice_telemetry_enabled", "column": "voice_telemetry_enabled", "color": null },
+                  { "label": "voice_tailnet_tls_enabled", "alias": "voice_tailnet_tls_enabled", "column": "voice_tailnet_tls_enabled", "color": null },
+                  { "label": "voice_session_active", "alias": "voice_session_active", "column": "voice_session_active", "color": null },
+                  { "label": "queue_depth", "alias": "queue_depth", "column": "queue_depth", "color": null },
+                  { "label": "error_class", "alias": "error_class", "column": "error_class", "color": null }
+                ],
+                "y": [],
+                "z": [],
+                "breakdown": [],
+                "filter": { "filterType": "group", "logicalOperator": "AND", "conditions": [] }
+              },
+              "config": { "promql_legend": "", "layer_type": "scatter", "weight_fixed": 1, "limit": 0, "min": 0, "max": 100 }
+            }
+          ],
+          "layout": { "x": 0, "y": 0, "w": 24, "h": 12, "i": 0 },
+          "htmlContent": "",
+          "markdownContent": ""
+        },
+        {
+          "id": "Panel_debug_1",
+          "type": "table",
+          "title": "Speaker & User Transcripts + Reply Outcomes & Self-Answers",
+          "description": "Coalesced voice.transcript bodies paired with reply.spoken, self-answers, unrecorded escalations, and reply outbox transitions.",
+          "config": {
+            "show_legends": false,
+            "legends_position": null,
+            "decimals": 2,
+            "wrap_table_cells": true
+          },
+          "queryType": "sql",
+          "queries": [
+            {
+              "query": "SELECT _timestamp, event_name, voice_session_id, voice_request_id, voice_turn_role, voice_reply_kind, reply_attempt, input_bytes, output_bytes, error_class, trace_id, body FROM console WHERE service_name = 'console-voice' AND event_name IN ('voice.transcript', 'reply.spoken', 'voice.speaker_unprompted', 'escalation_unrecorded', 'reply.draining', 'reply.requeued', 'reply.dropped') ORDER BY _timestamp DESC LIMIT 200",
+              "vrlFunctionQuery": "",
+              "customQuery": true,
+              "fields": {
+                "stream": "console",
+                "stream_type": "logs",
+                "x": [
+                  { "label": "_timestamp", "alias": "_timestamp", "column": "_timestamp", "color": null },
+                  { "label": "event_name", "alias": "event_name", "column": "event_name", "color": null },
+                  { "label": "voice_session_id", "alias": "voice_session_id", "column": "voice_session_id", "color": null },
+                  { "label": "voice_request_id", "alias": "voice_request_id", "column": "voice_request_id", "color": null },
+                  { "label": "voice_turn_role", "alias": "voice_turn_role", "column": "voice_turn_role", "color": null },
+                  { "label": "voice_reply_kind", "alias": "voice_reply_kind", "column": "voice_reply_kind", "color": null },
+                  { "label": "reply_attempt", "alias": "reply_attempt", "column": "reply_attempt", "color": null },
+                  { "label": "input_bytes", "alias": "input_bytes", "column": "input_bytes", "color": null },
+                  { "label": "output_bytes", "alias": "output_bytes", "column": "output_bytes", "color": null },
+                  { "label": "error_class", "alias": "error_class", "column": "error_class", "color": null },
+                  { "label": "trace_id", "alias": "trace_id", "column": "trace_id", "color": null },
+                  { "label": "body", "alias": "body", "column": "body", "color": null }
+                ],
+                "y": [],
+                "z": [],
+                "breakdown": [],
+                "filter": { "filterType": "group", "logicalOperator": "AND", "conditions": [] }
+              },
+              "config": { "promql_legend": "", "layer_type": "scatter", "weight_fixed": 1, "limit": 0, "min": 0, "max": 100 }
+            }
+          ],
+          "layout": { "x": 24, "y": 0, "w": 24, "h": 12, "i": 1 },
+          "htmlContent": "",
+          "markdownContent": ""
+        },
+        {
+          "id": "Panel_debug_2",
+          "type": "table",
+          "title": "Escalation End-to-End & Per-Hop Latency",
+          "description": "Voice request -> secretary dispatch -> orch work -> handback/direct return -> spoken update latency breakdown.",
+          "config": {
+            "show_legends": false,
+            "legends_position": null,
+            "decimals": 2,
+            "wrap_table_cells": false
+          },
+          "queryType": "sql",
+          "queries": [
+            {
+              "query": "SELECT _timestamp, event_name, voice_request_id, escalation_dispatch_ms, orch_work_ms, secretary_return_ms, escalation_e2e_ms, speech_to_dispatch_ms, speech_to_first_audio_ms, speech_to_spoken_ms, duration_ms, error_class, trace_id FROM console WHERE service_name = 'console-voice' AND event_name IN ('escalation.completed', 'escalation.handback', 'escalation.direct_return', 'secretary.message_recorded') ORDER BY _timestamp DESC LIMIT 100",
+              "vrlFunctionQuery": "",
+              "customQuery": true,
+              "fields": {
+                "stream": "console",
+                "stream_type": "logs",
+                "x": [
+                  { "label": "_timestamp", "alias": "_timestamp", "column": "_timestamp", "color": null },
+                  { "label": "event_name", "alias": "event_name", "column": "event_name", "color": null },
+                  { "label": "voice_request_id", "alias": "voice_request_id", "column": "voice_request_id", "color": null },
+                  { "label": "escalation_dispatch_ms", "alias": "escalation_dispatch_ms", "column": "escalation_dispatch_ms", "color": null },
+                  { "label": "orch_work_ms", "alias": "orch_work_ms", "column": "orch_work_ms", "color": null },
+                  { "label": "secretary_return_ms", "alias": "secretary_return_ms", "column": "secretary_return_ms", "color": null },
+                  { "label": "escalation_e2e_ms", "alias": "escalation_e2e_ms", "column": "escalation_e2e_ms", "color": null },
+                  { "label": "speech_to_dispatch_ms", "alias": "speech_to_dispatch_ms", "column": "speech_to_dispatch_ms", "color": null },
+                  { "label": "speech_to_first_audio_ms", "alias": "speech_to_first_audio_ms", "column": "speech_to_first_audio_ms", "color": null },
+                  { "label": "speech_to_spoken_ms", "alias": "speech_to_spoken_ms", "column": "speech_to_spoken_ms", "color": null },
+                  { "label": "duration_ms", "alias": "duration_ms", "column": "duration_ms", "color": null },
+                  { "label": "error_class", "alias": "error_class", "column": "error_class", "color": null },
+                  { "label": "trace_id", "alias": "trace_id", "column": "trace_id", "color": null }
+                ],
+                "y": [],
+                "z": [],
+                "breakdown": [],
+                "filter": { "filterType": "group", "logicalOperator": "AND", "conditions": [] }
+              },
+              "config": { "promql_legend": "", "layer_type": "scatter", "weight_fixed": 1, "limit": 0, "min": 0, "max": 100 }
+            }
+          ],
+          "layout": { "x": 0, "y": 12, "w": 24, "h": 12, "i": 2 },
+          "htmlContent": "",
+          "markdownContent": ""
+        },
+        {
+          "id": "Panel_debug_3",
+          "type": "table",
+          "title": "Announcer (BlockedAlerts) Polls & Decisions",
+          "description": "Primary and worker blocked alert polls, decisions, and orchestrator.* transitions.",
+          "config": {
+            "show_legends": false,
+            "legends_position": null,
+            "decimals": 2,
+            "wrap_table_cells": false
+          },
+          "queryType": "sql",
+          "queries": [
+            {
+              "query": "SELECT _timestamp, service_name, event_name, voice_session_id, voice_announcer_target, voice_alert_target_kind, console_role, orch_state, orch_dialog_kind, voice_alert_decision, error_class FROM console WHERE (service_name = 'console-voice' AND event_name IN ('voice.alert.poll', 'voice.alert.decision', 'orchestrator.blocked', 'orchestrator.unblocked', 'orchestrator.blocked_turn', 'orchestrator.status_unavailable')) OR (service_name = 'console-orch-watcher' AND event_name IN ('orch.dialog.open', 'orch.dialog.heartbeat', 'orch.state.transition')) ORDER BY _timestamp DESC LIMIT 200",
+              "vrlFunctionQuery": "",
+              "customQuery": true,
+              "fields": {
+                "stream": "console",
+                "stream_type": "logs",
+                "x": [
+                  { "label": "_timestamp", "alias": "_timestamp", "column": "_timestamp", "color": null },
+                  { "label": "service_name", "alias": "service_name", "column": "service_name", "color": null },
+                  { "label": "event_name", "alias": "event_name", "column": "event_name", "color": null },
+                  { "label": "voice_session_id", "alias": "voice_session_id", "column": "voice_session_id", "color": null },
+                  { "label": "voice_announcer_target", "alias": "voice_announcer_target", "column": "voice_announcer_target", "color": null },
+                  { "label": "voice_alert_target_kind", "alias": "voice_alert_target_kind", "column": "voice_alert_target_kind", "color": null },
+                  { "label": "console_role", "alias": "console_role", "column": "console_role", "color": null },
+                  { "label": "orch_state", "alias": "orch_state", "column": "orch_state", "color": null },
+                  { "label": "orch_dialog_kind", "alias": "orch_dialog_kind", "column": "orch_dialog_kind", "color": null },
+                  { "label": "voice_alert_decision", "alias": "voice_alert_decision", "column": "voice_alert_decision", "color": null },
+                  { "label": "error_class", "alias": "error_class", "column": "error_class", "color": null }
+                ],
+                "y": [],
+                "z": [],
+                "breakdown": [],
+                "filter": { "filterType": "group", "logicalOperator": "AND", "conditions": [] }
+              },
+              "config": { "promql_legend": "", "layer_type": "scatter", "weight_fixed": 1, "limit": 0, "min": 0, "max": 100 }
+            }
+          ],
+          "layout": { "x": 24, "y": 12, "w": 24, "h": 12, "i": 3 },
+          "htmlContent": "",
+          "markdownContent": ""
+        },
+        {
+          "id": "Panel_debug_4",
+          "type": "table",
+          "title": "HTTP Requests, Hooks & Inbox Pipeline",
+          "description": "Non-quiet HTTP routes, hook transitions, inbox durable states, transport phases, and lost requests.",
+          "config": {
+            "show_legends": false,
+            "legends_position": null,
+            "decimals": 2,
+            "wrap_table_cells": false
+          },
+          "queryType": "sql",
+          "queries": [
+            {
+              "query": "SELECT _timestamp, event_name, http_request_method, http_route, http_status_code, voice_request_id, orch_session_id, orch_state, executor_transport, duration_ms, error_class, trace_id FROM console WHERE service_name = 'console-voice' AND event_name IN ('http.request', 'orch.hook_state', 'hook.stop_without_reply', 'hook.error', 'inbox.pending', 'inbox.delivered', 'inbox.acked', 'inbox.answered', 'inbox.withdrawn', 'inbox.expired', 'inbox.delivery.withdrawn', 'inbox.delivery.unconfirmed', 'inbox.delivery.requeued', 'transport.sending', 'transport.sent', 'transport.busy', 'transport.blocked', 'request.lost') ORDER BY _timestamp DESC LIMIT 200",
+              "vrlFunctionQuery": "",
+              "customQuery": true,
+              "fields": {
+                "stream": "console",
+                "stream_type": "logs",
+                "x": [
+                  { "label": "_timestamp", "alias": "_timestamp", "column": "_timestamp", "color": null },
+                  { "label": "event_name", "alias": "event_name", "column": "event_name", "color": null },
+                  { "label": "http_request_method", "alias": "http_request_method", "column": "http_request_method", "color": null },
+                  { "label": "http_route", "alias": "http_route", "column": "http_route", "color": null },
+                  { "label": "http_status_code", "alias": "http_status_code", "column": "http_status_code", "color": null },
+                  { "label": "voice_request_id", "alias": "voice_request_id", "column": "voice_request_id", "color": null },
+                  { "label": "orch_session_id", "alias": "orch_session_id", "column": "orch_session_id", "color": null },
+                  { "label": "orch_state", "alias": "orch_state", "column": "orch_state", "color": null },
+                  { "label": "executor_transport", "alias": "executor_transport", "column": "executor_transport", "color": null },
+                  { "label": "duration_ms", "alias": "duration_ms", "column": "duration_ms", "color": null },
+                  { "label": "error_class", "alias": "error_class", "column": "error_class", "color": null },
+                  { "label": "trace_id", "alias": "trace_id", "column": "trace_id", "color": null }
+                ],
+                "y": [],
+                "z": [],
+                "breakdown": [],
+                "filter": { "filterType": "group", "logicalOperator": "AND", "conditions": [] }
+              },
+              "config": { "promql_legend": "", "layer_type": "scatter", "weight_fixed": 1, "limit": 0, "min": 0, "max": 100 }
+            }
+          ],
+          "layout": { "x": 0, "y": 24, "w": 24, "h": 12, "i": 4 },
+          "htmlContent": "",
+          "markdownContent": ""
+        },
+        {
+          "id": "Panel_debug_5",
+          "type": "table",
+          "title": "Desktop & Browser Client Errors (incl. Audio Device / CoreAudio)",
+          "description": "Correlates Electron main/renderer and browser client.error events with server-side zero_input_audio/untranscribed_audio empty_transcript, transcript_stalled, and sideband.error.",
+          "config": {
+            "show_legends": false,
+            "legends_position": null,
+            "decimals": 2,
+            "wrap_table_cells": false
+          },
+          "queryType": "sql",
+          "queries": [
+            {
+              "query": "SELECT _timestamp, event_name, client_source, error_class, voice_session_id, correlation_id FROM console WHERE service_name = 'console-voice' AND event_name IN ('client.error', 'empty_transcript', 'transcript_stalled', 'sideband.error') ORDER BY _timestamp DESC LIMIT 200",
+              "vrlFunctionQuery": "",
+              "customQuery": true,
+              "fields": {
+                "stream": "console",
+                "stream_type": "logs",
+                "x": [
+                  { "label": "_timestamp", "alias": "_timestamp", "column": "_timestamp", "color": null },
+                  { "label": "event_name", "alias": "event_name", "column": "event_name", "color": null },
+                  { "label": "client_source", "alias": "client_source", "column": "client_source", "color": null },
+                  { "label": "error_class", "alias": "error_class", "column": "error_class", "color": null },
+                  { "label": "voice_session_id", "alias": "voice_session_id", "column": "voice_session_id", "color": null },
+                  { "label": "correlation_id", "alias": "correlation_id", "column": "correlation_id", "color": null }
+                ],
+                "y": [],
+                "z": [],
+                "breakdown": [],
+                "filter": { "filterType": "group", "logicalOperator": "AND", "conditions": [] }
+              },
+              "config": { "promql_legend": "", "layer_type": "scatter", "weight_fixed": 1, "limit": 0, "min": 0, "max": 100 }
+            }
+          ],
+          "layout": { "x": 24, "y": 24, "w": 24, "h": 12, "i": 5 },
+          "htmlContent": "",
+          "markdownContent": ""
+        }
+      ]
+    }
+  ]
+}

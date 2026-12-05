@@ -1,0 +1,74 @@
+[
+  {
+    "name": "sweep_or_sync_two_consecutive_failures",
+    "org_id": "default",
+    "stream_type": "logs",
+    "stream_name": "console",
+    "is_real_time": false,
+    "query_condition": {
+      "type": "sql",
+      "conditions": null,
+      "sql": "SELECT event_name FROM (SELECT event_name, error_class, row_number() OVER (PARTITION BY event_name ORDER BY _timestamp DESC) AS seq FROM console WHERE event_name IN ('pr_sweep.finished', 'linear_sync.finished')) WHERE seq <= 2 GROUP BY event_name HAVING count(*) = 2 AND count(error_class) = 2",
+      "promql": null,
+      "promql_condition": null,
+      "aggregation": null,
+      "vrl_function": null,
+      "search_event_type": null,
+      "multi_time_range": []
+    },
+    "trigger_condition": {
+      "period": 1440,
+      "operator": ">=",
+      "threshold": 1,
+      "frequency": 1,
+      "frequency_type": "minutes",
+      "cron": "",
+      "silence": 30,
+      "timezone": "UTC"
+    },
+    "destinations": [
+      "REPLACE_WITH_LOCAL_DESTINATION"
+    ],
+    "context_attributes": {},
+    "row_template": "",
+    "description": "Planned template (producers pr_sweep.finished and linear_sync.finished not yet wired). Move to alerts.json after producer wiring.",
+    "enabled": false,
+    "tz_offset": 0
+  },
+  {
+    "name": "send_spool_stuck_or_orch_error_spike",
+    "org_id": "default",
+    "stream_type": "logs",
+    "stream_name": "console",
+    "is_real_time": false,
+    "query_condition": {
+      "type": "sql",
+      "conditions": null,
+      "sql": "SELECT max(spool_oldest_age_s) AS oldest_age_s FROM console WHERE event_name = 'hc.spool' HAVING max(spool_oldest_age_s) > 1800",
+      "promql": null,
+      "promql_condition": null,
+      "aggregation": null,
+      "vrl_function": null,
+      "search_event_type": null,
+      "multi_time_range": []
+    },
+    "trigger_condition": {
+      "period": 5,
+      "operator": ">=",
+      "threshold": 1,
+      "frequency": 1,
+      "frequency_type": "minutes",
+      "cron": "",
+      "silence": 30,
+      "timezone": "UTC"
+    },
+    "destinations": [
+      "REPLACE_WITH_LOCAL_DESTINATION"
+    ],
+    "context_attributes": {},
+    "row_template": "",
+    "description": "Planned template (orch.error producer not yet wired; split into single-query hc.spool check before promoting to alerts.json).",
+    "enabled": false,
+    "tz_offset": 0
+  }
+]

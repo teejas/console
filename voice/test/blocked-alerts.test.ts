@@ -155,6 +155,10 @@ test('BlockedAlerts exports voice.alert.poll, episode-deduped voice.alert.decisi
   assert.equal(otlp.filter(e => e.name === 'voice.alert.poll').length, pollsBefore);
   advance(60_000); await flush();
   assert.equal(otlp.filter(e => e.name === 'voice.alert.poll').length, pollsBefore + 1);
+  assert.ok(otlp.some(e => e.name === 'voice.alert.decision'
+    && e.attrs['voice.alert_target_kind'] === 'primary'
+    && e.attrs['voice.alert_decision'] === 'deduped'
+    && e.attrs.error_class === 'already_announced'));
 
   // onTurn sends once, dedupes replay, and drops when speak returns false.
   alerts.onTurn('d-1');

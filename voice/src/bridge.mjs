@@ -231,6 +231,8 @@ export class VoiceBridge {
     this.turnBuffers = { user: emptyTurnBuffer(), assistant: emptyTurnBuffer() };
     this.lastDispatchAtMs = -Infinity;
     this.lastDispatchRequestId = null;
+    this.lastDispatchedTranscriptEndMs = -Infinity;
+    this.sawUserSpeechSinceDispatch = false;
     this.noticeEmittedAtMs = -Infinity;
     this.replySeq = 0;
     this.userTurnSeq = 0;
@@ -461,8 +463,9 @@ export class VoiceBridge {
     }, { body: text, ...(tp ? { traceparent: tp } : {}) });
     if (role === 'assistant') {
       const noticeSpeaking = this.isNoticeSpeaking();
-      const delegatedRecently = Boolean(this.pending || this.inFlight)
-        || (this.now() - this.lastDispatchAtMs <= UNPROMPTED_DISPATCH_WINDOW_MS);
+      const noNewUserSpeech = !this.sawUserSpeechSinceDispatch;
+      const delegatedRecently = Boolean(this.pending)
+        || ((Boolean(this.inFlight) || this.now() - this.lastDispatchAtMs <= UNPROMPTED_DISPATCH_WINDOW_MS) && noNewUserSpeech);
       const words = normalizedWords(text).split(' ').filter(Boolean).length;
       if (checkUnprompted && !this.drainingReply && !noticeSpeaking
           && delegatedRecently && words > 6 && !isScriptedReassurance(text)) {
@@ -597,6 +600,11 @@ export class VoiceBridge {
         if (event.delta.trim()) {
           const userHoldOff = this.floor.inputMuted ? this.floor.pttUserHoldOffMs : this.floor.userHoldOffMs;
           if (this.now() - this.floor.lastUserActivityMs >= userHoldOff) this.userTurnSeq++;
+          const dispatchedEndMs = Number.isFinite(this.inFlight?.transcriptEndMs)
+            ? this.inFlight.transcriptEndMs : this.lastDispatchedTranscriptEndMs;
+          if (Number.isFinite(event.start_ms) && Number.isFinite(dispatchedEndMs) && event.start_ms > dispatchedEndMs) {
+            this.sawUserSpeechSinceDispatch = true;
+          }
           this.floor.onTranscript({ role: 'user', text: event.delta });
           this.requeueDraining('user_speech');
           this.scheduleDrain();
@@ -863,6 +871,8 @@ export class VoiceBridge {
     this.inFlight = active;
     this.lastDispatchAtMs = startedAtMs;
     this.lastDispatchRequestId = active.requestId;
+    this.lastDispatchedTranscriptEndMs = Number.isFinite(active.transcriptEndMs) ? active.transcriptEndMs : this.consumedThroughMs;
+    this.sawUserSpeechSinceDispatch = false;
     this.flushTurnBuffer('user', { requestId: active.requestId, traceparent: span?.traceparent });
     this.record('dispatch', active.requestId,
       { ...job.transcriptTiming, ...(job.followUpTo ? { followUpTo: job.followUpTo } : {}),

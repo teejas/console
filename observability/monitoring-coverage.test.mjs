@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import {
-  checkCompleteness, checkDowngrades, checkSchema, enumerateAll, enumerateCloudWorkerRoutes, enumerateEvents,
+  alertsPath, checkAlertProducers, checkCompleteness, checkDowngrades, checkSchema, enumerateAll, enumerateCloudWorkerRoutes, enumerateEvents,
   enumerateExecutor, enumerateExports, enumerateVoiceRoutes, enumerateInboxStates, loadBaseManifest, manifestPath, repoRoot,
   resolveVoiceFile, run, startReceiver, verifyCovered, scenarios,
 } from './monitoring-coverage.mjs';
@@ -304,4 +304,17 @@ export function alphaHook(input: HookInput): boolean { return true; }
 export async function betaHook<T>(input: T): Promise<void> {}
 `;
   assert.deepEqual(enumerateExports(hooksTs), ['alphaHook', 'betaHook']);
+});
+
+test('checkAlertProducers enforces single-query alerts, live producer events, allowlisted columns, and local-only defaults', () => {
+  const alerts = JSON.parse(readFileSync(path.join(repoRoot, alertsPath), 'utf8'));
+  assert.deepEqual(checkAlertProducers(alerts, manifest), []);
+
+  const baseAlert = alerts[0];
+  assert.ok(checkAlertProducers([{ ...baseAlert, enabled: true }], manifest).some(e => e.includes('enabled: false')));
+  assert.ok(checkAlertProducers([{ ...baseAlert, destinations: ['https://hooks.example.com'] }], manifest).some(e => e.includes('REPLACE_WITH_LOCAL_DESTINATION')));
+  assert.ok(checkAlertProducers([{ ...baseAlert, query_condition: { ...baseAlert.query_condition, sql: "SELECT * FROM console WHERE event_name = 'server.start'" } }], manifest).some(e => e.includes('SELECT *')));
+  assert.ok(checkAlertProducers([{ ...baseAlert, query_condition: { ...baseAlert.query_condition, sql: "SELECT event_name FROM console WHERE event_name = 'server.start' UNION ALL SELECT event_name FROM console WHERE event_name = 'server.stop'" } }], manifest).some(e => e.includes('UNION')));
+  assert.ok(checkAlertProducers([{ ...baseAlert, query_condition: { ...baseAlert.query_condition, sql: "SELECT event_name FROM console WHERE event_name = 'pr_sweep.finished'" } }], manifest).some(e => e.includes('unwired event_name "pr_sweep.finished"')));
+  assert.ok(checkAlertProducers([{ ...baseAlert, query_condition: { ...baseAlert.query_condition, sql: "SELECT secret_prompt_text FROM console WHERE event_name = 'server.start'" } }], manifest).some(e => e.includes('un-allowlisted SQL column "secret_prompt_text"')));
 });

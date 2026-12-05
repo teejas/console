@@ -25,7 +25,7 @@
           "queryType": "sql",
           "queries": [
             {
-              "query": "SELECT event_name, count(*) AS samples, avg(duration_ms) AS mean_ms, approx_percentile_cont(duration_ms, 0.95) AS p95_ms FROM console WHERE service_name = 'console-voice' AND duration_ms IS NOT NULL GROUP BY event_name",
+              "query": "SELECT event_name, count(*) AS samples, avg(duration_ms) AS mean_ms, approx_percentile_cont(duration_ms, 0.95) AS p95_ms, avg(speech_to_spoken_ms) AS mean_speech_to_spoken_ms, avg(escalation_e2e_ms) AS mean_escalation_e2e_ms FROM console WHERE service_name = 'console-voice' AND (duration_ms IS NOT NULL OR speech_to_spoken_ms IS NOT NULL OR escalation_e2e_ms IS NOT NULL) GROUP BY event_name",
               "vrlFunctionQuery": "",
               "customQuery": true,
               "fields": {
@@ -54,6 +54,18 @@
                     "label": "p95_ms",
                     "alias": "p95_ms",
                     "column": "p95_ms",
+                    "color": null
+                  },
+                  {
+                    "label": "mean_speech_to_spoken_ms",
+                    "alias": "mean_speech_to_spoken_ms",
+                    "column": "mean_speech_to_spoken_ms",
+                    "color": null
+                  },
+                  {
+                    "label": "mean_escalation_e2e_ms",
+                    "alias": "mean_escalation_e2e_ms",
+                    "column": "mean_escalation_e2e_ms",
                     "color": null
                   }
                 ],
@@ -169,7 +181,7 @@
           "queryType": "sql",
           "queries": [
             {
-              "query": "SELECT event_name, count(*) AS events FROM console WHERE service_name = 'console-voice' AND event_name IN ('busy', 'delivery_failed', 'empty_transcript', 'superseded', 'reply_dropped') GROUP BY event_name",
+              "query": "SELECT event_name, count(*) AS events FROM console WHERE service_name = 'console-voice' AND event_name IN ('busy', 'delivery_failed', 'empty_transcript', 'superseded', 'reply.dropped') GROUP BY event_name",
               "vrlFunctionQuery": "",
               "customQuery": true,
               "fields": {

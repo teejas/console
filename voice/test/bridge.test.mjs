@@ -1857,6 +1857,16 @@ test('voice.transcript coalesces deltas per turn, correlates request/traceparent
   assert.ok(unprompted[1].output_bytes > 40);
   assert.ok(telemetry.counters.some(([name, v, attrs]) => name === 'voice_speaker_unprompted' && v === 1 && attrs.error_class === 'self_answer_while_delegated'));
 
+  for (let i = 0; i < 10; i++) {
+    f.bridge.onAudioActivity({ role: 'user', rms: 0.08 });
+    f.time.advance(100);
+  }
+  transcript(f, 'user', 'Hey, how is your afternoon going today?', 6800, 7000, 'u-smalltalk');
+  f.bridge.onSidebandEvent({ type: 'session.input_transcript.done' });
+  transcript(f, 'assistant', 'My afternoon is going great thanks for asking, how can I help?', 7100, 7400, 'a-smalltalk');
+  f.bridge.onSidebandEvent({ type: 'session.output_transcript.done' });
+  assert.equal(telemetry.logs.filter(([name]) => name === 'voice.speaker_unprompted').length, 1);
+
   // F2: an unprompted self-answer buffered right before drainNext emits a reply/notice must still fire voice.speaker_unprompted.
   const req2 = ask(f, 'Check release status?', 'd-c2', 8000);
   transcript(f, 'assistant', 'The release was already tagged and published earlier today with zero errors.', 9500, 9700, 'a-self-drain');

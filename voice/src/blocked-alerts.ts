@@ -115,6 +115,7 @@ export class BlockedAlerts {
   seenWorkerDecision: Map<string, string>;
   lastPollLogAtMs: number;
   lastPollKey: string | null;
+  primaryAnnounced: boolean;
   state: OrchestratorStatus;
   running: boolean;
   seenTurns: Set<string>;
@@ -134,6 +135,7 @@ export class BlockedAlerts {
     this.seenWorkerDecision = new Map();
     this.lastPollLogAtMs = -Infinity;
     this.lastPollKey = null;
+    this.primaryAnnounced = false;
     this.state = { state: 'unavailable' }; this.running = false; this.seenTurns = new Set();
   }
   snapshot(): OrchestratorStatus { return { ...this.state }; }
@@ -158,6 +160,15 @@ export class BlockedAlerts {
       'voice.alert_decision': decision,
       ...(errorClass ? { error_class: errorClass } : {}),
     });
+    if (decision === 'poll_ok' && normalized === 'blocked' && this.state.state === 'blocked' && this.primaryAnnounced) {
+      this.emitDecision({
+        targetKind: 'primary',
+        state: 'blocked',
+        dialogKind: this.state.kind ?? null,
+        decision: 'deduped',
+        errorClass: 'already_announced',
+      });
+    }
   }
   emitDecision({ targetKind, role = null, state = null, dialogKind = null, decision, errorClass = null }: AlertDecisionInput): void {
     this.telemetry?.log?.('voice.alert.decision', {
@@ -174,7 +185,7 @@ export class BlockedAlerts {
   }
   stop(): void {
     this.running = false; this.controller?.abort(); this.clearTimer(this.pollTimer);
-    this.seenWorkerDecision.clear(); this.lastPollKey = null; this.lastPollLogAtMs = -Infinity;
+    this.seenWorkerDecision.clear(); this.lastPollKey = null; this.lastPollLogAtMs = -Infinity; this.primaryAnnounced = false;
   }
   async poll(): Promise<void> {
     if (this.readWorkers && !this.readingWorkers) { this.readingWorkers = true; void this.pollWorkers(); }
@@ -218,6 +229,7 @@ export class BlockedAlerts {
           'orch.dialog_kind': kind,
         });
         const spoken = this.speak(blockedNotice(kind), 'blocked', null);
+        this.primaryAnnounced = spoken !== false;
         this.emitDecision({
           targetKind: 'primary',
           state: 'blocked',
@@ -228,6 +240,7 @@ export class BlockedAlerts {
       }
     } else if (state.state !== 'unavailable') {
       this.state = { state: state.state };
+      this.primaryAnnounced = false;
       if (wasBlocked) {
         this.log({ event: 'orchestrator.unblocked' });
         this.telemetry?.log?.('orchestrator.unblocked', {

@@ -7,6 +7,7 @@ import { parse } from 'yaml';
 import { SECRET_TOKEN_PATTERNS, SECRET_ALLOWED_VALUES } from '../voice/src/secret-redaction.ts';
 import { TRANSCRIPT_BODY_MAX_BYTES } from '../voice/src/telemetry.ts';
 import { COLLECTOR_ALLOWED_KEYS, COMMON_SAFE_ATTRIBUTE_KEYS, VOICE_SAFE_ATTRIBUTE_KEYS, ORCH_SAFE_ATTRIBUTE_KEYS, CLAUDE_SAFE_ATTRIBUTE_KEYS, METRIC_IDENTIFIER_KEYS } from './safe-attributes.ts';
+import { ALLOWED_SQL_COLUMNS, extractSqlColumns } from './monitoring-coverage.mjs';
 
 const dir = path.dirname(fileURLToPath(import.meta.url));
 
@@ -325,4 +326,44 @@ test('scoped profiles preserve the shared core without allowing bare generic or 
     const groups = transform.metric_statements.filter(group => group.context === context);
     for (const key of METRIC_IDENTIFIER_KEYS) assert.ok(groups.some(group => group.statements.includes(`delete_key(${context}.attributes, "${key}")`)));
   }
+});
+
+test('OpenObserve dashboards and alerts use only allowlisted flattened columns, zero SELECT *, and zero UNION ALL in alerts.json', () => {
+  const dashboards = [
+    'voice-debug-console.json',
+    'voice-latency-spend.json',
+    'orchestrator-queue-health.json',
+    'executor-runs-outcomes.json',
+  ];
+  for (const file of dashboards) {
+    const def = JSON.parse(readFileSync(path.join(dir, 'definitions', file), 'utf8'));
+    assert.equal(def.version, 5, `${file} must be OpenObserve v5`);
+    assert.ok(Array.isArray(def.tabs) && def.tabs.length > 0, `${file} must have tabs`);
+    for (const tab of def.tabs) {
+      for (const panel of tab.panels) {
+        for (const q of panel.queries) {
+          assert.equal(/\bSELECT\s+\*/i.test(q.query), false, `${file} ${panel.id} uses forbidden SELECT *`);
+          for (const col of extractSqlColumns(q.query)) {
+            assert.ok(ALLOWED_SQL_COLUMNS.has(col), `${file} ${panel.id} references un-allowlisted column "${col}"`);
+          }
+        }
+      }
+    }
+  }
+  const debugDash = JSON.parse(readFileSync(path.join(dir, 'definitions', 'voice-debug-console.json'), 'utf8'));
+  assert.equal(debugDash.tabs[0].panels.length, 6);
+
+  const alerts = JSON.parse(readFileSync(path.join(dir, 'definitions', 'alerts.json'), 'utf8'));
+  assert.equal(alerts.length, 12);
+  for (const alert of alerts) {
+    assert.equal(alert.enabled, false);
+    assert.deepEqual(alert.destinations, ['REPLACE_WITH_LOCAL_DESTINATION']);
+    assert.equal(/\bUNION\b/i.test(alert.query_condition.sql), false, `${alert.name} must not use UNION`);
+    assert.equal(/\bSELECT\s+\*/i.test(alert.query_condition.sql), false, `${alert.name} must not use SELECT *`);
+    for (const col of extractSqlColumns(alert.query_condition.sql)) {
+      assert.ok(ALLOWED_SQL_COLUMNS.has(col), `${alert.name} references un-allowlisted column "${col}"`);
+    }
+  }
+  const planned = JSON.parse(readFileSync(path.join(dir, 'definitions', 'alerts.planned.json'), 'utf8'));
+  assert.ok(Array.isArray(planned) && planned.length >= 2);
 });

@@ -4,6 +4,7 @@
 import net from 'node:net';
 import { createJsonlLogger } from '../voice/src/log.mjs';
 import { ORCH_SIGNALS } from '../orch-telemetry/src/telemetry.mjs';
+import { COLLECTOR_ALLOWED_KEYS } from './safe-attributes.ts';
 import { orchLifecycleScenario, orchFaultScenario, watcherStaleScenario } from './orch-scenarios.mjs';
 import { chmodSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
@@ -38,6 +39,119 @@ import { voiceAsk } from '../voice/hooks/voice-ask.mjs';
 
 export const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const manifestPath = 'observability/instrumentation.json';
+export const alertsPath = 'observability/definitions/alerts.json';
+
+const SQL_KEYWORDS = new Set([
+  'SELECT', 'FROM', 'WHERE', 'AND', 'OR', 'NOT', 'IN', 'IS', 'NULL', 'AS', 'BY', 'GROUP', 'ORDER',
+  'HAVING', 'LIMIT', 'DESC', 'ASC', 'DISTINCT', 'OVER', 'PARTITION', 'CASE', 'WHEN', 'THEN', 'ELSE',
+  'END', 'CAST', 'BIGINT', 'INTEGER', 'DOUBLE', 'TEXT', 'VARCHAR', 'EPOCH', 'TRUE', 'FALSE', 'UNION', 'ALL',
+]);
+const SYSTEM_SQL_COLUMNS = new Set([
+  'console', '_timestamp', 'body', 'trace_id', 'span_id', 'severity_text', 'severity_number',
+]);
+export const ALLOWED_SQL_COLUMNS = new Set([
+  ...COLLECTOR_ALLOWED_KEYS.map(key => key.replace(/\./g, '_')),
+  ...SYSTEM_SQL_COLUMNS,
+]);
+
+/** @param {string} sql */
+export function extractSqlEventNames(sql) {
+  const names = new Set();
+  for (const match of sql.matchAll(/\bevent_name\s*(?:=|<>|!=)\s*'([^']+)'/gi)) names.add(match[1]);
+  for (const match of sql.matchAll(/\bevent_name\s+(?:NOT\s+)?IN\s*\(([^)]+)\)/gi)) {
+    for (const item of match[1].matchAll(/'([^']+)'/g)) names.add(item[1]);
+  }
+  return [...names].sort();
+}
+
+/** @param {string} sql */
+export function extractSqlColumns(sql) {
+  const withoutStrings = sql.replace(/'(?:''|[^'])*'/g, "''");
+  const aliases = new Set();
+  for (const match of withoutStrings.matchAll(/\bAS\s+([A-Za-z_][A-Za-z0-9_]*)\b/gi)) {
+    aliases.add(match[1].toLowerCase());
+  }
+  const cols = new Set();
+  for (const match of withoutStrings.matchAll(/\b([A-Za-z_][A-Za-z0-9_]*)\b(?!\s*\()/g)) {
+    const token = match[1];
+    const upper = token.toUpperCase();
+    if (SQL_KEYWORDS.has(upper) || aliases.has(token.toLowerCase())) continue;
+    cols.add(token);
+  }
+  return [...cols].sort();
+}
+
+/** @param {Manifest} manifest @param {Record<string, string>} [sources] */
+export function collectLiveProducerEvents(manifest, sources = {}) {
+  const src = file => sources[file] ?? read(file);
+  const events = new Set();
+  for (const entry of manifest.entries) {
+    if (entry.status === 'covered' && entry.signal?.type === 'log' && typeof entry.signal.name === 'string') {
+      events.add(entry.signal.name);
+    }
+  }
+  const producerFiles = [
+    resolveVoiceFile('voice/src/server', sources),
+    resolveVoiceFile('voice/src/bridge', sources),
+    resolveVoiceFile('voice/src/blocked-alerts', sources),
+    resolveVoiceFile('voice/src/telemetry', sources),
+    'observability/telemetry-core.ts',
+    'orch-telemetry/src/lifecycle.mjs',
+  ];
+  for (const file of producerFiles) {
+    const text = src(file);
+    for (const match of text.matchAll(/(?:\btelemetry\??\.log(?:\?\.)?|\bthis\.log)\(\s*['"]([a-zA-Z][a-zA-Z0-9_.-]{0,63})['"]/g)) {
+      events.add(match[1]);
+    }
+  }
+  return events;
+}
+
+/**
+ * @param {Array<Record<string, any>>} alerts
+ * @param {Manifest} manifest
+ * @param {{ sources?: Record<string, string> }} [options]
+ * @returns {string[]}
+ */
+export function checkAlertProducers(alerts, manifest, { sources = {} } = {}) {
+  const errors = [];
+  if (!Array.isArray(alerts) || alerts.length === 0) return ['alerts.json must be a non-empty array'];
+  const liveEvents = collectLiveProducerEvents(manifest, sources);
+  const seenNames = new Set();
+  for (const alert of alerts) {
+    const label = typeof alert?.name === 'string' && alert.name ? alert.name : '<unnamed>';
+    if (seenNames.has(label)) errors.push(`alert ${label}: duplicate alert name`);
+    seenNames.add(label);
+    if (alert?.enabled !== false) errors.push(`alert ${label}: must ship with enabled: false`);
+    if (!Array.isArray(alert?.destinations) || alert.destinations.length === 0
+        || alert.destinations.some(d => d !== 'REPLACE_WITH_LOCAL_DESTINATION')) {
+      errors.push(`alert ${label}: destinations must only contain REPLACE_WITH_LOCAL_DESTINATION`);
+    }
+    if (!Number.isFinite(alert?.trigger_condition?.threshold) || alert.trigger_condition.threshold < 1) {
+      errors.push(`alert ${label}: trigger_condition.threshold must be >= 1`);
+    }
+    const sql = alert?.query_condition?.sql;
+    if (typeof sql !== 'string' || !sql.trim()) {
+      errors.push(`alert ${label}: missing SQL query`);
+      continue;
+    }
+    if (/\bSELECT\s+\*/i.test(sql)) errors.push(`alert ${label}: SELECT * is forbidden in OpenObserve alerts`);
+    if (/\bUNION\b/i.test(sql)) errors.push(`alert ${label}: UNION/UNION ALL is forbidden; use one single query per alert`);
+    const eventNames = extractSqlEventNames(sql);
+    if (eventNames.length === 0) errors.push(`alert ${label}: SQL must filter on at least one explicit event_name`);
+    for (const eventName of eventNames) {
+      if (!liveEvents.has(eventName)) {
+        errors.push(`alert ${label}: references unwired event_name "${eventName}"`);
+      }
+    }
+    for (const column of extractSqlColumns(sql)) {
+      if (!ALLOWED_SQL_COLUMNS.has(column)) {
+        errors.push(`alert ${label}: references un-allowlisted SQL column "${column}"`);
+      }
+    }
+  }
+  return errors;
+}
 /**
  * @typedef {{ id: string, component: string, kind: string, source: string }} Point
  * @typedef {{ type: 'span' | 'counter' | 'log', name: string, attributes?: Record<string, string | number | boolean> }} Signal
@@ -1372,6 +1486,8 @@ export async function run({ env = process.env } = {}) {
     errors.push(`downgrade baseline: ${error instanceof Error ? error.message : String(error)}`);
   }
   errors.push(...checkDowngrades(base.manifest, manifest, points));
+  const alerts = JSON.parse(read(alertsPath));
+  errors.push(...checkAlertProducers(alerts, manifest));
   const receiver = await startReceiver();
   try {
     const results = await verifyCovered(manifest, { env: { OTEL_EXPORTER_OTLP_ENDPOINT: receiver.endpoint }, received: receiver.received });

@@ -8,7 +8,7 @@
     "query_condition": {
       "type": "sql",
       "conditions": null,
-      "sql": "SELECT correlation_id, event_name, duration_ms FROM (SELECT correlation_id, event_name, duration_ms, session_close_confirmed, row_number() OVER (PARTITION BY correlation_id ORDER BY _timestamp DESC) AS seq FROM console WHERE event_name IN ('session.open', 'session.heartbeat', 'session.close')) WHERE seq = 1 AND ((event_name = 'session.close' AND session_close_confirmed = false) OR (event_name <> 'session.close' AND duration_ms > 1800000))",
+      "sql": "SELECT correlation_id, event_name, duration_ms FROM (SELECT correlation_id, event_name, duration_ms, session_close_confirmed, row_number() OVER (PARTITION BY correlation_id ORDER BY _timestamp DESC) AS seq FROM console WHERE service_name = 'console-voice' AND event_name IN ('session.open', 'session.heartbeat', 'session.close')) WHERE seq = 1 AND ((event_name = 'session.close' AND session_close_confirmed = false) OR (event_name <> 'session.close' AND duration_ms > 1800000))",
       "promql": null,
       "promql_condition": null,
       "aggregation": null,
@@ -31,12 +31,12 @@
     ],
     "context_attributes": {},
     "row_template": "",
-    "description": "Latest session heartbeat exceeds 30 minutes, or latest close is unconfirmed. Heartbeat every minute; correlation_id is the voice session ID for session.* events.",
+    "description": "Latest session heartbeat exceeds 30 minutes, or latest close is unconfirmed. Alert History only until a local loopback destination is configured.",
     "enabled": false,
     "tz_offset": 0
   },
   {
-    "name": "sweep_or_sync_two_consecutive_failures",
+    "name": "daily_estimated_voice_spend",
     "org_id": "default",
     "stream_type": "logs",
     "stream_name": "console",
@@ -44,7 +44,7 @@
     "query_condition": {
       "type": "sql",
       "conditions": null,
-      "sql": "SELECT event_name FROM (SELECT event_name, error_class, row_number() OVER (PARTITION BY event_name ORDER BY _timestamp DESC) AS seq FROM console WHERE event_name IN ('pr_sweep.finished', 'linear_sync.finished')) WHERE seq <= 2 GROUP BY event_name HAVING count(*) = 2 AND count(error_class) = 2",
+      "sql": "SELECT sum(cost_usd) AS estimated_usd FROM console WHERE service_name = 'console-voice' AND event_name = 'session.usage' AND date_format(_timestamp, '%Y-%m-%d', 'UTC') = to_char(now(), '%Y-%m-%d') HAVING sum(cost_usd) > 10.0",
       "promql": null,
       "promql_condition": null,
       "aggregation": null,
@@ -67,12 +67,12 @@
     ],
     "context_attributes": {},
     "row_template": "",
-    "description": "The two latest completed runs of the same job both failed. Successful runs must omit error_class; emit exactly one finished event per run.",
+    "description": "UTC calendar-day estimated voice spend exceeds the example USD 10 threshold. Adjust threshold and preview before enabling.",
     "enabled": false,
     "tz_offset": 0
   },
   {
-    "name": "send_spool_stuck_or_orch_error_spike",
+    "name": "voice_routing_target_changed",
     "org_id": "default",
     "stream_type": "logs",
     "stream_name": "console",
@@ -80,7 +80,115 @@
     "query_condition": {
       "type": "sql",
       "conditions": null,
-      "sql": "SELECT 'send_spool_stuck' AS reason, max(spool_oldest_age_s) AS value FROM console WHERE event_name = 'hc.spool' HAVING max(spool_oldest_age_s) > 1800 UNION ALL SELECT 'orch_error_spike' AS reason, count(*) AS value FROM console WHERE event_name = 'orch.error' HAVING count(*) >= 5",
+      "sql": "SELECT count(DISTINCT voice_delivery_target) AS distinct_targets FROM console WHERE service_name = 'console-voice' AND event_name IN ('server.start', 'server.heartbeat') AND voice_delivery_target IS NOT NULL HAVING count(DISTINCT voice_delivery_target) > 1",
+      "promql": null,
+      "promql_condition": null,
+      "aggregation": null,
+      "vrl_function": null,
+      "search_event_type": null,
+      "multi_time_range": []
+    },
+    "trigger_condition": {
+      "period": 60,
+      "operator": ">=",
+      "threshold": 1,
+      "frequency": 1,
+      "frequency_type": "minutes",
+      "cron": "",
+      "silence": 30,
+      "timezone": "UTC"
+    },
+    "destinations": [
+      "REPLACE_WITH_LOCAL_DESTINATION"
+    ],
+    "context_attributes": {},
+    "row_template": "",
+    "description": "Voice delivery target drifted across restarts or heartbeats within the last 60 minutes.",
+    "enabled": false,
+    "tz_offset": 0
+  },
+  {
+    "name": "voice_routing_target_wrong",
+    "org_id": "default",
+    "stream_type": "logs",
+    "stream_name": "console",
+    "is_real_time": false,
+    "query_condition": {
+      "type": "sql",
+      "conditions": null,
+      "sql": "SELECT voice_mode, voice_delivery_target FROM (SELECT voice_mode, voice_delivery_target, row_number() OVER (ORDER BY _timestamp DESC) AS seq FROM console WHERE service_name = 'console-voice' AND event_name IN ('server.start', 'server.heartbeat')) WHERE seq = 1 AND voice_mode = 'client' AND voice_delivery_target <> 'secretary'",
+      "promql": null,
+      "promql_condition": null,
+      "aggregation": null,
+      "vrl_function": null,
+      "search_event_type": null,
+      "multi_time_range": []
+    },
+    "trigger_condition": {
+      "period": 60,
+      "operator": ">=",
+      "threshold": 1,
+      "frequency": 1,
+      "frequency_type": "minutes",
+      "cron": "",
+      "silence": 30,
+      "timezone": "UTC"
+    },
+    "destinations": [
+      "REPLACE_WITH_LOCAL_DESTINATION"
+    ],
+    "context_attributes": {},
+    "row_template": "",
+    "description": "Latest client-mode voice server delivery target is not 'secretary'. Confirm expected target before enabling.",
+    "enabled": false,
+    "tz_offset": 0
+  },
+  {
+    "name": "voice_announcer_target_wrong",
+    "org_id": "default",
+    "stream_type": "logs",
+    "stream_name": "console",
+    "is_real_time": false,
+    "query_condition": {
+      "type": "sql",
+      "conditions": null,
+      "sql": "SELECT voice_mode, voice_announcer_target FROM (SELECT voice_mode, voice_announcer_target, row_number() OVER (ORDER BY _timestamp DESC) AS seq FROM console WHERE service_name = 'console-voice' AND event_name IN ('server.start', 'server.heartbeat') AND voice_announcer_target IS NOT NULL) WHERE seq = 1 AND voice_mode = 'client' AND voice_announcer_target <> 'orch'",
+      "promql": null,
+      "promql_condition": null,
+      "aggregation": null,
+      "vrl_function": null,
+      "search_event_type": null,
+      "multi_time_range": []
+    },
+    "trigger_condition": {
+      "period": 60,
+      "operator": ">=",
+      "threshold": 1,
+      "frequency": 1,
+      "frequency_type": "minutes",
+      "cron": "",
+      "silence": 30,
+      "timezone": "UTC"
+    },
+    "destinations": [
+      "REPLACE_WITH_LOCAL_DESTINATION"
+    ],
+    "context_attributes": {},
+    "row_template": "",
+    "description": "Latest client-mode BlockedAlerts announcer target (VOICE_BLOCKED_TERMINAL) is not 'orch'. Confirm expected target before enabling.",
+    "enabled": false,
+    "tz_offset": 0
+  },
+  {
+    "name": "voice_announcer_silent_while_orch_blocked",
+    "org_id": "default",
+    "stream_type": "logs",
+    "stream_name": "console",
+    "is_real_time": false,
+    "query_condition": {
+      "type": "sql",
+      "conditions": null,
+      "sql": "SELECT count(*) AS blocked_events FROM console WHERE (service_name = 'console-orch-watcher' AND console_role = 'orchestrator' AND (event_name IN ('orch.dialog.open', 'orch.dialog.heartbeat') OR (event_name = 'orch.state.transition' AND orch_state = 'blocked'))) OR (service_name = 'console-voice' AND event_name IN ('session.open', 'session.heartbeat')) OR (service_name = 'console-voice' AND event_name = 'voice.alert.decision' AND voice_alert_target_kind = 'primary' AND voice_alert_decision IN ('sent', 'deduped')) HAVING sum(CASE WHEN service_name = 'console-orch-watcher' AND console_role = 'orchestrator' AND (event_name IN ('orch.dialog.open', 'orch.dialog.heartbeat') OR (event_name = 'orch.state.transition' AND orch_state = 'blocked')) THEN 1 ELSE 0 END) >= 1 AND sum(CASE WHEN service_name = 'console-voice' AND event_name IN ('session.open', 'session.heartbeat') THEN 1 ELSE 0 END) >= 1 AND sum(CASE WHEN service_name = 'console-voice' AND event_name = 'voice.alert.decision' AND voice_alert_target_kind = 'primary' AND voice_alert_decision IN ('sent', 'deduped') THEN 1 ELSE 0 END) = 0",
       "promql": null,
       "promql_condition": null,
       "aggregation": null,
@@ -95,7 +203,7 @@
       "frequency": 1,
       "frequency_type": "minutes",
       "cron": "",
-      "silence": 30,
+      "silence": 15,
       "timezone": "UTC"
     },
     "destinations": [
@@ -103,12 +211,12 @@
     ],
     "context_attributes": {},
     "row_template": "",
-    "description": "Spool age over 30 minutes or at least 5 orchestrator errors in 5 minutes. Review the spike threshold before enabling.",
+    "description": "Orchestrator is blocked in console-orch-watcher (dialog open/heartbeat or blocked transition) during an active voice session with zero primary voice.alert.decision in ('sent', 'deduped'). Note: if status polling fails during an active block, this alert overlaps with voice_announcer_poll_unavailable. Requires live orch-watch on PR 3 code with OTLP enabled; preview CASE aggregation in OpenObserve v1.2.0 before enabling.",
     "enabled": false,
     "tz_offset": 0
   },
   {
-    "name": "daily_estimated_voice_executor_spend",
+    "name": "voice_announcer_poll_unavailable",
     "org_id": "default",
     "stream_type": "logs",
     "stream_name": "console",
@@ -116,7 +224,79 @@
     "query_condition": {
       "type": "sql",
       "conditions": null,
-      "sql": "SELECT sum(cost_usd) AS estimated_usd FROM console WHERE event_name IN ('session.usage', 'executor.finished') AND date_format(_timestamp, '%Y-%m-%d', 'UTC') = to_char(now(), '%Y-%m-%d') HAVING sum(cost_usd) > 10.0",
+      "sql": "SELECT count(*) AS poll_errors FROM console WHERE service_name = 'console-voice' AND event_name = 'voice.alert.poll' AND voice_alert_decision = 'poll_error' HAVING count(*) >= 3",
+      "promql": null,
+      "promql_condition": null,
+      "aggregation": null,
+      "vrl_function": null,
+      "search_event_type": null,
+      "multi_time_range": []
+    },
+    "trigger_condition": {
+      "period": 5,
+      "operator": ">=",
+      "threshold": 1,
+      "frequency": 1,
+      "frequency_type": "minutes",
+      "cron": "",
+      "silence": 15,
+      "timezone": "UTC"
+    },
+    "destinations": [
+      "REPLACE_WITH_LOCAL_DESTINATION"
+    ],
+    "context_attributes": {},
+    "row_template": "",
+    "description": "BlockedAlerts status polling failed at least 3 times in 5 minutes.",
+    "enabled": false,
+    "tz_offset": 0
+  },
+  {
+    "name": "voice_announcer_notice_dropped",
+    "org_id": "default",
+    "stream_type": "logs",
+    "stream_name": "console",
+    "is_real_time": false,
+    "query_condition": {
+      "type": "sql",
+      "conditions": null,
+      "sql": "SELECT count(*) AS dropped_alerts FROM console WHERE service_name = 'console-voice' AND event_name = 'voice.alert.decision' AND voice_alert_decision = 'dropped' HAVING count(*) >= 1",
+      "promql": null,
+      "promql_condition": null,
+      "aggregation": null,
+      "vrl_function": null,
+      "search_event_type": null,
+      "multi_time_range": []
+    },
+    "trigger_condition": {
+      "period": 15,
+      "operator": ">=",
+      "threshold": 1,
+      "frequency": 1,
+      "frequency_type": "minutes",
+      "cron": "",
+      "silence": 15,
+      "timezone": "UTC"
+    },
+    "destinations": [
+      "REPLACE_WITH_LOCAL_DESTINATION"
+    ],
+    "context_attributes": {},
+    "row_template": "",
+    "description": "At least one blocked alert notice was dropped (bridge_closed, floor_replaced, or speak_failed). Never fires on designed worker exclusions.",
+    "enabled": false,
+    "tz_offset": 0
+  },
+  {
+    "name": "voice_telemetry_export_gap",
+    "org_id": "default",
+    "stream_type": "logs",
+    "stream_name": "console",
+    "is_real_time": false,
+    "query_condition": {
+      "type": "sql",
+      "conditions": null,
+      "sql": "SELECT event_name, CAST((CAST(extract(epoch FROM now()) AS BIGINT) * 1000000 - _timestamp) / 1000000 AS BIGINT) AS gap_seconds FROM (SELECT event_name, _timestamp, row_number() OVER (ORDER BY _timestamp DESC) AS seq FROM console WHERE service_name = 'console-voice' AND event_name IN ('server.start', 'server.heartbeat', 'server.stop')) WHERE seq = 1 AND event_name <> 'server.stop' AND (CAST(extract(epoch FROM now()) AS BIGINT) * 1000000 - _timestamp) > 300000000",
       "promql": null,
       "promql_condition": null,
       "aggregation": null,
@@ -139,7 +319,115 @@
     ],
     "context_attributes": {},
     "row_template": "",
-    "description": "UTC calendar-day estimated voice plus executor spend exceeds the example USD 10 threshold. Replace the threshold before enabling; usage events must contain increments, not cumulative totals.",
+    "description": "No voice server heartbeat for >5 minutes without a clean server.stop. Gate: verify now()/_timestamp microsecond arithmetic in OpenObserve v1.2.0 SQL Preview before enabling.",
+    "enabled": false,
+    "tz_offset": 0
+  },
+  {
+    "name": "voice_duplicate_spoken_reply",
+    "org_id": "default",
+    "stream_type": "logs",
+    "stream_name": "console",
+    "is_real_time": false,
+    "query_condition": {
+      "type": "sql",
+      "conditions": null,
+      "sql": "SELECT voice_request_id, count(*) AS substantive_spoken_count FROM console WHERE service_name = 'console-voice' AND event_name = 'reply.spoken' AND voice_request_id IS NOT NULL AND (voice_reply_kind IN ('answer', 'update') OR (voice_reply_kind = 'receipt' AND output_bytes > 160)) GROUP BY voice_request_id HAVING count(*) >= 2",
+      "promql": null,
+      "promql_condition": null,
+      "aggregation": null,
+      "vrl_function": null,
+      "search_event_type": null,
+      "multi_time_range": []
+    },
+    "trigger_condition": {
+      "period": 15,
+      "operator": ">=",
+      "threshold": 1,
+      "frequency": 1,
+      "frequency_type": "minutes",
+      "cron": "",
+      "silence": 15,
+      "timezone": "UTC"
+    },
+    "destinations": [
+      "REPLACE_WITH_LOCAL_DESTINATION"
+    ],
+    "context_attributes": {},
+    "row_template": "",
+    "description": "Two or more substantive spoken replies (answers, updates, or verbose receipts >160 B) emitted for the same voice_request_id. Calibrate the 160 B receipt threshold against live inbox.jsonl before enabling.",
+    "enabled": false,
+    "tz_offset": 0
+  },
+  {
+    "name": "voice_speaker_self_answer",
+    "org_id": "default",
+    "stream_type": "logs",
+    "stream_name": "console",
+    "is_real_time": false,
+    "query_condition": {
+      "type": "sql",
+      "conditions": null,
+      "sql": "SELECT voice_session_id, voice_request_id, count(*) AS self_answers FROM console WHERE service_name = 'console-voice' AND event_name = 'voice.speaker_unprompted' GROUP BY voice_session_id, voice_request_id HAVING count(*) >= 1",
+      "promql": null,
+      "promql_condition": null,
+      "aggregation": null,
+      "vrl_function": null,
+      "search_event_type": null,
+      "multi_time_range": []
+    },
+    "trigger_condition": {
+      "period": 15,
+      "operator": ">=",
+      "threshold": 1,
+      "frequency": 1,
+      "frequency_type": "minutes",
+      "cron": "",
+      "silence": 15,
+      "timezone": "UTC"
+    },
+    "destinations": [
+      "REPLACE_WITH_LOCAL_DESTINATION"
+    ],
+    "context_attributes": {},
+    "row_template": "",
+    "description": "GPT-Live spoke an unprompted >6-word turn while a delegation was active with no new user turn (F3 narrowed).",
+    "enabled": false,
+    "tz_offset": 0
+  },
+  {
+    "name": "voice_escalation_latency_high",
+    "org_id": "default",
+    "stream_type": "logs",
+    "stream_name": "console",
+    "is_real_time": false,
+    "query_condition": {
+      "type": "sql",
+      "conditions": null,
+      "sql": "SELECT voice_request_id, escalation_dispatch_ms, orch_work_ms, secretary_return_ms, escalation_e2e_ms FROM console WHERE service_name = 'console-voice' AND event_name = 'escalation.completed' AND (escalation_e2e_ms > 120000 OR secretary_return_ms > 15000 OR escalation_dispatch_ms > 20000)",
+      "promql": null,
+      "promql_condition": null,
+      "aggregation": null,
+      "vrl_function": null,
+      "search_event_type": null,
+      "multi_time_range": []
+    },
+    "trigger_condition": {
+      "period": 15,
+      "operator": ">=",
+      "threshold": 1,
+      "frequency": 1,
+      "frequency_type": "minutes",
+      "cron": "",
+      "silence": 15,
+      "timezone": "UTC"
+    },
+    "destinations": [
+      "REPLACE_WITH_LOCAL_DESTINATION"
+    ],
+    "context_attributes": {},
+    "row_template": "",
+    "description": "Voice escalation exceeded latency budget (e2e > 120 s, secretary return > 15 s, or dispatch > 20 s).",
     "enabled": false,
     "tz_offset": 0
   }
