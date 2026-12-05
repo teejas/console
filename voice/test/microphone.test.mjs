@@ -187,3 +187,31 @@ test('a hung replaceTrack is bounded, stops its candidate, and leaves the call o
   f.time.advance(10000);await flush();assert.equal(await changing,false);assert.equal(candidate.readyState,'ended');assert.equal(f.current.pc,peer);assert.match(f.notices.at(-1),/Mic lost/);
   pending.resolve();await flush();
 });
+
+
+test('a timed-out replace that succeeds late gets one fresh retry and restores the preferred live input',async()=>{
+  const f=fixture({muted:true});await f.start();const peer=f.current.pc,pending=deferred();f.sender.next=()=>pending.promise;
+  const changing=f.capture.select('usb');await flush();const expired=f.current.micCandidate.getAudioTracks()[0];
+  f.time.advance(10000);await flush();assert.equal(await changing,false);assert.equal(expired.readyState,'ended');
+  pending.resolve();await f.settle();
+  assert.equal(f.calls.length,3);assert.equal(f.replacements.length,2);assert.equal(f.sender.track.id,'usb');assert.equal(f.sender.track.readyState,'live');
+  assert.equal(f.sender.track.enabled,false);assert.equal(f.current.mic.getAudioTracks()[0],f.sender.track);assert.equal(f.current.pc,peer);
+});
+test('the late-completion retry is not repeated if its own replace also times out',async()=>{
+  const f=fixture();await f.start();const first=deferred(),second=deferred();f.sender.next=()=>first.promise;
+  const changing=f.capture.select('usb');await flush();f.time.advance(10000);await flush();await changing;
+  f.sender.next=()=>second.promise;first.resolve();await flush();const retry=f.capture.serial;
+  f.time.advance(10000);await flush();await retry;second.resolve();await f.settle();
+  assert.equal(f.calls.length,3);assert.equal(f.replacements.length,2);assert.match(f.notices.at(-1),/Mic lost/);
+});
+test('a late old replace repairs the latest preference instead of reviving an older selection',async()=>{
+  const f=fixture();await f.start();const pending=deferred();f.sender.next=()=>pending.promise;
+  const changing=f.capture.select('usb');await flush();f.time.advance(10000);await flush();await changing;
+  await f.capture.select('builtin');pending.resolve();await f.settle();
+  assert.equal(f.sender.track.id,'builtin');assert.equal(f.sender.track.readyState,'live');assert.equal(f.calls.at(-1).audio.deviceId.exact,'builtin');
+});
+test('disconnect prevents the late replace completion from starting another acquisition',async()=>{
+  const f=fixture();await f.start();const pending=deferred();f.sender.next=()=>pending.promise;
+  const changing=f.capture.select('usb');await flush();f.time.advance(10000);await flush();await changing;
+  f.disconnect();pending.resolve();await f.settle();assert.equal(f.calls.length,2);assert.equal(f.replacements.length,1);
+});

@@ -86,7 +86,9 @@ An ended track or a source `mute` lasting five continuous seconds while the mic
 is live triggers one automatic reacquisition. Intentional PTT muting does not
 count as a source failure. A device/selection change starts a new recovery budget;
 otherwise there is one automatic retry per call. Live capture and track-replacement
-operations each have a ten-second deadline; late captures are stopped. If recovery or replacement
+operations each have a ten-second deadline; late captures are stopped. A timed-out
+replacement that later succeeds receives one fresh, bounded retry using the
+latest preference, only if its stale track is still on the active sender. If recovery or replacement
 fails, a persistent **Mic lost** notice asks the user to select another input or
 reconnect. These checks rely on browser track/device events; they do not infer
 capture failure from ordinary quiet audio.

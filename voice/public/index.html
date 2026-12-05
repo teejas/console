@@ -926,7 +926,16 @@ class MicrophoneCapture {
       return await Promise.race([Promise.resolve(work).then(value => { if (abandoned) onLate(value); return value; }), interrupted]);
     } finally { this.clearTimer(timer); current.micWaiters.delete(cancel); }
   }
-  swap(current, notice) {
+  retryLateReplacement(current, sender, expiredTrack) {
+    const pending = this.serial;
+    void pending.then(() => {
+      if (!this.valid(current) || current.micSender !== sender) return;
+      // Let any newer selection finish first; repair only a stale sender track.
+      if (this.serial !== pending) { this.retryLateReplacement(current, sender, expiredTrack); return; }
+      if (sender.track === expiredTrack) void this.swap(current, 'Microphone recovered after a delayed switch.', false);
+    }, () => {});
+  }
+  swap(current, notice, allowLateRetry = true) {
     const revision = current.micRevision = (current.micRevision || 0) + 1;
     for (const cancel of current.micWaiters || []) cancel();
     const selection = this.selectionRevision;
@@ -940,7 +949,10 @@ class MicrophoneCapture {
         if (!track || track.readyState === 'ended' || !current.micSender?.replaceTrack) throw new Error('Capture unavailable');
         for (const candidate of opened.stream.getAudioTracks()) candidate.enabled = !current.muted;
         current.micCandidate = opened.stream;
-        await this.waitForCapture(current, current.micSender.replaceTrack(track));
+        const sender = current.micSender;
+        await this.waitForCapture(current, sender.replaceTrack(track), () => {
+          if (allowLateRetry) this.retryLateReplacement(current, sender, track);
+        });
         if (!this.valid(current)) { this.stop(opened.stream); return false; }
         this.adopt(current, opened);
         if (revision === current.micRevision) this.onNotice(opened.fallback ? 'Selected microphone unavailable. Using System default.' : notice);
