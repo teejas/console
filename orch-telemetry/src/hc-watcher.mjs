@@ -7,6 +7,8 @@ import { MANAGED_ROLES, SCREEN_POLL_MS, STARTUP_WINDOW_MAX_MS, stateOf, harnessO
 import { validReportMessage } from './report-schema.mjs';
 import { drainReceipts } from './report-queue.mjs';
 import { safeKey, workerAlert } from './alert-router.mjs';
+import { MAX_CANVAS_PENDING, MAX_CANVAS_SEEN, SpoolError, normalizeSpoolState,
+  pruneCanvasState, spoolKind, validateCanvasSpoolItem } from './canvas-spool.mjs';
 
 export const noopTelemetry = { log() {}, count() {}, span() {} };
 const reportStat = file => { try { const s = statSync(file); return s.isFile() && s.size > 0 ? s.mtimeMs : 0; } catch { return 0; } };
@@ -37,21 +39,41 @@ export function localCommandTokens(command) {
 
 export class HcWatcher {
   constructor({ store, router, now = Date.now, readScreen = async () => '', telemetry = noopTelemetry, receiptLog = undefined,
+    persistState = writePrivateJson, notifyCanvasStatus = async () => {},
     // Safe NB1 default until a harness has passed the trusted no-prompt probe.
     startupWithoutTask = [], retryMode = 'B', sendIdle = null, readOrch = null, modeAValidated = false, modeAStillValid = () => modeAValidated }) {
     if (retryMode === 'A' && (!modeAValidated || !sendIdle || !readOrch)) throw new Error('mode_a_requires_probe');
-    Object.assign(this, { store, router, now, readScreen, telemetry, receiptLog, startupWithoutTask, retryMode, sendIdle, readOrch, modeAStillValid });
+    Object.assign(this, { store, router, now, readScreen, telemetry, receiptLog, persistState, notifyCanvasStatus, startupWithoutTask, retryMode, sendIdle, readOrch, modeAStillValid });
     this.file = path.join(store.dir, 'watcher-state.json');
-    this.saved = readPrivateJson(this.file, { spool: [], activeOrchBlockedIncident: null, blockedPendingSince: null, episodes: {} });
+    this.saved = normalizeSpoolState(readPrivateJson(this.file, { spool: [], activeOrchBlockedIncident: null, blockedPendingSince: null, episodes: {} }));
     this.saved.episodes ??= {};
     this.rows = new Map(); this.workers = new Map(); this.connected = false; this.lastHcHeartbeatMs = null;
     this.lastPruneMs = -Infinity; this.lastHeartbeatWriteMs = -Infinity; this.lastAccountingMs = now(); this.idleSince = null;
     this.syncFlag();
   }
-  save() {
-    const serialized = JSON.stringify(this.saved);
-    if (serialized !== this.lastSaved) { writePrivateJson(this.file, this.saved); this.lastSaved = serialized; }
-    this.syncFlag();
+  commitSaved(next) {
+    const serialized = JSON.stringify(next);
+    if (serialized !== this.lastSaved) {
+      try { this.persistState(this.file, next); } catch { throw new SpoolError(503, 'unavailable'); }
+      this.lastSaved = serialized;
+    }
+    this.saved = next;
+    // The durable item is accepted even if a flag write fails; the next tick retries it.
+    try { this.syncFlag(); } catch { this.safeLog('spool.flag_failed'); }
+  }
+  save() { this.commitSaved(this.saved); }
+  safeLog(event) { try { this.telemetry.log(event); } catch {} }
+  canvasCallbacks(events) {
+    for (const { item, status } of events) {
+      void Promise.resolve().then(() => this.notifyCanvasStatus(item, status))
+        .catch(() => { this.safeLog('canvas.callback_failed'); });
+    }
+  }
+  expireCanvas() {
+    if (!this.saved.canvasSeenIds.some(entry => entry.expiresAtMs <= this.now())
+        && !this.saved.spool.some(item => spoolKind(item) === 'canvas_action' && item.expiresAtMs <= this.now())) return;
+    const next = structuredClone(this.saved), events = pruneCanvasState(next, this.now());
+    this.commitSaved(next); this.canvasCallbacks(events);
   }
   syncFlag() {
     const flag = path.join(this.store.dir, 'spool.flag');
@@ -109,28 +131,73 @@ export class HcWatcher {
       current.ackedAtMs = this.now(); current.ackedReportMtimeMs = Math.max(current.reportMtimeMs ?? 0, reportStat(current.reportPath));
       current.pendingSinceMs = null; current.ackSource = source; current.closed ||= closed;
     });
-    this.saved.spool = this.saved.spool.filter(item => item.taskId !== id); this.save();
+    this.saved.spool = this.saved.spool.filter(item => spoolKind(item) !== 'worker_report' || item.taskId !== id); this.save();
     return task;
   }
-  enqueue({ taskId, source, target = 'orch', message }) {
+  enqueue(body) {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('invalid_spool_item');
+    if (body.kind === 'canvas_action') return this.enqueueCanvas(body);
+    if (!body || ![undefined, 'worker_report'].includes(body.kind)) throw new Error('invalid_spool_item');
+    const { taskId, source, target = 'orch', message } = body;
     const task = this.store.get(taskId);
     if (!task || task.closed || source !== task.terminal || target !== 'orch'
         || !validReportMessage(message)) throw new Error('invalid_spool_item');
-    if (!this.saved.spool.some(item => item.taskId === taskId)) {
-      this.saved.spool.push({ taskId, source, target, message, createdAtMs: this.now(), attempts: 0, nextAttemptMs: this.now() });
+    if (!this.saved.spool.some(item => spoolKind(item) === 'worker_report' && item.taskId === taskId)) {
+      this.saved.spool.push({ kind: 'worker_report', taskId, source, target, message, createdAtMs: this.now(), attempts: 0, nextAttemptMs: this.now() });
       this.telemetry.log('hc.send_refused', { 'task.id': taskId }); this.save();
     }
   }
+  enqueueCanvas(body) {
+    const input = validateCanvasSpoolItem(body), now = this.now();
+    const next = structuredClone(this.saved), events = pruneCanvasState(next, now);
+    if (next.canvasSeenIds.some(entry => entry.actionId === input.actionId)) throw new SpoolError(409, 'duplicate');
+    if (next.canvasSeenIds.length >= MAX_CANVAS_SEEN) {
+      const earliest = Math.min(...next.canvasSeenIds.map(entry => entry.expiresAtMs));
+      throw new SpoolError(429, 'dedupe_capacity', Math.max(1, Math.ceil((earliest - now) / 1000)));
+    }
+    const canvas = next.spool.filter(item => spoolKind(item) === 'canvas_action');
+    const previous = canvas.find(item => item.dedupeKey === input.dedupeKey);
+    if (previous?.leaseUntilMs > now) throw new SpoolError(409, 'item_leased');
+    if (!previous && canvas.length >= MAX_CANVAS_PENDING) {
+      const earliest = Math.min(...canvas.map(item => item.expiresAtMs));
+      throw new SpoolError(429, 'spool_full', Math.max(1, Math.ceil((earliest - now) / 1000)));
+    }
+    if (previous) {
+      next.spool = next.spool.filter(item => item !== previous);
+      events.push({ item: previous, status: 'superseded' });
+    }
+    const item = { ...input, createdAtMs: now, expiresAtMs: now + input.ttlMs };
+    next.spool.push(item);
+    next.canvasSeenIds.push({ actionId: item.actionId, expiresAtMs: item.expiresAtMs });
+    this.commitSaved(next); this.canvasCallbacks(events);
+    return { ok: true, actionId: item.actionId, status: 'queued', ...(previous ? { supersededId: previous.actionId } : {}) };
+  }
   claim() {
-    // A durable lease is redeliverable after timeout: a hook dying after the HTTP
-    // response must not permanently drain the spool. Confirmation acks the lease.
-    const items = this.saved.spool.filter(item => !item.leaseUntilMs || item.leaseUntilMs <= this.now()).slice(0, 10);
+    // Lease both kinds durably; Mode A leaves worker reports for its existing sender.
+    const next = structuredClone(this.saved), events = pruneCanvasState(next, this.now());
+    const items = next.spool.filter(item => (this.retryMode === 'B' || spoolKind(item) === 'canvas_action')
+      && (!item.leaseUntilMs || item.leaseUntilMs <= this.now())).slice(0, 10);
     for (const item of items) item.leaseUntilMs = this.now() + 30_000;
-    this.save(); return items.map(({ taskId, source, message }) => ({ taskId, source, message }));
+    this.commitSaved(next); this.canvasCallbacks(events);
+    return items.map(item => spoolKind(item) === 'canvas_action'
+      ? { kind: 'canvas_action', actionId: item.actionId, canvasId: item.canvasId, source: item.source, message: item.message }
+      : { kind: 'worker_report', taskId: item.taskId, source: item.source, message: item.message });
   }
   hook(input) {
-    if (input.kind === 'confirm_claim' && Array.isArray(input.taskIds)) {
-      for (const id of input.taskIds) if (this.saved.spool.some(item => item.taskId === id && item.leaseUntilMs > this.now())) this.ack(id, 'hook_read');
+    if (input.kind === 'confirm_claim') {
+      if ((input.taskIds !== undefined && !Array.isArray(input.taskIds))
+          || (input.itemIds !== undefined && !Array.isArray(input.itemIds))) throw new SpoolError(400, 'invalid_request');
+      for (const id of input.taskIds ?? []) {
+        if (this.saved.spool.some(item => spoolKind(item) === 'worker_report' && item.taskId === id
+            && item.leaseUntilMs > this.now())) this.ack(id, 'hook_read');
+      }
+      const next = structuredClone(this.saved), events = pruneCanvasState(next, this.now());
+      const ids = new Set(input.itemIds ?? []);
+      next.spool = next.spool.filter(item => {
+        if (spoolKind(item) !== 'canvas_action' || !ids.has(item.actionId) || !(item.leaseUntilMs > this.now())) return true;
+        events.push({ item, status: 'delivered' }); return false;
+      });
+      this.commitSaved(next); this.canvasCallbacks(events);
     } else if (input.kind === 'read_report' && typeof input.path === 'string') {
       for (const task of this.store.list()) if (!task.closed && input.path === task.reportPath) this.ack(task.id, 'hook_read');
     } else if (input.kind === 'bash_access') {
@@ -217,19 +284,25 @@ export class HcWatcher {
   async retry() {
     if (this.retryMode === 'A' && !this.modeAStillValid()) { this.retryMode = 'B'; return; }
     if (this.retryMode !== 'A' || this.idleSince == null || this.now() - this.idleSince < 5000) return;
-    for (const item of [...this.saved.spool]) {
+    for (const item of this.saved.spool.filter(item => spoolKind(item) === 'worker_report')) {
       if (item.nextAttemptMs > this.now()) continue;
       const status = await this.readOrch();
-      if (status.state !== 'idle' || status.dialog || status.draft) return;
+      if (this.retryMode !== 'A' || status.state !== 'idle' || status.dialog || status.draft) return;
+      if (!this.saved.spool.some(current => spoolKind(current) === 'worker_report' && current.taskId === item.taskId)) continue;
       try { await this.sendIdle(item.message); this.ack(item.taskId, 'hc_send_delivered'); }
       catch {
-        item.nextAttemptMs = this.now() + [10_000, 30_000, 60_000][Math.min(item.attempts++, 2)]; this.save();
+        // Canvas transactions can replace saved while a worker send is awaiting I/O.
+        const current = this.saved.spool.find(entry => spoolKind(entry) === 'worker_report' && entry.taskId === item.taskId);
+        if (!current) continue;
+        current.nextAttemptMs = this.now() + [10_000, 30_000, 60_000][Math.min(current.attempts++, 2)]; this.save();
       }
     }
   }
   async tick() {
     drainReceipts(this, { log: this.receiptLog });
+    this.expireCanvas();
     this.saved.spool = this.saved.spool.filter(item => {
+      if (spoolKind(item) === 'canvas_action') return true;
       const task = this.store.get(item.taskId);
       return task && !task.closed && !(task.ackedAtMs >= item.createdAtMs && task.pendingSinceMs == null);
     });
@@ -240,7 +313,7 @@ export class HcWatcher {
     for (let i = 0; i < workers.length; i += 2) desired.push(...(await Promise.all(workers.slice(i, i + 2).map(worker => this.pollWorker(worker)))).flat());
     const orch = this.orch();
     const tasks = this.store.list().filter(task => !task.closed && task.pendingSinceMs != null);
-    const ids = [...new Set([...tasks.map(task => task.id), ...this.saved.spool.map(item => item.taskId)])];
+    const ids = [...new Set([...tasks.map(task => task.id), ...this.saved.spool.filter(item => spoolKind(item) === 'worker_report').map(item => item.taskId)])];
     if (ids.length && orch?.status?.state === 'blocked') this.saved.blockedPendingSince ??= this.now();
     else this.saved.blockedPendingSince = null;
     if (!this.saved.activeOrchBlockedIncident && this.saved.blockedPendingSince != null
@@ -257,7 +330,7 @@ export class HcWatcher {
         if (MANAGED_ROLES.includes(row?.labels?.role) && quietStates.has(row.status?.state)
             && this.now() - task.pendingSinceMs >= 300_000) desired.push(workerAlert('unacked_report', row, `unacked_report:${task.id}`));
       }
-      for (const item of this.saved.spool) if (this.now() - item.createdAtMs >= 300_000) {
+      for (const item of this.saved.spool) if (spoolKind(item) === 'worker_report' && this.now() - item.createdAtMs >= 300_000) {
         const row = this.rows.get(item.source);
         if (row && !desired.some(alert => alert.key === `unacked_report:${item.taskId}`)) desired.push(workerAlert('hc_send_refused', row, `send_refused:${item.taskId}`));
       }

@@ -21,7 +21,7 @@ function temp(t) { const dir = mkdtempSync(path.join(os.tmpdir(), 'orch-io-test-
 
 test('all loopback mutation endpoints reject missing/wrong Bearer token and proxy headers', async t => {
   const calls = [];
-  const watcher = { retryMode: 'B', ack: (...args) => calls.push(args), enqueue: item => calls.push(item), claim: () => [{ taskId: 'tsk_1234abcd', message: 'report' }], hook: body => calls.push(body) };
+  const watcher = { retryMode: 'B', ack: (...args) => calls.push(args), enqueue: item => calls.push(item), claim: () => watcher.retryMode === 'A' ? [] : [{ taskId: 'tsk_1234abcd', message: 'report' }], hook: body => calls.push(body) };
   const server = createWatcherServer({ watcher, token: 'test-token' }); server.listen(0, '127.0.0.1'); await once(server, 'listening');
   t.after(() => { server.closeAllConnections(); server.close(); });
   const url = `http://127.0.0.1:${server.address().port}`;
@@ -38,7 +38,7 @@ test('all loopback mutation endpoints reject missing/wrong Bearer token and prox
   assert.equal((await post('spool-enqueue', { taskId: 'tsk_1234abcd' })).status, 200);
   assert.equal((await post('orch-hook', { kind: 'read_report' })).status, 200);
   assert.equal((await (await post('spool-claim', {})).json()).items.length, 1);
-  watcher.retryMode = 'A'; assert.equal((await post('spool-claim', {})).status, 409);
+  watcher.retryMode = 'A'; assert.deepEqual((await (await post('spool-claim', {})).json()).items, []);
   assert.equal((await post('missing', {})).status, 404);
   assert.equal((await fetch(`${url}/internal/spool-claim`, { headers: { authorization: 'Bearer test-token' } })).status, 405);
   assert.equal((await fetch(`${url}/internal/spool-claim`, { method: 'POST', body: '{', headers: { authorization: 'Bearer test-token' } })).status, 400);

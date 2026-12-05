@@ -5,7 +5,7 @@ export const validReportMessage = message => typeof message === 'string' && Bool
   && Buffer.byteLength(message) <= MAX_REPORT_MESSAGE_BYTES;
 
 export function validateReceipt(receipt) {
-  if (!receipt || Array.isArray(receipt) || !/^tsk_[a-f0-9]{8}$/.test(receipt.taskId)
+  if (!receipt || Array.isArray(receipt) || (receipt.kind !== undefined && receipt.kind !== 'worker_report') || !/^tsk_[a-f0-9]{8}$/.test(receipt.taskId)
       || typeof receipt.source !== 'string' || !terminalPattern.test(receipt.source)
       || (receipt.target != null && receipt.target !== 'orch')
       || (receipt.delivered !== undefined && receipt.delivered !== true)

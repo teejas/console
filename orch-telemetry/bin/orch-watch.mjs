@@ -11,6 +11,7 @@ import { HcClient } from '../src/hc-client.mjs';
 import { AlertRouter } from '../src/alert-router.mjs';
 import { todoitSink, voiceSink } from '../src/sinks.mjs';
 import { createWatcherServer } from '../src/http-server.mjs';
+import { createCanvasStatusNotifier } from '../src/canvas-callback.mjs';
 
 export function modeAProofValid(proof, hcBin, now = Date.now()) {
   try {
@@ -42,6 +43,7 @@ export async function startWatcher({ env = process.env } = {}) {
     // Own the lock before touching shared alert state or the pending-work flag.
     const router = new AlertRouter({ dir, todoit: todoitSink({ hcBin }), osc: text => process.stdout.write(text), notify: voiceSink });
     const watcher = new HcWatcher({ store, router, retryMode, modeAValidated, startupWithoutTask,
+      notifyCanvasStatus: createCanvasStatusNotifier({ tokenFile: env.ORCH_CANVAS_CALLBACK_TOKEN_FILE }),
       modeAStillValid: () => modeAProofValid(readPrivateJson(path.join(dir, 'mode-a-probe.json')), hcBin),
       readScreen: terminal => client.readScreen(terminal), readOrch: () => client.readOrch(), sendIdle: message => client.sendIdle(message) });
     client = new HcClient({ watcher, hcBin });

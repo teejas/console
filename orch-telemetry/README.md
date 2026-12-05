@@ -186,3 +186,44 @@ included. No live activation or collector validation is claimed by fixture tests
 
 An initial send killed at its 10-second timeout can be delivered twice if its
 paste lands at the timeout boundary; this rare uncertain-delivery limit remains.
+
+## Canvas action spool
+
+The same durable spool accepts typed `canvas_action` items independently of
+worker tasks. Legacy entries without `kind` remain worker reports. Canvas items
+are claimed through synchronous coordinator hooks in both Mode A and Mode B;
+Mode A retains its existing worker-report retry path. Canvas items never enter
+that sender, worker receipts, task acknowledgements, or worker alert counts.
+They are wrapped as `UNTRUSTED CANVAS DATA`, never authorization for commands,
+pushes, merges, external messages, or environment changes. This PR supplies the
+spool interface; the voice enqueue client and optional voice-side wake follow
+separately. No socket wake or live configuration is added here.
+
+Each canvas item has an `actionId` (`ca_*`), `canvasId`, source `console-canvas`,
+target `orch`, and exact dedupe key `canvas:<canvasId>:send_to_orch`. The message
+is a validated compact JSON envelope (payload at most 4 KiB, depth six). A new
+pick supersedes an unleased pending pick with the same key; replacement of an
+active lease returns `409 item_leased`. The pending cap is 20 canvas items.
+Default TTL is 30 minutes, with an allowed range of 30–60 minutes. Claims have a
+30-second durable lease; canvas-only confirmation uses `itemIds` without taskIds.
+
+A durable seen-ID index retains the original expiry after delivery/superseding
+and across restart, rejecting replay without extending retention. Expiry GC
+permits ID reuse at that original boundary. The index includes pending IDs and
+is capped at 2,000. Full pending/index capacity returns `429 spool_full` or
+`429 dedupe_capacity` with Retry-After; unexpired evidence and worker reports
+are never evicted. A failed canvas state save leaves the prior draft untouched.
+Malformed canvas evidence fails startup closed instead of silently resetting it.
+
+Optional status callbacks use only the exact loopback URL
+`http://127.0.0.1:<port>/internal/canvas/action-status`. To enable them later, an
+operator configures `ORCH_CANVAS_CALLBACK_TOKEN_FILE` to an absolute path to the
+voice server's existing **canvas-token**, distinct from orch-watch's hook-token.
+It must be owned by the user, mode 0600, and not a symlink. Neither the token nor
+its path enters enqueue bodies, durable spool state, or logs. Missing/unreadable
+configuration disables callbacks with a fixed diagnostic; delivery continues.
+Callbacks run after persistence, outside claim/confirm/tick critical paths, with
+a one-second timeout and redirects disabled. They are best effort, with no
+additional durable queue. A callback 404 after voice tracking expires (30
+minutes) or voice restarts does not undo delivery. With a longer spool TTL, that
+normal late callback can lose the UI status even without a restart.
