@@ -4,6 +4,7 @@ import { writePrivateJson, writePrivateText } from '../../voice/src/private-stat
 import { readPrivateJson } from './task-store.mjs';
 import { MANAGED_ROLES, SCREEN_POLL_MS, STARTUP_WINDOW_MAX_MS, stateOf, harnessOf, quietStates,
   screenHash, startupDialog } from './screen.mjs';
+import { validReportMessage } from './report-schema.mjs';
 import { drainReceipts } from './report-queue.mjs';
 import { safeKey, workerAlert } from './alert-router.mjs';
 
@@ -44,7 +45,7 @@ export class HcWatcher {
     this.saved = readPrivateJson(this.file, { spool: [], activeOrchBlockedIncident: null, blockedPendingSince: null, episodes: {} });
     this.saved.episodes ??= {};
     this.rows = new Map(); this.workers = new Map(); this.connected = false; this.lastHcHeartbeatMs = null;
-    this.lastHeartbeatWriteMs = -Infinity; this.lastAccountingMs = now(); this.idleSince = null;
+    this.lastPruneMs = -Infinity; this.lastHeartbeatWriteMs = -Infinity; this.lastAccountingMs = now(); this.idleSince = null;
     this.syncFlag();
   }
   save() {
@@ -54,8 +55,9 @@ export class HcWatcher {
   }
   syncFlag() {
     const flag = path.join(this.store.dir, 'spool.flag');
-    if (this.saved.spool.length && !existsSync(flag)) writePrivateText(flag, 'pending\n');
-    else if (!this.saved.spool.length && existsSync(flag)) unlinkSync(flag);
+    const pending = this.saved.spool.length || this.store.list().some(task => !task.closed && task.pendingSinceMs != null);
+    if (pending && !existsSync(flag)) writePrivateText(flag, 'pending\n');
+    else if (!pending && existsSync(flag)) unlinkSync(flag);
   }
   observeLiveness() { this.connected = true; this.lastHcHeartbeatMs = this.now(); }
   disconnect() { this.connected = false; }
@@ -113,7 +115,7 @@ export class HcWatcher {
   enqueue({ taskId, source, target = 'orch', message }) {
     const task = this.store.get(taskId);
     if (!task || task.closed || source !== task.terminal || target !== 'orch'
-        || typeof message !== 'string' || !message.trim() || Buffer.byteLength(message) > 16 * 1024) throw new Error('invalid_spool_item');
+        || !validReportMessage(message)) throw new Error('invalid_spool_item');
     if (!this.saved.spool.some(item => item.taskId === taskId)) {
       this.saved.spool.push({ taskId, source, target, message, createdAtMs: this.now(), attempts: 0, nextAttemptMs: this.now() });
       this.telemetry.log('hc.send_refused', { 'task.id': taskId }); this.save();
@@ -124,7 +126,7 @@ export class HcWatcher {
     // response must not permanently drain the spool. Confirmation acks the lease.
     const items = this.saved.spool.filter(item => !item.leaseUntilMs || item.leaseUntilMs <= this.now()).slice(0, 10);
     for (const item of items) item.leaseUntilMs = this.now() + 30_000;
-    this.save(); return items.map(({ taskId, message }) => ({ taskId, message }));
+    this.save(); return items.map(({ taskId, source, message }) => ({ taskId, source, message }));
   }
   hook(input) {
     if (input.kind === 'confirm_claim' && Array.isArray(input.taskIds)) {
@@ -176,6 +178,7 @@ export class HcWatcher {
     const startup = this.startup(worker, harness), active = task && task.pendingSinceMs == null
       && (task.ackedAtMs == null ? !(task.reportMtimeMs >= task.dispatchStartedAtMs)
         : task.lastWorkStartMs > task.ackedAtMs && task.reportMtimeMs <= task.ackedReportMtimeMs);
+    if (!startup && !active && !worker.block) { worker.hash = null; worker.stamp = null; worker.lastChangeMs = this.now(); }
     if ((startup || active || (worker.block && !['unknown', 'blocked'].includes(stateOf(row)))) && this.now() - worker.lastPollMs >= SCREEN_POLL_MS) {
       worker.lastPollMs = this.now();
       try {
@@ -184,14 +187,17 @@ export class HcWatcher {
         const stamp = `${task?.reportMtimeMs ?? 0}:${worktreeStamp(task?.worktree)}`;
         if (hash !== worker.hash || stamp !== worker.stamp) worker.lastChangeMs = this.now();
         worker.hash = hash; worker.stamp = stamp;
+        const matched = startup ? startupDialog(text, harness) : null;
         if (startup) {
-          const kind = startupDialog(text, harness);
+          const kind = matched;
           const launch = task?.dispatchStartedAtMs ?? worker.firstSeenAtMs;
           const genericArmed = Boolean(active) || this.startupWithoutTask.includes(harness);
           if (kind || (genericArmed && this.now() - launch > 120_000 && this.now() - worker.lastChangeMs > 120_000)) {
             worker.block ??= { since: this.now(), kind: kind ?? 'unknown', immediate: true, hash };
           }
         }
+        if (worker.block?.immediate && ['trust_prompt', 'confirm_prompt'].includes(worker.block.kind)
+            && row.status?.state !== 'blocked' && !matched && hash !== worker.block.hash) worker.block = null;
         if (worker.block && !['unknown', 'blocked'].includes(stateOf(row)) && hash !== worker.block.hash) worker.block = null;
       } catch { /* Screen read errors never become screen contents or alerts. */ }
     }
@@ -203,8 +209,7 @@ export class HcWatcher {
     }
     const timeout = Number(row.labels?.stall_timeout_s);
     const stallMs = Number.isFinite(timeout) && timeout > 0 ? timeout * 1000 : harness === 'shell' ? 600_000 : 900_000;
-    if (!worker.block && !quietStates.has(row.status?.state) && (stateOf(row) !== 'unknown' || active)
-        && (active || stateOf(row) !== 'unknown') && worker.hash && this.now() - worker.lastChangeMs >= stallMs) {
+    if (active && !worker.block && !quietStates.has(row.status?.state) && worker.hash && this.now() - worker.lastChangeMs >= stallMs) {
       alerts.push(workerAlert('stalled_run_no_output', row, `stalled:${safeKey(row.address)}:${worker.lastChangeMs}`));
     }
     return alerts;
@@ -271,6 +276,9 @@ export class HcWatcher {
       writePrivateJson(path.join(this.store.dir, 'watcher-heartbeat.json'), { updated_at_ms: this.now(), pid: process.pid,
         hc_connected: true, last_hc_heartbeat_ms: this.lastHcHeartbeatMs });
       this.lastHeartbeatWriteMs = this.now();
+    }
+    if (this.now() - this.lastPruneMs >= 3_600_000) {
+      this.store.prune(); this.lastPruneMs = this.now();
     }
     return desired;
   }

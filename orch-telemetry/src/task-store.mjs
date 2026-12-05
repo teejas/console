@@ -1,24 +1,26 @@
 import { randomBytes, createHash } from 'node:crypto';
-import { existsSync, lstatSync, readFileSync, readdirSync, mkdirSync, rmdirSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, readdirSync, renameSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { acquireProcessLock } from './process-lock.mjs';
 import { ensureStateDirectory, writePrivateJson } from '../../voice/src/private-state.mjs';
 
 export const taskIdPattern = /^tsk_[a-f0-9]{8}$/;
 export const stateDirectory = (env = process.env) => env.ORCH_WATCH_STATE_DIR || path.join(os.homedir(), '.local/state/console-orch');
 export const branchHash = branch => `br_${createHash('sha256').update(branch).digest('hex').slice(0, 12)}`;
 
-export function readPrivateJson(file, fallback = null) {
+export function readPrivateJson(file, fallback = null, { maxBytes = Infinity } = {}) {
   if (!existsSync(file)) return fallback;
   const stat = lstatSync(file);
   if (!stat.isFile() || stat.uid !== process.getuid() || (stat.mode & 0o077)) throw new Error('insecure_state_file');
+  if (stat.size > maxBytes) throw new Error('state_file_too_large');
   return JSON.parse(readFileSync(file, 'utf8'));
 }
 
 export class TaskStore {
   constructor(dir = stateDirectory(), { now = Date.now } = {}) {
     this.dir = dir; this.now = now;
-    ensureStateDirectory(dir); ensureStateDirectory(path.join(dir, 'tasks'));
+    ensureStateDirectory(dir); ensureStateDirectory(path.join(dir, 'tasks')); ensureStateDirectory(path.join(dir, 'task-archive'));
   }
   file(id) {
     if (!taskIdPattern.test(id)) throw new Error('invalid_task_id');
@@ -28,15 +30,26 @@ export class TaskStore {
     return readdirSync(path.join(this.dir, 'tasks')).filter(file => /^tsk_[a-f0-9]{8}\.json$/.test(file))
       .map(file => readPrivateJson(path.join(this.dir, 'tasks', file)));
   }
-  get(id) { return readPrivateJson(this.file(id)); }
+  archiveFile(id) { return path.join(this.dir, 'task-archive', path.basename(this.file(id))); }
+  get(id) { return readPrivateJson(this.file(id)) ?? readPrivateJson(this.archiveFile(id)); }
   save(task) { writePrivateJson(this.file(task.id), task); return task; }
   locked(work) {
-    const lock = path.join(this.dir, 'tasks.lock');
-    // Critical sections never span an await. A crashed lock needs inspection;
-    // silently stealing it risks overwriting a concurrent acknowledgement.
-    mkdirSync(lock, { mode: 0o700 });
-    try { return work(); } finally { rmdirSync(lock); }
+    const release = acquireProcessLock(this.dir, 'tasks.lock', { waitMs: 200 });
+    try { return work(); } finally { release(); }
   }
+  prune({ retentionMs = 7 * 86_400_000 } = {}) {
+    return this.locked(() => {
+      let archived = 0;
+      for (const task of this.list()) {
+        if (!task.closed || task.pendingSinceMs != null) continue;
+        const closedAtMs = task.closedAtMs ?? lstatSync(this.file(task.id)).mtimeMs;
+        if (this.now() - closedAtMs < retentionMs) continue;
+        renameSync(this.file(task.id), this.archiveFile(task.id)); archived++;
+      }
+      return { archived };
+    });
+  }
+
   create(input) {
     const { terminal, role, harness, branch = '', reportPath, worktree, briefPath, parentTaskId } = input;
     if (typeof terminal !== 'string' || !/^(?:[A-Za-z0-9_.-]+\/)?[A-Za-z0-9_-]+$/.test(terminal)
@@ -58,8 +71,11 @@ export class TaskStore {
     return this.locked(() => {
       const task = this.get(id);
       if (!task) throw new Error('task_not_found');
-      const before = JSON.stringify(task);
-      fn(task); return JSON.stringify(task) === before ? task : this.save(task);
+      const before = JSON.stringify(task), wasClosed = task.closed;
+      fn(task);
+      if (task.closed && !wasClosed) task.closedAtMs = this.now();
+      if (JSON.stringify(task) !== before) writePrivateJson(existsSync(this.file(id)) ? this.file(id) : this.archiveFile(id), task);
+      return task;
     });
   }
 }

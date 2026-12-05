@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, readFileSync, rmSync, statSync, utimesSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, rmSync, statSync, utimesSync, existsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { TaskStore, readPrivateJson } from '../src/task-store.mjs';
@@ -230,4 +230,24 @@ test('private task IDs, parent trace, permissions, and normalized spinner hashin
   assert.equal(a.traceId, b.traceId); assert.equal(statSync(f.store.file(a.id)).mode & 0o777, 0o600);
   assert.equal(statSync(f.dir).mode & 0o777, 0o700); assert.throws(() => f.store.file('../outside'));
   assert.equal(screenHash('⠋ running 12s'), screenHash('⠙ running 13s'));
+});
+
+
+test('a matched startup prompt clears on screen advance even if the harness remains unknown', async t => {
+  const f = fixture(t); f.screens.set('t1', capture); f.snapshot(f.row()); await f.advance(20_000);
+  assert.equal(f.calls.add.length, 1);
+  f.screens.set('t1', 'ready for the first task'); await f.advance(20_000);
+  assert.equal(f.calls.complete.length, 1); await f.advance(180_000); assert.equal(f.calls.add.length, 1);
+});
+
+test('closed task hashes cannot produce a stall during a later unassigned working turn', async t => {
+  const f = fixture(t), task = f.register(); f.snapshot(f.row('t1', 'working')); await f.watcher.tick();
+  f.store.update(task.id, task => { task.closed = true; }); await f.advance(1_000_000);
+  assert.equal(f.calls.add.length, 0); assert.equal(f.watcher.workers.get('t1').hash, null);
+});
+
+test('unspooled pending reports raise the local flag so gated Read hooks can still acknowledge them', async t => {
+  const f = fixture(t), task = f.register(); f.snapshot(f.row('t1', 'done')); f.report(task.id); await f.watcher.tick();
+  const flag = path.join(f.dir, 'spool.flag'); assert.equal(f.watcher.saved.spool.length, 0); assert.ok(existsSync(flag));
+  f.watcher.hook({ kind: 'read_report', path: task.reportPath }); assert.equal(existsSync(flag), false);
 });

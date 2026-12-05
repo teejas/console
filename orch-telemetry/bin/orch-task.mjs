@@ -12,6 +12,7 @@ export function orchTask(args, { store = new TaskStore() } = {}) {
     return store.create({ terminal: values.terminal, role: values.role, harness: values.harness, branch: values.branch,
       reportPath: values.report, worktree: values.worktree, briefPath: values.brief, parentTaskId: values.parent });
   }
+  if (command === 'prune' && !rest.length) return store.prune();
   if (command === 'list' && !rest.length) return store.list();
   if (command === 'ack' && rest.length === 1) return store.update(rest[0], task => {
     task.ackedAtMs = store.now(); task.ackedReportMtimeMs = task.reportMtimeMs ?? 0;
@@ -21,7 +22,7 @@ export function orchTask(args, { store = new TaskStore() } = {}) {
   if (command === 'finish' && rest.length === 2 && ['shipped', 'merged', 'dropped', 'cancelled'].includes(rest[1])) return store.update(rest[0], task => {
     task.closed = true; task.outcome = rest[1]; task.pendingSinceMs = null;
   });
-  throw new Error('usage: orch-task register --terminal T --role R --harness H --report ABS_PATH | list | ack ID | finish ID OUTCOME');
+  throw new Error('usage: orch-task register --terminal T --role R --harness H --report ABS_PATH | list | prune | ack ID | finish ID OUTCOME');
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try { process.stdout.write(`${JSON.stringify(orchTask(process.argv.slice(2)))}\n`); }

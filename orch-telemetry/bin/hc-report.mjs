@@ -2,13 +2,14 @@
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { exec } from '../src/hc-client.mjs';
+import { validReportMessage, terminalPattern } from '../src/report-schema.mjs';
 import { queueReceipt } from '../src/report-queue.mjs';
 import { watcherPost } from '../src/client.mjs';
 
 export async function hcReport(args, { env = process.env, execImpl = exec, post = watcherPost, queue = queueReceipt } = {}) {
   try {
     const { values, positionals } = parseArgs({ args, allowPositionals: true, options: { task: { type: 'string' }, source: { type: 'string' } } });
-    if (!/^tsk_[a-f0-9]{8}$/.test(values.task || '') || !values.source || positionals.length !== 1 || !positionals[0].trim()) return 2;
+    if (!/^tsk_[a-f0-9]{8}$/.test(values.task || '') || !terminalPattern.test(values.source || '') || positionals.length !== 1 || !validReportMessage(positionals[0])) return 2;
     let delivered = false;
     try {
       const result = await execImpl(env.ORCH_HC_BIN || 'hc', ['send', '--json', 'orch', positionals[0]],
@@ -29,5 +30,6 @@ export async function hcReport(args, { env = process.env, execImpl = exec, post 
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   process.exitCode = await hcReport(process.argv.slice(2));
+  if (process.exitCode === 2) process.stderr.write('report_invalid: check task/source and message (maximum 16384 UTF-8 bytes)\n');
   if (process.exitCode === 1) process.stderr.write('report_delivery_unavailable\n');
 }

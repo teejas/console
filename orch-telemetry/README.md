@@ -39,9 +39,14 @@ node orch-telemetry/bin/orch-task.mjs finish tsk_1234abcd shipped
 `register --parent ID` gives a review its parent's trace id and acknowledges the
 parent handoff. A successful `hc-report` acknowledges delivery immediately. A
 refused or uncertain send is spooled and returns 3; exit 1 means neither delivery
-nor a durable local receipt could be confirmed. If the watcher is down, the
-wrapper writes a private receipt for ingestion after restart. Report bodies and
-raw send messages are never printed by the wrapper.
+nor a durable local receipt could be confirmed. Exit 2 rejects invalid input,
+including messages over 16 KiB of UTF-8, before any send or receipt write. If the
+watcher is down, the wrapper writes a private receipt for ingestion after restart. Report bodies and
+raw send messages are never printed by the wrapper. Inbox files are bounded to
+128 KiB and processed independently: corrupt, insecure, oversized, or rejected
+receipts move to the private `report-quarantine/` directory. Later receipts, alert
+evaluation, and heartbeat writes continue. Inspect quarantined receipts locally
+before correcting and requeueing them; their contents never enter diagnostics.
 
 The watcher checks nonempty report mtimes at least every 30 seconds (currently
 once per tick), as well as hc state changes. Delivery acknowledgements come from
@@ -50,7 +55,9 @@ verified coordinator hook, explicit ack/follow-up, review registration, or worke
 closure. A cosmetic same-turn rewrite cannot re-arm delivery. A new work turn
 and a newer report are both required. Terminal closure permanently closes a task.
 Bash read/follow-up recognition intentionally accepts only simple literal commands;
-complex shell commands can use explicit `orch-task ack`.
+complex shell commands can use explicit `orch-task ack`. `spool.flag` denotes
+spooled messages or pending report files; it permits hook Read/Bash acknowledgements
+without making watcher HTTP requests on ordinary turns.
 
 ## Configuration
 
@@ -65,10 +72,18 @@ complex shell commands can use explicit `orch-task ack`.
 | `ORCH_TODOIT_MACHINE` | unset | If set, call todoit through `hc exec --on MACHINE` |
 | `ORCH_WATCH_HEARTBEAT_PATH` | unset | Opt-in hook and voice-server liveness checks |
 
+Closed task files move to `task-archive/` after seven days. The watcher checks
+once per hour; `orch-task prune` runs the same pruning immediately. Active tasks,
+recently closed tasks, and pending reports stay in `tasks/`. Archived IDs remain
+readable for acknowledgements and parent trace lookup without re-reading the
+archive during each tick.
+
 Directories must be owned by the current user and mode 0700; files are atomic
 0600 writes. Existing insecure state is rejected. A second watcher with the same
-state directory cannot start. A crash can leave `watcher.lock` or `tasks.lock`;
-inspect the owning process before removing a stale lock and restarting.
+state directory cannot start. Locks publish a PID and unique owner file atomically.
+A restart reclaims a lock only when the OS reports its owner dead; live owners,
+unknown liveness, and unsafe metadata fail closed. Task mutations retry contention
+for up to 200 ms. Legacy empty locks require inspection before manual removal.
 
 All watcher endpoints require its separate `hook-token` via `loadHookToken`.
 Voice notices reuse `voice/bin/notify.mjs` and the voice server's own token and
@@ -136,6 +151,9 @@ never scanned for harness names.
 
 Screen reads are capped at 60 lines / 128 KiB, with concurrency 2 and a 20-second
 per-worker cadence, for active unreported tasks or a Codex/Claude startup window.
+Stall detection requires a currently active unreported task; closing a task clears
+its stale screen hash. A matched startup episode also clears when its screen
+changes and the prompt no longer matches, even if status remains unknown.
 The 30-minute window begins when its managed role is first observed and resets
 in memory on watcher restart. Resolving an existing block may perform one final
 read after a known state returns. Static-screen startup fallback is conservatively
@@ -147,13 +165,21 @@ trees and symlinks; deeper activity can require an explicit stall timeout label.
 An open coordinator-backlog incident freezes one key until *all* pending work
 drains, across working/blocked flips and partial acknowledgements. Standalone
 dialogs never open one. Mode B reports wait for the next verified coordinator
-hook if the coordinator has no active turn. Claims use a 30-second lease before
+hook if the coordinator has no active turn. Hook context tags each JSON-framed
+report with its source terminal and task ID as untrusted worker data, not
+instructions or authorization. Worker text cannot escape its JSON record via a
+newline or forged delimiter. Claims use a 30-second lease before
 confirmation, allowing recovery if a hook fails before delivery.
 
 An off-call voice notice is not retried at the next call; todoit and Herdr remain
 the durable/desktop surfaces. A null-to-blocked transition can cause one repeat
 spoken notice from existing `BlockedAlerts`, with no extra watcher alert row.
 A hung hc stream stops the heartbeat even if the watcher event loop is alive.
+Healthy voice maintenance performs one startup lookup for a pre-existing stale
+alert, then skips todoit lookups until a stale episode needs recovery.
 If neither coordinator hooks nor the manually started voice server run, there is
 no independent stale watcher detection. No launchd supervision or phone push is
 included. No live activation or collector validation is claimed by fixture tests.
+
+An initial send killed at its 10-second timeout can be delivered twice if its
+paste lands at the timeout boundary; this rare uncertain-delivery limit remains.
