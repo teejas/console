@@ -58,6 +58,10 @@ export function enumerateCanvasRoutes(src) {
     const method = writes.has(route) ? 'POST' : 'GET';
     result.set(`${method} ${route}`, { method, route });
   }
+  if (!src.includes(String.raw`pathname.match(/^\/api\/canvas\/([^/]+)\/action$/)`)) {
+    throw new Error('Canvas action routing changed; update the monitoring enumerator');
+  }
+  result.set('POST /api/canvas/:id/action', { method: 'POST', route: '/api/canvas/:id/action' });
   return [...result.values()];
 }
 
@@ -111,7 +115,7 @@ export function enumerateInboxStates(src) {
 
 /** @param {string} src @returns {string[]} */
 export function enumerateCanvasEvents(src) {
-  return [...new Set([...src.matchAll(/this\.emit\('([a-z-]+)'/g)].map(m => m[1]))].sort();
+  return [...new Set([...src.matchAll(/(?:this|store)\.emit\('([a-z-]+)'/g)].map(m => m[1]))].sort();
 }
 
 /** @param {string} src @returns {string[]} */

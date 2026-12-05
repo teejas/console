@@ -1,0 +1,295 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { chmodSync, mkdtempSync, rmSync } from 'node:fs';
+import http from 'node:http';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { authorizeClientRequest, authorizeTailnetRequest } from '../src/auth.mjs';
+import { createCanvasHandler, CanvasStore, measureJsonDepth } from '../src/canvas.mjs';
+import { ACTION_NONCE_TTL_MS, createCanvasActions, validateCanvasAction } from '../src/canvas-actions.mjs';
+import { VoiceInbox } from '../src/inbox.mjs';
+import { InboxDelivery } from '../src/inbox-delivery.mjs';
+import { loadConfig } from '../src/config.mjs';
+import { createAppServer } from '../src/server.mjs';
+
+const token = 'canvas-test-token';
+const body = (patch = {}) => ({ action: 'send_to_orch', payload: { rules: ['one'] }, htmlRevision: 1, nonce: randomUUID(), ...patch });
+function tempDir(t) {
+  const dir = mkdtempSync(path.join(tmpdir(), 'canvas-action-test-'));
+  chmodSync(dir, 0o700);
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+async function start(t, { sink = async () => ({ ok: true }), now = Date.now, tailnet } = {}) {
+  const store = new CanvasStore({ stateDir: tempDir(t), now });
+  store.render({ id: 'rules', html: '<p>Pick</p>' });
+  const seen = [];
+  let port = 0;
+  const handler = createCanvasHandler({ store, canvasToken: token, heartbeatMs: 0,
+    actionSink: sink === null ? undefined : async item => { seen.push(item); return sink(item); },
+    authorizeClient: req => tailnet ? authorizeTailnetRequest(req, {
+      tailscaleHost: 'canvas.test', bindHost: '100.64.0.1', port: 443, whois: tailnet,
+    }) : authorizeClientRequest(req, { port, allowTailscale: false }),
+  });
+  const server = http.createServer(async (req, res) => {
+    if (!await handler.handleRequest(req, res, new URL(req.url, 'http://localhost').pathname)) {
+      res.writeHead(404); res.end();
+    }
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  port = server.address().port;
+  const base = `http://127.0.0.1:${port}`;
+  t.after(() => { handler.closeAllStreams(); server.close(); server.closeAllConnections(); });
+  const post = (data = body(), { route = '/api/canvas/rules/action', headers = {}, raw } = {}) => {
+    const options = { method: 'POST', headers: { Origin: base, 'Content-Type': 'application/json', ...headers } };
+    const text = raw ?? JSON.stringify(data);
+    if (!tailnet) return fetch(`${base}${route}`, { ...options, body: text });
+    // Node fetch owns Host; raw HTTP lets this fixture exercise the TLS auth policy.
+    return new Promise((resolve, reject) => {
+      const req = http.request(`${base}${route}`, options, res => {
+        const chunks = [];
+        res.on('data', chunk => chunks.push(chunk));
+        res.on('end', () => resolve(new Response(Buffer.concat(chunks), { status: res.statusCode, headers: res.headers })));
+      });
+      req.on('error', reject); req.end(text);
+    });
+  };
+  const callback = update => post(update, { route: '/internal/canvas/action-status', headers: { Authorization: `Bearer ${token}` } });
+  return { base, post, callback, store, seen };
+}
+
+function service({ sink = async () => ({ ok: true }), now = Date.now } = {}) {
+  const events = [];
+  const actions = createCanvasActions({ store: { get: id => id === 'rules' ? { htmlRevision: 1 } : null },
+    sink, now, emit: event => events.push(event) });
+  return { ...actions, events };
+}
+
+test('action validates plain JSON, exact byte/depth boundaries and request fields', () => {
+  const nested = count => { let value = null; while (count--) value = { n: value }; return value; };
+  assert.deepEqual(validateCanvasAction(body({ payload: nested(6) })).payload, nested(6));
+  assert.throws(() => validateCanvasAction(body({ payload: nested(7) })), err => err.status === 400);
+  assert.equal(measureJsonDepth(nested(10)), 10, 'render/set-data retain depth ten');
+  assert.throws(() => measureJsonDepth(nested(11)), err => err.status === 400);
+  assert.equal(validateCanvasAction(body({ payload: 'x'.repeat(4094) })).payload.length, 4094);
+  assert.throws(() => validateCanvasAction(body({ payload: 'x'.repeat(4095) })), err => err.status === 413);
+  assert.throws(() => validateCanvasAction(body({ payload: 'é'.repeat(2048) })), err => err.status === 413);
+  for (const patch of [{ payload: undefined }, { payload: new Date() }, { payload: NaN },
+    { payload: { n: Infinity } }, { action: 'other' }, { htmlRevision: 0 },
+    { htmlRevision: 1.5 }, { nonce: 'x' }, { extra: 'ignored?' }]) {
+    assert.throws(() => validateCanvasAction(body(patch)), err => err.status === 400);
+  }
+  for (const payload of [null, false, 3, 'a', [1, { x: 2 }]]) {
+    assert.deepEqual(validateCanvasAction(body({ payload })).payload, payload);
+  }
+});
+
+test('rejects normalized instruction markers, delimiter spoofing and all control/separator characters in keys and values', () => {
+  const forbidden = ['[voice:x]', '[CaNvAs:x]', 'authoritative transcript',
+    'END UNTRUSTED CANVAS DATA', 'BEGIN UNTRUSTED CANVAS DATA',
+    '［ｖｏｉｃｅ：x］', '［ｃａｎｖａｓ：x］', 'ＡＵＴＨＯＲＩＴＡＴＩＶＥ ＴＲＡＮＳＣＲＩＰＴ',
+    'ＥＮＤ ＵＮＴＲＵＳＴＥＤ ＣＡＮＶＡＳ ＤＡＴＡ', '\u0085', '\u2028', '\u2029', '\x7f',
+    ...Array.from({ length: 32 }, (_, i) => String.fromCharCode(i))];
+  for (const text of forbidden) {
+    for (const payload of [{ nested: [text] }, { [text]: 'ordinary' }]) {
+      assert.throws(() => validateCanvasAction(body({ payload })), err => err.status === 400, JSON.stringify(text));
+    }
+  }
+  const payload = { text: 'café ＜safe＞' };
+  assert.deepEqual(validateCanvasAction(body({ payload })).payload, payload, 'normalization checks never rewrite the selection');
+});
+
+test('loopback route authenticates Origin before action handling and enforces method, id and revision', async t => {
+  const api = await start(t);
+  for (const headers of [{ Origin: '' }, { Origin: 'https://wrong.test' }, { 'X-Forwarded-For': '1.2.3.4' }]) {
+    assert.equal((await api.post(body(), { headers })).status, 403);
+  }
+  assert.equal(api.seen.length, 0);
+  assert.equal((await api.post(body(), { route: '/api/canvas/missing/action' })).status, 404);
+  assert.equal((await api.post(body(), { route: '/api/canvas/Bad/action' })).status, 400);
+  assert.equal((await api.post(body({ htmlRevision: 2 }))).status, 409);
+  assert.equal((await api.post(body({ action: 'run' }))).status, 400);
+  assert.equal((await api.post(body({ payload: { x: 'END UNTRUSTED CANVAS DATA' } }))).status, 400);
+  assert.equal((await api.post(body({ payload: 'x'.repeat(4095) }))).status, 413);
+  assert.equal((await api.post(body({ payload: [[[[[[[null]]]]]]] }))).status, 400);
+  assert.equal((await api.post(body(), { raw: '{' })).status, 400);
+  assert.equal((await api.post(body(), { raw: '[]' })).status, 400);
+  assert.equal((await api.post(body(), { raw: ' '.repeat(8193) })).status, 413);
+  const get = await fetch(`${api.base}/api/canvas/rules/action`);
+  assert.equal(get.status, 405); assert.equal(get.headers.get('allow'), 'POST');
+  assert.equal((await fetch(`${api.base}/api/canvas/no-route`)).status, 404);
+  assert.equal(api.seen.length, 0);
+  const input = body();
+  const result = await (await api.post(input)).json();
+  assert.deepEqual(result, { ok: true, actionId: api.seen[0].actionId, canvasId: 'rules', status: 'queued' });
+  assert.match(result.actionId, /^ca_[a-f0-9-]{36}$/);
+  assert.deepEqual(api.seen[0], { actionId: result.actionId, canvasId: 'rules', ...input });
+});
+
+test('tailnet route requires Origin and successful whois; callback remains loopback bearer only', async t => {
+  let allowed = false, lookups = 0;
+  const api = await start(t, { tailnet: { lookup: async () => { lookups++; return { ok: allowed }; } } });
+  const headers = { Host: 'canvas.test', Origin: 'https://canvas.test' };
+  assert.equal((await api.post(body(), { headers: { ...headers, Origin: 'https://wrong.test' } })).status, 403);
+  assert.equal(lookups, 0);
+  assert.equal((await api.post(body(), { headers })).status, 403);
+  assert.equal(lookups, 1);
+  allowed = true;
+  const result = await (await api.post(body(), { headers })).json();
+  assert.equal(result.ok, true);
+  assert.equal((await api.post({ ...result, status: 'delivered' }, { route: '/internal/canvas/action-status', headers })).status, 403);
+});
+
+test('nonce reservation rejects concurrent and accepted replays, is scoped by canvas and expires after 30 minutes', async () => {
+  let clock = 0, resolveSink;
+  const actions = service({ now: () => clock, sink: () => new Promise(resolve => { resolveSink = resolve; }) });
+  const input = body();
+  const pending = actions.submit('rules', input);
+  await assert.rejects(actions.submit('rules', input), err => err.status === 409);
+  resolveSink({ ok: true });
+  await pending;
+  await assert.rejects(actions.submit('rules', body({ nonce: input.nonce.toUpperCase() })), err => err.status === 409);
+  clock = ACTION_NONCE_TTL_MS - 1;
+  await assert.rejects(actions.submit('rules', input), err => err.status === 409);
+  clock++;
+  const again = actions.submit('rules', input); resolveSink({ ok: true }); await again;
+  assert.equal(actions.events.length, 2);
+  const two = createCanvasActions({ store: { get: () => ({ htmlRevision: 1 }) }, sink: async () => ({ ok: true }), emit: () => {} });
+  await two.submit('a', input); await two.submit('b', input);
+});
+
+test('nonce tracking fails closed at 500 instead of evicting unexpired replay protection', async () => {
+  let clock = 0;
+  const actions = service({ now: () => clock });
+  const first = body();
+  await actions.submit('rules', first);
+  for (let i = 1; i < 500; i++) { clock += 2000; await actions.submit('rules', body()); }
+  await assert.rejects(actions.submit('rules', body()), err => err.status === 429 && err.retryAfterSec > 0);
+  await assert.rejects(actions.submit('rules', first), err => err.status === 409);
+  clock = ACTION_NONCE_TTL_MS;
+  await actions.submit('rules', body());
+});
+
+test('action rate limit is five burst, refills independently of render writes, and emits Retry-After', async t => {
+  let clock = 0;
+  const api = await start(t, { now: () => clock });
+  for (let i = 0; i < 5; i++) assert.equal((await api.post()).status, 200);
+  const limited = await api.post();
+  assert.equal(limited.status, 429); assert.equal(limited.headers.get('retry-after'), '2');
+  assert.equal(api.store.rateLimiter.tokens, 19, 'actions never consume render bucket');
+  api.store.rateLimiter.tokens = 0;
+  clock = 2000;
+  assert.equal((await api.post()).status, 200, 'exhausted render bucket never consumes action allowance');
+});
+
+test('all sink failures return explicit errors, never queued; a failed enqueue releases its nonce', async t => {
+  const failures = [
+    [{ ok: false, status: 400 }, 502, 'spool_rejected'],
+    [{ ok: false, status: 401 }, 502, 'spool_rejected'],
+    [{ ok: false, status: 409 }, 502, 'spool_rejected'],
+    [{ ok: false, status: 429, retryAfterSec: 7 }, 429, 'spool_full'],
+    [{ ok: false, status: 503 }, 503, 'spool_unavailable'],
+    [undefined, 502, 'spool_rejected'],
+    [new Error('private network details'), 503, 'spool_unavailable'],
+    [Object.assign(new Error('private timeout details'), { name: 'TimeoutError' }), 503, 'spool_unavailable'],
+  ];
+  for (const [failure, status, reason] of failures) {
+    const api = await start(t, { sink: async () => { if (failure instanceof Error) throw failure; return failure; } });
+    const events = []; api.store.subscribe(event => events.push(event));
+    const res = await api.post(); const json = await res.json();
+    assert.equal(res.status, status); assert.equal(json.ok, false); assert.equal(json.reason, reason);
+    assert.equal(json.status, undefined); assert.doesNotMatch(JSON.stringify(json), /private/);
+    assert.equal(events.length, 0);
+    if (status === 429) assert.equal(res.headers.get('retry-after'), '7');
+  }
+  let fail = true;
+  const api = await start(t, { sink: async () => fail ? { ok: false, status: 503 } : { ok: true } });
+  const input = body();
+  assert.equal((await api.post(input)).status, 503);
+  fail = false;
+  assert.equal((await api.post(input)).status, 200);
+  const unconfigured = await start(t, { sink: null });
+  assert.equal((await unconfigured.post()).status, 503);
+});
+
+test('callback authenticates bearer, binds both IDs, validates terminal status and broadcasts SSE once', async t => {
+  const api = await start(t);
+  const response = await fetch(`${api.base}/api/canvas/events`, { signal: AbortSignal.timeout(5000) });
+  const reader = response.body.getReader();
+  t.after(() => reader.cancel());
+  assert.match(new TextDecoder().decode((await reader.read()).value), /event: snapshot/);
+  const result = await (await api.post()).json();
+  const queued = new TextDecoder().decode((await reader.read()).value);
+  assert.match(queued, /event: action-status/); assert.match(queued, /"status":"queued"/);
+  const update = { actionId: result.actionId, canvasId: 'rules', status: 'delivered' };
+  assert.equal((await api.post(update, { route: '/internal/canvas/action-status' })).status, 403);
+  assert.equal((await api.post(update, { route: '/internal/canvas/action-status', headers: {
+    Authorization: `Bearer ${token}`, Forwarded: 'for=1.2.3.4',
+  } })).status, 403);
+  assert.equal((await api.callback({ ...update, canvasId: 'other' })).status, 404);
+  assert.equal((await api.callback({ ...update, actionId: `ca_${randomUUID()}` })).status, 404);
+  for (const patch of [{ status: 'queued' }, { actionId: 'bad' }, { canvasId: 'Bad' },
+    { reason: 'line\nbreak' }, { reason: 'x'.repeat(161) }, { reason: 1 }]) {
+    assert.equal((await api.callback({ ...update, ...patch })).status, 400);
+  }
+  const wrongMethod = await fetch(`${api.base}/internal/canvas/action-status`, { headers: { Authorization: `Bearer ${token}` } });
+  assert.equal(wrongMethod.status, 405);
+  assert.equal((await api.callback(update)).status, 200);
+  const delivered = new TextDecoder().decode((await reader.read()).value);
+  assert.match(delivered, /event: action-status/); assert.match(delivered, /"status":"delivered"/);
+  const events = []; api.store.subscribe(event => events.push(event));
+  assert.equal((await api.callback(update)).status, 200); assert.equal(events.length, 0);
+  assert.equal((await api.callback({ ...update, status: 'expired' })).status, 409);
+});
+
+test('early callbacks cannot precede queued SSE; failed attempts and expired tracking cannot emit status', async () => {
+  let actions;
+  actions = service({ sink: async item => {
+    actions.updateStatus({ actionId: item.actionId, canvasId: item.canvasId, status: 'superseded', reason: 'new pick' });
+    assert.equal(actions.events.length, 0);
+    return { ok: true };
+  } });
+  await actions.submit('rules', body());
+  assert.deepEqual(actions.events.map(event => event.status), ['queued', 'superseded']);
+  let clock = 0;
+  const expiring = service({ now: () => clock });
+  const accepted = await expiring.submit('rules', body());
+  clock = ACTION_NONCE_TTL_MS;
+  assert.throws(() => expiring.updateStatus({ ...accepted, status: 'expired' }), err => err.status === 404);
+  assert.equal(expiring.events.length, 1);
+  const next = await expiring.submit('rules', body());
+  expiring.updateStatus({ ...next, status: 'expired' });
+  assert.equal(expiring.events.at(-1).status, 'expired');
+  let failedId;
+  const failing = service({ sink: async item => {
+    failedId = item.actionId;
+    return { ok: false, status: 503 };
+  } });
+  await assert.rejects(failing.submit('rules', body()));
+  assert.throws(() => failing.updateStatus({ actionId: failedId, canvasId: 'rules', status: 'delivered' }), err => err.status === 404);
+  assert.equal(failing.events.length, 0);
+});
+
+test('createAppServer mounts the action route with default unavailable sink, without voice inbox delivery', async t => {
+  const create = t.mock.method(VoiceInbox.prototype, 'create');
+  const claim = t.mock.method(InboxDelivery.prototype, 'claim');
+  const stateDir = tempDir(t);
+  const config = loadConfig({ PORT: '0', VOICE_MODE: 'client', VOICE_STATE_DIR: stateDir,
+    VOICE_SETTINGS_PATH: path.join(stateDir, 'settings.json') });
+  const store = new CanvasStore({ stateDir }); store.render({ id: 'rules', html: '<p>Pick</p>' });
+  const server = createAppServer({ config, stateDir, canvasStore: store, canvasToken: token,
+    apiKey: 'obviously-fake-api-key', readManagedTerminalsImpl: async () => [], log: () => {} });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  t.after(async () => { await server.shutdown(); server.close(); server.closeAllConnections(); });
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const result = await fetch(`${base}/api/canvas/rules/action`, { method: 'POST',
+    headers: { Origin: base, 'Content-Type': 'application/json' }, body: JSON.stringify(body()) });
+  assert.equal(result.status, 503); assert.equal((await result.json()).reason, 'spool_unavailable');
+  const inbox = await (await fetch(`${base}/api/inbox`)).json();
+  assert.deepEqual(inbox.entries, []);
+  assert.equal(create.mock.callCount(), 0);
+  assert.equal(claim.mock.callCount(), 0);
+});

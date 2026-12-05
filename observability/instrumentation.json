@@ -1347,6 +1347,30 @@
           "voice.turn.role": "user"
         }
       }
+    },
+    {
+      "id": "voice.http.POST /api/canvas/:id/action",
+      "component": "voice.http",
+      "kind": "route",
+      "source": "voice/src/canvas.mjs",
+      "status": "pending",
+      "reason": "HTTP route has no OTLP span or log; telemetry producer wiring is pending."
+    },
+    {
+      "id": "voice.http.POST /internal/canvas/action-status",
+      "component": "voice.http",
+      "kind": "route",
+      "source": "voice/src/canvas.mjs",
+      "status": "pending",
+      "reason": "HTTP route has no OTLP span or log; telemetry producer wiring is pending."
+    },
+    {
+      "id": "voice.canvas.action-status",
+      "component": "voice.canvas",
+      "kind": "canvas_transition",
+      "source": "voice/src/canvas.mjs",
+      "status": "pending",
+      "reason": "Canvas action status is broadcast over SSE; OTLP producer wiring is pending."
     }
   ]
 }

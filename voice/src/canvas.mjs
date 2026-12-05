@@ -2,6 +2,7 @@ import { lstatSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { authorizeInternalHook } from './auth.mjs';
+import { createCanvasActions } from './canvas-actions.mjs';
 import { loadPrivateFile } from './config.mjs';
 import { ensureStateDirectory, PrivateStateError, writePrivateJson, writePrivateText } from './private-state.mjs';
 
@@ -24,6 +25,7 @@ export class CanvasError extends Error {
   constructor(status, message, extra = {}) {
     super(message);
     this.status = status;
+    this.reason = extra.reason;
     Object.assign(this, extra);
   }
 }
@@ -93,7 +95,7 @@ export function validateHtml(html) {
   return html;
 }
 
-export function measureJsonDepth(value, currentDepth = 0) {
+export function measureJsonDepth(value, currentDepth = 0, depthLimit = MAX_DATA_DEPTH) {
   if (value === null || typeof value === 'string' || typeof value === 'boolean') return currentDepth;
   if (typeof value === 'number') {
     if (!Number.isFinite(value)) throw new CanvasError(400, 'Canvas data must be valid JSON');
@@ -101,13 +103,13 @@ export function measureJsonDepth(value, currentDepth = 0) {
   }
   if (typeof value !== 'object') throw new CanvasError(400, 'Canvas data must be valid JSON');
   const nextDepth = currentDepth + 1;
-  if (nextDepth > MAX_DATA_DEPTH) {
-    throw new CanvasError(400, `Canvas data exceeds maximum depth of ${MAX_DATA_DEPTH}`);
+  if (nextDepth > depthLimit) {
+    throw new CanvasError(400, `Canvas data exceeds maximum depth of ${depthLimit}`);
   }
   let maxDepth = nextDepth;
   if (Array.isArray(value)) {
     for (const item of value) {
-      const childDepth = measureJsonDepth(item, nextDepth);
+      const childDepth = measureJsonDepth(item, nextDepth, depthLimit);
       if (childDepth > maxDepth) maxDepth = childDepth;
     }
     return maxDepth;
@@ -117,7 +119,7 @@ export function measureJsonDepth(value, currentDepth = 0) {
     throw new CanvasError(400, 'Canvas data must be plain JSON');
   }
   for (const key of Object.keys(value)) {
-    const childDepth = measureJsonDepth(value[key], nextDepth);
+    const childDepth = measureJsonDepth(value[key], nextDepth, depthLimit);
     if (childDepth > maxDepth) maxDepth = childDepth;
   }
   return maxDepth;
@@ -466,10 +468,12 @@ export function createCanvasHandler({
   store,
   canvasToken,
   authorizeClient,
+  actionSink = undefined,
   authorizeInternal = authorizeInternalCanvas,
   maxSseClients = 16,
   heartbeatMs = 25_000,
 }) {
+  const actions = createCanvasActions({ store, sink: actionSink, now: store.now, emit: data => store.emit('action-status', data) });
   const streams = new Set();
   let heartbeatTimer = null;
 
@@ -515,7 +519,8 @@ export function createCanvasHandler({
 
   async function handleRequest(req, res, pathname) {
     const isInternal = pathname === '/internal/canvas' || pathname.startsWith('/internal/canvas/');
-    const isClient = pathname === '/api/canvas' || pathname === '/api/canvas/events';
+    const isClient = pathname === '/api/canvas' || pathname.startsWith('/api/canvas/');
+    const actionMatch = pathname.match(/^\/api\/canvas\/([^/]+)\/action$/);
     if (!isInternal && !isClient) return false;
 
     try {
@@ -539,6 +544,7 @@ export function createCanvasHandler({
           '/internal/canvas/render': { maxBytes: MAX_RENDER_BODY_BYTES, run: body => store.render(body) },
           '/internal/canvas/set-data': { maxBytes: MAX_SET_DATA_BODY_BYTES, run: body => store.setData(body) },
           '/internal/canvas/close': { maxBytes: MAX_CLOSE_BODY_BYTES, run: body => store.close(body) },
+          '/internal/canvas/action-status': { maxBytes: 1024, run: body => actions.updateStatus(body) },
         };
         if (!Object.hasOwn(routes, pathname)) {
           req.resume();
@@ -560,6 +566,22 @@ export function createCanvasHandler({
       if (!authorizeClient || !(await authorizeClient(req)).ok) {
         req.resume();
         sendJson(res, 403, { error: 'forbidden' });
+        return true;
+      }
+      if (actionMatch) {
+        if (req.method !== 'POST') {
+          req.resume();
+          sendJson(res, 405, { ok: false, error: 'Method not allowed', reason: 'method_not_allowed' }, { Allow: 'POST' });
+          return true;
+        }
+        const body = await readJsonBody(req, 8 * 1024);
+        const result = await actions.submit(actionMatch[1], body);
+        sendJson(res, 200, { ok: true, ...result });
+        return true;
+      }
+      if (pathname !== '/api/canvas' && pathname !== '/api/canvas/events') {
+        req.resume();
+        sendJson(res, 404, { error: 'Not found' });
         return true;
       }
       if (req.method !== 'GET') {
@@ -602,7 +624,7 @@ export function createCanvasHandler({
       if (error instanceof CanvasError) {
         const extra = error.status === 429 && error.retryAfterSec
           ? { 'Retry-After': String(error.retryAfterSec) } : {};
-        sendJson(res, error.status, { error: error.message }, extra);
+        sendJson(res, error.status, { ok: false, error: error.message, reason: error.reason ?? 'invalid_request' }, extra);
       } else {
         sendJson(res, 500, { error: 'Internal server error' });
       }

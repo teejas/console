@@ -789,7 +789,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
         const patch = await readJson(req);
         json(res, 200, settings.update(patch)); return;
       }
-      if (canvasHandler && (pathname === '/api/canvas' || pathname === '/api/canvas/events')) {
+      if (canvasHandler && (pathname === '/api/canvas' || pathname.startsWith('/api/canvas/'))) {
         if (pathname === '/api/canvas/events') {
           quietStatusPoll = true;
           if (stopping) { req.resume(); json(res, 503, { error: 'Server is shutting down' }); return; }
