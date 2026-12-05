@@ -138,7 +138,13 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
   const orchIdleFlag = clientMode ? path.join(stateDir, 'orch-idle.flag') : null;
   let active = null, creating = null, stopping = false, inboxReady = false;
   let shutdownPromise = null;
-  const notices = new VoiceNotices({ getSession: () => active, now, telemetry });
+  const notices = new VoiceNotices({ getSession: () => active, now, telemetry,
+    isEscalationActive: id => {
+      const entry = inbox.entries.get(id);
+      return Boolean(entry && entry.sessionId === active?.id && entry.targetName === config.orchestratorTerminal
+        && ['acked', 'answered'].includes(inbox.state(entry)) && !entry.updates?.length
+        && wasEscalationSent(stateDir, id, now(), config.escalationUpdateTtlMs));
+    } });
   const turnStateByTerminal = new Map();
   let activeTargetAddress = null, targetState = 'unavailable', idleSettleTimer = null;
   let lastMismatchResolveMs = -Infinity, mismatchResolution = null;
@@ -541,7 +547,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
         const parsed = noticeSchema.safeParse(await readJson(req));
         if (!parsed.success) { json(res, 400, { error: 'invalid_notice' }); return; }
         const result = notices.route(parsed.data);
-        if (result.status === 429) res.setHeader('Retry-After', '60');
+        if (result.status === 429) res.setHeader('Retry-After', String(result.retryAfterSeconds ?? 60));
         json(res, result.status, result.body); return;
       }
       if (pathname === '/internal/question' || pathname.startsWith('/internal/question/')) {
@@ -672,6 +678,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
             const update = inbox.recordUpdate(entry.id, { updateId: `update_${randomUUID()}`,
               replyText: body.message, spokenText: spokenReply(body.message), queuedAtMs: now() });
             if (!update) { return { status: 409, body: { accepted: false } }; }
+            notices.complete(entry.id);
             const timing = entry.updates.length === 1
               ? escalationHandbackTiming(stateDir, entry.id, update.queuedAtMs, config.escalationUpdateTtlMs) : {};
             if (Object.keys(timing).length) {

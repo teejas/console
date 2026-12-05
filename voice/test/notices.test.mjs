@@ -51,11 +51,50 @@ test('notify uses only loopback, private hook token, bounded fetch and fixed exi
 test('notice telemetry exports only allowed metadata and never notice text', async () => {
   const receiver = await startReceiver(), telemetry = createTelemetry({ env: { OTEL_EXPORTER_OTLP_ENDPOINT: receiver.endpoint } });
   try {
-    const n = new VoiceNotices({ getSession: () => ({ started: true, bridge: { enqueueNotice: () => true } }), telemetry });
-    n.route({ ...notice, text: 'private commentary words never exported' }); await telemetry.flush();
+    const n = new VoiceNotices({ getSession: () => ({ id: 'live-progress', started: true, bridge: { enqueueNotice: () => true } }), telemetry,
+      isEscalationActive: () => true });
+    n.route({ ...notice, text: 'private commentary words never exported' });
+    n.route({ key: 'prog-v-private-1', text: 'private progress words never exported', priority: 'normal' });
+    await telemetry.flush();
     const record = receiver.received.find(item => item.name === 'voice.notice'); assert.ok(record);
     const keys = record.record.attributes.map(item => item.key);
     assert.deepEqual(keys.sort(), ['event.name', 'notice.key', 'notice.outcome', 'notice.priority']);
     assert.ok(!JSON.stringify(receiver.received).includes('private commentary words'));
+    assert.ok(!JSON.stringify(receiver.received).includes('private progress words'));
   } finally { await telemetry.close(); await receiver.close(); }
+});
+
+test('progress notices require an active escalation, cool down for 12 seconds and cap at three beyond dedupe expiry', () => {
+  let ts = 0, active = true; const calls = [], dropped = [];
+  const current = { id: 'live-progress', started: true, bridge: {
+    enqueueNotice: value => { calls.push(value); return true; }, dropNoticesForRequest: id => dropped.push(id),
+  } };
+  const n = new VoiceNotices({ getSession: () => current, now: () => ts,
+    isEscalationActive: id => active && id === 'v-progress' });
+  const progress = index => ({ key: `prog-v-progress-${index}`, text: 'Codex started reviewing the synthetic branch.', priority: 'normal' });
+  assert.equal(n.route({ ...progress(1), key: 'prog-v-unknown-1' }).status, 400);
+  assert.equal(n.route(progress(1)).body.outcome, 'queued');
+  assert.equal(n.route(progress(1)).body.outcome, 'duplicate');
+  ts = 11_999;
+  const limited = n.route(progress(2));
+  assert.equal(limited.status, 429); assert.equal(limited.body.outcome, 'progress_cooldown'); assert.equal(limited.retryAfterSeconds, 1);
+  ts = 12_000; assert.equal(n.route(progress(2)).status, 200);
+  ts = 24_000; assert.equal(n.route(progress(3)).status, 200);
+  ts = 120_001;
+  assert.equal(n.route(progress(1)).body.outcome, 'progress_limited'); assert.equal(calls.length, 3);
+  assert.ok(calls.every(call => call.requestId === 'v-progress' && call.key === 'progress:v-progress'
+    && call.progress === true && call.priority === 'normal' && call.staleMs === 12_000));
+  active = false; n.complete('v-progress');
+  assert.deepEqual(dropped, ['v-progress']); assert.equal(n.route(progress(1)).status, 400);
+});
+
+test('progress cannot be urgent or use an unbounded stage key, and failed queue admission consumes no allowance', () => {
+  for (const patch of [{ key: 'prog-v-test-4' }, { key: 'prog-v-test-anything' }, { key: 'prog-unknown-1' },
+    { key: 'prog-v-test-1', priority: 'urgent' }]) assert.equal(noticeSchema.safeParse({ ...notice, ...patch }).success, false);
+  let enqueue = false;
+  const n = new VoiceNotices({ getSession: () => ({ id: 'live-progress', started: true, bridge: { enqueueNotice: () => enqueue } }),
+    now: () => 0, isEscalationActive: () => true });
+  const progress = { key: 'prog-v-test-1', text: 'Synthetic progress.', priority: 'normal' };
+  assert.equal(n.route(progress).status, 409); enqueue = true;
+  assert.equal(n.route(progress).body.outcome, 'queued');
 });

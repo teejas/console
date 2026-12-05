@@ -620,6 +620,21 @@ Notice telemetry contains only the namespaced allowlisted attributes `notice.key
 exported. The collector allowlist and monitoring coverage include the new route.
 This code change does not restart the live server; the operator deploys it.
 
+Progress notices use the reserved normal-priority key `prog-<voice-id>-1` (or
+`-2` / `-3`) through the same authenticated `/internal/notice` endpoint. They
+require a sent escalation in the current call with no final update, allow at
+most three notices per escalation and one every twelve seconds, and share the
+ordinary six-new-keys/minute limit and two-minute dedupe. A cooldown response
+includes its remaining seconds in `Retry-After`. Unknown, expired, withdrawn or
+completed escalation IDs cannot enqueue progress. Queued progress is replaced
+by the latest stage, expires after twelve seconds, and is cancelled by the
+final result. The generic six-second working cue is delayed until twelve
+seconds after matching progress speech is observed; queued or acknowledged
+commentary alone does not suppress it. Delivery-confirmation warnings remain
+available. See `templates/orch-escalations.md` for the operator-only prompt
+addition and the voice-deploy CLI path.
+
+
 ### Optional voice answers to question dialogs
 
 Voice answers are **off by default**. When enabled, `hooks/voice-ask.mjs` can

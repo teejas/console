@@ -1638,3 +1638,45 @@ test('a timeout retry clears the previous drain blocker when the floor is now id
   assert.equal(drains.length, 2);
   assert.equal(drains[1].floor_blocked_reason, 'idle');
 });
+
+test('confirmed progress speech suppresses the generic cue for 12 seconds, then the cue resumes', () => {
+  const f = fixture(); const request = ask(f); f.time.advance(1150);
+  const content = 'Codex started reviewing the synthetic branch.';
+  f.bridge.enqueueNotice({ key: 'progress', requestId: request.requestId, content, progress: true });
+  f.time.advance(100); transcript(f, 'assistant', content, 2000, 2300);
+  f.time.advance(11_999);
+  assert.ok(!f.events.some(event => event.content === 'Still working on your last request.'));
+  f.time.advance(1);
+  assert.equal(f.events.filter(event => event.content === 'Still working on your last request.').length, 1);
+});
+
+test('an emitted or acknowledged progress notice without matching speech does not suppress the generic cue', () => {
+  const f = fixture(); const request = ask(f); f.time.advance(1150);
+  f.bridge.enqueueNotice({ key: 'progress', requestId: request.requestId, content: 'Codex started reviewing the synthetic branch.', progress: true });
+  f.bridge.onSidebandEvent({ type: 'session.commentary.appended', event_id: 'progress-ack' });
+  f.time.advance(6000);
+  assert.equal(f.events.filter(event => event.content === 'Still working on your last request.').length, 1);
+});
+
+test('progress confirmation cancels a queued generic cue but preserves delivery confirmation warnings', () => {
+  const f = fixture(); const request = ask(f); f.time.advance(1150);
+  const content = 'Codex started reviewing the synthetic branch.';
+  f.bridge.enqueueNotice({ key: 'progress', requestId: request.requestId, content, progress: true });
+  f.bridge.onAudioActivity({ role: 'user', active: true }); f.time.advance(6000);
+  assert.ok(f.bridge.replyOutbox.some(item => item.genericWorking));
+  transcript(f, 'assistant', content, 2000, 2300);
+  assert.ok(!f.bridge.replyOutbox.some(item => item.genericWorking));
+  f.bridge.reassure(f.bridge.inFlight, request.delegationId, true, 'delivery_unconfirmed');
+  f.bridge.onAudioActivity({ role: 'user', active: false }); f.time.advance(1500);
+  assert.ok(f.events.some(event => event.content === 'Still trying to confirm your request.'));
+  assert.ok(!f.events.some(event => event.content === 'Still working on your last request.'));
+});
+
+test('the final reply discards queued progress before it can speak', () => {
+  const f = fixture(); f.bridge.onAudioActivity({ role: 'user', active: true });
+  f.bridge.enqueueNotice({ key: 'progress', requestId: 'v-final', content: 'Synthetic progress.', progress: true });
+  f.bridge.enqueueReply({ id: 'v-final', spokenText: 'Synthetic final answer.' });
+  f.bridge.onAudioActivity({ role: 'user', active: false }); f.time.advance(1500);
+  assert.ok(!f.events.some(event => event.content === 'Synthetic progress.'));
+  assert.ok(f.events.some(event => event.content === 'Synthetic final answer.'));
+});

@@ -8,6 +8,8 @@ import { DEFAULT_SETTINGS } from './settings-schema.mjs';
 const withdrawal = /^(?:(?:actually|okay|ok|oh)[,\s]+)*(?:never\s*mind(?:\s+that)?|cancel\s+that|forget\s+it|scratch\s+that)\b(.*)$/is;
 const clippedSuffix = ' Check chat for the full details.';
 const topicAnchorPrefix = 'Regarding your earlier request: ';
+const PROGRESS_RECENT_MS = 12_000;
+const PROGRESS_CONFIRM_MS = 30_000;
 
 function plainWithdrawal(text) {
   let remaining = text;
@@ -205,6 +207,7 @@ export class VoiceBridge {
     this.retiredReasons = new Map(); this.followUps = []; this.followUpTimer = null;
     /** @type {any[]} */
     this.replyOutbox = [];
+    this.progressUtterances = []; this.lastProgressSpokenAtMs = -Infinity;
     /** @type {any} */
     this.drainingReply = null;
     this.drainTimer = null;
@@ -364,7 +367,7 @@ export class VoiceBridge {
           this.recordReplyEvent('reply_dropped', item, { reason: 'deferred_on_close' });
         }
       }
-      this.replyOutbox = [];
+      this.replyOutbox = []; this.progressUtterances = [];
       this.pending = null;
       if (!this.retire('closed')) this.clearPending();
       return;
@@ -552,6 +555,14 @@ export class VoiceBridge {
 
   reassure(active, delegationId = active.delegationId, force = false, reason = 'own_request') {
     if (this.isOrchestratorBlocked?.()) return;
+    const quietMs = PROGRESS_RECENT_MS - (this.now() - this.lastProgressSpokenAtMs);
+    if (reason === 'own_request' && quietMs > 0) {
+      this.clearTimer(active.stillTimer);
+      active.stillTimer = this.setTimer(() => {
+        if (this.inFlight === active && !active.stillWorkingSent) this.reassure(active, delegationId, false, reason);
+      }, quietMs);
+      return;
+    }
     if (active.busyReason !== reason) { this.record('busy', active.requestId, { reason }); active.busyReason = reason; }
     if (force || !active.stillWorkingSent) {
       active.stillWorkingSent = true; this.clearTimer(active.stillTimer);
@@ -562,6 +573,7 @@ export class VoiceBridge {
         content: reason === 'delivery_unconfirmed'
           ? 'Still trying to confirm your request.' : reason === 'own_request'
             ? 'Still working on your last request.' : 'Sending your request — one moment.',
+        genericWorking: reason === 'own_request',
         priority: 'normal',
       });
     }
@@ -792,6 +804,7 @@ export class VoiceBridge {
   enqueueReply({ id, delegationId = null, spokenText, priority = 'normal', originTurnSeq, queuedAtMs, late = false, traceparent } = {}) {
     if (this.closed || !id || typeof spokenText !== 'string' || !spokenText.trim()) return false;
     if (this.drainingReply?.id === id || this.replyOutbox.some(item => item.kind === 'reply' && item.id === id)) return false;
+    this.dropNoticesForRequest(id);
     const now = this.now();
     const queuedAt = Number.isFinite(queuedAtMs) ? queuedAtMs : now;
     const resolvedPriority = priority === 'urgent' ? 'urgent' : 'normal';
@@ -829,9 +842,9 @@ export class VoiceBridge {
 
   /**
    * Enqueue an ephemeral status notice or blocked alert into the same floor-gated outbox.
-   * @param {{ key?: string, requestId?: string | null, delegationId?: string | null, content?: string, priority?: 'urgent' | 'normal', eventId?: string, staleMs?: number, onEmit?: () => void }} [options]
+   * @param {{ key?: string, requestId?: string | null, delegationId?: string | null, content?: string, priority?: 'urgent' | 'normal', eventId?: string, staleMs?: number, onEmit?: () => void, progress?: boolean, genericWorking?: boolean }} [options]
    */
-  enqueueNotice({ key, requestId = null, delegationId = null, content, priority = 'normal', eventId, staleMs, onEmit } = {}) {
+  enqueueNotice({ key, requestId = null, delegationId = null, content, priority = 'normal', eventId, staleMs, onEmit, progress = false, genericWorking = false } = {}) {
     if (this.closed || typeof content !== 'string' || !content.trim()) return false;
     if (key) {
       for (let i = this.replyOutbox.length - 1; i >= 0; i--) {
@@ -847,7 +860,7 @@ export class VoiceBridge {
       content,
       priority: priority === 'urgent' ? 'urgent' : 'normal',
       eventId,
-      onEmit,
+      onEmit, progress, genericWorking,
       staleAtMs: Number.isFinite(staleMs) ? now + staleMs : Infinity,
       seq: ++this.replySeq,
     });
@@ -861,6 +874,7 @@ export class VoiceBridge {
 
   dropNoticesForRequest(requestId) {
     if (!requestId) return;
+    this.progressUtterances = this.progressUtterances.filter(item => item.requestId !== requestId);
     for (let i = this.replyOutbox.length - 1; i >= 0; i--) {
       if (this.replyOutbox[i].kind === 'notice' && this.replyOutbox[i].requestId === requestId) {
         this.replyOutbox.splice(i, 1);
@@ -941,6 +955,12 @@ export class VoiceBridge {
     if (item.kind === 'notice') {
       this.emit('session.commentary.append', item.delegationId ?? null, item.content, item.eventId);
       item.onEmit?.();
+      if (item.progress) {
+        this.progressUtterances = this.progressUtterances.filter(entry => now - entry.emittedAtMs < PROGRESS_CONFIRM_MS);
+        this.progressUtterances.push({ kind: 'progress', requestId: item.requestId, spokenText: item.content,
+          emittedAtMs: now, minOutputEndMs: this.maxOutputEndMs, output: '', lastStartMs: null });
+        this.progressUtterances = this.progressUtterances.slice(-6);
+      }
       this.floor.noteAssistantActivity(now);
       this.scheduleDrain();
       return;
@@ -1002,7 +1022,9 @@ export class VoiceBridge {
     // Match against both the active draining reply and any previously emitted
     // reply that was re-parked (e.g. after barge-in or echo) so late try1 speech
     // confirms it instead of triggering a duplicate try2.
+    this.progressUtterances = this.progressUtterances.filter(item => this.now() - item.emittedAtMs < PROGRESS_CONFIRM_MS);
     const candidates = [
+      ...this.progressUtterances,
       ...(this.drainingReply ? [this.drainingReply] : []),
       ...this.replyOutbox.filter(entry => entry.kind === 'reply' && entry.attempts > 0),
     ];
@@ -1020,12 +1042,21 @@ export class VoiceBridge {
       if (Number.isFinite(event.end_ms) && event.end_ms <= item.minOutputEndMs) continue;
       const matched = matchSpokenAnswer(item.spokenText, item.output, {
         onAnchorMiss: () => {
-          if (item.anchorMissCounted) return;
+          if (item.kind === 'progress' || item.anchorMissCounted) return;
           item.anchorMissCounted = true;
           this.telemetry?.counter('reply_match_anchor_miss', 1, { error_class: 'opening_anchor_miss' });
         },
       });
       if (!matched) continue;
+      if (item.kind === 'progress') {
+        this.lastProgressSpokenAtMs = this.now();
+        this.progressUtterances = this.progressUtterances.filter(entry => entry !== item);
+        const active = this.inFlight;
+        const removed = active && this.replyOutbox.some(entry => entry.genericWorking && entry.requestId === active.requestId);
+        this.replyOutbox = this.replyOutbox.filter(entry => !entry.genericWorking);
+        if (removed) { active.stillWorkingSent = false; this.reassure(active); }
+        continue;
+      }
       if (item === this.drainingReply) {
         this.clearTimer(item.confirmTimer); item.confirmTimer = null;
         this.drainingReply = null;

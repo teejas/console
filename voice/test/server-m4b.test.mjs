@@ -1379,3 +1379,33 @@ test('upstream expiration keeps its safe close reason for desktop status polling
   const status = await (await fetch(`${f.url}/api/session/live_test1/status`)).json();
   assert.equal(status.state, 'ended'); assert.equal(status.closed, true); assert.equal(status.reason, 'expired');
 });
+
+test('progress notices require sent provenance and final escalation updates discard queued progress', async t => {
+  let time = 10_000;
+  const f = await fixture(t, { now: () => time, env: { VOICE_ORCH_TERMINAL: 'secretary' } });
+  await f.create(); const request = await f.delegate();
+  const post = body => fetch(`${f.url}/internal/notice`, { method: 'POST',
+    headers: { Authorization: `Bearer ${hookToken}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const progress = { key: `prog-${request.requestId}-1`, text: 'Codex is reviewing the synthetic branch.', priority: 'normal' };
+  assert.equal((await post(progress)).status, 400);
+  reserveEscalation(f.stateDir, request.requestId, 'progress-tool', time);
+  assert.equal((await post(progress)).status, 400);
+  finishEscalation(f.stateDir, request.requestId, 'progress-tool', true, time);
+  assert.equal((await f.hook({ id: request.requestId, message: 'Synthetic receipt.' })).status, 200);
+  assert.equal((await post(progress)).status, 200);
+  const limited = await post({ ...progress, key: `prog-${request.requestId}-2` });
+  assert.equal(limited.status, 429); assert.equal(limited.headers.get('retry-after'), '12');
+  assert.ok(!f.upstream.clients[0].received.some(event => event.content === progress.text));
+  time = 20_000;
+  assert.equal((await f.hook({ id: request.requestId, message: 'Synthetic final outcome.', update: true })).status, 200);
+  const client = f.upstream.clients[0];
+  await until(f.bus, () => client.received.some(event => event.content === 'Synthetic receipt.'));
+  client.send({ type: 'session.output_transcript.delta', start_ms: 2000, end_ms: 2500, delta: 'Synthetic receipt.' });
+  await until(f.bus, () => readInbox(f.stateDir).get(request.requestId).replyState === 'spoken');
+  time = 21_000;
+  assert.equal((await post({ key: 'release-result', text: 'Another synthetic notice.', priority: 'normal' })).status, 200);
+  await until(f.bus, () => client.received.some(event => event.content.includes('Synthetic final outcome.')));
+  assert.ok(!client.received.some(event => event.content === progress.text));
+  assert.equal((await post(progress)).status, 400);
+  assert.ok(!JSON.stringify(f.logs).includes(progress.text));
+});
