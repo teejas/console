@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 import uuid
 
-from .exec_runner import ExecutorError, RunResult, TaskSpec, TERMINAL, atomic_json
+from .exec_runner import ExecutorError, RunResult, TaskSpec, TERMINAL, atomic_json, iso_now
 
 
 class RunState(StrEnum):
@@ -111,7 +111,7 @@ class StateStore:
                     raise ExecutorError('RUN_ID_REUSED')
                 return value
             value = {'state': 'queued', 'task': task.to_dict(), 'terminal': None, 'worktree': None,
-                     'cancel_requested': False, 'collected': False}
+                     'cancel_requested': False, 'collected': False, 'created_at': iso_now()}
             if transport is not None:
                 value['transport'] = transport
             if target is not None:
@@ -199,6 +199,17 @@ class InteractiveTransport(ExecutorTransport):
     def attach_target(self, handle: RunHandle) -> dict | None: ...
     @abstractmethod
     def prime(self, handle: RunHandle, *, timeout_s: float = 30.0) -> RunState: ...
+
+
+
+def executor_event(run_id, transport, event):
+    if not isinstance(event, dict):
+        raise ExecutorError('INVALID_EVENT')
+    kind = event.get('type') or event.get('event_type')
+    if kind not in {'state', 'blocked', 'snapshot', 'init', 'tool_use', 'progress', 'result', 'error'}:
+        raise ExecutorError('INVALID_EVENT')
+    return {**event, 'schema': 'executor-event-v1', 'type': kind, 'run_id': run_id,
+            'transport': transport, 'ts': iso_now()}
 
 
 def __getattr__(name):

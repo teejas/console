@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+executor_realpath=$(python3 -I -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$0")
+executor_package_dir=$(cd -- "$(dirname -- "$executor_realpath")/.." && pwd)
+executor_repo_dir=$(dirname -- "$executor_package_dir")
+executor_python=${CONSOLE_EXEC_PYTHON:-}
+if [[ -z "$executor_python" ]]; then
+  if [[ -x "$executor_repo_dir/.venv/bin/python" ]]; then
+    executor_python="$executor_repo_dir/.venv/bin/python"
+  elif command -v python3.12 >/dev/null 2>&1; then
+    executor_python=$(command -v python3.12)
+  else
+    printf '%s\n' 'console-exec needs Python 3.12+: create the repository .venv or install with uv tool.' >&2
+    exit 1
+  fi
+fi
+exec "$executor_python" -I -c 'import sys; sys.path.insert(0, sys.argv.pop(1)); from executors.cli import main; raise SystemExit(main())' "$executor_repo_dir" "$@"

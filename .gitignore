@@ -11,3 +11,8 @@ __pycache__/
 coverage/
 
 .collector-fixture-*/
+
+# Standalone executor package build artifacts.
+/executors/build/
+/executors/dist/
+/executors/*.egg-info/

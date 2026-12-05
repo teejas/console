@@ -11,7 +11,7 @@ from executors.exec_runner import ExecutorError, MAX_REPORT, atomic_json
 from executors.transports import (ExecutorRouter, HcTransport, LaptopTransport, Repository,
                                   absolute_remote, first_message, interactive_harness_argv, repositories_from_settings,
                                   detect_opencode_dialog, opencode_ready, opencode_permission_rules)
-from helpers import BASE, HEAD, FakeGit, SETTINGS, completed, task
+from helpers import assert_executor_event, BASE, HEAD, FakeGit, SETTINGS, completed, task
 
 LAPTOP_HOME = '/Users/laptop-owner'
 MAIN_CHECKOUT = f'{LAPTOP_HOME}/personal/console/main'
@@ -748,7 +748,7 @@ class TransportTests(unittest.TestCase):
             return completed(argv, 1)
         self.fake.wait_handler = wait_crashes
         events = list(self.transport.stream(handle2))
-        self.assertEqual(events[-1], {'type': 'state', 'run_id': spec2.run_id, 'state': 'failed'})
+        assert_executor_event(self, events[-1], {'type': 'state', 'run_id': spec2.run_id, 'state': 'failed'}, spec2.run_id, 'hc')
         self.assertEqual(self.transport.store.read(spec2.run_id)['state'], 'failed')
 
     def test_stream_only_calls_hc_wait_while_working_and_backs_off_when_idle_done_or_blocked(self):

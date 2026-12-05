@@ -21,7 +21,7 @@ from executors.cloud_transport import CloudTransport
 from executors.contract import RunState
 from executors.exec_runner import (CLOUD_MODEL, ExecutorError, MAX_PATCH, Runner,
                                    harness_argv, scrub_environment)
-from helpers import BASE, FakeGit, FakeProcess, completed, result, task
+from helpers import assert_executor_event, BASE, FakeGit, FakeProcess, completed, result, task
 
 CONFIG = CloudConfig(runtime_arn='arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/poc_test',
     sso_profile='dedicated-test-profile', region='us-east-1', public_repo='fixture/poc', account_id='123456789012',
@@ -288,9 +288,9 @@ class TransportTests(unittest.TestCase):
         self.command.rows = [{'address': 't7', 'state': 'live'}]
         self.command.snapshot = b'raw secret traceback\n{"event_type":"tool_use","tool_name":"Bash","secret":"leak","step":2,"seq":1}\n'
         stream = self.transport.stream(handle)
-        self.assertEqual(next(stream), {'event_type': 'tool_use', 'tool_name': 'unknown', 'step': 2, 'seq': 1})
+        assert_executor_event(self, next(stream), {'event_type': 'tool_use', 'tool_name': 'unknown', 'step': 2, 'seq': 1}, handle.run_id, 'cloud')
         self.transport.hc = Mock(side_effect=ExecutorError('injected secret'))
-        self.assertEqual(next(stream), FAILURE)
+        assert_executor_event(self, next(stream), FAILURE, handle.run_id, 'cloud')
         stream.close()
 
     def test_stream_deduplicates_overlapping_read_windows_by_sequence(self):
@@ -298,12 +298,13 @@ class TransportTests(unittest.TestCase):
         def snapshot(events): return b''.join(json.dumps(event).encode() + b'\n' for event in events)
         first = {'event_type': 'init', 'seq': 1}; second = {'event_type': 'tool_use', 'tool_name': 'Read', 'seq': 2}
         self.command.snapshot = snapshot([first, second]); stream = self.transport.stream(handle)
-        self.assertEqual(next(stream), first); self.assertEqual(next(stream), second)
+        assert_executor_event(self, next(stream), first, handle.run_id, 'cloud')
+        assert_executor_event(self, next(stream), second, handle.run_id, 'cloud')
         third = {'event_type': 'progress', 'step': 3, 'seq': 3}
         self.command.snapshot = snapshot([first, second, third])
-        self.assertEqual(next(stream), third)
+        assert_executor_event(self, next(stream), third, handle.run_id, 'cloud')
         last = {'event_type': 'result', 'seq': 4}; self.command.snapshot = snapshot([first, second, third, last])
-        self.assertEqual(next(stream), last)
+        assert_executor_event(self, next(stream), last, handle.run_id, 'cloud')
         state = self.transport.store.read(handle.run_id)
         saved_task = cloud_task(state['task']); save_artifacts(Path(state['out']), saved_task, final_event(result(saved_task)))
         self.command.rows = [{'address': 't7', 'state': 'finished', 'exit_code': 0}]

@@ -10,7 +10,7 @@ import time
 
 from .cloud_protocol import (BOTO3_PIN, CloudConfig, FAILURE, cloud_task, cloud_wire_task, public_repo_url,
                             summary_reader, viewer_event)
-from .contract import ExecutorTransport, RunHandle, RunState, StateStore
+from .contract import ExecutorTransport, RunHandle, RunState, StateStore, executor_event
 from .exec_runner import (ExecutorError, GIT_FLAGS, Git, MAX_PATCH, MAX_REPORT, RunResult,
                           TERMINAL, atomic_json, private_write)
 from .quarantine import QuarantineApply
@@ -131,6 +131,10 @@ class CloudTransport(ExecutorTransport):
             self.store.update(handle.run_id, 'outcome_unknown'); return RunState.OUTCOME_UNKNOWN
 
     def stream(self, handle):
+        for event in self._stream_events(handle):
+            yield executor_event(handle.run_id, 'cloud', event)
+
+    def _stream_events(self, handle):
         self.require_config(); last_sequence = 0; error_seen = False; last_type = None
         while True:
             state = self.status(handle)

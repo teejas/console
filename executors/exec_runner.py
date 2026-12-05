@@ -73,20 +73,38 @@ def validate_contract(value, validator, code, field_codes):
         raise ExecutorError(field_codes.get(field, code)) from None
 
 
-def load_executor_settings(path=None, *, environ=None):
+def executor_config_path(path=None, *, environ=None):
     env = os.environ if environ is None else environ
-    source = Path(path or env.get('EXECUTOR_CONFIG_FILE') or Path(__file__).with_name('config.local.json'))
+    explicit = path or env.get('EXECUTOR_CONFIG_FILE')
+    if explicit:
+        return Path(explicit)
+    home = Path(env.get('HOME') or Path.home())
+    user_config = home / '.config/console-exec/config.json'
+    if user_config.exists() or user_config.is_symlink():
+        return user_config
+    return Path(__file__).with_name('config.local.json')
+
+
+def read_private_json(path, *, prefix='EXECUTOR_CONFIG', missing_message=None):
     try:
-        fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, 'r') as stream:
+        fd = os.open(Path(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'r', encoding='utf-8') as stream:
             info = os.fstat(stream.fileno())
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-                raise ExecutorError('EXECUTOR_CONFIG_INSECURE')
-            value = json.load(stream)
+                raise ExecutorError(prefix + '_INSECURE')
+            raw = stream.read(1024 * 1024 + 1)
+            if len(raw.encode('utf-8')) > 1024 * 1024:
+                raise ExecutorError(prefix + '_INVALID')
+            return json.loads(raw)
     except FileNotFoundError:
-        raise ExecutorError('EXECUTOR_CONFIG_REQUIRED', 'Set EXECUTOR_CONFIG_FILE to a private configured JSON file') from None
+        raise ExecutorError(prefix + '_REQUIRED', missing_message or '') from None
     except (OSError, ValueError):
-        raise ExecutorError('EXECUTOR_CONFIG_INVALID') from None
+        raise ExecutorError(prefix + '_INVALID') from None
+
+
+def load_executor_settings(path=None, *, environ=None):
+    source = executor_config_path(path, environ=environ)
+    value = read_private_json(source, missing_message='Set EXECUTOR_CONFIG_FILE or --config to a private configured JSON file')
     return validate_executor_settings(value)
 
 

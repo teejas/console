@@ -15,7 +15,7 @@ import time
 import tomllib
 
 from .cloud_transport import CloudTransport
-from .contract import InteractiveTransport, RunHandle, RunState, StateStore, infer_run_routing
+from .contract import InteractiveTransport, RunHandle, RunState, StateStore, executor_event, infer_run_routing
 from .exec_runner import (ExecutorError, GIT_FLAGS, Git, MAX_REPORT, RunResult, TaskSpec, TERMINAL,
                           atomic_json, clean_report, hex_value, iso_now, load_executor_settings,
                           local_telemetry_environment, private_write, valid_traceparent,
@@ -549,6 +549,7 @@ class HcTransport(InteractiveTransport):
                       'exec.run_id': task.run_id, 'exec.transport': 'hc', 'exec.target': self.target,
                       'executor': 'laptop' if self.target == self.settings.get('laptop_machine') else self.target}
             labels.update({'cwd': cwd} if planner else {'repo': task.repo, 'branch': task.branch, 'worktree': worktree})
+            self.store.update(task.run_id, labels=labels)
             # Keep default --parent (orch) and omit --no-notify so the session is
             # visible under orch in Herdr and auto-notifies on blocked/error/exit.
             args = ['run', '--bg', '--json', *self.on_args, '--cwd', cwd,
@@ -910,8 +911,6 @@ class HcTransport(InteractiveTransport):
     def mark_reported(self, handle: RunHandle, message: str | None = None):
         state = self.store.read(handle.run_id)
         self.require_run_target(state)
-        if state['state'] in TERMINAL:
-            return
         self.store.update(handle.run_id, reported=True, turn_advanced=True, report_message=message)
 
     def blocked_prompt(self, handle: RunHandle):
@@ -1042,6 +1041,10 @@ class HcTransport(InteractiveTransport):
             return RunState.OUTCOME_UNKNOWN
 
     def stream(self, handle):
+        for event in self._stream_events(handle):
+            yield executor_event(handle.run_id, 'hc', event)
+
+    def _stream_events(self, handle):
         previous = None
         previous_blocked = None
         backoff = 5.0

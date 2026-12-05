@@ -1,1 +1,3 @@
-"""Milestone-one executor components. Importing this package performs no I/O."""
+"""Managed interactive and cloud executor components; import performs no I/O."""
+
+__version__ = "0.1.0"

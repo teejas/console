@@ -88,3 +88,14 @@ def planner_task(cwd='/srv/handoff/project', **overrides):
              'labels': {'role': 'planning'}}
     value.update(overrides)
     return TaskSpec.from_dict(value)
+
+
+def assert_executor_event(case, actual, expected, run_id, transport):
+    import datetime
+    fields = {'schema', 'type', 'run_id', 'transport', 'ts'}
+    case.assertEqual(set(actual), set(expected) | fields)
+    for key, value in expected.items(): case.assertEqual(actual[key], value)
+    case.assertEqual(actual['schema'], 'executor-event-v1')
+    case.assertEqual(actual['type'], expected.get('type') or expected.get('event_type'))
+    case.assertEqual(actual['run_id'], run_id); case.assertEqual(actual['transport'], transport)
+    case.assertIsNotNone(datetime.datetime.fromisoformat(actual['ts']).tzinfo)

@@ -30,5 +30,6 @@
   "git_author_email": "user@example.com",
   "default_target": "local",
   "wt_bin": "/absolute/path/to/wt",
-  "allowed_handoff_roots": []
+  "allowed_handoff_roots": [],
+  "cloud_config_file": ""
 }

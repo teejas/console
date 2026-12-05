@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools==84.2.1", "wheel==0.45.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "console-exec"
+version = "0.1.0"
+description = "Managed interactive and cloud executor sessions"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = ["jsonschema==4.26.0", "rfc3339-validator==0.1.4"]
+
+[project.scripts]
+console-exec = "executors.cli:main"
+
+[project.urls]
+Repository = "https://github.com/teejas/console"
+
+[tool.setuptools]
+packages = ["executors"]
+package-dir = {executors = "."}
+include-package-data = false
+
+[tool.setuptools.package-data]
+executors = ["task.schema.json", "result.schema.json", "requirements.in", "requirements.txt", "config.example.json", "cloud.example.json"]
