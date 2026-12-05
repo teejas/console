@@ -1622,3 +1622,218 @@ test('secretary mode: StopFailure prefers orch acked typed entry over unacked se
   assert.equal(readInbox(stateDir).get(t3).state, 'delivered');
   assert.equal(readInbox(stateDir).get('v-sec-deliv').state, 'acked');
 });
+
+test('secretary mode: orch Stop before first typed message and across server restart enables hook-idle hc delivery', async t => {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'voice-typed-idle-cold-'));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  writeFileSync(path.join(stateDir, 'hook-token'), fakeToken, { mode: 0o600 });
+
+  const secAddr = 'term-secretary', orchAddr = 'term-orch';
+  const orchIdentity = { terminalId: orchAddr, sessionId: 'orch-sess-idle', interactivePid: 8001 };
+  const idleRule = '─'.repeat(80);
+  const idleScreen = ['⏺ Ready', '', idleRule, '❯\u00a0', idleRule].join('\n');
+  let clock = 100_000;
+
+  const makeHcExec = calls => (_bin, args, _options, callback) => {
+    calls.push(args);
+    if (args[0] === 'get') {
+      const target = args[1];
+      if (target === 'secretary') {
+        callback(null, JSON.stringify({ address: secAddr, name: 'secretary', state: 'live', status: { app: 'claude-code', state: 'idle' } }), '');
+        return;
+      }
+      if (target === 'orch') {
+        callback(null, JSON.stringify({ address: orchAddr, name: 'orch', state: 'live', status: { app: 'claude-code', state: 'working' } }), '');
+        return;
+      }
+    }
+    if (args[0] === 'read') { callback(null, idleScreen, ''); return; }
+    if (args[0] === 'send') { callback(null, JSON.stringify({ started: true, turn: 1 }), ''); return; }
+    callback(new Error(`unexpected hc call: ${args.join(' ')}`), '', '');
+  };
+  const readTargetImpl = async ({ terminal }) => {
+    if (terminal === 'secretary') return { state: 'live', address: secAddr, status: { app: 'claude-code', state: 'idle' } };
+    if (terminal === 'orch') return { state: 'live', address: orchAddr, status: { app: 'claude-code', state: 'working' } };
+    return null;
+  };
+  const startServer = (hcCalls, logs) => {
+    const config = loadConfig({
+      PORT: '0', VOICE_MODE: 'client', VOICE_STATE_DIR: stateDir,
+      VOICE_SETTINGS_PATH: path.join(stateDir, 'settings.json'),
+      VOICE_ORCH_TERMINAL: 'secretary',
+    });
+    const server = createAppServer({
+      config, apiKey: fakeKey, hookToken: fakeToken, now: () => clock,
+      hookIdleSettleMs: 100, screenStabilityMs: 10,
+      log: entry => logs.push(entry),
+      hcExecFileImpl: makeHcExec(hcCalls), readTargetImpl,
+      readManagedTerminalsImpl: async () => [],
+    });
+    return server;
+  };
+  const closeServer = async server => {
+    await server.shutdown();
+    await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
+  };
+
+  const hcCalls1 = [], logs1 = [];
+  const server1 = startServer(hcCalls1, logs1);
+  server1.listen(0, '127.0.0.1'); await once(server1, 'listening');
+  t.after(() => closeServer(server1));
+  const origin1 = `http://127.0.0.1:${server1.address().port}`;
+  const hAuth = { Authorization: `Bearer ${fakeToken}`, 'Content-Type': 'application/json' };
+
+  const stopRes = await rawRequest(`${origin1}/internal/hook/state`, {
+    method: 'POST', headers: hAuth,
+    body: JSON.stringify({ ...orchIdentity, hookEvent: 'Stop' }),
+  });
+  assert.equal(stopRes.status, 200);
+  assert.equal(stopRes.body.ignored, undefined);
+  assert.equal(stopRes.body.state, 'idle');
+
+  clock += 200;
+  const typed1 = await rawRequest(`${origin1}/api/orch/message`, {
+    method: 'POST', headers: fetchMetaHeaders(origin1),
+    body: JSON.stringify({ text: 'First cold typed', clientNonce: randomUUID() }),
+  });
+  assert.equal(typed1.status, 202);
+  const tid1 = typed1.body.id;
+
+  const deadline1 = Date.now() + 1000;
+  while (Date.now() < deadline1 && readInbox(stateDir).get(tid1)?.state !== 'delivered') {
+    await new Promise(resolve => setTimeout(resolve, 15));
+  }
+  assert.equal(readInbox(stateDir).get(tid1).state, 'delivered');
+  assert.ok(hcCalls1.some(args => args[0] === 'send' && args[1] === 'orch' && args.includes('--if') && args.includes('working')));
+
+  assert.equal((await rawRequest(`${origin1}/internal/hook/ack`, {
+    method: 'POST', headers: hAuth,
+    body: JSON.stringify({ ...orchIdentity, hookEvent: 'UserPromptSubmit', id: tid1, promptId: 'p-cold-1' }),
+  })).status, 200);
+  assert.equal((await rawRequest(`${origin1}/internal/hook/stop`, {
+    method: 'POST', headers: hAuth,
+    body: JSON.stringify({ ...orchIdentity, hookEvent: 'Stop', id: tid1, message: 'Cold reply', matchedBy: 'typed-binding', promptId: 'p-cold-1' }),
+  })).status, 200);
+  await closeServer(server1);
+
+  clock += 200;
+  const hcCalls2 = [], logs2 = [];
+  const server2 = startServer(hcCalls2, logs2);
+  server2.listen(0, '127.0.0.1'); await once(server2, 'listening');
+  t.after(() => closeServer(server2));
+  const origin2 = `http://127.0.0.1:${server2.address().port}`;
+
+  const typed2 = await rawRequest(`${origin2}/api/orch/message`, {
+    method: 'POST', headers: fetchMetaHeaders(origin2),
+    body: JSON.stringify({ text: 'After restart while idle', clientNonce: randomUUID() }),
+  });
+  assert.equal(typed2.status, 202);
+  const tid2 = typed2.body.id;
+
+  const deadline2 = Date.now() + 1000;
+  while (Date.now() < deadline2 && readInbox(stateDir).get(tid2)?.state !== 'delivered') {
+    await new Promise(resolve => setTimeout(resolve, 15));
+  }
+  assert.equal(readInbox(stateDir).get(tid2).state, 'delivered');
+  assert.ok(hcCalls2.some(args => args[0] === 'send' && args[1] === 'orch' && args.includes('--if') && args.includes('working')));
+  assert.equal(logs2.some(row => row.event === 'inbox.requeued' && row.hookState === null), false);
+});
+
+test('secretary mode: Stop answering a typed message does not block immediate Stop-hook claim of the next queued typed message', async t => {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'voice-typed-stop-claim-'));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  writeFileSync(path.join(stateDir, 'hook-token'), fakeToken, { mode: 0o600 });
+
+  const secAddr = 'term-secretary', orchAddr = 'term-orch';
+  const orchIdentity = { terminalId: orchAddr, sessionId: 'orch-sess-claim', interactivePid: 9001 };
+  const idleRule = '─'.repeat(80);
+  const idleScreen = ['⏺ Ready', '', idleRule, '❯\u00a0', idleRule].join('\n');
+  let clock = 200_000;
+  let orchState = 'idle';
+
+  const hcExecFileImpl = (_bin, args, _options, callback) => {
+    if (args[0] === 'get') {
+      const target = args[1];
+      const delayMs = target === 'orch' && orchState === 'working' ? 40 : 0;
+      const payload = target === 'secretary'
+        ? { address: secAddr, name: 'secretary', state: 'live', status: { app: 'claude-code', state: 'idle' } }
+        : { address: orchAddr, name: 'orch', state: 'live', status: { app: 'claude-code', state: orchState } };
+      setTimeout(() => callback(null, JSON.stringify(payload), ''), delayMs);
+      return;
+    }
+    if (args[0] === 'read') { callback(null, idleScreen, ''); return; }
+    if (args[0] === 'send') { callback(null, JSON.stringify({ started: true, turn: 1 }), ''); return; }
+    callback(new Error(`unexpected hc call: ${args.join(' ')}`), '', '');
+  };
+  const readTargetImpl = async ({ terminal }) => {
+    if (terminal === 'secretary') return { state: 'live', address: secAddr, status: { app: 'claude-code', state: 'idle' } };
+    if (terminal === 'orch') return { state: 'live', address: orchAddr, status: { app: 'claude-code', state: orchState } };
+    return null;
+  };
+  const config = loadConfig({
+    PORT: '0', VOICE_MODE: 'client', VOICE_STATE_DIR: stateDir,
+    VOICE_SETTINGS_PATH: path.join(stateDir, 'settings.json'),
+    VOICE_ORCH_TERMINAL: 'secretary',
+  });
+  const server = createAppServer({
+    config, apiKey: fakeKey, hookToken: fakeToken, now: () => clock, log: () => {},
+    hcExecFileImpl, readTargetImpl,
+    readManagedTerminalsImpl: async () => [],
+  });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  t.after(async () => {
+    await server.shutdown();
+    await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
+  });
+  const port = server.address().port;
+  const origin = `http://127.0.0.1:${port}`;
+  const hAuth = { Authorization: `Bearer ${fakeToken}`, 'Content-Type': 'application/json' };
+
+  const res1 = await rawRequest(`${origin}/api/orch/message`, {
+    method: 'POST', headers: fetchMetaHeaders(origin),
+    body: JSON.stringify({ text: 'First queued message', clientNonce: randomUUID() }),
+  });
+  const t1 = res1.body.id;
+  const deadline1 = Date.now() + 1000;
+  while (Date.now() < deadline1 && readInbox(stateDir).get(t1)?.state !== 'delivered') {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal((await rawRequest(`${origin}/internal/hook/ack`, {
+    method: 'POST', headers: hAuth,
+    body: JSON.stringify({ ...orchIdentity, hookEvent: 'UserPromptSubmit', id: t1, promptId: 'p-stop-1' }),
+  })).status, 200);
+
+  orchState = 'working';
+  const res2 = await rawRequest(`${origin}/api/orch/message`, {
+    method: 'POST', headers: fetchMetaHeaders(origin),
+    body: JSON.stringify({ text: 'Second queued message for Stop claim', clientNonce: randomUUID() }),
+  });
+  const t2 = res2.body.id;
+  assert.equal(readInbox(stateDir).get(t2).state, 'pending');
+
+  const execPromise = async (_bin, args) => {
+    const target = args[1];
+    if (target === 'secretary') return { stdout: JSON.stringify({ address: secAddr, state: 'live', status: { app: 'claude-code' } }) };
+    if (target === 'orch') return { stdout: JSON.stringify({ address: orchAddr, state: 'live', status: { app: 'claude-code' } }) };
+    throw new Error(`unknown ${target}`);
+  };
+  const stopResult = await stopVoiceReply({
+    env: { PORT: String(port), VOICE_STATE_DIR: stateDir, VOICE_ORCH_TERMINAL: 'secretary', HC_TERMINAL_ID: orchAddr },
+    now: () => clock,
+    execImpl: execPromise,
+    interactiveImpl: async () => orchIdentity.interactivePid,
+    input: {
+      session_id: orchIdentity.sessionId,
+      prompt_id: 'p-stop-1',
+      hook_event_name: 'Stop',
+      stop_hook_active: false,
+      last_assistant_message: 'Answered first message.',
+    },
+  });
+  assert.equal(readInbox(stateDir).get(t1).state, 'answered');
+  assert.equal(typeof stopResult, 'object');
+  assert.equal(stopResult.hookSpecificOutput.hookEventName, 'Stop');
+  assert.ok(stopResult.hookSpecificOutput.additionalContext.includes('"Second queued message for Stop claim"'));
+  assert.equal(readInbox(stateDir).get(t2).state, 'acked');
+  assert.equal(readInbox(stateDir).get(t2).deliveryMethod, 'hook-inject');
+});

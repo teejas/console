@@ -585,3 +585,67 @@ test('mid-stability hook-idle revocation, second-read dialog/draft/error, and pr
   assert.equal(abortResult.reason, 'cancelled_or_timed_out');
   assert.deepEqual(abortCalls, ['get', 'read', 'read']);
 });
+
+test('named session top rule and background-agent timer lines stay stable for hook-idle hc delivery', async () => {
+  const namedTopRule = `${'─'.repeat(100)} orch ─`;
+  const bottomRule = '─'.repeat(108);
+  const namedScreen = (m, s, tokens, prompt = '❯\u00a0') => [
+    '✻ Crunched for 9m 33s · done 1:44 PM',
+    '',
+    '⏺ Telemetry PR 4 passed round 2 review with nothing blocking.',
+    '                                                   auto-compact next',
+    namedTopRule,
+    prompt,
+    bottomRule,
+    '  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt · ↓ to manage',
+    '',
+    '  ⏺ main',
+    `  ◯ general-purpose  Fixing timeline labels in gen.py       ${m}m ${s}s · ↓ ${tokens}k tokens · 1 queued`,
+    `  ◯ general-purpose  Reading exec_runner.py popen call       7m ${s}s · ↓ 282.1k tokens`,
+    `  ◯ general-purpose  Searching repo for event names          ${s}s · ↓ 136.7k tokens`,
+  ].join('\n');
+
+  const snap1 = parseScreen(namedScreen(14, 17, '255.6'));
+  const snap2 = parseScreen(namedScreen(14, 19, '256.4'));
+  assert.equal(snap1.dialog, false);
+  assert.equal(snap1.draft, false);
+  assert.equal(snap1.transcript, snap2.transcript);
+  assert.ok(!snap1.transcript.includes('general-purpose'));
+  assert.equal(parseScreen(namedScreen(14, 17, '255.6', '❯\u00a0half typed')).draft, true);
+
+  const fallback1 = parseScreen([
+    '⏺ Waiting on background agents',
+    '  ◯ general-purpose  Fixing timeline labels in gen.py       14m 17s · ↓ 255.6k tokens · 1 queued',
+    '  ◯ general-purpose  Long task                              1h 2m 10s · ↑ 1.2M tokens',
+  ].join('\n'));
+  const fallback2 = parseScreen([
+    '⏺ Waiting on background agents',
+    '  ◯ general-purpose  Fixing timeline labels in gen.py       14m 19s · ↓ 256.4k tokens · 1 queued',
+    '  ◯ general-purpose  Long task                              1h 2m 12s · ↑ 1.3M tokens',
+  ].join('\n'));
+  assert.equal(fallback1.transcript, fallback2.transcript);
+
+  let reads = 0;
+  const calls = [];
+  const transport = new OrchestratorTransport({
+    screenStabilityMs: 10,
+    isHookIdle: () => true,
+    execFileImpl: (_file, args, _options, callback) => {
+      calls.push(args);
+      if (args[0] === 'get') {
+        callback(null, JSON.stringify({ address: 't1k', state: 'live', status: { app: 'claude-code', state: 'working' } }), '');
+      } else if (args[0] === 'read') {
+        callback(null, ++reads === 1 ? namedScreen(14, 17, '255.6') : namedScreen(14, 19, '256.4'), '');
+      } else {
+        callback(null, JSON.stringify({ turn: 9, started: true }), '');
+      }
+    },
+  });
+  assert.deepEqual(await transport.send({ ...request, retry: false }), { status: 'sent', transport: 'hc-send' });
+  assert.deepEqual(calls, [
+    ['get', 'orch', '--json'],
+    ['read', 'orch'],
+    ['read', 'orch'],
+    ['send', 'orch', '--if', 'working', '--json', request.text],
+  ]);
+});

@@ -28,17 +28,17 @@ function hcDiagnostics(command, error, stderr, redactValues, elapsedMs) {
 }
 
 const ansiPattern = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
-const rulePattern = /^\s*[─━═]{20,}\s*$/;
+const rulePattern = /^\s*(?:[─━═]+\s+\S(?:[^\n]{0,60}\S)?\s+)?[─━═]{20,}(?:\s+\S(?:[^\n]{0,60}\S)?\s+[─━═]+)?\s*$/;
 const strictDialogPattern = /(?:^\s*❯\s*1\.\s*Yes\b|\bEsc to cancel\b|\bEnter to select\b)/im;
 const promptDialogPattern = /(?:^\s*❯\s*\d+\.\s*\S|\bDo you want to\b|\bEsc to cancel\b|\bEnter to select\b)/im;
-const bgAgentTimerPattern = /^(\s*◯\b[^\n]*?)\b(?:\d+m\s+)?\d+s(?:\s*·\s*[↓↑]\s*[\d.]+k?\s*tokens?)?/gm;
+const bgAgentTimerPattern = /^(\s*◯\s+[^\n]*?)\b(?:\d+h\s+)?(?:\d+m\s+)?\d+s(?:\s*·\s*[↓↑]\s*[\d.]+[kM]?\s*tokens?)?/gm;
 
 export function parseScreen(stdout, tailLines = 15) {
   const clean = String(stdout ?? '').replace(ansiPattern, '').replace(/\r\n/g, '\n');
   const lines = clean.split('\n');
   while (lines.length && !lines.at(-1).trim()) lines.pop();
   let topRule = -1, draft = false;
-  for (let r2 = lines.length - 1; r2 >= Math.max(0, lines.length - 15); r2--) {
+  for (let r2 = lines.length - 1; r2 >= Math.max(0, lines.length - 25); r2--) {
     if (!rulePattern.test(lines[r2])) continue;
     for (let r1 = r2 - 1; r1 >= Math.max(0, r2 - 6); r1--) {
       if (!rulePattern.test(lines[r1])) continue;
@@ -67,8 +67,9 @@ export class OrchestratorTransport {
   constructor({ hcBin = 'hc', terminal = 'orch', execFileImpl = execFile,
     retryMs = 2000, screenStabilityMs = DEFAULT_SETTINGS.stabilityGapMs,
     requestTimeoutMs = DEFAULT_SETTINGS.requestTimeoutMs, sendTimeoutMs = DEFAULT_SETTINGS.sendMs,
-    redactValues = [], isHookIdle = () => false, telemetry = null } = {}) {
+    redactValues = [], isHookIdle = () => false, observeTarget = null, telemetry = null } = {}) {
     Object.assign(this, { hcBin, terminal, execFileImpl, retryMs, screenStabilityMs, requestTimeoutMs, sendTimeoutMs, redactValues, isHookIdle });
+    this.observeTarget = observeTarget;
     this.telemetry = telemetry;
     this.pending = new Map();
   }
@@ -187,6 +188,7 @@ export class OrchestratorTransport {
     if (get.error || terminal?.error || terminal?.state !== 'live' || terminal.status?.app !== 'claude-code') {
       return { status: 'error', reason: 'orchestrator_unavailable', hc: get.hc };
     }
+    try { this.observeTarget?.(terminal); } catch {}
     if (terminal.status.state === 'blocked') {
       const { kind } = summarizeOrchestratorStatus(terminal);
       this.progress(request, 'blocked', get.hc, 'blocked', kind);

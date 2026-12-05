@@ -30,7 +30,7 @@ import { sessionActivity } from './activity.mjs';
 import { DashboardAssets } from './dashboard-assets.ts';
 import { CanvasStore, createCanvasHandler, ensureCanvasToken } from './canvas.mjs';
 import { createWatcherSpoolAdapter } from './canvas-actions.mjs';
-import { writePrivateText } from './private-state.ts';
+import { writePrivateJson, writePrivateText } from './private-state.ts';
 import { createTailnetWhois, isTailscaleIpv4 } from './tailnet-whois.ts';
 import { VoiceSettings } from './settings.mjs';
 import { SettingsValidationError } from './settings-schema.ts';
@@ -196,6 +196,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     ...(screenStabilityMs === undefined ? {} : { stabilityGapMs: screenStabilityMs }) });
   let canvasHandler = null;
   const orchIdleFlag = clientMode ? path.join(stateDir, 'orch-idle.flag') : null;
+  const turnStateFile = clientMode ? path.join(stateDir, 'turn-state.json') : null;
   let active = null, creating = null, stopping = false, inboxReady = false;
   let shutdownPromise = null;
   const notices = new VoiceNotices({ getSession: () => active, now, telemetry,
@@ -211,13 +212,13 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
   const idleSettleTimers = new Map();
   const createTargetResolver = terminal => {
     let address = null, state = 'unavailable', lastMismatchResolveMs = -Infinity, mismatchResolution = null;
-    const resolve = async (options = {}) => {
-      const target = await (readTargetImpl ?? readTarget)({ hcBin: config.hcBin,
-        terminal, ...(hcExecFileImpl ? { execFileImpl: hcExecFileImpl } : {}), ...options });
+    const observe = target => {
       address = target?.state === 'live' && target.status?.app === 'claude-code' ? target.address : null;
       state = address ? target.status.state : 'unavailable';
       return target;
     };
+    const resolve = async (options = {}) => observe(await (readTargetImpl ?? readTarget)({ hcBin: config.hcBin,
+      terminal, ...(hcExecFileImpl ? { execFileImpl: hcExecFileImpl } : {}), ...options }));
     const matches = async terminalId => {
       if (typeof terminalId !== 'string' || !terminalId) return false;
       if (terminalId !== address) {
@@ -229,25 +230,67 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
       }
       return terminalId === address;
     };
-    return { resolve, matches, getAddress: () => address, getState: () => state };
+    return { resolve, matches, observe, getAddress: () => address, getState: () => state };
   };
   const primaryResolver = createTargetResolver(config.orchestratorTerminal);
   const typedResolver = separateTypedTarget ? createTargetResolver('orch') : primaryResolver;
   const resolveTarget = primaryResolver.resolve;
   const isTarget = primaryResolver.matches;
   settings.subscribe(() => { active?.bridge?.onSettingsReload(getSettings()); delivery?.onSettingsReload(getSettings()); });
-  const syncOrchIdleFlag = isIdle => {
+  const syncOrchIdleFlag = (isIdle = [...turnStateByTerminal.values()].some(entry => entry.state === 'idle')) => {
     if (!orchIdleFlag || !inboxReady) return;
     try {
       if (isIdle) writePrivateText(orchIdleFlag, '');
       else unlinkSync(orchIdleFlag);
     } catch {}
   };
+  const persistTurnState = () => {
+    if (!turnStateFile || !inboxReady) return;
+    const terminals = {};
+    for (const [key, value] of turnStateByTerminal) {
+      if (typeof key !== 'string' || !key) continue;
+      terminals[key] = {
+        state: value.state,
+        atMs: value.atMs,
+        idleSinceMs: value.idleSinceMs,
+        terminalId: value.terminalId,
+        sessionId: value.sessionId,
+        hookEvent: value.hookEvent,
+      };
+    }
+    try { writePrivateJson(turnStateFile, { terminals }); } catch {}
+  };
+  const restoreTurnState = () => {
+    if (!turnStateFile) return;
+    try {
+      const parsed = JSON.parse(loadPrivateFile(turnStateFile, { label: 'turn state', exactMode: 0o600, requireOwner: true }));
+      const terminals = parsed && typeof parsed === 'object' ? parsed.terminals : null;
+      if (!terminals || typeof terminals !== 'object') return;
+      for (const [key, value] of Object.entries(terminals)) {
+        if (!key || !value || typeof value !== 'object') continue;
+        if (!['idle', 'working'].includes(value.state)) continue;
+        if (!Number.isFinite(value.atMs)) continue;
+        if (value.idleSinceMs !== null && !Number.isFinite(value.idleSinceMs)) continue;
+        const terminalId = typeof value.terminalId === 'string' && value.terminalId ? value.terminalId : key;
+        const sessionId = typeof value.sessionId === 'string' && value.sessionId ? value.sessionId : null;
+        const hookEvent = typeof value.hookEvent === 'string' && value.hookEvent ? value.hookEvent : null;
+        turnStateByTerminal.set(terminalId, {
+          state: value.state,
+          atMs: value.atMs,
+          idleSinceMs: value.state === 'idle' ? value.idleSinceMs : null,
+          terminalId,
+          sessionId,
+          hookEvent,
+          voiceRequestId: null,
+        });
+      }
+    } catch {}
+  };
   const recordOrchEvent = (hookEvent, meta = {}, { targetName = config.orchestratorTerminal, targetDelivery = delivery, isPrimary = true } = {}) => {
     const defaultAddress = isPrimary ? primaryResolver.getAddress() : typedResolver.getAddress();
     const prev = turnStateByTerminal.get(meta.terminalId ?? defaultAddress);
     const prevState = prev?.state ?? null;
-    const terminalId = meta.terminalId ?? prev?.terminalId ?? null;
+    const terminalId = meta.terminalId ?? defaultAddress ?? prev?.terminalId ?? null;
     const sessionId = meta.sessionId ?? prev?.sessionId ?? null;
     const isStop = ['Stop', 'StopFailure'].includes(hookEvent);
     const stopMs = meta.stopMs ?? now();
@@ -263,7 +306,8 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     if (isPrimary && question && (question.sessionId !== sessionId || question.terminalId !== terminalId
         || question.voiceRequestId !== voiceRequestId || isStop)) active.bridge.questions.cancel('turn_changed');
     if (isStop) targetDelivery?.onTargetStop(terminalId, stopMs);
-    if (isPrimary) syncOrchIdleFlag(isStop);
+    syncOrchIdleFlag();
+    persistTurnState();
     const prevTimer = idleSettleTimers.get(targetName);
     if (prevTimer) { clearTimeout(prevTimer); idleSettleTimers.delete(targetName); }
     if (isStop && !stopping) {
@@ -293,16 +337,16 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     if (terminal?.address && orchTurnState.terminalId && terminal.address !== orchTurnState.terminalId) return false;
     return now() - orchTurnState.idleSinceMs >= (request?.settings?.settleMs ?? getSettings().settleMs);
   };
-  const createOrchestratorTransport = terminal => new OrchestratorTransport({
+  const createOrchestratorTransport = (terminal, resolver) => new OrchestratorTransport({
     hcBin: config.hcBin, terminal,
     redactValues: [apiKey, token, resolvedCanvasToken, stateDir],
     ...(hcExecFileImpl ? { execFileImpl: hcExecFileImpl } : {}),
-    isHookIdle, telemetry,
+    isHookIdle, observeTarget: target => resolver.observe(target), telemetry,
   });
-  const orchestrator = clientMode ? (transport ?? createOrchestratorTransport(config.orchestratorTerminal)) : null;
+  const orchestrator = clientMode ? (transport ?? createOrchestratorTransport(config.orchestratorTerminal, primaryResolver)) : null;
   const typedOrchestrator = !clientMode ? null
     : !separateTypedTarget ? orchestrator
-    : (typedTransport ?? createOrchestratorTransport('orch'));
+    : (typedTransport ?? createOrchestratorTransport('orch', typedResolver));
   const inbox = clientMode ? new VoiceInbox({ stateDir, now, pendingTtlMs: getSettings().pendingTtlMs,
     deliveredTtlMs: config.inboxDeliveredTtlMs, escalationUpdateTtlMs: config.escalationUpdateTtlMs, telemetry, initialize: false }) : null;
   const requestAttributes = id => {
@@ -1020,6 +1064,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
               || !Number.isInteger(body.interactivePid) || body.interactivePid < 1)) throw new RequestError(400, 'Invalid hook identity');
         const shouldCheckTypedHook = separateTypedTarget && !pathname.endsWith('/register') && (
           [...inbox.entries.values()].some(entry => entry.kind === 'typed')
+          || (pathname.endsWith('/state') && ['Stop', 'StopFailure', 'UserPromptSubmit'].includes(body.hookEvent))
           || (typeof body.id === 'string' && body.id.startsWith('t-'))
           || body.matchedBy === 'typed-binding'
           || body.reply?.matchedBy === 'typed-binding'
@@ -1169,7 +1214,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
               failed: body.failed === true,
               error: body.failed ? body.error || 'unknown' : null,
             });
-            void typedDelivery.poll();
+            if (body.hookEvent === 'StopFailure' || !idleSettleTimers.has(hookTarget.targetName)) void typedDelivery.poll();
             return { status: 200, body: { ok: true, ...result } };
           }
           const spokenText = body.failed ? 'I hit an error — check chat for details.'
@@ -1508,7 +1553,8 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
       initStage = 'startup';
       resolvedCanvasStore?.initialize();
       inboxReady = true;
-      syncOrchIdleFlag(false);
+      restoreTurnState();
+      syncOrchIdleFlag();
       void delivery?.poll();
       if (separateTypedTarget) void typedDelivery?.poll();
       emitServerStart();
