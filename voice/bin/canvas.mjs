@@ -7,12 +7,13 @@ import {
   CANVAS_ID_RE,
   canvasTokenPath,
   loadCanvasToken,
+  MAX_MANIFEST_BYTES,
   MAX_RENDER_HTML_BYTES,
   MAX_SET_DATA_BYTES,
 } from '../src/canvas.mjs';
 
 const USAGE = `Usage:
-  canvas render <id> <file.html|-> [--title "..."] [--pin]
+  canvas render <id> <file.html|-> [--title "..."] [--pin] [--manifest <walkthrough.json>]
   canvas set-data <id> <file.json|->
   canvas close <id>
   canvas list
@@ -64,6 +65,7 @@ export function parseCanvasArgs(argv) {
     const positional = [];
     let title;
     let pinned;
+    let manifest;
     for (let i = 0; i < rest.length; i++) {
       const arg = rest[i];
       if (arg === '--pin') {
@@ -73,16 +75,28 @@ export function parseCanvasArgs(argv) {
         title = rest[++i];
       } else if (arg.startsWith('--title=')) {
         title = arg.slice('--title='.length);
+      } else if (arg === '--manifest') {
+        if (i + 1 >= rest.length) throw new Error('--manifest requires a value');
+        manifest = rest[++i];
+        if (!manifest) throw new Error('--manifest requires a value');
+      } else if (arg.startsWith('--manifest=')) {
+        manifest = arg.slice('--manifest='.length);
+        if (!manifest) throw new Error('--manifest requires a value');
       } else if (arg.startsWith('--')) {
         throw new Error(`Unknown option: ${arg}`);
       } else {
         positional.push(arg);
       }
     }
-    if (positional.length !== 2) throw new Error('Usage: canvas render <id> <file.html|-> [--title "..."] [--pin]');
+    if (positional.length !== 2) {
+      throw new Error('Usage: canvas render <id> <file.html|-> [--title "..."] [--pin] [--manifest <walkthrough.json>]');
+    }
     const [id, source] = positional;
     if (!CANVAS_ID_RE.test(id)) throw new Error('Invalid canvas id');
-    return { command: 'render', id, source, title, pinned };
+    if (source === '-' && manifest === '-') {
+      throw new Error('Cannot read both HTML and manifest from stdin (-)');
+    }
+    return { command: 'render', id, source, title, pinned, manifest };
   }
   throw new Error(`Unknown command: ${command}`);
 }
@@ -142,6 +156,16 @@ export async function runCanvasCli({
         readFileImpl,
         maxBytes: MAX_RENDER_HTML_BYTES,
       });
+      let manifest;
+      if (parsed.manifest !== undefined) {
+        const rawManifest = await readSource(parsed.manifest, {
+          stdin,
+          readFileImpl,
+          maxBytes: MAX_MANIFEST_BYTES,
+        });
+        try { manifest = JSON.parse(rawManifest); }
+        catch { throw new Error('manifest input must be valid JSON'); }
+      }
       url = `${baseUrl}/internal/canvas/render`;
       headers['Content-Type'] = 'application/json';
       body = JSON.stringify({
@@ -149,6 +173,7 @@ export async function runCanvasCli({
         html,
         ...(parsed.title !== undefined ? { title: parsed.title } : {}),
         ...(parsed.pinned !== undefined ? { pinned: parsed.pinned } : {}),
+        ...(manifest !== undefined ? { manifest } : {}),
       });
     }
 

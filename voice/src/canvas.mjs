@@ -9,6 +9,10 @@ import { ensureStateDirectory, PrivateStateError, writePrivateJson, writePrivate
 export const CANVAS_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 export const MAX_RENDER_HTML_BYTES = 256 * 1024;
 export const MAX_SET_DATA_BYTES = 64 * 1024;
+export const MAX_MANIFEST_BYTES = 64 * 1024;
+export const MAX_MANIFEST_PAGES = 200;
+export const MAX_MANIFEST_SLUG_LENGTH = 120;
+export const MAX_MANIFEST_PAGE_TITLE_LENGTH = 200;
 export const MAX_DATA_DEPTH = 10;
 export const MAX_OPEN_CANVASES = 8;
 export const CANVAS_TTL_MS = 24 * 60 * 60 * 1000;
@@ -17,9 +21,13 @@ export const RATE_LIMIT_OPS_PER_WINDOW = 10;
 export const RATE_LIMIT_BURST = 20;
 export const MAX_TITLE_LENGTH = 120;
 
-const MAX_RENDER_BODY_BYTES = 384 * 1024;
+const MAX_RENDER_BODY_BYTES = 448 * 1024;
 const MAX_SET_DATA_BODY_BYTES = 80 * 1024;
 const MAX_CLOSE_BODY_BYTES = 4 * 1024;
+const MANIFEST_SLUG_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,119}$/;
+const MANIFEST_TOP_KEYS = new Set(['version', 'kind', 'title', 'pages']);
+const MANIFEST_PAGE_KEYS = new Set(['index', 'slug', 'title', 'narration', 'facts']);
+const DISALLOWED_PROSE_CTRL_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
 
 export class CanvasError extends Error {
   constructor(status, message, extra = {}) {
@@ -138,6 +146,140 @@ export function validateCanvasData(data) {
   return JSON.parse(serialized);
 }
 
+export function countWalkthroughRadios(html) {
+  if (typeof html !== 'string' || !html) return 0;
+  const cleaned = html
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, '')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, '');
+  let count = 0;
+  const inputRe = /<input\b((?:"[^"]*"|'[^']*'|[^>"'])*)>/gi;
+  const attrRe = /([a-zA-Z_:][-a-zA-Z0-9_:.]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  for (const match of cleaned.matchAll(inputRe)) {
+    const attrs = match[1] || '';
+    let typeVal = null;
+    let classVal = null;
+    for (const attr of attrs.matchAll(attrRe)) {
+      const name = attr[1].toLowerCase();
+      const value = attr[2] ?? attr[3] ?? attr[4] ?? '';
+      if (name === 'type' && typeVal === null) typeVal = value;
+      else if (name === 'class' && classVal === null) classVal = value;
+    }
+    if (typeVal !== null && typeVal.trim().toLowerCase() === 'radio'
+        && classVal !== null && classVal.trim().split(/\s+/).includes('pg-r')) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+export function validateManifest(manifest, html = undefined) {
+  if (manifest === undefined) throw new CanvasError(400, 'Canvas manifest is required');
+  measureJsonDepth(manifest, 0);
+  let serialized;
+  try { serialized = JSON.stringify(manifest); }
+  catch { throw new CanvasError(400, 'Canvas manifest must be serializable JSON'); }
+  if (typeof serialized !== 'string') throw new CanvasError(400, 'Canvas manifest must be valid JSON');
+  if (Buffer.byteLength(serialized, 'utf8') > MAX_MANIFEST_BYTES) {
+    throw new CanvasError(413, 'Canvas manifest exceeds 64 KiB limit');
+  }
+  const parsed = JSON.parse(serialized);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new CanvasError(400, 'Canvas manifest must be a JSON object');
+  }
+  for (const key of Object.keys(parsed)) {
+    if (!MANIFEST_TOP_KEYS.has(key)) {
+      throw new CanvasError(400, `Unknown canvas manifest field: ${key}`);
+    }
+  }
+  if (parsed.version !== 1) {
+    throw new CanvasError(400, 'Canvas manifest version must be 1');
+  }
+  if (parsed.kind !== 'walkthrough') {
+    throw new CanvasError(400, 'Canvas manifest kind must be walkthrough');
+  }
+  let manifestTitle;
+  if (parsed.title !== undefined) {
+    if (typeof parsed.title !== 'string') throw new CanvasError(400, 'Canvas manifest title must be a string');
+    if (/[\x00-\x1f\x7f]/.test(parsed.title)) {
+      throw new CanvasError(400, 'Canvas manifest title must not contain control characters');
+    }
+    const trimmed = parsed.title.trim();
+    if (!trimmed || trimmed.length > MAX_TITLE_LENGTH) {
+      throw new CanvasError(400, 'Invalid canvas manifest title');
+    }
+    manifestTitle = trimmed;
+  }
+  if (!Array.isArray(parsed.pages) || parsed.pages.length < 1 || parsed.pages.length > MAX_MANIFEST_PAGES) {
+    throw new CanvasError(400, `Canvas manifest pages must contain 1 to ${MAX_MANIFEST_PAGES} entries`);
+  }
+  const normalizedPages = [];
+  for (let i = 0; i < parsed.pages.length; i++) {
+    const page = parsed.pages[i];
+    if (!page || typeof page !== 'object' || Array.isArray(page)) {
+      throw new CanvasError(400, `Invalid manifest page at index ${i}`);
+    }
+    for (const key of Object.keys(page)) {
+      if (!MANIFEST_PAGE_KEYS.has(key)) {
+        throw new CanvasError(400, `Unknown manifest page field: ${key}`);
+      }
+    }
+    if (!Number.isInteger(page.index) || page.index !== i + 1) {
+      throw new CanvasError(400, `Manifest page index must be sequential starting at 1 (expected ${i + 1})`);
+    }
+    if (typeof page.slug !== 'string' || page.slug.length > MAX_MANIFEST_SLUG_LENGTH
+        || !MANIFEST_SLUG_RE.test(page.slug) || page.slug.includes('..')) {
+      throw new CanvasError(400, `Invalid manifest page slug at page ${i + 1}`);
+    }
+    if (typeof page.title !== 'string' || /[\x00-\x1f\x7f]/.test(page.title)) {
+      throw new CanvasError(400, `Invalid manifest page title at page ${i + 1}`);
+    }
+    const pageTitle = page.title.trim();
+    if (!pageTitle || pageTitle.length > MAX_MANIFEST_PAGE_TITLE_LENGTH) {
+      throw new CanvasError(400, `Invalid manifest page title at page ${i + 1}`);
+    }
+    if (typeof page.narration !== 'string' || DISALLOWED_PROSE_CTRL_RE.test(page.narration)) {
+      throw new CanvasError(400, `Invalid manifest page narration at page ${i + 1}`);
+    }
+    if (!Array.isArray(page.facts)) {
+      throw new CanvasError(400, `Manifest page facts must be an array at page ${i + 1}`);
+    }
+    const facts = [];
+    for (const fact of page.facts) {
+      if (typeof fact !== 'string' || DISALLOWED_PROSE_CTRL_RE.test(fact)) {
+        throw new CanvasError(400, `Invalid manifest page fact at page ${i + 1}`);
+      }
+      const trimmedFact = fact.trim();
+      if (!trimmedFact) {
+        throw new CanvasError(400, `Manifest page facts must not contain empty strings at page ${i + 1}`);
+      }
+      facts.push(trimmedFact);
+    }
+    normalizedPages.push({
+      index: page.index,
+      slug: page.slug,
+      title: pageTitle,
+      narration: page.narration.trim(),
+      facts,
+    });
+  }
+  if (typeof html === 'string') {
+    const radioCount = countWalkthroughRadios(html);
+    if (radioCount > 0 && radioCount !== normalizedPages.length) {
+      throw new CanvasError(
+        400,
+        `Canvas manifest page count (${normalizedPages.length}) does not match HTML radio count (${radioCount})`,
+      );
+    }
+  }
+  return {
+    version: 1,
+    kind: 'walkthrough',
+    ...(manifestTitle !== undefined ? { title: manifestTitle } : {}),
+    pages: normalizedPages,
+  };
+}
+
 export class TokenBucket {
   constructor({
     burst = RATE_LIMIT_BURST,
@@ -169,6 +311,7 @@ export class TokenBucket {
 }
 
 function cloneCanvas(record) {
+  const hasManifest = record.manifest !== null && record.manifestHtmlRevision === record.htmlRevision;
   return {
     id: record.id,
     title: record.title,
@@ -178,6 +321,8 @@ function cloneCanvas(record) {
     htmlRevision: record.htmlRevision,
     dataRevision: record.dataRevision,
     revision: record.revision,
+    hasManifest,
+    pageCount: hasManifest ? record.manifest.pages.length : 0,
     createdAtMs: record.createdAtMs,
     updatedAtMs: record.updatedAtMs,
     expiresAtMs: record.expiresAtMs,
@@ -250,8 +395,25 @@ export class CanvasStore {
         const htmlRevision = Number.isInteger(item?.htmlRevision) && item.htmlRevision >= 1 ? item.htmlRevision : 1;
         const dataRevision = Number.isInteger(item?.dataRevision) && item.dataRevision >= 0 ? item.dataRevision : 0;
         const revision = Number.isInteger(item?.revision) && item.revision >= 1 ? item.revision : 1;
+        let manifest = null;
+        let manifestHtmlRevision = null;
+        if (item?.manifest !== undefined && item?.manifest !== null) {
+          if (item?.manifestHtmlRevision !== htmlRevision) {
+            changed = true;
+          } else {
+            try {
+              manifest = validateManifest(item.manifest, html);
+              manifestHtmlRevision = htmlRevision;
+            } catch {
+              changed = true;
+            }
+          }
+        } else if (item?.manifestHtmlRevision !== undefined && item?.manifestHtmlRevision !== null) {
+          changed = true;
+        }
         this.canvases.set(id, {
           id, title, html, data, pinned, htmlRevision, dataRevision, revision,
+          manifest, manifestHtmlRevision,
           createdAtMs, updatedAtMs, expiresAtMs,
         });
       } catch {
@@ -311,7 +473,28 @@ export class CanvasStore {
     return record ? cloneCanvas(record) : null;
   }
 
-  render({ id, html, title, pinned, data } = {}) {
+  /**
+   * @param {string} id
+   * @param {{ htmlRevision?: number }} [options]
+   */
+  getManifest(id, { htmlRevision } = {}) {
+    this.pruneExpired();
+    if (typeof id !== 'string' || !CANVAS_ID_RE.test(id)) return null;
+    const record = this.canvases.get(id);
+    if (!record || !record.manifest) return null;
+    if (record.manifestHtmlRevision !== record.htmlRevision) return null;
+    if (htmlRevision !== undefined && record.htmlRevision !== htmlRevision) return null;
+    return {
+      id: record.id,
+      htmlRevision: record.htmlRevision,
+      manifest: structuredClone(record.manifest),
+    };
+  }
+
+  /**
+   * @param {{ id?: any, html?: any, title?: any, pinned?: any, data?: any, manifest?: any }} [input]
+   */
+  render({ id, html, title, pinned, data, manifest } = {}) {
     this.checkRateLimit();
     const validId = validateCanvasId(id);
     const validHtml = validateHtml(html);
@@ -323,6 +506,7 @@ export class CanvasStore {
     const validData = data === undefined
       ? (existing ? existing.data : null)
       : validateCanvasData(data);
+    const validManifest = manifest === undefined ? null : validateManifest(manifest, validHtml);
 
     this.pruneExpired();
     const ts = this.now();
@@ -346,6 +530,7 @@ export class CanvasStore {
     }
 
     const current = this.canvases.get(validId);
+    const nextHtmlRevision = current ? current.htmlRevision + 1 : 1;
     const record = current
       ? {
           ...current,
@@ -353,9 +538,11 @@ export class CanvasStore {
           html: validHtml,
           data: validData,
           pinned: pinned === undefined ? current.pinned : pinned,
-          htmlRevision: current.htmlRevision + 1,
+          htmlRevision: nextHtmlRevision,
           dataRevision: data === undefined ? current.dataRevision : current.dataRevision + 1,
           revision: current.revision + 1,
+          manifest: validManifest,
+          manifestHtmlRevision: validManifest ? nextHtmlRevision : null,
           updatedAtMs: ts,
           expiresAtMs: ts + this.ttlMs,
         }
@@ -368,6 +555,8 @@ export class CanvasStore {
           htmlRevision: 1,
           dataRevision: data === undefined ? 0 : 1,
           revision: 1,
+          manifest: validManifest,
+          manifestHtmlRevision: validManifest ? 1 : null,
           createdAtMs: ts,
           updatedAtMs: ts,
           expiresAtMs: ts + this.ttlMs,

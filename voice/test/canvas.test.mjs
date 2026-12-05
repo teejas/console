@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { chmodSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -15,14 +15,18 @@ import {
   CanvasStore,
   canvasStatePath,
   canvasTokenPath,
+  countWalkthroughRadios,
   createCanvasHandler,
   ensureCanvasToken,
   loadCanvasToken,
+  MAX_MANIFEST_BYTES,
+  MAX_MANIFEST_PAGES,
   MAX_OPEN_CANVASES,
   MAX_RENDER_HTML_BYTES,
   MAX_SET_DATA_BYTES,
+  validateManifest,
 } from '../src/canvas.mjs';
-import { runCanvasCli } from '../bin/canvas.mjs';
+import { parseCanvasArgs, runCanvasCli } from '../bin/canvas.mjs';
 
 function makeTempStateDir(t) {
   const dir = mkdtempSync(path.join(tmpdir(), 'console-canvas-test-'));
@@ -410,4 +414,363 @@ test('createAppServer wires canvas routes in client mode, persists across restar
   const respBase = `http://127.0.0.1:${respServer.address().port}`;
   assert.equal((await fetch(`${respBase}/internal/canvas/render`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } })).status, 403);
   assert.equal((await fetch(`${respBase}/api/canvas`)).status, 404);
+});
+
+function makeManifest(pageCount = 2, overrides = {}) {
+  const pages = Array.from({ length: pageCount }, (_, i) => ({
+    index: i + 1,
+    slug: `0${i + 1}-page-${i + 1}`,
+    title: `Page ${i + 1} Title`,
+    narration: i === 0 ? 'Overview narration text.' : '',
+    facts: [`Fact ${i + 1}a`, `Fact ${i + 1}b`],
+  }));
+  return {
+    version: 1,
+    kind: 'walkthrough',
+    pages,
+    ...overrides,
+  };
+}
+
+function makePaginatedHtml(pageCount) {
+  const radios = Array.from({ length: pageCount }, (_, i) => (
+    `<input class="pg-r" type="radio" name="p" id="p${i + 1}" data-title="Page ${i + 1}" aria-label="Page ${i + 1}"${i === 0 ? ' checked' : ''}>`
+  )).join('\n');
+  return `<!DOCTYPE html><html><body>${radios}<main></main><script>var s='<input class="pg-r" type="radio">';</script></body></html>`;
+}
+
+test('validateManifest and countWalkthroughRadios enforce schema, size, and radio-count invariants', () => {
+  // Radio counting ignores scripts, styles, comments, non-radios, and spoofed attribute values
+  const trickyHtml = [
+    '<!-- <input class="pg-r" type="radio"> -->',
+    '<style>/* <input class="pg-r" type="radio"> */</style>',
+    '<script>const x = `<input class="pg-r" type="radio">`;</script>',
+    '<input type="text" data-title="class=\'pg-r\' type=\'radio\'">',
+    '<input class="pg-r" type="checkbox">',
+    '<input class="pg-r-extra" type="radio">',
+    '<input class="pg-r" type="radio" name="p" id="p1" checked>',
+    '<input type="radio" class="extra pg-r" name="p" id="p2" />',
+    '<INPUT TYPE=radio CLASS=pg-r NAME=p ID=p3>',
+  ].join('\n');
+  assert.equal(countWalkthroughRadios(trickyHtml), 3);
+  assert.equal(countWalkthroughRadios('<p>no radios</p>'), 0);
+
+  // Valid manifest with optional title, empty narration, and empty facts
+  const valid = validateManifest({
+    version: 1,
+    kind: 'walkthrough',
+    title: '  My Walkthrough  ',
+    pages: [
+      { index: 1, slug: '01-intro.html', title: ' Intro ', narration: '  Hello\nworld  ', facts: [' Fact 1 '] },
+      { index: 2, slug: '02-end', title: 'End', narration: '', facts: [] },
+    ],
+  }, makePaginatedHtml(2));
+  assert.equal(valid.title, 'My Walkthrough');
+  assert.equal(valid.pages[0].title, 'Intro');
+  assert.equal(valid.pages[0].narration, 'Hello\nworld');
+  assert.deepEqual(valid.pages[0].facts, ['Fact 1']);
+  assert.equal(valid.pages[1].narration, '');
+  assert.deepEqual(valid.pages[1].facts, []);
+
+  // HTML without .pg-r radios accepts any valid page count
+  assert.equal(validateManifest(makeManifest(3), '<div>custom view</div>').pages.length, 3);
+
+  // Mismatched radio count rejected with 400
+  assert.throws(
+    () => validateManifest(makeManifest(2), makePaginatedHtml(3)),
+    err => err.status === 400 && /does not match HTML radio count/.test(err.message),
+  );
+  assert.throws(
+    () => validateManifest(makeManifest(3), makePaginatedHtml(2)),
+    err => err.status === 400 && /does not match HTML radio count/.test(err.message),
+  );
+
+  // Oversized manifest (> 64 KiB) rejected with 413
+  const oversized = makeManifest(1);
+  oversized.pages[0].narration = 'x'.repeat(MAX_MANIFEST_BYTES);
+  assert.throws(() => validateManifest(oversized), err => err.status === 413);
+
+  // Malformed manifests rejected with 400
+  const malformedCases = [
+    undefined,
+    null,
+    'not-an-object',
+    [],
+    {},
+    makeManifest(1, { version: 2 }),
+    makeManifest(1, { version: '1' }),
+    makeManifest(1, { kind: 'slides' }),
+    makeManifest(1, { extra: true }),
+    makeManifest(1, { title: '' }),
+    makeManifest(1, { title: 'bad\x07title' }),
+    makeManifest(1, { title: 'x'.repeat(121) }),
+    makeManifest(1, { title: 42 }),
+    makeManifest(0),
+    makeManifest(MAX_MANIFEST_PAGES + 1),
+    { version: 1, kind: 'walkthrough', pages: [null] },
+    { version: 1, kind: 'walkthrough', pages: [{ index: 0, slug: 'a', title: 'A', narration: '', facts: [] }] },
+    {
+      version: 1,
+      kind: 'walkthrough',
+      pages: [
+        { index: 1, slug: 'a', title: 'A', narration: '', facts: [] },
+        { index: 3, slug: 'b', title: 'B', narration: '', facts: [] },
+      ],
+    },
+    { version: 1, kind: 'walkthrough', pages: [{ index: 1, slug: 'a', title: 'A', narration: '', facts: [], extra: 1 }] },
+    { version: 1, kind: 'walkthrough', pages: [{ index: 1, slug: '', title: 'A', narration: '', facts: [] }] },
+    { version: 1, kind: 'walkthrough', pages: [{ index: 1, slug: '../escape', title: 'A', narration: '', facts: [] }] },
+    { version: 1, kind: 'walkthrough', pages: [{ index: 1, slug: 'a..b', title: 'A', narration: '', facts: [] }] },
+    { version: 1, kind: 'walkthrough', pages: [{ index: 1, slug: 'has space', title: 'A', narration: '', facts: [] }] },
+    { version: 1, kind: 'walkthrough', pages: [{ index: 1, slug: 'a', title: '   ', narration: '', facts: [] }] },
+    { version: 1, kind: 'walkthrough', pages: [{ index: 1, slug: 'a', title: 'bad\ntitle', narration: '', facts: [] }] },
+    { version: 1, kind: 'walkthrough', pages: [{ index: 1, slug: 'a', title: 'x'.repeat(201), narration: '', facts: [] }] },
+    { version: 1, kind: 'walkthrough', pages: [{ index: 1, slug: 'a', title: 'A', narration: 123, facts: [] }] },
+    { version: 1, kind: 'walkthrough', pages: [{ index: 1, slug: 'a', title: 'A', narration: 'bad\x00nul', facts: [] }] },
+    { version: 1, kind: 'walkthrough', pages: [{ index: 1, slug: 'a', title: 'A', narration: '', facts: 'not-array' }] },
+    { version: 1, kind: 'walkthrough', pages: [{ index: 1, slug: 'a', title: 'A', narration: '', facts: [123] }] },
+    { version: 1, kind: 'walkthrough', pages: [{ index: 1, slug: 'a', title: 'A', narration: '', facts: ['   '] }] },
+    { version: 1, kind: 'walkthrough', pages: [{ index: 1, slug: 'a', title: 'A', narration: '', facts: ['bad\x07fact'] }] },
+  ];
+  for (const bad of malformedCases) {
+    assert.throws(() => validateManifest(bad), err => err.status === 400, `expected 400 for ${JSON.stringify(bad)}`);
+  }
+});
+
+test('CanvasStore binds manifest to htmlRevision, clears on re-render, persists safely, and keeps manifest server-side', async t => {
+  const stateDir = makeTempStateDir(t);
+  const { baseUrl, token, store } = await startTestCanvasServer(t, {
+    stateDir,
+    rateLimit: { burst: 100, opsPerWindow: 100, windowMs: 1000 },
+  });
+
+  // Subscribe to SSE before rendering
+  const ac = new AbortController();
+  t.after(() => ac.abort());
+  const sseRes = await fetch(`${baseUrl}/api/canvas/events`, {
+    headers: { Accept: 'text/event-stream' },
+    signal: ac.signal,
+  });
+  const reader = sseRes.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = '';
+  async function nextEvent() {
+    while (true) {
+      const sep = buf.indexOf('\n\n');
+      if (sep !== -1) {
+        const block = buf.slice(0, sep);
+        buf = buf.slice(sep + 2);
+        const ev = block.split('\n').find(l => l.startsWith('event: '));
+        const da = block.split('\n').find(l => l.startsWith('data: '));
+        if (ev && da) return { event: ev.slice(7), data: JSON.parse(da.slice(6)) };
+        continue;
+      }
+      const { done, value } = await reader.read();
+      if (done) throw new Error('SSE closed early');
+      buf += decoder.decode(value, { stream: true });
+    }
+  }
+  assert.equal((await nextEvent()).event, 'snapshot');
+
+  // Render with 3-page HTML and matching manifest
+  const manifest3 = makeManifest(3, { title: 'Walkthrough 1' });
+  const renderRes = await fetch(`${baseUrl}/internal/canvas/render`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: 'wt', title: 'Walkthrough', html: makePaginatedHtml(3), manifest: manifest3 }),
+  });
+  assert.equal(renderRes.status, 200);
+  const renderBody = await renderRes.json();
+  assert.equal(renderBody.canvas.hasManifest, true);
+  assert.equal(renderBody.canvas.pageCount, 3);
+  assert.equal('manifest' in renderBody.canvas, false, 'render response must not expose manifest');
+  assert.equal('manifestHtmlRevision' in renderBody.canvas, false);
+
+  // SSE render event exposes only hasManifest/pageCount, never manifest content
+  const sseRender = await nextEvent();
+  assert.equal(sseRender.event, 'render');
+  assert.equal(sseRender.data.canvas.hasManifest, true);
+  assert.equal(sseRender.data.canvas.pageCount, 3);
+  assert.equal('manifest' in sseRender.data.canvas, false, 'SSE render must not leak manifest');
+
+  // GET /api/canvas and GET /internal/canvas expose only hasManifest/pageCount
+  const apiList = await (await fetch(`${baseUrl}/api/canvas`)).json();
+  assert.equal(apiList.canvases[0].hasManifest, true);
+  assert.equal(apiList.canvases[0].pageCount, 3);
+  assert.equal('manifest' in apiList.canvases[0], false, '/api/canvas must not leak manifest');
+
+  const internalList = await (await fetch(`${baseUrl}/internal/canvas`, {
+    headers: { Authorization: `Bearer ${token}` },
+  })).json();
+  assert.equal(internalList.canvases[0].hasManifest, true);
+  assert.equal(internalList.canvases[0].pageCount, 3);
+  assert.equal('manifest' in internalList.canvases[0], false);
+
+  // Server-side accessor returns defensive clone bound to htmlRevision 1
+  const fetched = store.getManifest('wt');
+  assert.equal(fetched.htmlRevision, 1);
+  assert.equal(fetched.manifest.pages.length, 3);
+  fetched.manifest.pages[0].title = 'MUTATED';
+  assert.equal(store.getManifest('wt').manifest.pages[0].title, 'Page 1 Title');
+  assert.equal(store.getManifest('wt', { htmlRevision: 1 }).htmlRevision, 1);
+  assert.equal(store.getManifest('wt', { htmlRevision: 2 }), null);
+  assert.equal(store.getManifest('invalid id'), null);
+  assert.equal(store.getManifest('missing'), null);
+
+  // setData preserves existing manifest bound to htmlRevision 1
+  store.setData({ id: 'wt', data: { step: 1 } });
+  assert.equal(store.get('wt').hasManifest, true);
+  assert.equal(store.get('wt').pageCount, 3);
+  assert.equal(store.getManifest('wt', { htmlRevision: 1 }).manifest.pages.length, 3);
+
+  // Failed re-render (mismatched radio count) returns 400 and preserves previous manifest intact
+  const badRes = await fetch(`${baseUrl}/internal/canvas/render`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: 'wt', html: makePaginatedHtml(4), manifest: manifest3 }),
+  });
+  assert.equal(badRes.status, 400);
+  assert.equal(store.get('wt').htmlRevision, 1);
+  assert.equal(store.getManifest('wt', { htmlRevision: 1 }).manifest.pages.length, 3);
+
+  // Oversized manifest over HTTP returns 413
+  const bigManifest = makeManifest(1);
+  bigManifest.pages[0].narration = 'z'.repeat(MAX_MANIFEST_BYTES);
+  const bigRes = await fetch(`${baseUrl}/internal/canvas/render`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: 'wt-big', html: '<p>big</p>', manifest: bigManifest }),
+  });
+  assert.equal(bigRes.status, 413);
+
+  // Re-render with a new manifest binds to htmlRevision 2 and rejects stale htmlRevision 1 lookup
+  const manifest2 = makeManifest(2, { title: 'Walkthrough 2' });
+  const r2 = store.render({ id: 'wt', html: makePaginatedHtml(2), manifest: manifest2 });
+  assert.equal(r2.canvas.htmlRevision, 2);
+  assert.equal(r2.canvas.hasManifest, true);
+  assert.equal(r2.canvas.pageCount, 2);
+  assert.equal(store.getManifest('wt', { htmlRevision: 1 }), null, 'stale revision must not return manifest');
+  assert.equal(store.getManifest('wt', { htmlRevision: 2 }).manifest.title, 'Walkthrough 2');
+
+  // Persistence survives restart with matching htmlRevision
+  const reloaded = new CanvasStore({ stateDir });
+  assert.equal(reloaded.get('wt').hasManifest, true);
+  assert.equal(reloaded.get('wt').pageCount, 2);
+  assert.equal(reloaded.getManifest('wt', { htmlRevision: 2 }).manifest.title, 'Walkthrough 2');
+
+  // Tampered disk state with stale manifestHtmlRevision drops the stale manifest on reload
+  const stateFile = canvasStatePath(stateDir);
+  const persisted = JSON.parse(readFileSync(stateFile, 'utf8'));
+  persisted.canvases[0].manifestHtmlRevision = 1; // stale vs htmlRevision 2
+  writeFileSync(stateFile, JSON.stringify(persisted), { mode: 0o600 });
+  const reloadedStale = new CanvasStore({ stateDir });
+  assert.equal(reloadedStale.get('wt').hasManifest, false);
+  assert.equal(reloadedStale.get('wt').pageCount, 0);
+  assert.equal(reloadedStale.getManifest('wt'), null);
+
+  // Tampered disk state with corrupt manifest at current htmlRevision drops the manifest on reload
+  const persistedCorrupt = JSON.parse(readFileSync(stateFile, 'utf8'));
+  persistedCorrupt.canvases[0].manifest = { version: 1, kind: 'walkthrough', pages: [] };
+  persistedCorrupt.canvases[0].manifestHtmlRevision = 2;
+  writeFileSync(stateFile, JSON.stringify(persistedCorrupt), { mode: 0o600 });
+  const reloadedCorrupt = new CanvasStore({ stateDir });
+  assert.equal(reloadedCorrupt.get('wt').hasManifest, false);
+  assert.equal(reloadedCorrupt.getManifest('wt'), null);
+
+  // Legacy persisted canvas without manifest fields loads cleanly
+  const persistedLegacy = JSON.parse(readFileSync(stateFile, 'utf8'));
+  delete persistedLegacy.canvases[0].manifest;
+  delete persistedLegacy.canvases[0].manifestHtmlRevision;
+  writeFileSync(stateFile, JSON.stringify(persistedLegacy), { mode: 0o600 });
+  const reloadedLegacy = new CanvasStore({ stateDir });
+  assert.equal(reloadedLegacy.get('wt').hasManifest, false);
+  assert.equal(reloadedLegacy.get('wt').pageCount, 0);
+  assert.equal(reloadedLegacy.getManifest('wt'), null);
+
+  // Re-render without manifest clears prior manifest
+  const r3 = store.render({ id: 'wt', html: '<p>plain canvas now</p>' });
+  assert.equal(r3.canvas.htmlRevision, 3);
+  assert.equal(r3.canvas.hasManifest, false);
+  assert.equal(r3.canvas.pageCount, 0);
+  assert.equal(store.getManifest('wt'), null);
+  assert.equal(store.getManifest('wt', { htmlRevision: 2 }), null);
+
+  ac.abort();
+});
+
+test('CLI voice/bin/canvas.mjs supports --manifest on render and rejects bad manifest inputs', async t => {
+  const stateDir = makeTempStateDir(t);
+  const { port, store } = await startTestCanvasServer(t, {
+    stateDir,
+    rateLimit: { burst: 100, opsPerWindow: 100, windowMs: 1000 },
+  });
+  const env = { VOICE_SETTINGS_PATH: path.join(stateDir, 'settings.json'), VOICE_STATE_DIR: stateDir, PORT: String(port) };
+
+  const htmlFile = path.join(stateDir, 'walkthrough.html');
+  const manifestFile = path.join(stateDir, 'walkthrough.json');
+  const badJsonFile = path.join(stateDir, 'bad.json');
+  const mismatchManifestFile = path.join(stateDir, 'mismatch.json');
+  const hugeManifestFile = path.join(stateDir, 'huge.json');
+
+  writeFileSync(htmlFile, makePaginatedHtml(2), 'utf8');
+  writeFileSync(manifestFile, JSON.stringify(makeManifest(2, { title: 'CLI Deck' })), 'utf8');
+  writeFileSync(badJsonFile, '{not valid json', 'utf8');
+  writeFileSync(mismatchManifestFile, JSON.stringify(makeManifest(3)), 'utf8');
+  writeFileSync(hugeManifestFile, JSON.stringify({
+    ...makeManifest(1),
+    pages: [{ index: 1, slug: 'p1', title: 'Big', narration: 'x'.repeat(MAX_MANIFEST_BYTES), facts: [] }],
+  }), 'utf8');
+
+  const run = async (argv, stdinText = '') => {
+    let out = '';
+    let err = '';
+    const code = await runCanvasCli({
+      argv,
+      env,
+      stdin: Readable.from([stdinText]),
+      stdout: { write: s => { out += s; } },
+      stderr: { write: s => { err += s; } },
+    });
+    return { code, out, err };
+  };
+
+  // --manifest <file>
+  const r1 = await run(['render', 'deck', htmlFile, '--manifest', manifestFile]);
+  assert.equal(r1.code, 0, r1.err);
+  const body1 = JSON.parse(r1.out);
+  assert.equal(body1.canvas.hasManifest, true);
+  assert.equal(body1.canvas.pageCount, 2);
+  assert.equal('manifest' in body1.canvas, false);
+  assert.equal(store.getManifest('deck').manifest.title, 'CLI Deck');
+
+  // --manifest=<file>
+  const r2 = await run(['render', 'deck', htmlFile, `--manifest=${manifestFile}`]);
+  assert.equal(r2.code, 0, r2.err);
+  assert.equal(JSON.parse(r2.out).canvas.htmlRevision, 2);
+
+  // Re-render without --manifest clears prior manifest
+  const r3 = await run(['render', 'deck', htmlFile]);
+  assert.equal(r3.code, 0, r3.err);
+  assert.equal(JSON.parse(r3.out).canvas.hasManifest, false);
+  assert.equal(store.getManifest('deck'), null);
+
+  // Invalid JSON manifest rejected before request
+  const r4 = await run(['render', 'deck', htmlFile, '--manifest', badJsonFile]);
+  assert.equal(r4.code, 1);
+  assert.match(r4.err, /manifest input must be valid JSON/);
+
+  // Oversized manifest rejected locally by bounded reader
+  const r5 = await run(['render', 'deck', htmlFile, '--manifest', hugeManifestFile]);
+  assert.equal(r5.code, 1);
+  assert.match(r5.err, /exceeds .* byte limit/);
+
+  // Mismatched page count rejected by server (400)
+  const r6 = await run(['render', 'deck', htmlFile, '--manifest', mismatchManifestFile]);
+  assert.equal(r6.code, 1);
+  assert.match(r6.err, /Error \(400\)/);
+
+  // Arg parsing edge cases
+  assert.throws(() => parseCanvasArgs(['render', 'deck', htmlFile, '--manifest']), /--manifest requires a value/);
+  assert.throws(() => parseCanvasArgs(['render', 'deck', htmlFile, '--manifest=']), /--manifest requires a value/);
+  assert.throws(() => parseCanvasArgs(['render', 'deck', '-', '--manifest', '-']), /Cannot read both HTML and manifest from stdin/);
 });
