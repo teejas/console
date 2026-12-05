@@ -23,7 +23,7 @@ function fixture(t, { desktop = true, packages = true, voiceCanvas = false, make
     write('desktop/test/canvas.test.mjs', "import { test } from 'node:test';\ntest('desktop canvas', () => {});\n");
     if (packages) mkdirSync(path.join(dir, 'desktop/node_modules'));
   }
-  if (voiceCanvas) write('voice/test/canvas.test.mjs', '');
+  if (voiceCanvas) write(voiceCanvas === true ? 'voice/test/canvas.test.mjs' : voiceCanvas, '');
   // Drop the parent runner's context so the nested node --test prints its own report.
   const { NODE_TEST_CONTEXT, ...env } = process.env;
   return step => spawnSync(process.execPath, [path.join(dir, 'scripts/desktop.mjs'), step], { encoding: 'utf8', env });
@@ -62,10 +62,12 @@ test('canvas runs the desktop suite alone and reports the skipped voice suite', 
 });
 
 test('canvas uses the desktop make target when the voice suite exists', t => {
-  const result = fixture(t, { voiceCanvas: true })('test-canvas');
-  assert.equal(result.status, 0);
-  assert.match(result.stdout, /MAKE-TEST-CANVAS/);
-  assert.doesNotMatch(result.stdout, /SKIP/);
+  for (const voiceCanvas of ['voice/test/canvas.test.mjs', 'voice/test/canvas.test.ts']) {
+    const result = fixture(t, { voiceCanvas })('test-canvas');
+    assert.equal(result.status, 0);
+    assert.match(result.stdout, /MAKE-TEST-CANVAS/);
+    assert.doesNotMatch(result.stdout, /SKIP/);
+  }
 });
 
 test('unknown steps fail', t => {

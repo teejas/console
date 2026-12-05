@@ -3,7 +3,7 @@
 The client-mode voice server owns a durable inbox and 24-hour conversation
 history. Install the lean OpenTelemetry SDK dependencies with
 `npm --prefix voice ci --ignore-scripts` and run the suite with `npm test` in
-`voice/` (Node 22.15+).
+`voice/` (Node 22.18+).
 Tests use temporary state, fake credentials, mocked hc calls, and loopback ports;
 they never send requests to a live terminal.
 

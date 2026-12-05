@@ -26,7 +26,7 @@ function detect(event, eventName) {
     if (file.startsWith('docs/') || /(?:^|\/)README\.md$/.test(file) || file === 'LICENSE') continue;
     if (file.startsWith('voice/')) {
       changed.voice = true;
-      if (['voice/src/telemetry.mjs', 'voice/package.json', 'voice/package-lock.json'].includes(file)) {
+      if (['voice/src/telemetry.mjs', 'voice/src/telemetry.ts', 'voice/package.json', 'voice/package-lock.json'].includes(file)) {
         changed.observability = true;
       }
     }

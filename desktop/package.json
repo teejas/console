@@ -6,10 +6,10 @@
   "private": true,
   "type": "module",
   "main": "src/main.mjs",
-  "engines": { "node": ">=22.13.0" },
+  "engines": { "node": ">=22.18.0" },
   "scripts": {
     "start": "electron-forge start",
-    "test": "node --test test/*.test.mjs",
+    "test": "node --test 'test/*.test.{mjs,ts}'",
     "lint": "node scripts/check.mjs",
     "check": "npm run lint && npm test",
     "package": "electron-forge package --platform=darwin --arch=arm64",

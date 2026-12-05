@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=22.15.0"
+    "node": ">=22.18.0"
   },
   "dependencies": {
     "@opentelemetry/api": "1.10.0",
@@ -17,6 +17,6 @@
   },
   "scripts": {
     "start": "node src/server.mjs",
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test 'test/*.test.{mjs,ts}'"
   }
 }

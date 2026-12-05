@@ -14,7 +14,7 @@ import { recordHandback } from '../voice/hooks/record-escalation-handback.mjs';
 import { acquireEscalationLock, reserveEscalation, finishEscalation } from '../voice/src/secretary-escalations.mjs';
 import { gateSecretarySendMessage, recordSecretarySendMessage, clearSecretarySendMessage } from '../voice/hooks/gate-secretary-send-message.mjs';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import os from 'node:os';
@@ -48,6 +48,29 @@ export const manifestPath = 'observability/instrumentation.json';
 
 /** @param {string} file */
 const read = file => readFileSync(path.join(repoRoot, file), 'utf8');
+
+/** @param {string} stem @param {Record<string, string>} [sources] @returns {string} */
+export function resolveVoiceFile(stem, sources = {}) {
+  const tsFile = `${stem}.ts`;
+  if (Object.hasOwn(sources, tsFile) || existsSync(path.join(repoRoot, tsFile))) return tsFile;
+  return `${stem}.mjs`;
+}
+
+/** @param {string} src @returns {string} */
+function stripTypeDeclarations(src) {
+  const out = [];
+  let skipDepth = 0;
+  for (const line of src.split('\n')) {
+    if (skipDepth > 0 || /^\s*(?:export\s+)?(?:interface|type)\s+\w+/.test(line)) {
+      const opens = (line.match(/\{/g) ?? []).length;
+      const closes = (line.match(/\}/g) ?? []).length;
+      skipDepth = Math.max(0, skipDepth + opens - closes);
+      continue;
+    }
+    out.push(line);
+  }
+  return out.join('\n');
+}
 
 // --- Enumeration -----------------------------------------------------------------
 
@@ -121,8 +144,9 @@ export function enumerateVoiceRoutes(src, canvasSrc) {
 
 /** @param {string} src @returns {string[]} */
 export function enumerateInboxStates(src) {
-  const states = new Set([...src.matchAll(/state:\s*'([a-z_]+)'/g)].map(m => m[1]));
-  for (const m of src.matchAll(/\.transition\([^,]+,\s*'([a-z_]+)'/g)) states.add(m[1]);
+  const code = stripTypeDeclarations(src);
+  const states = new Set([...code.matchAll(/state:\s*'([a-z_]+)'/g)].map(m => m[1]));
+  for (const m of code.matchAll(/\.transition\([^,]+,\s*'([a-z_]+)'/g)) states.add(m[1]);
   return [...states].sort();
 }
 
@@ -140,11 +164,12 @@ export function enumerateTransportPhases(src) {
 // record(...)/this.record(...) plus `event: '...'` properties.
 /** @param {string} src @returns {string[]} */
 export function enumerateEvents(src) {
+  const code = stripTypeDeclarations(src);
   const names = new Set();
-  for (const m of src.matchAll(/(?<![\w.])(?:this\.)?record(?:ReplyEvent)?\(([^,)]+)[,)]/g)) {
+  for (const m of code.matchAll(/(?<![\w.])(?:this\.)?record(?:ReplyEvent)?\(([^,)]+)[,)]/g)) {
     for (const s of m[1].matchAll(/'([a-z][a-z0-9_.]*)'/g)) names.add(s[1]);
   }
-  for (const m of src.matchAll(/event: '([a-z][a-z0-9_.]*)'/g)) names.add(m[1]);
+  for (const m of code.matchAll(/event: '([a-z][a-z0-9_.]*)'/g)) names.add(m[1]);
   return [...names].sort();
 }
 
@@ -162,7 +187,7 @@ export function enumerateCloudWorkerRoutes(src) {
 
 /** @param {string} src @returns {string[]} */
 export function enumerateExports(src) {
-  return [...src.matchAll(/^export (?:async )?function (\w+)/gm)].map(m => m[1]);
+  return [...new Set([...src.matchAll(/^export (?:async )?function (\w+)/gm)].map(m => m[1]))];
 }
 
 /** @param {NodeJS.ProcessEnv} [env] @returns {string} */
@@ -202,11 +227,13 @@ export function telemetryPrimitives() {
 
 /** @param {Record<string, string>} [sources] */
 export function enumerateOrchTelemetry(sources = {}) {
+  const orchTelemetryFile = resolveVoiceFile('orch-telemetry/src/telemetry', sources);
   const points = new Map(ORCH_SIGNALS.map(signal => [`${signal.type}:${signal.name}`, {
     id: `orch.${signal.type}.${signal.name}`, component: signal.name.startsWith('task.') ? 'orch.task' : 'orch.telemetry',
-    kind: signal.type, source: 'orch-telemetry/src/telemetry.mjs',
+    kind: signal.type, source: orchTelemetryFile,
   }]));
-  for (const file of ['orch-telemetry/src/lifecycle.mjs', 'orch-telemetry/src/hc-watcher.mjs', 'orch-telemetry/src/alert-router.mjs', 'orch-telemetry/src/canvas-spool.mjs']) {
+  for (const stem of ['orch-telemetry/src/lifecycle', 'orch-telemetry/src/hc-watcher', 'orch-telemetry/src/alert-router', 'orch-telemetry/src/canvas-spool']) {
+    const file = resolveVoiceFile(stem, sources);
     const source = sources[file] ?? read(file);
     for (const match of source.matchAll(/(?:\.log|\.safeLog|diagnostic)\(\s*'([a-zA-Z][a-zA-Z0-9_.-]+)'/g)) {
       const name = match[1], key = `log:${name}`;
@@ -230,6 +257,7 @@ export function enumerateOrchTelemetry(sources = {}) {
  */
 export function enumerateAll({ executor = enumerateExecutor(), sources = {} } = {}) {
   const src = file => sources[file] ?? read(file);
+  const voiceFile = stem => resolveVoiceFile(stem, sources);
   const points = [];
   const add = (id, component, kind, source) => points.push({ id, component, kind, source });
   const group = (list, label) => {
@@ -237,55 +265,70 @@ export function enumerateAll({ executor = enumerateExecutor(), sources = {} } = 
     return list;
   };
   for (const point of enumerateOrchTelemetry(sources)) add(point.id, point.component, point.kind, point.source);
-  if (src('voice/src/log.mjs').includes("log('server.log'")) add('voice.log.jsonl', 'voice.logging', 'log', 'voice/src/log.mjs');
-  if (src('voice/src/orch-watch.mjs').includes("log('watcher.stale'")) add('voice.watcher.stale', 'voice.watcher', 'log', 'voice/src/orch-watch.mjs');
-  for (const r of group(enumerateVoiceRoutes(src('voice/src/server.mjs'), src('voice/src/canvas.mjs')), 'voice HTTP routes')) {
+  const logFile = voiceFile('voice/src/log');
+  if (src(logFile).includes("log('server.log'")) add('voice.log.jsonl', 'voice.logging', 'log', logFile);
+  const orchWatchFile = voiceFile('voice/src/orch-watch');
+  if (src(orchWatchFile).includes("log('watcher.stale'")) add('voice.watcher.stale', 'voice.watcher', 'log', orchWatchFile);
+  const serverFile = voiceFile('voice/src/server');
+  const canvasFile = voiceFile('voice/src/canvas');
+  for (const r of group(enumerateVoiceRoutes(src(serverFile), src(canvasFile)), 'voice HTTP routes')) {
     add(`voice.http.${r.method} ${r.route}`, 'voice.http', 'route',
-      /^\/(?:api|internal)\/canvas(?:\/|$)/.test(r.route) ? 'voice/src/canvas.mjs' : 'voice/src/server.mjs');
+      /^\/(?:api|internal)\/canvas(?:\/|$)/.test(r.route) ? canvasFile : serverFile);
   }
-  for (const e of group(enumerateEvents(src('voice/src/bridge.mjs')), 'bridge delivery events')) {
-    add(`voice.delivery.${e}`, 'voice.delivery', 'delivery_transition', 'voice/src/bridge.mjs');
+  const bridgeFile = voiceFile('voice/src/bridge');
+  for (const e of group(enumerateEvents(src(bridgeFile)), 'bridge delivery events')) {
+    add(`voice.delivery.${e}`, 'voice.delivery', 'delivery_transition', bridgeFile);
   }
-  if (src('voice/src/bridge.mjs').includes("log('voice.transcript'")) {
-    add('voice.transcript', 'voice.transcript', 'transcript_log', 'voice/src/bridge.mjs');
+  if (src(bridgeFile).includes("log('voice.transcript'")) {
+    add('voice.transcript', 'voice.transcript', 'transcript_log', bridgeFile);
   }
-  for (const e of enumerateEvents(src('voice/src/question-session.mjs'))) {
-    add(`voice.question.${e}`, 'voice.question', 'question_transition', 'voice/src/question-session.mjs');
+  const questionSessionFile = voiceFile('voice/src/question-session');
+  for (const e of enumerateEvents(src(questionSessionFile))) {
+    add(`voice.question.${e}`, 'voice.question', 'question_transition', questionSessionFile);
   }
-  for (const e of group(enumerateEvents(src('voice/src/server.mjs')), 'server session events')) {
-    add(`voice.session.${e}`, 'voice.session', 'session_transition', 'voice/src/server.mjs');
+  for (const e of group(enumerateEvents(src(serverFile)), 'server session events')) {
+    add(`voice.session.${e}`, 'voice.session', 'session_transition', serverFile);
   }
-  if (src('voice/src/server.mjs').includes("log('server.heartbeat'")) {
-    add('voice.session.server.heartbeat', 'voice.session', 'session_transition', 'voice/src/server.mjs');
+  if (src(serverFile).includes("log('server.heartbeat'")) {
+    add('voice.session.server.heartbeat', 'voice.session', 'session_transition', serverFile);
   }
-  if (src('voice/src/server.mjs').includes("startSpan('voice.reply.update'")) add('voice.reply.update', 'voice.reply', 'span', 'voice/src/server.mjs');
-  for (const e of group(enumerateEvents(src('voice/src/blocked-alerts.mjs')), 'blocked-alert events')) {
-    add(`voice.alerts.${e}`, 'voice.alerts', 'alert_transition', 'voice/src/blocked-alerts.mjs');
+  if (src(serverFile).includes("startSpan('voice.reply.update'")) add('voice.reply.update', 'voice.reply', 'span', serverFile);
+  const blockedAlertsFile = voiceFile('voice/src/blocked-alerts');
+  for (const e of group(enumerateEvents(src(blockedAlertsFile)), 'blocked-alert events')) {
+    add(`voice.alerts.${e}`, 'voice.alerts', 'alert_transition', blockedAlertsFile);
   }
-  for (const e of enumerateEvents(src('voice/src/secretary-escalations.mjs'))) {
-    add(`voice.secretary.${e}`, 'voice.secretary', 'lock_recovery', 'voice/src/secretary-escalations.mjs');
+  const secretaryEscalationsFile = voiceFile('voice/src/secretary-escalations');
+  for (const e of enumerateEvents(src(secretaryEscalationsFile))) {
+    add(`voice.secretary.${e}`, 'voice.secretary', 'lock_recovery', secretaryEscalationsFile);
   }
-  for (const file of ['voice/hooks/stop-voice-reply.mjs', 'voice/hooks/inject-voice-inbox.mjs', 'voice/hooks/register-secretary-socket.mjs', 'voice/hooks/gate-secretary-send-message.mjs', 'voice/hooks/record-escalation-handback.mjs', 'voice/hooks/voice-ask.mjs']) {
+  for (const stem of ['voice/hooks/stop-voice-reply', 'voice/hooks/inject-voice-inbox', 'voice/hooks/register-secretary-socket', 'voice/hooks/gate-secretary-send-message', 'voice/hooks/record-escalation-handback', 'voice/hooks/voice-ask']) {
+    const file = voiceFile(stem);
     for (const name of group(enumerateExports(src(file)), 'hook exports')) add(`voice.hook.${name}`, 'voice.hook', 'hook', file);
   }
-  for (const e of enumerateEvents(src('voice/hooks/register-secretary-socket.mjs'))) add(`voice.session.${e}`, 'voice.session', 'session_transition', 'voice/hooks/register-secretary-socket.mjs');
-  for (const name of group(enumerateInboxStates(src('voice/src/inbox.mjs')), 'inbox states')) {
-    add(`voice.inbox.state.${name}`, 'voice.inbox.state', 'state_entered', 'voice/src/inbox.mjs');
+  const registerSocketFile = voiceFile('voice/hooks/register-secretary-socket');
+  for (const e of enumerateEvents(src(registerSocketFile))) add(`voice.session.${e}`, 'voice.session', 'session_transition', registerSocketFile);
+  const inboxFile = voiceFile('voice/src/inbox');
+  for (const name of group(enumerateInboxStates(src(inboxFile)), 'inbox states')) {
+    add(`voice.inbox.state.${name}`, 'voice.inbox.state', 'state_entered', inboxFile);
   }
-  for (const name of group(enumerateEvents(src('voice/src/inbox-delivery.mjs')), 'inbox delivery events')) {
-    add(`voice.inbox.delivery.${name}`, 'voice.inbox.delivery', 'delivery_transition', 'voice/src/inbox-delivery.mjs');
+  const inboxDeliveryFile = voiceFile('voice/src/inbox-delivery');
+  for (const name of group(enumerateEvents(src(inboxDeliveryFile)), 'inbox delivery events')) {
+    add(`voice.inbox.delivery.${name}`, 'voice.inbox.delivery', 'delivery_transition', inboxDeliveryFile);
   }
-  for (const name of group(enumerateCanvasEvents(src('voice/src/canvas.mjs')), 'canvas transitions')) {
-    add(`voice.canvas.${name}`, 'voice.canvas', 'canvas_transition', 'voice/src/canvas.mjs');
+  for (const name of group(enumerateCanvasEvents(src(canvasFile)), 'canvas transitions')) {
+    add(`voice.canvas.${name}`, 'voice.canvas', 'canvas_transition', canvasFile);
   }
-  for (const name of group(enumerateTransportPhases(src('voice/src/orchestrator-transport.mjs')), 'transport phases')) {
-    add(`voice.transport.${name}`, 'voice.transport', 'delivery_phase', 'voice/src/orchestrator-transport.mjs');
+  const transportFile = voiceFile('voice/src/orchestrator-transport');
+  for (const name of group(enumerateTransportPhases(src(transportFile)), 'transport phases')) {
+    add(`voice.transport.${name}`, 'voice.transport', 'delivery_phase', transportFile);
   }
-  for (const name of group(enumerateEvents(src('voice/src/settings.mjs')), 'settings events')) {
-    add(`voice.settings.${name}`, 'voice.settings', 'settings_transition', 'voice/src/settings.mjs');
+  const settingsFile = voiceFile('voice/src/settings');
+  for (const name of group(enumerateEvents(src(settingsFile)), 'settings events')) {
+    add(`voice.settings.${name}`, 'voice.settings', 'settings_transition', settingsFile);
   }
+  const telemetryFile = voiceFile('voice/src/telemetry');
   for (const name of group(telemetryPrimitives(), 'telemetry primitives')) {
-    add(`voice.telemetry.${name}`, 'voice.telemetry', 'export_primitive', 'voice/src/telemetry.mjs');
+    add(`voice.telemetry.${name}`, 'voice.telemetry', 'export_primitive', telemetryFile);
   }
   for (const s of group(executor.states, 'executor run states')) {
     add(`executor.state.${s}`, 'executor.state', 'state_entered', 'executors/contract.py');

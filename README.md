@@ -15,7 +15,7 @@ The desktop app is developed separately on the `electron-m1` branch.
 
 ## Voice setup
 
-Use Node.js 22 or newer. Copy the configuration example and keep it private:
+Use Node.js 22.18 or newer. Copy the configuration example and keep it private:
 
 ```sh
 cp voice/config.example.env voice/.env.local

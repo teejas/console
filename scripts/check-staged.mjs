@@ -43,6 +43,12 @@ async function main() {
       const source = content.stdout.toString('utf8');
       if (/\.(?:mjs|cjs|js)$/.test(file)) {
         check(process.execPath, ['--check', `--input-type=${file.endsWith('.cjs') ? 'commonjs' : 'module'}`], file, { input: source });
+      } else if (/\.(?:ts|mts|cts)$/.test(file)) {
+        const stripped = run(process.execPath, ['--no-warnings', '--input-type=module', '-e',
+          "import { readFileSync } from 'node:fs'; import { stripTypeScriptTypes } from 'node:module'; process.stdout.write(stripTypeScriptTypes(readFileSync(0, 'utf8')));"],
+          { input: source });
+        if (stripped.status !== 0) throw new Error(`${file}: syntax/lint check failed (typescript).`);
+        check(process.execPath, ['--check', `--input-type=${file.endsWith('.cts') ? 'commonjs' : 'module'}`], file, { input: stripped.stdout });
       } else if (file.endsWith('.py')) {
         const python = process.env.PYTHON || (existsSync('.venv/bin/python') ? '.venv/bin/python' : 'python3');
         check(python, ['-c', 'import sys; compile(sys.stdin.buffer.read(), sys.argv[1], "exec")', file], file, { input: content.stdout });

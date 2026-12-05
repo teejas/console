@@ -111,6 +111,8 @@ test('pre-commit checks and scans the index, preserves partial staging and handl
 for (const [name, file, content] of [
   ['whitespace', 'note.txt', 'trailing space \n'],
   ['JavaScript syntax', 'broken.mjs', 'export const = ;\n'],
+  ['TypeScript syntax', 'broken.ts', 'export const x: number = ;\n'],
+  ['non-erasable TypeScript enum', 'enum.ts', 'export enum Kind { A = 1 }\n'],
   ['JSON syntax', 'broken.json', '{ invalid }\n'],
   ['shell syntax', 'broken.sh', '#!/bin/sh\nif then\n'],
   ['Python syntax', 'broken.py', 'def broken(:\n'],
@@ -126,6 +128,15 @@ for (const [name, file, content] of [
     assert.match(result.stderr, /Commit blocked:/);
   });
 }
+
+test('pre-commit accepts valid erasable TypeScript syntax', t => {
+  const f = fixture(t);
+  const content = 'export interface Config { readonly port: number; }\nexport const value: number = 42;\n';
+  f.write('typed.ts', content);
+  f.git(['add', 'typed.ts']);
+  const result = f.hook('pre-commit', { EXPECT_STAGED: JSON.stringify({ 'typed.ts': content }) });
+  assert.equal(result.status, 0, result.stderr);
+});
 
 test('staged secret findings block commits without printing credential values', t => {
   const f = fixture(t);

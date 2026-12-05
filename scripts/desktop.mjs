@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const desktop = path.join(root, 'desktop');
-const VOICE_CANVAS_SUITE = 'voice/test/canvas.test.mjs';
+const VOICE_CANVAS_SUITES = ['voice/test/canvas.test.ts', 'voice/test/canvas.test.mjs'];
 
 function run(command, args, options = {}) {
   console.log(`$ ${[command, ...args].join(' ')}`);
@@ -25,9 +25,9 @@ const steps = {
   },
   'test-canvas'() {
     // The voice half lives on the voice branch; skip that suite alone, never the desktop one.
-    if (existsSync(path.join(root, VOICE_CANVAS_SUITE))) return run('make', ['test-canvas']);
-    console.log(`SKIP ${VOICE_CANVAS_SUITE}: file absent; running desktop canvas suite only.`);
-    run(process.execPath, ['--test', 'test/canvas.test.mjs']);
+    if (VOICE_CANVAS_SUITES.some(suite => existsSync(path.join(root, suite)))) return run('make', ['test-canvas']);
+    console.log(`SKIP ${VOICE_CANVAS_SUITES[1]}: file absent; running desktop canvas suite only.`);
+    run(process.execPath, ['--test', 'test/canvas.test.{mjs,ts}']);
   },
   coverage() {
     const reports = path.join(root, 'coverage/desktop');
@@ -36,11 +36,12 @@ const steps = {
     run('make', ['swift-helper']);
     run(path.join(root, 'node_modules/.bin/c8'), [
       '--all',
-      ...['src/**/*.mjs', 'src/**/*.cjs', 'src/**/*.js', 'scripts/**/*.mjs', 'scripts/**/*.cjs', 'forge.config.cjs']
+      ...['src/**/*.mjs', 'src/**/*.cjs', 'src/**/*.js', 'src/**/*.ts', 'scripts/**/*.mjs', 'scripts/**/*.cjs', 'scripts/**/*.ts', 'forge.config.cjs']
         .flatMap(glob => ['--include', glob]),
+      '--exclude', '**/*.d.ts', '--exclude', 'dist/**',
       '--reporter=text', '--reporter=json-summary', '--reports-dir', reports,
       '--temp-directory', path.join(reports, 'tmp'),
-      process.execPath, '--test', 'test/*.test.mjs',
+      process.execPath, '--test', 'test/*.test.{mjs,ts}',
     ]);
     run(process.execPath, [path.join(root, 'scripts/check-coverage.mjs'), 'desktop'], { cwd: root });
   },

@@ -5,7 +5,8 @@ import path from 'node:path';
 import { test } from 'node:test';
 import {
   checkCompleteness, checkDowngrades, checkSchema, enumerateAll, enumerateCloudWorkerRoutes, enumerateEvents,
-  enumerateExecutor, enumerateVoiceRoutes, enumerateInboxStates, loadBaseManifest, manifestPath, repoRoot, run, startReceiver, verifyCovered, scenarios,
+  enumerateExecutor, enumerateExports, enumerateVoiceRoutes, enumerateInboxStates, loadBaseManifest, manifestPath, repoRoot,
+  resolveVoiceFile, run, startReceiver, verifyCovered, scenarios,
 } from './monitoring-coverage.mjs';
 
 const manifest = JSON.parse(readFileSync(path.join(repoRoot, manifestPath), 'utf8'));
@@ -259,4 +260,48 @@ test('grouped scenarios execute once and still fail a missing signal rather than
     entry('group.missing', 'log', 'group.missing.log')];
   const results = await verifyCovered({ version: 1, entries }, { env: { OTEL_EXPORTER_OTLP_ENDPOINT: receiver.endpoint }, received: receiver.received, waitMs: 30 });
   assert.equal(runs, 1); assert.deepEqual(results.map(result => result.ok), [true, true, false]);
+});
+
+test('resolveVoiceFile prefers .ts over .mjs and respects test source overrides', () => {
+  assert.equal(resolveVoiceFile('voice/src/server'), 'voice/src/server.mjs');
+  assert.equal(resolveVoiceFile('voice/src/server', { 'voice/src/server.ts': '// ts' }), 'voice/src/server.ts');
+  assert.equal(resolveVoiceFile('voice/src/server', { 'voice/src/server.mjs': '// mjs' }), 'voice/src/server.mjs');
+});
+
+test('enumerators handle TypeScript syntax without false positives from type declarations', () => {
+  const inboxTs = `
+export type InboxState = 'pending' | 'phantom_type';
+export interface InboxEntry {
+  id: string;
+  state: 'phantom_interface';
+}
+type InlineState = { state: 'phantom_inline' };
+export function init(): InboxEntry {
+  const entry = { state: 'pending' as const };
+  store.transition(id, 'acked');
+  return entry;
+}
+`;
+  assert.deepEqual(enumerateInboxStates(inboxTs), ['acked', 'pending']);
+
+  const eventsTs = `
+export interface LogRow {
+  event: 'phantom.interface';
+}
+type EventRow = { event: 'phantom.type' };
+function emit(ok: boolean, id: string): void {
+  this.record(ok ? 'real.closed' : 'real.failed' as const, id);
+  log({ event: 'real.logged' });
+}
+`;
+  assert.deepEqual(enumerateEvents(eventsTs), ['real.closed', 'real.failed', 'real.logged']);
+
+  const hooksTs = `
+export interface HookInput { session_id: string; }
+export type HookResult = boolean;
+export function alphaHook(input: HookInput): boolean;
+export function alphaHook(input: HookInput): boolean { return true; }
+export async function betaHook<T>(input: T): Promise<void> {}
+`;
+  assert.deepEqual(enumerateExports(hooksTs), ['alphaHook', 'betaHook']);
 });

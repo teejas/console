@@ -9,7 +9,7 @@ so audio starts with a user gesture.
 
 ## Configure and develop (laptop only)
 
-Use Node 22.13 or newer and Xcode Command Line Tools (`swiftc`). From this directory:
+Use Node 22.18 or newer and Xcode Command Line Tools (`swiftc`). From this directory:
 
 ```sh
 npm ci

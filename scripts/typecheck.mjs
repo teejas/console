@@ -10,20 +10,59 @@ process.chdir(root);
 const baselinePath = 'scripts/typecheck-baseline.json';
 // Desktop has its own baseline so the root count is unchanged whether desktop/ exists or not.
 const desktopBaselinePath = 'scripts/typecheck-desktop-baseline.json';
+const tscBin = path.join(root, 'node_modules/.bin/tsc');
+
+function parseConfig(configPath) {
+  const config = ts.getParsedCommandLineOfConfigFile(configPath, {}, {
+    ...ts.sys,
+    onUnRecoverableConfigFileDiagnostic(diagnostic) { throw new Error(ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n')); },
+  });
+  if (!config) throw new Error(`Cannot load ${configPath}`);
+  return config;
+}
+
+function runStrictTsconfigs(configPaths) {
+  let failures = 0;
+  for (const configPath of configPaths) {
+    if (!existsSync(configPath)) continue;
+    const config = parseConfig(configPath);
+    const configErrors = config.errors.filter(d => d.code !== 18003);
+    if (configErrors.length) {
+      for (const diagnostic of configErrors) {
+        console.error(`${configPath}: TS${diagnostic.code}: ${ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n')}`);
+      }
+      failures++;
+      continue;
+    }
+    const tsFiles = config.fileNames.filter(file => file.endsWith('.ts'));
+    if (!tsFiles.length) {
+      console.log(`Strict TS ${configPath}: 0 .ts files (skipped).`);
+      continue;
+    }
+    const result = spawnSync(tscBin, ['--noEmit', '-p', configPath], { encoding: 'utf8' });
+    if (result.error) throw result.error;
+    if (result.status !== 0) {
+      if (result.stdout) process.stderr.write(result.stdout);
+      if (result.stderr) process.stderr.write(result.stderr);
+      failures++;
+    } else {
+      console.log(`Strict TS ${configPath}: 0 errors (${tsFiles.length} .ts file(s)).`);
+    }
+  }
+  return failures;
+}
 
 function typescriptDiagnostics(configPaths) {
   const found = [];
   const seenTypes = new Set();
   for (const configPath of configPaths) {
-    const config = ts.getParsedCommandLineOfConfigFile(configPath, {}, {
-      ...ts.sys,
-      onUnRecoverableConfigFileDiagnostic(diagnostic) { throw new Error(ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n')); },
-    });
-    if (!config) throw new Error(`Cannot load ${configPath}`);
+    if (!existsSync(configPath)) continue;
+    const config = parseConfig(configPath);
     const program = ts.createProgram(config.fileNames, config.options);
     for (const diagnostic of [...config.errors, ...ts.getPreEmitDiagnostics(program)]) {
       if (diagnostic.category !== ts.DiagnosticCategory.Error) continue;
       const file = diagnostic.file ? path.relative(root, diagnostic.file.fileName) : configPath;
+      if (file.endsWith('.ts')) continue;
       const location = `${file}:${diagnostic.start}:${diagnostic.code}:${ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n')}`;
       if (seenTypes.has(location)) continue;
       seenTypes.add(location);
@@ -92,13 +131,15 @@ function ratchet(name, found, file, prefixes, update) {
   return regressions;
 }
 
-let regressions = ratchet('Root', diagnostics, baselinePath, ['voice/', 'observability/', 'executors/', 'cloud-worker/'],
+let regressions = runStrictTsconfigs(['voice/tsconfig.json', 'observability/tsconfig.json', 'scripts/tsconfig.json', 'orch-telemetry/tsconfig.json']);
+regressions += ratchet('Root', diagnostics, baselinePath, ['voice/', 'observability/', 'executors/', 'cloud-worker/'],
   process.argv.includes('--update-baseline'));
 if (!existsSync('desktop')) {
   console.log('SKIP desktop typecheck: desktop/ is absent.');
 } else {
   // Without installed packages the electron import fails to resolve and would be miscounted as baseline errors.
   if (!existsSync('desktop/node_modules/electron/electron.d.ts')) throw new Error('Missing desktop types: run node scripts/desktop.mjs setup');
+  regressions += runStrictTsconfigs(['desktop/tsconfig.json']);
   const desktop = typescriptDiagnostics(['scripts/desktop-jsconfig.json']);
   regressions += ratchet('Desktop', desktop, desktopBaselinePath, ['desktop/src/', 'desktop/scripts/', 'desktop/forge.config.cjs'],
     process.argv.includes('--update-desktop-baseline'));
