@@ -6,6 +6,7 @@ import path from 'node:path';
 import { ensureHookToken } from '../../voice/src/config.mjs';
 import { TaskStore, stateDirectory, readPrivateJson } from '../src/task-store.mjs';
 import { acquireProcessLock } from '../src/process-lock.mjs';
+import { createWatcherTelemetry } from '../src/telemetry.mjs';
 import { HcWatcher } from '../src/hc-watcher.mjs';
 import { HcClient } from '../src/hc-client.mjs';
 import { AlertRouter } from '../src/alert-router.mjs';
@@ -34,16 +35,17 @@ export async function startWatcher({ env = process.env } = {}) {
   const port = Number(env.ORCH_WATCH_PORT || 4792);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('invalid_port');
   const release = acquireProcessLock(dir, 'watcher.lock');
-  let client, server, timer, closed = false;
-  const close = () => {
+  let client, server, timer, telemetry, watcher, closed = false;
+  const close = async () => {
     if (closed) return;
-    closed = true; clearInterval(timer); client?.close(); server?.closeAllConnections(); server?.close(); release();
+    closed = true; watcher?.telemetryStep(() => watcher.lifecycle.flushState()); clearInterval(timer); client?.close(); server?.closeAllConnections(); server?.close(); release(); await telemetry?.close();
   };
   try {
     // Own the lock before touching shared alert state or the pending-work flag.
-    const router = new AlertRouter({ dir, todoit: todoitSink({ hcBin }), osc: text => process.stdout.write(text), notify: voiceSink });
+    telemetry = createWatcherTelemetry({ env });
+    const router = new AlertRouter({ telemetry, dir, todoit: todoitSink({ hcBin }), osc: text => process.stdout.write(text), notify: voiceSink });
     const canvasCallbackPort = Number(env.ORCH_CANVAS_CALLBACK_PORT);
-    const watcher = new HcWatcher({ store, router, retryMode, modeAValidated, startupWithoutTask,
+    watcher = new HcWatcher({ store, router, telemetry, retryMode, modeAValidated, startupWithoutTask,
       canvasCallbackPort,
       notifyCanvasStatus: createCanvasStatusNotifier({ tokenFile: env.ORCH_CANVAS_CALLBACK_TOKEN_FILE, callbackPort: canvasCallbackPort }),
       modeAStillValid: () => modeAProofValid(readPrivateJson(path.join(dir, 'mode-a-probe.json')), hcBin),
@@ -61,7 +63,7 @@ export async function startWatcher({ env = process.env } = {}) {
     timer = setInterval(() => { void tick(); }, 1000);
     client.start();
     return { watcher, close };
-  } catch (error) { close(); throw error; }
+  } catch (error) { await close(); throw error; }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

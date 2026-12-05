@@ -644,15 +644,22 @@ job producers, session heartbeats and agent configuration remain separate work.
 ## Orchestrator producer profiles and native Claude Code
 
 `safe-attributes.mjs` separates the unchanged 52-key voice profile from the new
-37-key watcher profile and 31-key Claude Code profile. The 17 common keys include
+38-key watcher profile and 31-key Claude Code profile. The watcher additionally permits opaque `tool_use_id` for denied-tool joins;
+it was already in the collector union and remains forbidden on metrics.
+The 17 common keys include
 `failure.count` and `orch.session_id` in both voice and watcher profiles. Collector
 redaction allows exactly their deduplicated union (103 keys). It still rejects
 bare `type`, `source`, `outcome`, `decision`, `trigger`, and `tool_name`, as well as
 content, host identity, paths, user email, and repository identity keys.
 
+The voice entrypoint imports the exported `createVoiceTelemetryForWrapper`
+factory, which clamps voice options and carries a module-private symbol. The
+symbol is never exported or accepted as a generic caller option. Direct core
+calls cannot claim transcript bodies even with canonical keys and voice names.
+Explicitly importing the voice API remains the accepted producer boundary.
 The voice entrypoint forcibly uses its voice profile, service, and scope even if
-a caller supplies different options. Only the canonical `VOICE_SAFE_ATTRIBUTE_KEYS` profile with service `console-voice`
-can emit redacted, bounded `voice.transcript` bodies; choosing `scopeName` does not
+a caller supplies different options. Only the private voice-wrapper capability with canonical `VOICE_SAFE_ATTRIBUTE_KEYS`
+and service `console-voice` can emit redacted, bounded `voice.transcript` bodies; choosing `scopeName` does not
 grant that exception. The core defaults to common metadata only; selecting both
 voice names without an explicit voice profile still keeps the body blank.
 Custom, watcher, and native producers keep blank bodies.

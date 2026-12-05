@@ -305,6 +305,7 @@ processors:
       - task.work_ms
       - task.blocked_ms
       - task.handoff_wait_ms
+      - tool_use_id
       - session.id
       - prompt.id
       - event.sequence
@@ -318,7 +319,6 @@ processors:
       - classifier_verdict
       - permission_mode
       - tool_source
-      - tool_use_id
       - pre_tokens
       - post_tokens
       - agent_id

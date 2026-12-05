@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "total": 83,
+  "total": 78,
   "diagnostics": [
     {
       "file": "executors/cloud_invoke.py",
@@ -168,37 +168,19 @@
       "file": "voice/src/canvas.mjs",
       "rule": "TS2339",
       "message": "Property 'data' does not exist on type '{}'.",
-      "count": 2
-    },
-    {
-      "file": "voice/src/canvas.mjs",
-      "rule": "TS2339",
-      "message": "Property 'html' does not exist on type '{}'.",
       "count": 1
     },
     {
       "file": "voice/src/canvas.mjs",
       "rule": "TS2339",
       "message": "Property 'id' does not exist on type '{}'.",
-      "count": 3
-    },
-    {
-      "file": "voice/src/canvas.mjs",
-      "rule": "TS2339",
-      "message": "Property 'pinned' does not exist on type '{}'.",
-      "count": 1
+      "count": 2
     },
     {
       "file": "voice/src/canvas.mjs",
       "rule": "TS2339",
       "message": "Property 'retryAfterSec' does not exist on type 'CanvasError'.",
       "count": 2
-    },
-    {
-      "file": "voice/src/canvas.mjs",
-      "rule": "TS2339",
-      "message": "Property 'title' does not exist on type '{}'.",
-      "count": 1
     },
     {
       "file": "voice/src/openai-live.mjs",

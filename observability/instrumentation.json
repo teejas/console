@@ -1419,6 +1419,402 @@
         "type": "counter",
         "name": "voice_escalation_unrecorded"
       }
+    },
+    {
+      "id": "orch.span.task.work",
+      "component": "orch.task",
+      "kind": "span",
+      "source": "orch-telemetry/src/telemetry.mjs",
+      "status": "covered",
+      "scenario": "orch-lifecycle",
+      "signal": {
+        "type": "span",
+        "name": "task.work"
+      }
+    },
+    {
+      "id": "orch.span.task.blocked",
+      "component": "orch.task",
+      "kind": "span",
+      "source": "orch-telemetry/src/telemetry.mjs",
+      "status": "covered",
+      "scenario": "orch-lifecycle",
+      "signal": {
+        "type": "span",
+        "name": "task.blocked"
+      }
+    },
+    {
+      "id": "orch.span.task.handoff",
+      "component": "orch.task",
+      "kind": "span",
+      "source": "orch-telemetry/src/telemetry.mjs",
+      "status": "covered",
+      "scenario": "orch-lifecycle",
+      "signal": {
+        "type": "span",
+        "name": "task.handoff"
+      }
+    },
+    {
+      "id": "orch.span.orch.dialog",
+      "component": "orch.telemetry",
+      "kind": "span",
+      "source": "orch-telemetry/src/telemetry.mjs",
+      "status": "covered",
+      "scenario": "orch-lifecycle",
+      "signal": {
+        "type": "span",
+        "name": "orch.dialog"
+      }
+    },
+    {
+      "id": "orch.counter.orch.state.seconds",
+      "component": "orch.telemetry",
+      "kind": "counter",
+      "source": "orch-telemetry/src/telemetry.mjs",
+      "status": "covered",
+      "scenario": "orch-lifecycle",
+      "signal": {
+        "type": "counter",
+        "name": "orch.state.seconds"
+      }
+    },
+    {
+      "id": "orch.log.orch.state.transition",
+      "component": "orch.telemetry",
+      "kind": "log",
+      "source": "orch-telemetry/src/telemetry.mjs",
+      "status": "covered",
+      "scenario": "orch-lifecycle",
+      "signal": {
+        "type": "log",
+        "name": "orch.state.transition"
+      }
+    },
+    {
+      "id": "orch.log.orch.dialog.open",
+      "component": "orch.telemetry",
+      "kind": "log",
+      "source": "orch-telemetry/src/telemetry.mjs",
+      "status": "covered",
+      "scenario": "orch-lifecycle",
+      "signal": {
+        "type": "log",
+        "name": "orch.dialog.open"
+      }
+    },
+    {
+      "id": "orch.log.orch.dialog.heartbeat",
+      "component": "orch.telemetry",
+      "kind": "log",
+      "source": "orch-telemetry/src/telemetry.mjs",
+      "status": "covered",
+      "scenario": "orch-lifecycle",
+      "signal": {
+        "type": "log",
+        "name": "orch.dialog.heartbeat"
+      }
+    },
+    {
+      "id": "orch.log.orch.dialog.closed",
+      "component": "orch.telemetry",
+      "kind": "log",
+      "source": "orch-telemetry/src/telemetry.mjs",
+      "status": "covered",
+      "scenario": "orch-lifecycle",
+      "signal": {
+        "type": "log",
+        "name": "orch.dialog.closed"
+      }
+    },
+    {
+      "id": "orch.log.task.blocked.heartbeat",
+      "component": "orch.task",
+      "kind": "log",
+      "source": "orch-telemetry/src/telemetry.mjs",
+      "status": "covered",
+      "scenario": "orch-lifecycle",
+      "signal": {
+        "type": "log",
+        "name": "task.blocked.heartbeat"
+      }
+    },
+    {
+      "id": "orch.log.task.report_unacked.heartbeat",
+      "component": "orch.task",
+      "kind": "log",
+      "source": "orch-telemetry/src/telemetry.mjs",
+      "status": "covered",
+      "scenario": "orch-lifecycle",
+      "signal": {
+        "type": "log",
+        "name": "task.report_unacked.heartbeat"
+      }
+    },
+    {
+      "id": "orch.log.task.finished",
+      "component": "orch.task",
+      "kind": "log",
+      "source": "orch-telemetry/src/telemetry.mjs",
+      "status": "covered",
+      "scenario": "orch-lifecycle",
+      "signal": {
+        "type": "log",
+        "name": "task.finished"
+      }
+    },
+    {
+      "id": "orch.log.watcher.heartbeat",
+      "component": "orch.telemetry",
+      "kind": "log",
+      "source": "orch-telemetry/src/telemetry.mjs",
+      "status": "covered",
+      "scenario": "orch-lifecycle",
+      "signal": {
+        "type": "log",
+        "name": "watcher.heartbeat"
+      }
+    },
+    {
+      "id": "orch.log.alert.fired",
+      "component": "orch.telemetry",
+      "kind": "log",
+      "source": "orch-telemetry/src/telemetry.mjs",
+      "status": "covered",
+      "scenario": "orch-lifecycle",
+      "signal": {
+        "type": "log",
+        "name": "alert.fired"
+      }
+    },
+    {
+      "id": "orch.log.alert.resolved",
+      "component": "orch.telemetry",
+      "kind": "log",
+      "source": "orch-telemetry/src/telemetry.mjs",
+      "status": "covered",
+      "scenario": "orch-lifecycle",
+      "signal": {
+        "type": "log",
+        "name": "alert.resolved"
+      }
+    },
+    {
+      "id": "orch.log.hc.send_refused",
+      "component": "orch.telemetry",
+      "kind": "log",
+      "source": "orch-telemetry/src/telemetry.mjs",
+      "status": "covered",
+      "scenario": "orch-lifecycle",
+      "signal": {
+        "type": "log",
+        "name": "hc.send_refused"
+      }
+    },
+    {
+      "id": "orch.log.hc.spool",
+      "component": "orch.telemetry",
+      "kind": "log",
+      "source": "orch-telemetry/src/telemetry.mjs",
+      "status": "covered",
+      "scenario": "orch-lifecycle",
+      "signal": {
+        "type": "log",
+        "name": "hc.spool"
+      }
+    },
+    {
+      "id": "orch.log.orch.permission_denied",
+      "component": "orch.telemetry",
+      "kind": "log",
+      "source": "orch-telemetry/src/telemetry.mjs",
+      "status": "covered",
+      "scenario": "orch-lifecycle",
+      "signal": {
+        "type": "log",
+        "name": "orch.permission_denied"
+      }
+    },
+    {
+      "id": "orch.log.orch.compact.start",
+      "component": "orch.telemetry",
+      "kind": "log",
+      "source": "orch-telemetry/src/telemetry.mjs",
+      "status": "covered",
+      "scenario": "orch-lifecycle",
+      "signal": {
+        "type": "log",
+        "name": "orch.compact.start"
+      }
+    },
+    {
+      "id": "orch.log.orch.compact.end",
+      "component": "orch.telemetry",
+      "kind": "log",
+      "source": "orch-telemetry/src/telemetry.mjs",
+      "status": "covered",
+      "scenario": "orch-lifecycle",
+      "signal": {
+        "type": "log",
+        "name": "orch.compact.end"
+      }
+    },
+    {
+      "id": "orch.log.orch.subagent.start",
+      "component": "orch.telemetry",
+      "kind": "log",
+      "source": "orch-telemetry/src/telemetry.mjs",
+      "status": "covered",
+      "scenario": "orch-lifecycle",
+      "signal": {
+        "type": "log",
+        "name": "orch.subagent.start"
+      }
+    },
+    {
+      "id": "orch.log.orch.subagent.end",
+      "component": "orch.telemetry",
+      "kind": "log",
+      "source": "orch-telemetry/src/telemetry.mjs",
+      "status": "covered",
+      "scenario": "orch-lifecycle",
+      "signal": {
+        "type": "log",
+        "name": "orch.subagent.end"
+      }
+    },
+    {
+      "id": "orch.log.orch.process.start",
+      "component": "orch.telemetry",
+      "kind": "log",
+      "source": "orch-telemetry/src/telemetry.mjs",
+      "status": "covered",
+      "scenario": "orch-lifecycle",
+      "signal": {
+        "type": "log",
+        "name": "orch.process.start"
+      }
+    },
+    {
+      "id": "orch.log.orch.process.exit",
+      "component": "orch.telemetry",
+      "kind": "log",
+      "source": "orch-telemetry/src/telemetry.mjs",
+      "status": "covered",
+      "scenario": "orch-lifecycle",
+      "signal": {
+        "type": "log",
+        "name": "orch.process.exit"
+      }
+    },
+    {
+      "id": "orch.log.orch.session.start",
+      "component": "orch.telemetry",
+      "kind": "log",
+      "source": "orch-telemetry/src/telemetry.mjs",
+      "status": "covered",
+      "scenario": "orch-lifecycle",
+      "signal": {
+        "type": "log",
+        "name": "orch.session.start"
+      }
+    },
+    {
+      "id": "orch.log.orch.session.end",
+      "component": "orch.telemetry",
+      "kind": "log",
+      "source": "orch-telemetry/src/telemetry.mjs",
+      "status": "covered",
+      "scenario": "orch-lifecycle",
+      "signal": {
+        "type": "log",
+        "name": "orch.session.end"
+      }
+    },
+    {
+      "id": "orch.log.orch.tool_failure",
+      "component": "orch.telemetry",
+      "kind": "log",
+      "source": "orch-telemetry/src/telemetry.mjs",
+      "status": "covered",
+      "scenario": "orch-lifecycle",
+      "signal": {
+        "type": "log",
+        "name": "orch.tool_failure"
+      }
+    },
+    {
+      "id": "orch.log.watcher.telemetry_failed",
+      "component": "orch.telemetry",
+      "kind": "log",
+      "source": "orch-telemetry/src/telemetry.mjs",
+      "status": "covered",
+      "scenario": "orch-faults",
+      "signal": {
+        "type": "log",
+        "name": "watcher.telemetry_failed"
+      }
+    },
+    {
+      "id": "orch.log.canvas.callback_failed",
+      "component": "orch.telemetry",
+      "kind": "log",
+      "source": "orch-telemetry/src/telemetry.mjs",
+      "status": "covered",
+      "scenario": "orch-faults",
+      "signal": {
+        "type": "log",
+        "name": "canvas.callback_failed"
+      }
+    },
+    {
+      "id": "orch.log.canvas.replay_state_invalid",
+      "component": "orch.telemetry",
+      "kind": "log",
+      "source": "orch-telemetry/src/telemetry.mjs",
+      "status": "covered",
+      "scenario": "orch-faults",
+      "signal": {
+        "type": "log",
+        "name": "canvas.replay_state_invalid"
+      }
+    },
+    {
+      "id": "orch.log.canvas.spool_item_dropped",
+      "component": "orch.telemetry",
+      "kind": "log",
+      "source": "orch-telemetry/src/telemetry.mjs",
+      "status": "covered",
+      "scenario": "orch-faults",
+      "signal": {
+        "type": "log",
+        "name": "canvas.spool_item_dropped"
+      }
+    },
+    {
+      "id": "orch.log.spool.flag_failed",
+      "component": "orch.telemetry",
+      "kind": "log",
+      "source": "orch-telemetry/src/telemetry.mjs",
+      "status": "covered",
+      "scenario": "orch-faults",
+      "signal": {
+        "type": "log",
+        "name": "spool.flag_failed"
+      }
+    },
+    {
+      "id": "voice.watcher.stale",
+      "component": "voice.watcher",
+      "kind": "log",
+      "source": "voice/src/orch-watch.mjs",
+      "status": "covered",
+      "scenario": "watcher-stale",
+      "signal": {
+        "type": "log",
+        "name": "watcher.stale"
+      }
     }
   ]
 }

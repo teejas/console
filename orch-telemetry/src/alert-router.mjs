@@ -27,8 +27,9 @@ export function workerAlert(kind, row, key, dialogKind = null) {
 }
 
 export class AlertRouter {
+  /** @param {any} options */
   constructor({ dir, todoit, osc = () => {}, notify = async () => {}, telemetry = { log() {} } }) {
-    Object.assign(this, { todoit, osc, notify, telemetry });
+    this.todoit = todoit; this.osc = osc; this.notify = notify; this.telemetry = telemetry;
     this.file = path.join(dir, 'alerts.json');
     this.records = readPrivateJson(this.file, {});
     this.badge = null;

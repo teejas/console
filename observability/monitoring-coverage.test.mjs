@@ -1,10 +1,11 @@
+import { createTelemetry } from '../voice/src/telemetry.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import {
   checkCompleteness, checkDowngrades, checkSchema, enumerateAll, enumerateCloudWorkerRoutes, enumerateEvents,
-  enumerateExecutor, enumerateVoiceRoutes, enumerateInboxStates, loadBaseManifest, manifestPath, repoRoot, run, startReceiver, verifyCovered,
+  enumerateExecutor, enumerateVoiceRoutes, enumerateInboxStates, loadBaseManifest, manifestPath, repoRoot, run, startReceiver, verifyCovered, scenarios,
 } from './monitoring-coverage.mjs';
 
 const manifest = JSON.parse(readFileSync(path.join(repoRoot, manifestPath), 'utf8'));
@@ -228,4 +229,27 @@ test('the real late-reply endpoint emits a child span in the stored request trac
       assert.equal(wire.includes(text), false);
     }
   } finally { await receiver.close(); }
+});
+
+
+test('new literal watcher logs and counters are source-enumerated even without a registry edit', () => {
+  const source = readFileSync(path.join(repoRoot, 'orch-telemetry/src/lifecycle.mjs'), 'utf8');
+  const points = enumerateAll({ executor, sources: { 'orch-telemetry/src/lifecycle.mjs': source + "\nthis.log('new.orch.log'); this.effect('counter', 'new.orch.counter', {});\n" } });
+  const errors = checkCompleteness(points, manifest);
+  assert.ok(errors.some(error => error.includes('orch.log.new.orch.log')));
+  assert.ok(errors.some(error => error.includes('orch.counter.new.orch.counter')));
+});
+
+test('grouped scenarios execute once and still fail a missing signal rather than borrowing evidence', async t => {
+  const receiver = await startReceiver(); t.after(() => receiver.close()); let runs = 0;
+  t.mock.method(scenarios, 'telemetry-log', async env => {
+    runs++; const telemetry = createTelemetry({ env }); telemetry.log('group.proven.log'); telemetry.counter('group.proven.counter'); await telemetry.flush();
+    return () => telemetry.close();
+  });
+  /** @param {string} id @param {'log' | 'counter'} type @param {string} name @returns {import('./monitoring-coverage.mjs').Entry} */
+  const entry = (id, type, name) => ({ id, component: 'test', kind: 'test', source: 'test', status: 'covered', scenario: 'telemetry-log', signal: { type, name } });
+  const entries = [entry('group.log', 'log', 'group.proven.log'), entry('group.counter', 'counter', 'group.proven.counter'),
+    entry('group.missing', 'log', 'group.missing.log')];
+  const results = await verifyCovered({ version: 1, entries }, { env: { OTEL_EXPORTER_OTLP_ENDPOINT: receiver.endpoint }, received: receiver.received, waitMs: 30 });
+  assert.equal(runs, 1); assert.deepEqual(results.map(result => result.ok), [true, true, false]);
 });

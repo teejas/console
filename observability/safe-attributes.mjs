@@ -28,6 +28,7 @@ export const ORCH_SAFE_ATTRIBUTE_KEYS = Object.freeze([
   'task.ack_source', 'worker.harness', 'worker.session_id', 'worker.turn_index', 'worker.review_round',
   'branch.hash', 'orch.dialog_kind', 'orch.state', 'orch.classifier_rule', 'orch.compact_trigger',
   'orch.alert_kind', 'task.work_ms', 'task.blocked_ms', 'task.handoff_wait_ms',
+  'tool_use_id',
 ]);
 export const CLAUDE_SAFE_ATTRIBUTE_KEYS = Object.freeze([
   'session.id', 'prompt.id', 'event.sequence', 'cache_creation_tokens', 'cost_usd_micros',

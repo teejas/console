@@ -273,7 +273,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
   const deliveryTimer = clientMode ? setInterval(() => { void delivery.poll(); }, 2000) : null;
   const retentionTimer = clientMode ? setInterval(() => inbox.compact(), 3_600_000) : null;
   deliveryTimer?.unref(); retentionTimer?.unref();
-  const watcherLiveness = watcherHeartbeatPath ? new WatcherLiveness({ file: watcherHeartbeatPath, now,
+  const watcherLiveness = watcherHeartbeatPath ? new WatcherLiveness({ file: watcherHeartbeatPath, now, telemetry,
     todoit: todoitSink({ bin: config.todoitBin, ...(todoitExecFileImpl ? { execImpl: promisify(todoitExecFileImpl) } : {}) }) }) : null;
   const watcherMaintenanceTimer = watcherLiveness ? setInterval(() => { void watcherLiveness.tick(); }, 60_000) : null;
   watcherMaintenanceTimer?.unref();

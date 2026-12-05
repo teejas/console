@@ -1,8 +1,8 @@
 # Orchestrator watcher
 
 `orch-watch` detects blocked workers, stalled tasks, and completed reports waiting
-behind the coordinator. It is a standalone local process; PR 1 has no OTel SDK
-or collector dependency. Nothing starts when this repository is installed.
+behind the coordinator. It is a standalone local process; The watcher runs with a silent no-op emitter when no loopback OTLP endpoint is
+configured; its alerts and durable spool have no collector prerequisite. Nothing starts when this repository is installed.
 
 Tests use temporary private state, fake clocks, fake hc streams, and mock sinks:
 
@@ -125,7 +125,7 @@ spoken by the existing `BlockedAlerts` path, with zero extra watcher voice calls
    Without both races and that evidence the result is FAIL and Mode B remains
    required. Proof expires after 24 hours and is bound to the hc binary hash.
 4. Start a kept background terminal with the chosen private environment:
-   `hc run --bg --keep --name orch-watch node /absolute/repo/orch-telemetry/bin/orch-watch.mjs`.
+   `hc run --bg --keep --no-parent --outlive-parent --name orch-watch node /absolute/repo/orch-telemetry/bin/orch-watch.mjs`.
    This is the first step that enables alerts. No watcher is started by tests.
 5. Set `ORCH_WATCH_HEARTBEAT_PATH` to the private heartbeat file in the coordinator's
    launch environment. Keep the existing identity checks. Use the checked-in
@@ -243,3 +243,81 @@ A selection can expire while its hook lease is active. The expiry callback can
 therefore say Expired even if the coordinator already saw the data; a late
 confirmation does nothing. Callback status is best effort and is not proof of
 whether the coordinator interpreted a selection.
+
+
+## Sanitized hooks and task telemetry
+
+The runtime owns one shared SDK instance with service `console-orch-watcher` and
+the watcher profile. It retains the existing alert/spool behavior when OTLP is
+unset or unavailable. No new voice alert endpoint is added; notify.mjs and
+BlockedAlerts retain their prior ownership. Canvas data stays outside worker task
+records, worker counters, and Mode A send loops.
+
+`src/hook-emit.mjs` is a quiet command hook: raw JSON stays local, only projected
+metadata goes to the existing Bearer-authenticated `/internal/orch-hook`, and a
+500 ms read/request deadline always exits 0. Permission denial reasons are mapped
+heuristically to the seven closed classifier rules. Tool names are collapsed to
+builtins/mcp_other/other; summaries, arguments, replies, commands, paths and raw
+reasons are not forwarded. IDs are bounded opaque strings; invalid telemetry-only
+IDs are omitted without rejecting a business report. No OTel SDK is loaded by
+the hook process. The receiver independently reapplies the hook projection.
+
+The native hook contracts are documented in the
+[Claude Code hook reference](https://code.claude.com/docs/en/hooks).
+`examples/claude-hooks.example.json` is a merge-only template for the eight async
+native events. The existing synchronous inbox/spool hooks must stay synchronous
+and retain their verified top-level identity checks. Do not overwrite settings
+with this example. It is not installed by tests or setup.
+
+For real process boundaries, `examples/run-with-telemetry.example.sh` shows how a
+private launcher can emit ProcessStart/ProcessExit around its existing command.
+Set ORCH_HOOK_EMITTER to the checked-out script and retain the launcher's private
+OTel/content/cardinality environment. SessionStart/SessionEnd remain separate
+session markers. The launcher example preserves the target exit code and never
+prints its arguments; failed telemetry cannot block the target. hc observations
+also close a previously observed process if its terminal disappears or recovers
+to a shell. SIGKILL can still lose an exit hook before that observation.
+
+Work, blocked and handoff metadata is persisted privately with each task; bounded
+SDK spans are created and ended when a stage closes, so there is no unended SDK
+root spanning a multi-hour task. Stage spans share the persisted task trace ID
+and root parent context; reviews inherit the implementation trace ID. There are
+three task span types plus a bounded `orch.dialog` span for dialogs with no task.
+`task.work` is one wall-time span per observed work round; its `task.work_ms` and
+the canonical task.finished summary subtract blocked overlaps. Block and handoff
+intervals are tracked independently and may overlap after work completes. Missing
+hook events and watcher downtime remain best-effort observability limits.
+
+Work opens only after a post-registration `working` snapshot; registration and
+cached pre-registration state do not start a round. Fresh reports or done/idle/error
+close observed work. Handoff opens from report/pending evidence or the end of an
+observed work round; delivery/ack closes it. A handoff opened only by a quiet
+turn is provisional: resuming work discards it without a span or accumulated wait
+unless report/pending evidence arrived. Report-unacked heartbeats require that
+evidence. Terminal outcomes emit task.finished once. Same-turn report touches do
+not start work. If a persistent terminal is still busy on earlier work at task
+registration, its first subsequent working snapshot is credited to the new task;
+without a separate task-start signal the watcher cannot distinguish that case.
+Null/unknown status time is counted rather than discarded, including normal
+opencode time. Low-cardinality state counters carry only state, harness and role;
+dialog/task heartbeats run every 60 s. No screen text or hashes are exported.
+State time while the watcher is offline is not assigned to its last known bucket.
+Task/dialog stage starts survive restart, with timing inferred across an
+unobserved gap. Closed-task telemetry stays compatible with the seven-day archive.
+
+Private `telemetry-state.json` holds only live session/process/subagent/dialog
+correlations and is bounded; completed subagent IDs prevent an out-of-order stop
+from reopening an agent. Raw agent_type names are ignored. Native API-request
+telemetry remains the token/cost source; subagent summary token counts are never
+added again.
+
+All new signal points are source-enumerated and proved through in-memory OTLP
+scenarios. A shared scenario runs once per verification group; every declared
+signal still needs its own observed matching record. Fault scenarios cover
+callback/replay/flag/telemetry errors, and safe hook failures remain silent.
+
+Activation remains a separate decision: configure the private launcher's marker
+wrapper and native async hooks, set the watcher/voice heartbeat opt-in, and verify
+an approved scratch task end to end. Do not restart a collector or voice process
+as part of this build. Rollback removes those private additions and stops only
+the explicitly started watcher, preserving pending worker/canvas state.

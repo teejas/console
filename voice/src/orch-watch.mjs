@@ -78,8 +78,8 @@ export function mergeHookContext(output, extra) {
 
 export class WatcherLiveness {
   /** @param {any} options */
-  constructor({ file, todoit, now = Date.now }) {
-    this.file = file; this.todoit = todoit; this.now = now; this.staleTicks = 0; this.needsLookup = true; this.row = null; this.busy = false;
+  constructor({ file, todoit, now = Date.now, telemetry = { log() {} } }) {
+    this.file = file; this.todoit = todoit; this.telemetry = telemetry; this.staleLogged = false; this.now = now; this.staleTicks = 0; this.needsLookup = true; this.row = null; this.busy = false;
     this.alert = { key: 'watcher_stale', kind: 'watcher_stale', title: 'alert: orch-watch dead or hung' };
   }
   async tick() {
@@ -88,13 +88,16 @@ export class WatcherLiveness {
     try {
       if (heartbeatStale(this.file, this.now())) {
         this.needsLookup = true;
-        if (++this.staleTicks >= 2 && !this.row) this.row = await this.todoit.open(this.alert);
+        if (++this.staleTicks >= 2) {
+          if (!this.staleLogged) { this.staleLogged = true; try { this.telemetry.log('watcher.stale', { 'failure.count': this.staleTicks }); } catch {} }
+          if (!this.row) this.row = await this.todoit.open(this.alert);
+        }
       } else {
         this.staleTicks = 0;
         if (this.row || this.needsLookup) {
           const row = this.row ?? await this.todoit.find(this.alert);
           if (row?.owned) await this.todoit.complete(row.id);
-          this.row = null; this.needsLookup = false;
+          this.row = null; this.needsLookup = false; this.staleLogged = false;
         }
       }
     } catch { /* Retried at the next maintenance tick, including after wake. */ }

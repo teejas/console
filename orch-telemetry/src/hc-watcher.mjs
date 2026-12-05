@@ -6,6 +6,8 @@ import { MANAGED_ROLES, SCREEN_POLL_MS, STARTUP_WINDOW_MAX_MS, stateOf, harnessO
   screenHash, startupDialog } from './screen.mjs';
 import { validReportMessage } from './report-schema.mjs';
 import { drainReceipts } from './report-queue.mjs';
+import { WatcherLifecycle } from './lifecycle.mjs';
+import { sanitizeHookRecord } from './hook-record.mjs';
 import { safeKey, workerAlert } from './alert-router.mjs';
 import { MAX_CANVAS_PENDING, MAX_CANVAS_SEEN, SpoolError, normalizeSpoolState,
   pruneCanvasState, spoolKind, validateCanvasSpoolItem, validCallbackPort, pinnedCallbackUrl } from './canvas-spool.mjs';
@@ -38,19 +40,21 @@ export function localCommandTokens(command) {
 }
 
 export class HcWatcher {
+  /** @param {any} options */
   constructor({ store, router, now = Date.now, readScreen = async () => '', telemetry = noopTelemetry, receiptLog = undefined,
     persistState = writePrivateJson, notifyCanvasStatus = async () => {}, canvasCallbackPort = undefined,
     canvasStateLog = event => process.stderr.write(`${JSON.stringify({ event })}\n`),
     // Safe NB1 default until a harness has passed the trusted no-prompt probe.
     startupWithoutTask = [], retryMode = 'B', sendIdle = null, readOrch = null, modeAValidated = false, modeAStillValid = () => modeAValidated }) {
     if (retryMode === 'A' && (!modeAValidated || !sendIdle || !readOrch)) throw new Error('mode_a_requires_probe');
-    Object.assign(this, { store, router, now, readScreen, telemetry, receiptLog, persistState, notifyCanvasStatus, canvasCallbackPort, canvasStateLog, startupWithoutTask, retryMode, sendIdle, readOrch, modeAStillValid });
+    this.store = store; this.router = router; this.now = now; this.readScreen = readScreen; this.telemetry = telemetry; this.receiptLog = receiptLog; this.persistState = persistState; this.notifyCanvasStatus = notifyCanvasStatus; this.canvasCallbackPort = canvasCallbackPort; this.canvasStateLog = canvasStateLog; this.startupWithoutTask = startupWithoutTask; this.retryMode = retryMode; this.sendIdle = sendIdle; this.readOrch = readOrch; this.modeAStillValid = modeAStillValid;
     this.file = path.join(store.dir, 'watcher-state.json');
     this.saved = normalizeSpoolState(readPrivateJson(this.file, { spool: [], activeOrchBlockedIncident: null, blockedPendingSince: null, episodes: {} }), { now: now(), log: event => { this.safeLog(event); this.canvasStateLog(event); } });
     this.saved.episodes ??= {};
     this.rows = new Map(); this.workers = new Map(); this.connected = false; this.lastHcHeartbeatMs = null;
     this.lastPruneMs = -Infinity; this.lastHeartbeatWriteMs = -Infinity; this.lastAccountingMs = now(); this.idleSince = null;
     this.syncFlag();
+    this.lifecycle = new WatcherLifecycle({ store, telemetry, now });
   }
   commitSaved(next) {
     const serialized = JSON.stringify(next);
@@ -63,7 +67,12 @@ export class HcWatcher {
     try { this.syncFlag(); } catch { this.safeLog('spool.flag_failed'); }
   }
   save() { this.commitSaved(this.saved); }
-  safeLog(event) { try { this.telemetry.log(event); } catch {} }
+  safeLog(event, attrs = {}) { try { this.telemetry.log(event, attrs); } catch {} }
+  telemetryStep(work) {
+    try { return work(); } catch {
+      this.lifecycle.effects.length = 0; this.safeLog('watcher.telemetry_failed', { error_class: 'telemetry_state_failed' });
+    }
+  }
   canvasCallbacks(events) {
     for (const { item, status } of events) {
       void Promise.resolve().then(() => this.notifyCanvasStatus(item, status))
@@ -111,15 +120,22 @@ export class HcWatcher {
         this.workers.set(row.address, worker);
       }
       if (row.status?.state && stateOf(row) !== 'unknown') worker.seenKnownState = true;
-      if (row.status?.state === 'working' && worker.previousState !== 'working') {
+      if (row.status?.state === 'working') {
         const task = this.taskFor(row);
-        if (task) this.store.update(task.id, current => { current.lastWorkStartMs = this.now(); });
+        if (task && (worker.previousState !== 'working' || task.lastWorkObservedAtMs == null)) {
+          this.store.update(task.id, current => {
+            current.lastWorkStartMs = this.now();
+            // Registration's initial timestamp is not evidence that work ran.
+            current.lastWorkObservedAtMs = current.lastWorkStartMs;
+          });
+        }
       }
       if (row.turn !== worker.turn) { worker.lastChangeMs = this.now(); worker.turn = row.turn; }
       worker.previousState = row.status?.state; worker.row = row;
     }
     const orch = this.orch();
     this.idleSince = orch?.status?.state === 'idle' ? this.idleSince ?? this.now() : null;
+    this.telemetryStep(() => { this.lifecycle.observeActors(this); this.lifecycle.syncTasks(this); });
   }
   orch() { return [...this.rows.values()].find(row => row.name === 'orch' || row.labels?.role === 'orchestrator'); }
   taskFor(row) {
@@ -128,11 +144,14 @@ export class HcWatcher {
     return labeled ?? tasks.find(task => task.terminal === row.address && !task.closed);
   }
   ack(id, source, closed = false) {
+    const beforeAck = this.store.get(id), spool = this.saved.spool.find(item => spoolKind(item) === 'worker_report' && item.taskId === id);
+    const failureCount = spool ? (spool.attempts ?? 0) + 1 : 0;
     const task = this.store.update(id, current => {
       current.ackedAtMs = this.now(); current.ackedReportMtimeMs = Math.max(current.reportMtimeMs ?? 0, reportStat(current.reportPath));
       current.pendingSinceMs = null; current.ackSource = source; current.closed ||= closed;
     });
     this.saved.spool = this.saved.spool.filter(item => spoolKind(item) !== 'worker_report' || item.taskId !== id); this.save();
+    this.telemetryStep(() => { this.lifecycle.syncTask(this, id, { beforeAck, failureCount }); this.lifecycle.spool(this, true); });
     return task;
   }
   enqueue(body) {
@@ -145,7 +164,8 @@ export class HcWatcher {
         || !validReportMessage(message)) throw new Error('invalid_spool_item');
     if (!this.saved.spool.some(item => spoolKind(item) === 'worker_report' && item.taskId === taskId)) {
       this.saved.spool.push({ kind: 'worker_report', taskId, source, target, message, createdAtMs: this.now(), attempts: 0, nextAttemptMs: this.now() });
-      this.telemetry.log('hc.send_refused', { 'task.id': taskId }); this.save();
+      this.safeLog('hc.send_refused', { 'task.id': taskId }); this.save();
+      this.telemetryStep(() => { this.lifecycle.syncTask(this, taskId, { failureCount: 1 }); this.lifecycle.spool(this, true); });
     }
   }
   enqueueCanvas(body) {
@@ -190,6 +210,11 @@ export class HcWatcher {
       : { kind: 'worker_report', taskId: item.taskId, source: item.source, message: item.message });
   }
   hook(input) {
+    if (input.kind === 'telemetry_hook') {
+      const record = sanitizeHookRecord(input);
+      if (!record) throw new Error('invalid_telemetry_hook');
+      this.telemetryStep(() => this.lifecycle.hook(record)); return;
+    }
     if (input.kind === 'confirm_claim') {
       if ((input.taskIds !== undefined && !Array.isArray(input.taskIds))
           || (input.itemIds !== undefined && !Array.isArray(input.itemIds))) throw new SpoolError(400, 'invalid_request');
@@ -345,16 +370,13 @@ export class HcWatcher {
     this.save();
     await this.router.reconcile(desired);
     await this.retry();
-    const elapsed = Math.max(0, this.now() - this.lastAccountingMs) / 1000;
-    for (const row of this.rows.values()) if (row.state === 'live' && (MANAGED_ROLES.includes(row.labels?.role) || row === orch)) {
-      this.telemetry.count('orch.state.seconds', elapsed, { 'orch.state': stateOf(row), 'worker.harness': harnessOf(row, this.taskFor(row)) });
-    }
-    this.lastAccountingMs = this.now();
+    this.telemetryStep(() => { this.lifecycle.observeActors(this, { periodic: true }); this.lifecycle.syncTasks(this); this.lifecycle.spool(this); });
     if (this.connected && this.lastHcHeartbeatMs != null && this.now() - this.lastHcHeartbeatMs <= 30_000
         && this.now() - this.lastHeartbeatWriteMs >= 60_000) {
       writePrivateJson(path.join(this.store.dir, 'watcher-heartbeat.json'), { updated_at_ms: this.now(), pid: process.pid,
         hc_connected: true, last_hc_heartbeat_ms: this.lastHcHeartbeatMs });
       this.lastHeartbeatWriteMs = this.now();
+      this.safeLog('watcher.heartbeat');
     }
     if (this.now() - this.lastPruneMs >= 3_600_000) {
       this.store.prune(); this.lastPruneMs = this.now();

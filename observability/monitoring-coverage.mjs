@@ -2,6 +2,8 @@
 // observability/instrumentation.json, and prove every `covered` entry emits through an
 // in-memory OTLP/HTTP receiver. Offline: loopback only, no collector or live service.
 import net from 'node:net';
+import { ORCH_SIGNALS } from '../orch-telemetry/src/telemetry.mjs';
+import { orchLifecycleScenario, orchFaultScenario, watcherStaleScenario } from './orch-scenarios.mjs';
 import { chmodSync } from 'node:fs';
 import { InboxDelivery } from '../voice/src/inbox-delivery.mjs';
 import { SessionSocketTransport } from '../voice/src/session-socket-transport.mjs';
@@ -191,6 +193,30 @@ export function telemetryPrimitives() {
   return Object.keys(createTelemetry({ env: {} })).filter(name => !['close', 'flush'].includes(name)).sort();
 }
 
+/** @param {Record<string, string>} [sources] */
+export function enumerateOrchTelemetry(sources = {}) {
+  const points = new Map(ORCH_SIGNALS.map(signal => [`${signal.type}:${signal.name}`, {
+    id: `orch.${signal.type}.${signal.name}`, component: signal.name.startsWith('task.') ? 'orch.task' : 'orch.telemetry',
+    kind: signal.type, source: 'orch-telemetry/src/telemetry.mjs',
+  }]));
+  for (const file of ['orch-telemetry/src/lifecycle.mjs', 'orch-telemetry/src/hc-watcher.mjs', 'orch-telemetry/src/alert-router.mjs', 'orch-telemetry/src/canvas-spool.mjs']) {
+    const source = sources[file] ?? read(file);
+    for (const match of source.matchAll(/(?:\.log|\.safeLog|diagnostic)\(\s*'([a-zA-Z][a-zA-Z0-9_.-]+)'/g)) {
+      const name = match[1], key = `log:${name}`;
+      if (!points.has(key)) points.set(key, { id: `orch.log.${name}`, component: 'orch.telemetry', kind: 'log', source: file });
+    }
+    for (const match of source.matchAll(/\.effect\(\s*'counter',\s*'([a-zA-Z][a-zA-Z0-9_.-]+)'/g)) {
+      const name = match[1], key = `counter:${name}`;
+      if (!points.has(key)) points.set(key, { id: `orch.counter.${name}`, component: 'orch.telemetry', kind: 'counter', source: file });
+    }
+    for (const match of source.matchAll(/\.span\(\s*'([a-zA-Z][a-zA-Z0-9_.-]+)'/g)) {
+      const name = match[1], key = `span:${name}`;
+      if (!points.has(key)) points.set(key, { id: `orch.span.${name}`, component: 'orch.task', kind: 'span', source: file });
+    }
+  }
+  return [...points.values()];
+}
+
 /**
  * @param {{ executor?: ExecutorPoints, sources?: Record<string, string> }} [options]
  * @returns {Point[]}
@@ -203,6 +229,8 @@ export function enumerateAll({ executor = enumerateExecutor(), sources = {} } = 
     if (!list.length) throw new Error(`Enumerator found no ${label}; update observability/monitoring-coverage.mjs`);
     return list;
   };
+  for (const point of enumerateOrchTelemetry(sources)) add(point.id, point.component, point.kind, point.source);
+  if (src('voice/src/orch-watch.mjs').includes("log('watcher.stale'")) add('voice.watcher.stale', 'voice.watcher', 'log', 'voice/src/orch-watch.mjs');
   for (const r of group(enumerateVoiceRoutes(src('voice/src/server.mjs'), src('voice/src/canvas.mjs')), 'voice HTTP routes')) {
     add(`voice.http.${r.method} ${r.route}`, 'voice.http', 'route',
       /^\/(?:api|internal)\/canvas(?:\/|$)/.test(r.route) ? 'voice/src/canvas.mjs' : 'voice/src/server.mjs');
@@ -733,6 +761,9 @@ async function secretaryStaleLockScenario(env) {
 // Each scenario drives real code with the given environment.
 /** @type {Record<string, (env: NodeJS.ProcessEnv) => void | (() => void | Promise<void>) | Promise<void | (() => void | Promise<void>)>>} */
 export const scenarios = {
+  'orch-lifecycle': async env => (await orchLifecycleScenario(env)).cleanup,
+  'orch-faults': env => orchFaultScenario(env),
+  'watcher-stale': env => watcherStaleScenario(env),
   'voice-tailnet-auth-denied': env => tailnetScenario(env, 'denied'),
   'voice-tailnet-whois-failed': env => tailnetScenario(env, 'failed'),
   'voice-tls-cert-expiring': env => tailnetScenario(env, 'expiring'),
@@ -779,20 +810,27 @@ export const scenarios = {
  * @returns {Promise<{ id: string, ok: boolean, error: string | null }[]>}
  */
 export async function verifyCovered(manifest, { env, received, waitMs = 2000 }) {
-  const results = [];
-  for (const entry of manifest.entries.filter(e => e.status === 'covered')) {
+  const results = [], groups = new Map();
+  const covered = manifest.entries.filter(e => e.status === 'covered');
+  for (const entry of covered) {
+    const group = groups.get(entry.scenario) ?? []; group.push(entry); groups.set(entry.scenario, group);
+  }
+  for (const [scenario, entries] of groups) {
     received.length = 0;
     let error = null, cleanup;
-    try { cleanup = await scenarios[entry.scenario](env); } catch (e) { error = `scenario threw: ${e.message}`; }
-    const deadline = Date.now() + waitMs;
-    const hit = () => received.some(r => r.type === entry.signal.type && r.name === entry.signal.name
+    try { cleanup = await scenarios[scenario](env); } catch (e) { error = `scenario threw: ${e.message}`; }
+    const hit = entry => received.some(r => r.type === entry.signal.type && r.name === entry.signal.name
       && Object.entries(entry.signal.attributes ?? {}).every(([key, value]) => (r.record.attributes ?? r.record.sum?.dataPoints?.[0]?.attributes)?.some(attribute =>
         attribute.key === key && Object.values(attribute.value)[0] === value)));
-    while (!error && !hit() && Date.now() < deadline) await new Promise(r => setTimeout(r, 10));
-    if (typeof cleanup === 'function') await cleanup();
-    results.push({ id: entry.id, ok: !error && hit(),
-      error: error ?? (hit() ? null : `no ${entry.signal.type} "${entry.signal.name}" reached the in-memory receiver`) });
+    const deadline = Date.now() + waitMs;
+    while (!error && !entries.every(hit) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
+    if (typeof cleanup === 'function') {
+      try { await cleanup(); } catch (e) { error ??= `scenario cleanup threw: ${e.message}`; }
+    }
+    for (const entry of entries) results.push({ id: entry.id, ok: !error && hit(entry),
+      error: error ?? (hit(entry) ? null : `no ${entry.signal.type} "${entry.signal.name}" reached the in-memory receiver`) });
   }
+  results.sort((a, b) => covered.findIndex(entry => entry.id === a.id) - covered.findIndex(entry => entry.id === b.id));
   return results;
 }
 

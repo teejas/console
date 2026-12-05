@@ -8,6 +8,7 @@ import { createRequire } from 'node:module';
 
 import { VOICE_SAFE_ATTRIBUTE_KEYS, ORCH_SAFE_ATTRIBUTE_KEYS, COMMON_SAFE_ATTRIBUTE_KEYS, METRIC_IDENTIFIER_KEYS } from './safe-attributes.mjs';
 
+const voiceWrapperToken = Symbol('voice-wrapper');
 const producerAllowed = new Set([...VOICE_SAFE_ATTRIBUTE_KEYS, ...ORCH_SAFE_ATTRIBUTE_KEYS]);
 const attributionEnums = {
   'voice.turn.role': new Set(['user', 'assistant']),
@@ -47,7 +48,7 @@ const DROP_CLASSES = new Set([
 ]);
 
 const opaquePatterns = new Map([['task.id', /^tsk_[a-f0-9]{8}$/], ['parent_task.id', /^tsk_[a-f0-9]{8}$/],
-  ['branch.hash', /^br_[a-f0-9]{12}$/], ['worker.session_id', /^[A-Za-z0-9_.:-]{1,128}$/]]);
+  ['branch.hash', /^br_[a-f0-9]{12}$/], ['worker.session_id', /^[A-Za-z0-9_.:-]{1,128}$/], ['tool_use_id', /^[A-Za-z0-9_-]{1,128}$/]]);
 
 /** @param {Record<string, any>} [attributes] @param {readonly string[] | ReadonlySet<string>} [allowedKeys] @returns {Record<string, string | number | boolean>} */
 export function safeAttributes(attributes = {}, allowedKeys = VOICE_SAFE_ATTRIBUTE_KEYS) {
@@ -146,8 +147,9 @@ function raceTimeout(promise, timeoutMs) {
  *   now?: () => number,
  *   loadSdk?: () => any,
  * }} [options]
+ * @param {symbol} [wrapperToken]
  */
-export function createTelemetry({
+function buildTelemetry({
   env = process.env,
   serviceName = 'console-telemetry',
   scopeName = serviceName,
@@ -163,11 +165,11 @@ export function createTelemetry({
   dropLogIntervalMs = 60_000,
   now = Date.now,
   loadSdk = loadOtelSdk,
-} = {}) {
+} = {}, wrapperToken) {
   if (!signalName.test(serviceName) || containsSecret(serviceName) || !signalName.test(scopeName) || containsSecret(scopeName)
       || !Array.isArray(allowedKeys) || allowedKeys.some(key => !producerAllowed.has(key))) throw new TypeError('Invalid telemetry profile');
-  // The canonical producer profile grants body support; scopeName never does.
-  const voiceTranscriptProfile = allowedKeys === VOICE_SAFE_ATTRIBUTE_KEYS && serviceName === 'console-voice';
+  // Only the clamped voice entrypoint can supply this module-private capability.
+  const voiceTranscriptProfile = wrapperToken === voiceWrapperToken && allowedKeys === VOICE_SAFE_ATTRIBUTE_KEYS && serviceName === 'console-voice';
   const profile = Object.freeze([...allowedKeys]);
   const metricProfile = profile.filter(key => !METRIC_IDENTIFIER_KEYS.includes(key));
   const profileSet = new Set(profile), metricSet = new Set(metricProfile);
@@ -368,8 +370,8 @@ export function createTelemetry({
   const counters = new Map();
 
   return Object.freeze({
-    /** @param {string} name @param {{ parent?: string, attributes?: Record<string, any> }} [options] */
-    startSpan(name, { parent, attributes: initial = {} } = {}) {
+    /** @param {string} name @param {{ parent?: string, attributes?: Record<string, any>, startTimeMs?: number }} [options] */
+    startSpan(name, { parent, attributes: initial = {}, startTimeMs } = {}) {
       if (!signalName.test(name) || containsSecret(name)) throw new TypeError('Use a static span name');
       const parentContext = parseTraceparent(parent);
       if (closed || (parentContext && !(parentContext.traceFlags & 1))) {
@@ -380,7 +382,7 @@ export function createTelemetry({
         : ROOT_CONTEXT;
       const sdkSpan = tracer.startSpan(
         name,
-        { kind: SpanKind.INTERNAL, attributes: safe(initial) },
+        { kind: SpanKind.INTERNAL, attributes: safe(initial), ...(Number.isFinite(startTimeMs) && startTimeMs >= 0 ? { startTime: new Date(startTimeMs) } : {}) },
         parentCtx,
       );
       const { traceId, spanId, traceFlags } = sdkSpan.spanContext();
@@ -390,12 +392,13 @@ export function createTelemetry({
         spanId,
         traceFlags,
         traceparent: formatTraceparent({ traceId, spanId, traceFlags }),
-        end(extra = {}) {
+        /** @param {Record<string, any>} [extra] @param {{ endTimeMs?: number }} [timing] */
+        end(extra = {}, { endTimeMs } = {}) {
           if (ended || closed) return false;
           ended = true;
           const safeExtra = safe(extra);
           if (Object.keys(safeExtra).length) sdkSpan.setAttributes(safeExtra);
-          sdkSpan.end();
+          sdkSpan.end(Number.isFinite(endTimeMs) && endTimeMs >= 0 ? new Date(endTimeMs) : undefined);
           return true;
         },
       });
@@ -464,4 +467,17 @@ export function createTelemetry({
       return closePromise;
     },
   });
+}
+
+
+/** @param {Parameters<typeof buildTelemetry>[0]} [options] */
+export function createTelemetry(options = {}) {
+  return buildTelemetry(options);
+}
+
+// Internal bridge used only by voice/src/telemetry.mjs. Importing the deliberate
+// voice API remains the producer boundary; generic options cannot forge its token.
+/** @param {Parameters<typeof buildTelemetry>[0]} [options] */
+export function createVoiceTelemetryForWrapper(options = {}) {
+  return buildTelemetry({ ...options, serviceName: 'console-voice', scopeName: 'console.voice', allowedKeys: VOICE_SAFE_ATTRIBUTE_KEYS }, voiceWrapperToken);
 }
