@@ -1,4 +1,3 @@
-"""Scoped scratch directories for repository-free planning sessions."""
 from __future__ import annotations
 
 import base64
@@ -28,7 +27,6 @@ def checked_handoff_cwd(cwd, roots):
 
 
 def planner_run_directory(cwd, run_id, operation, root, expected_out, max_report):
-    """Operate through directory FDs; links cannot redirect namespace cleanup."""
     import base64
     import os
     from pathlib import Path, PurePosixPath

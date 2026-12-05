@@ -2,7 +2,6 @@ import path from 'node:path';
 import { loadPrivateFile } from '../../voice/src/config.mjs';
 import { pinnedCallbackUrl, validCallbackPort } from './canvas-spool.mjs';
 
-/** Explicit operator configuration only; never persist token material or its path. */
 export function createCanvasStatusNotifier({ tokenFile, callbackPort = undefined, fetchImpl = fetch,
   log = event => process.stderr.write(`${event}\n`) } = {}) {
   const warned = new Set();
@@ -23,7 +22,6 @@ export function createCanvasStatusNotifier({ tokenFile, callbackPort = undefined
         body: JSON.stringify({ actionId: item.actionId, canvasId: item.canvasId, status }),
         signal: AbortSignal.timeout(1000), redirect: 'error',
       });
-      // Includes late 404s after voice tracking expires: delivery is already durable.
       if (!response.ok) diagnostic('canvas_callback_failed');
       await response.body?.cancel?.();
     } catch { diagnostic('canvas_callback_failed'); }

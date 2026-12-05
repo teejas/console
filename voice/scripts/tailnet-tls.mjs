@@ -25,7 +25,6 @@ function openssl(bin, args, passphraseFile) {
     return execFileSync(bin, args, { encoding: 'utf8', stdio: [passphraseFile ? 'ignore' : 'inherit', 'pipe', 'pipe'], maxBuffer: 1024 * 1024 });
   } catch (error) {
     if (error.code === 'ENOENT') throw new Error('openssl binary not found; install OpenSSL or set VOICE_OPENSSL_BIN');
-    // OpenSSL stderr can contain local paths; never forward it into application telemetry.
     throw new Error('OpenSSL command failed; check certificate inputs and passphrase or set VOICE_OPENSSL_BIN');
   }
 }
@@ -80,7 +79,6 @@ export function issueLeaf({ dir, host, ip, leafDays = 90, opensslBin = process.e
   loadPrivateFile(path.join(dir, 'ca.key'), { exactMode: 0o600, requireOwner: true });
   temporary(temp => {
     const { key, cert } = mintLeaf({ dir, host, leafDays, opensslBin, passphraseFile, temp, san: `DNS:${host}, IP:${ip}` });
-    // Verify before replacing either working file, including root name constraints.
     const candidate = path.join(temp, 'leaf.pem'); writePrivateText(candidate, cert);
     openssl(opensslBin, ['verify', '-CAfile', path.join(dir, 'ca.pem'), candidate]);
     writePrivateText(path.join(dir, 'leaf.key'), key);

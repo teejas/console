@@ -130,7 +130,6 @@ export function loadPrivateFile(filePath, { label = 'private file', exactMode, r
     if (!stat.isFile() || (stat.mode & 0o077) !== 0) throw new Error();
     if (exactMode !== undefined && mode !== exactMode) throw new Error();
     if (requireOwner && stat.uid !== process.getuid()) throw new Error();
-    // Refuse symlink swaps between lstat and open, then check the opened inode.
     fd = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const opened = fstatSync(fd);
     mode = opened.mode & 0o777;

@@ -1,4 +1,3 @@
-// Two missed health checks trigger a bounded close before showing the offline page.
 export function createAvailabilityCheck({ shouldCheck, check, disconnect, offline }) {
   let running = false;
   let failures = 0;

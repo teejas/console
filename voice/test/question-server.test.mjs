@@ -114,7 +114,6 @@ test('75 second expiry, supersession, turn changes, stale hashes and duplicate w
   const first=await (await f.post('/internal/question',body)).json();
   assert.equal((await f.post(`/internal/question/${first.qid}/wait`,{...body,questionsHash:'0'.repeat(64)})).status,409);
   const old=f.post(`/internal/question/${first.qid}/wait`,body);
-  // Ensure the long-poll has reached the server before superseding it.
   await tick();await tick();
   const second=await(await f.post('/internal/question',{...body,toolUseId:'toolu_next'})).json();
   assert.equal((await old).status,409);

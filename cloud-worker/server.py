@@ -1,4 +1,3 @@
-"""AgentCore's minimal HTTP/SSE contract. No work or SDK clients at startup."""
 from __future__ import annotations
 
 import base64
@@ -45,7 +44,7 @@ class ProgressWriter:
 def execute(task, repo_url, emit, *, runner_factory=Runner, command=subprocess.run):
     with tempfile.TemporaryDirectory(prefix='cloud-poc-') as temporary:
         root = Path(temporary); repo = root / 'repo'; worktree = root / 'worktree'; out = root / 'out'
-        env = scrub_environment(os.environ)  # Clone cannot use ambient credentials.
+        env = scrub_environment(os.environ)
         response = command(['git', *GIT_FLAGS, 'clone', '--no-checkout', '--', repo_url, str(repo)],
             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120, check=False)
         if response.returncode: raise ExecutorError('CLONE_FAILED')
@@ -56,7 +55,6 @@ def execute(task, repo_url, emit, *, runner_factory=Runner, command=subprocess.r
         runner = runner_factory(worktree, out, cloud=True, stdout=ProgressWriter(emit))
         result = runner.run(task)
         report = (out / 'report.md').read_bytes(); patch = (out / 'changes.patch').read_bytes()
-        # Runner owns the artifact byte limits and result hash. Mini verifies again.
         emit({'event_type': 'result', 'result': result.to_dict(),
               'report_b64': base64.b64encode(report).decode(), 'patch_b64': base64.b64encode(patch).decode()})
 
@@ -93,7 +91,6 @@ def make_server(address=('0.0.0.0', 8080), *, allowed_repo=None, executor=execut
                 self.send_header('Cache-Control', 'no-cache'); self.send_header('Connection', 'close'); self.end_headers()
                 self.close_connection = True
                 def emit(value):
-                    # Artifacts are a separate final frame, never a progress field.
                     event = value if value.get('event_type') == 'result' and 'result' in value else viewer_event(value)
                     if not event: return
                     frame = b'data: ' + json.dumps(event, allow_nan=False).encode() + b'\n\n'

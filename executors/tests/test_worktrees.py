@@ -78,7 +78,7 @@ class WorktreeTransportTests(HcTransportFixture, unittest.TestCase):
         self.assertEqual(show[-1], BASE + ':.worktreeinclude')
         copy = next(argv for argv, _ in fake.calls if any(part.startswith('def copy_worktree_includes(') for part in argv))
         self.assertEqual(json.loads(copy[-1]), [state['repo_path'], state['worktree'], ['config/local.env']])
-        self.assertIn('-I', copy)  # The helper cannot import project-local Python modules.
+        self.assertIn('-I', copy)
         self.assertFalse(any(argv[1:3] == ['file', 'read'] and argv[-1].endswith('.claude/settings.json') for argv, _ in fake.calls))
         self.assertFalse(any('sh' in argv or 'bash' in argv for argv, _ in fake.calls))
         transport, fake, spec = self.prepare('git')

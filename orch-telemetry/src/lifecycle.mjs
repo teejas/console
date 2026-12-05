@@ -28,8 +28,6 @@ export class WatcherLifecycle {
       && ['working', 'blocked', 'idle', 'done', 'error', 'unknown'].includes(actor.state)
       && ['claude', 'codex', 'opencode', 'subagent', 'shell'].includes(actor.harness)
       && [...MANAGED_ROLES, 'orchestrator'].includes(actor.role));
-    // State time across a disconnected watcher gap is unobserved; do not assign it
-    // to the last known bucket. Durable dialog/task stage starts still survive.
     for (const actor of this.state.actors) {
       actor.lastAtMs = now();
       if (actor.dialog && (!Number.isFinite(actor.dialog.startMs) || actor.dialog.startMs < 0 || !Number.isFinite(actor.dialog.lastHeartbeatMs))) actor.dialog = null;
@@ -47,12 +45,10 @@ export class WatcherLifecycle {
         if (effect.type === 'log') this.telemetry.log(effect.name, effect.attrs, effect.context);
         else if (effect.type === 'counter') this.telemetry.count(effect.name, effect.value, effect.attrs);
         else this.telemetry.span?.(effect.name, effect.startMs, effect.endMs, effect.attrs, effect.parent);
-      } catch { /* Telemetry cannot interrupt report delivery or alert routing. */ }
+      } catch {}
     }
   }
   save() {
-    // Persist before enqueueing exports. A crash can lose best-effort telemetry;
-    // it must not replay already-completed stage spans after a restart.
     const value = JSON.stringify(this.state);
     if (value !== this.lastSaved) { writePrivateJson(this.file, this.state); this.lastSaved = value; }
     this.flushEffects();
@@ -142,8 +138,6 @@ export class WatcherLifecycle {
         markHandoffEvidence();
         if (!task.closed && !life.work && token != null && currentRound
           && (life.lastWorkToken == null || token > life.lastWorkToken)) {
-          // A quiet turn can be a question or pause. Resuming work invalidates
-          // that provisional wait unless a report/pending ack actually exists.
           if (life.handoff?.reason !== 'report_pending') life.handoff = null;
           life.work = { startMs: token, blockedMs: 0, turn: row?.turn ?? 0 };
         }
@@ -282,7 +276,6 @@ export class WatcherLifecycle {
       this.log('orch.process.exit', { ...attrs, duration_ms: elapsed(prior?.startMs ?? now, now) }, context);
       this.state.processes = this.state.processes.filter(value => value !== prior);
     }
-    // These are live telemetry correlations, not delivery/dedupe evidence.
     for (const key of ['processes', 'sessions', 'compacts', 'agents', 'endedAgents']) this.state[key] = this.state[key].slice(-256);
     this.save();
   }

@@ -36,7 +36,6 @@ export function createSseParser(onEvent) {
   });
   return {
     push(chunk) { parser.feed(chunk); },
-    // EOF discards an incomplete event; only a blank line dispatches it.
     end() { parser.reset(); },
   };
 }
@@ -175,7 +174,6 @@ export function createCanvasClient({
     if (!force && body === queuedOpenKey) return openReports;
     queuedOpenKey = body;
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]);
-    // Serialize inventory changes so a late open report cannot undo a newer close.
     openReports = openReports.then(async () => {
       if (stopped || viewId !== lease) return false;
       try {
@@ -187,7 +185,6 @@ export function createCanvasClient({
         if (response.ok) return true;
       } catch {}
       if (!stopped && viewId === lease) {
-        // Reconnect refreshes the connection-bound inventory after a transient failure.
         controller?.abort();
         scheduleRetry(retryBaseMs);
       }
@@ -375,7 +372,6 @@ export function createCanvasClient({
           reason,
         };
       } catch {
-        // Network drop / timeout after sending may have persisted in watcher: surface honest uncertain state.
         return { ok: false, status: 'uncertain', canvasId, reason: 'network_error' };
       }
     },
@@ -408,7 +404,6 @@ export function validateCanvasStatePayload(payload, getOwnedRecord) {
   return { id: record.id, htmlRevision: record.htmlRevision, page, navSeq, autoNarrate, record };
 }
 
-// App-scoped ownership and transport registration. Hosts own only their presentation.
 export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = loadCanvasHostAssets }) {
   const canvases = new Map();
   const presentations = new Map();
@@ -546,7 +541,6 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
   }
   const manager = {
     getSession() { return canvasSession; },
-    // Shared canonical cache; never sent to a renderer (HTML stays in the protocol).
     getRecord(id) { return presentations.has(id) ? canvases.get(id) : undefined; },
     isOwner,
     isTransferTarget,
@@ -591,7 +585,6 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
           currentTarget = { kind: 'attached' };
           emitArbitratedState();
         }
-        // When the dashboard gains focus while no attached canvas is eligible, retain the last eligible target.
         return;
       }
       if (currentTarget?.kind === 'attached' && !isTargetEligible(currentTarget)) {
@@ -620,7 +613,6 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
       };
       if (fromStateIpc) {
         if (activeId === null) {
-          // Ignore background null/blur reports when a detached window is the active target.
           if (currentTarget?.kind === 'detached' && isTargetEligible(currentTarget)) return;
           if (currentTarget?.kind === 'attached') currentTarget = null;
           emitArbitratedState({ force });
@@ -836,7 +828,7 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
             const host = hosts.get(details?.webContentsId);
             if (!host || host.contents.isDestroyed()) return false;
             const frame = parseCanvasFrameUrl(details.url);
-            if (!frame) return true; // Static host assets already pass the URL allowlist.
+            if (!frame) return true;
             return canLoadFrame(host.contents, frame.id, frame.rev);
           },
         });
@@ -960,7 +952,6 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
         if (!record) continue;
         seen.add(record.id);
         const prev = canvases.get(record.id);
-        // A snapshot may reconcile an open incarnation, never open its replacement.
         if (prev && prev.instanceId !== record.instanceId) {
           presentations.delete(record.id);
           localPins.delete(record.id);
@@ -976,8 +967,6 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
       }
       for (const id of canvases.keys()) if (!seen.has(id)) remove(id);
       if (Array.isArray(snapshotActionStatuses)) {
-        // Reconcile cached pending action statuses against the authoritative snapshot so a missed
-        // terminal SSE event during reconnect can never replay stale 'queued' status on detach.
         const nextStatuses = new Map();
         for (const rawStatus of snapshotActionStatuses) {
           const valid = validateCanvasActionStatus(rawStatus);
@@ -1331,7 +1320,6 @@ export function createCanvasViewController({
     scrimKey = null;
     const wc = voiceView.webContents;
     if (!visible || wc.isDestroyed()) return;
-    // Draw in the dashboard renderer so no native layer can intercept clicks.
     void wc.insertCSS(SCRIM_CSS).then(key => {
       if (destroyed || generation !== scrimGeneration) removeScrim(key);
       else scrimKey = key;
@@ -1371,7 +1359,6 @@ export function createCanvasViewController({
       voiceView.setBounds(voiceBounds);
       setScrim(canvasVisible && dimmed && !fullScreen);
       if (view) {
-        // Only the temporary drag capture layer needs a full-window native view.
         view.setBounds(drag && canvasVisible ? voiceBounds : canvasBounds);
         view.setVisible(canvasVisible);
       }
@@ -1383,7 +1370,6 @@ export function createCanvasViewController({
     const openCount = closing ? 0 : visibleCanvases().length;
     const detachedCount = closing ? 0 : manager.detachedCanvases().length;
     if (!openCount || collapsed) clearDrag(true);
-    // Resizing changes display bounds only, never the preference or mode.
     windowLayout.update({ openCount, detachedCount, collapsed, panelWidth: displayedWidth() });
     sendToHost({ type: 'layout', ...layoutPayload() });
     reconcileSubframeMonitor(openCount);
@@ -1612,7 +1598,6 @@ export function createCanvasViewController({
       updateLayout();
       return;
     } else if (payload.dragging === false) {
-      // A drag ID prevents queued events from restarting a cancelled gesture.
       if (payload.dragId !== undefined ? drag?.id !== payload.dragId : drag !== null) return;
       const width = normalizePanelWidth(payload.width, windowWidth);
       const snapToFull = width === windowWidth;

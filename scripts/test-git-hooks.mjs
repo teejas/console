@@ -121,7 +121,6 @@ for (const [name, file, content] of [
     const f = fixture(t);
     f.write(file, content);
     f.git(['add', '--', file]);
-    // A clean worktree must not mask the invalid index content.
     f.write(file, '');
     const result = f.hook('pre-commit');
     assert.notEqual(result.status, 0);

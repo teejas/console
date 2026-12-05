@@ -15,7 +15,6 @@ function loadYaml(name) {
   return parse(readFileSync(path.join(dir, name), 'utf8'), { version: '1.2' });
 }
 
-// Convert Go RE2 patterns (with optional (?i) / (?i:...)) into JS matchers for offline checks.
 function compileRe2(pattern) {
   assert.doesNotMatch(pattern, /\(\?[<!=]|\\[1-9]/, `RE2-incompatible regex: ${pattern}`);
   if (pattern.startsWith('(?i)')) return new RegExp(pattern.slice(4), 'i');
@@ -262,8 +261,6 @@ test('all string log bodies survive with secret redaction before an 8 KiB UTF-8-
   });
   assert.deepEqual(replacements, [7, 0, 1, 2, 3, 4, 5, 6, 6].map(i => ({ source: SECRET_TOKEN_PATTERNS[i], replacement: i === 6 ? ' [redacted] ' : '[redacted]' })));
   assert.equal(TRANSCRIPT_BODY_MAX_BYTES, 8192);
-  // Offline model of these exact guarded OTTL statements; regexes are loaded
-  // from YAML, and Substring's pinned implementation slices bytes safely.
   /** @param {any} body */
   function apply(body) {
     if (typeof body !== 'string') body = '';

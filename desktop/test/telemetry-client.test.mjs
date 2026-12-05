@@ -63,7 +63,6 @@ test('createTelemetryClient sends explicit Origin, enforces allowlists, logs non
     sessionId: 'live_123',
   });
 
-  // Renderer events allow only the 17 renderer enums and strip invalid sessionId.
   assert.equal(await client.reportFromRenderer({ errorClass: 'audio_device_not_readable', sessionId: 'live_456', extra: 'drop' }), true);
   assert.deepEqual(requests[1].body, {
     errorClass: 'audio_device_not_readable',
@@ -78,7 +77,6 @@ test('createTelemetryClient sends explicit Origin, enforces allowlists, logs non
   assert.equal(await client.report('not_an_enum'), false);
   assert.equal(requests.length, 3);
 
-  // Non-2xx logs status code; network errors are swallowed cleanly.
   nextStatus = 429;
   assert.equal(await client.report('mic_os_permission_denied'), false);
   assert.deepEqual(warnings, ['[telemetry] client-event status=429']);

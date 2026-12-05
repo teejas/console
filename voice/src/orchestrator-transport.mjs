@@ -37,8 +37,6 @@ export function parseScreen(stdout, tailLines = 15) {
   const clean = String(stdout ?? '').replace(ansiPattern, '').replace(/\r\n/g, '\n');
   const lines = clean.split('\n');
   while (lines.length && !lines.at(-1).trim()) lines.pop();
-  // Locate Claude Code's input box framed by two horizontal rules (topRule..r2),
-  // excluding dialogs whose inner lines contain numbered options or dialog markers.
   let topRule = -1, draft = false;
   for (let r2 = lines.length - 1; r2 >= Math.max(0, lines.length - 15); r2--) {
     if (!rulePattern.test(lines[r2])) continue;
@@ -48,8 +46,6 @@ export function parseScreen(stdout, tailLines = 15) {
       const box = boxLines.join('\n');
       if (/^\s*❯(?:\s|$)/m.test(box) && !promptDialogPattern.test(box)) {
         topRule = r1;
-        // Require the input-box line after '❯' (and any continuation lines) to be empty
-        // so voice delivery never merges with a half-typed draft.
         const emptyPrompt = boxLines.some(line => /^\s*❯\s*$/.test(line))
           && boxLines.every(line => /^\s*(?:❯\s*)?$/.test(line));
         draft = !emptyPrompt;
@@ -203,9 +199,6 @@ export class OrchestratorTransport {
     }
     if (!hookIdle && !['idle', 'done'].includes(terminal.status.state)) return { status: 'error', reason: 'orchestrator_not_deliverable', hc: get.hc };
     if (hookIdle) {
-      // Prove the transcript region above the input box is stable across two
-      // snapshots and no permission/question dialog is visible, while ignoring
-      // live timers in the background-task panel below the input box.
       const first = await this.runHc(['read', this.terminal], request);
       if (signal.aborted || Date.now() >= request.deadlineMs) return this.stopped(request);
       if (first.error) { this.progress(request, 'busy', first.hc, 'screen_read_failed'); return { status: 'busy' }; }
@@ -228,16 +221,9 @@ export class OrchestratorTransport {
       if (!this.isHookIdle?.(terminal, request)) { this.progress(request, 'busy', get.hc, 'working'); return { status: 'busy' }; }
     }
     const effectiveState = hookIdle ? 'done' : terminal.status.state;
-    // Idle checks retain their short budget. The send gets a fresh budget,
-    // bounded by the caller's overall request deadline and cancellation signal.
     Object.assign(request, this.phaseBudget(request, request.sendTimeoutMs));
     this.progress(request, 'sending', { command: 'send', exitCode: null, stderr: '' }, effectiveState);
-    // A failed pre-send persistence callback must prevent terminal input.
     if (request.signal.aborted) return this.stopped(request);
-    // hc --if accepts only idle/working. For done, omit --if (hc has no --if done).
-    // For hook-confirmed idle while hc reports working (background agents), guard
-    // with --if working so a sudden transition to blocked returns status_mismatch
-    // and requeues instead of typing into a dialog. Never force.
     const guard = effectiveState === 'idle' ? ['--if', 'idle']
       : hookIdle ? ['--if', 'working'] : [];
     const sent = await this.runHc(['send', this.terminal, ...guard, '--json', text], request);
@@ -255,7 +241,6 @@ export class OrchestratorTransport {
       return { status: 'error', reason: 'hc_delivery_unconfirmed', hc: sent.hc };
     }
     this.progress(request, 'sent', sent.hc, effectiveState);
-    // started:false does not mean the text was not delivered. Never resend it.
     return { status: 'sent', transport: 'hc-send' };
   }
 }

@@ -22,7 +22,6 @@ export function cleanScreen(text) {
 }
 
 export function screenHash(text) {
-  // Same background-agent timer normalization as the existing voice transport.
   const normalized = cleanScreen(text)
     .replace(/^(\s*◯\b[^\n]*?)\b(?:\d+m\s+)?\d+s(?:\s*·\s*[↓↑]\s*[\d.]+k?\s*tokens?)?/gm, '$1')
     .replace(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/g, '')
@@ -32,14 +31,11 @@ export function screenHash(text) {
 
 export function startupDialog(text, harness) {
   if (!['codex', 'claude'].includes(harness)) return null;
-  // Accept TUI box edges, retaining whole-line heading/selector anchors.
   const lines = cleanScreen(text).split('\n').filter(line => line.trim()).slice(-12)
     .map(line => line.replace(/^\s*[│┃║]\s?/, '').replace(/\s*[│┃║]\s*$/, ''));
   const has = regex => lines.some(line => regex.test(line));
   if (harness === 'codex') {
     if (has(/^\s*Trust this folder\?/i) && has(/^\s*[›>❯]?\s*(?:\d+\.\s*)?Trust and continue\b/i)) return 'trust_prompt';
-    // No Codex confirmation pattern: approval wording is not a startup contract.
-    // Binary strings embedded in prompt prose are not evidence of a UI heading.
   } else {
     if (has(/^\s*Quick safety check:\s*is this a project you created or one you trust\?/i)
         && has(/^\s*[›>❯]?\s*\d+\.\s*Yes,\s*I trust this folder\b/i)) return 'trust_prompt';

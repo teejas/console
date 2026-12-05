@@ -1,4 +1,3 @@
-// Synthetic, loopback-only scenarios shared by tests and monitoring coverage.
 import { mkdtempSync, writeFileSync, utimesSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';

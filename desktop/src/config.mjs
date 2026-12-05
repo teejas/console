@@ -13,6 +13,7 @@ export const validMicrophoneId = id => typeof id === 'string' && id.length > 0 &
 export const DEFAULT_APPEARANCE = Object.freeze({ translucency: 0.7 });
 export const MAX_CANVAS_GEOMETRY_ENTRIES = 64;
 export const CANVAS_GEOMETRY_TTL_MS = 90 * 24 * 60 * 60 * 1000;
+const LEGACY_MIN_PANEL_WIDTH = 280;
 const MIN_GEOMETRY_SIZE = 360;
 const MAX_GEOMETRY_SIZE = 8000;
 const MIN_GEOMETRY_COORD = -16000;
@@ -205,8 +206,7 @@ export function parseConfig(value) {
   if (!canvasInput || typeof canvasInput !== 'object' || Array.isArray(canvasInput)
       || Object.keys(canvasInput).some(key => !['panelWidth', 'restoreWidth', 'fullScreen', 'windowGeometry'].includes(key))) throw new Error('Invalid canvas settings.');
   const requestedWidth = canvasInput.panelWidth === undefined ? DEFAULT_PANEL_WIDTH : canvasInput.panelWidth;
-  // Accept widths written by the previous 280 px minimum, then migrate them.
-  const panelWidth = Number.isInteger(requestedWidth) && requestedWidth >= 280 ? Math.max(MIN_PANEL_WIDTH, requestedWidth) : requestedWidth;
+  const panelWidth = Number.isInteger(requestedWidth) && requestedWidth >= LEGACY_MIN_PANEL_WIDTH ? Math.max(MIN_PANEL_WIDTH, requestedWidth) : requestedWidth;
   if (!Number.isSafeInteger(panelWidth) || panelWidth < MIN_PANEL_WIDTH || panelWidth > MAX_PANEL_WIDTH) {
     throw new Error(`canvas.panelWidth must be an integer from ${MIN_PANEL_WIDTH} to ${MAX_PANEL_WIDTH}.`);
   }

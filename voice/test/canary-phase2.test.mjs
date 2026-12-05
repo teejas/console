@@ -17,7 +17,6 @@ test('operator canary runs every phase with mocked hc/socket and always cleans i
         assert.equal(settings.model, 'claude-sonnet-5-5'); assert.equal(settings.effortLevel, 'medium');
         assert.equal(args[args.indexOf('--effort') + 1], 'medium');
         writeFileSync(`${eventsFile}.socket`, '/fake/socket');
-        // Make the first wait exercise the injected bounded sleep.
       }
       return { stdout: '{}' };
     },
@@ -95,7 +94,6 @@ test('canary exercises real temporary UDS frames with mocked hc and actual hook 
       });
       server.listen(socketPath); await once(server, 'listening'); chmodSync(socketPath, 0o600);
       hook({ hook_event_name: 'SessionStart', session_id: 'fixture-canary' });
-      // Validate real probe NDJSON, rather than only the mock's hand-written rows.
       assert.equal(JSON.parse(readFileSync(eventsFile, 'utf8').trim()).hook_event_name, 'SessionStart');
       return { stdout: '{}' };
     } });

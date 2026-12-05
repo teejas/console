@@ -21,7 +21,6 @@ test('pcm16Rms distinguishes silence from speech sine waves and fails safe on ma
   assert.ok(loud > 0.13 && loud < 0.15, `expected ~0.141 RMS, got ${loud}`);
   const quiet = pcm16Rms(pcm16SineBase64(0.005));
   assert.ok(quiet > 0.003 && quiet < 0.005);
-  // Single-byte base64 (not enough for one 16-bit sample) and malformed inputs fail safe to 0.
   for (const bad of [null, undefined, 123, '', 'ab', 'fake audio', 'not!base64==', Buffer.from([1]).toString('base64')]) {
     assert.equal(pcm16Rms(bad), 0);
   }
@@ -33,12 +32,10 @@ test('user audio RMS triggers 1500 ms hold-off and resists single quiet frame fl
   assert.equal(gate.isIdle(), true);
   assert.equal(gate.msUntilIdle(), 0);
 
-  // Quiet noise below threshold does not mark floor busy.
   const quiet = gate.onAudioActivity({ role: 'user', rms: 0.005 });
   assert.deepEqual(quiet, { role: 'user', active: false, changed: false });
   assert.equal(gate.isIdle(), true);
 
-  // Speech frame above threshold marks floor busy and hangs across a brief quiet gap.
   const speech = gate.onAudioActivity({ role: 'user', rms: 0.05 });
   assert.deepEqual(speech, { role: 'user', active: true, changed: true });
   assert.equal(gate.isUserSpeaking(), true);
@@ -51,12 +48,12 @@ test('user audio RMS triggers 1500 ms hold-off and resists single quiet frame fl
   assert.equal(gap.changed, false);
   assert.equal(gate.msUntilIdle(), 1450);
 
-  time += 1449; // 1499 ms since last loud frame.
+  time += 1449;
   assert.equal(gate.isUserSpeaking(), false);
   assert.equal(gate.isIdle(), false);
   assert.equal(gate.msUntilIdle(), 1);
 
-  time += 1; // 1500 ms since last loud frame.
+  time += 1;
   assert.equal(gate.isIdle(), true);
   assert.equal(gate.msUntilIdle(), 0);
 });
@@ -66,20 +63,17 @@ test('muted PTT ignores pre-mute reflected user audio and uses shorter 500 ms ho
   let pending = false;
   const gate = new FloorGate({ now: () => time, hasPendingDelegation: () => pending });
 
-  // User speaks while unmuted, then releases PTT (muted) at t = 1100.
   gate.onAudioActivity({ role: 'user', rms: 0.08 });
   time = 1100;
   gate.onMuteChange(true);
   assert.equal(gate.isUserSpeaking(), false);
   assert.equal(gate.msUntilIdle(), 500);
 
-  // Reflected pre-mute user audio arriving after mute is ignored.
   time = 1200;
   const ignored = gate.onAudioActivity({ role: 'user', rms: 0.3 });
   assert.deepEqual(ignored, { role: 'user', active: false, changed: false });
   assert.equal(gate.msUntilIdle(), 400);
 
-  // Pending delegation blocks idle even while muted and silent.
   pending = true;
   assert.equal(gate.msUntilIdle(), Infinity);
   assert.equal(gate.isIdle(), false);
@@ -91,7 +85,6 @@ test('muted PTT ignores pre-mute reflected user audio and uses shorter 500 ms ho
   time = 1600;
   assert.equal(gate.isIdle(), true);
 
-  // Unmuting restores the longer hands-free hold-off and tracks audio again.
   gate.onMuteChange(false);
   gate.onAudioActivity({ role: 'user', rms: 0.05 });
   assert.equal(gate.msUntilIdle(), 1500);
@@ -112,7 +105,6 @@ test('assistant audio and transcript activity enforce 800 ms hold-off', () => {
   time += 1;
   assert.equal(gate.isIdle(), true);
 
-  // Transcript deltas also hold off assistant and user independently.
   assert.equal(gate.onTranscript({ role: 'assistant', text: '   ' }), false);
   assert.equal(gate.onTranscript({ role: 'assistant', text: 'Hello.' }), true);
   assert.equal(gate.msUntilIdle(), 800);
@@ -146,7 +138,6 @@ test('explicit boolean audio activity, noteAssistantActivity, invalid inputs, an
   assert.equal(gate.msUntilIdle(), 400);
   time += 400;
   assert.equal(gate.isIdle(), true);
-  // Below updated user RMS threshold (0.05) is now treated as quiet.
   assert.equal(gate.onAudioActivity({ role: 'user', rms: 0.03 }).active, false);
   assert.equal(gate.onAudioActivity({ role: 'user', rms: 0.06 }).active, true);
   assert.equal(gate.msUntilIdle(), 900);

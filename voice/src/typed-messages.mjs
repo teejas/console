@@ -9,10 +9,6 @@ export const TYPED_REPLY_MAX_BYTES = 32 * 1024;
 export const TYPED_TRUNCATION_SUFFIX = '\n\n(truncated, full reply in the orch terminal)';
 
 const UUID_V4_RE = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
-// Disallow C0/C1 control characters and DEL except tab (\x09) and newline (\x0a),
-// plus Unicode line/paragraph separators, braille blank (U+2800), format characters (\p{Cf}),
-// and all Unicode Default_Ignorable_Code_Point characters (CGJ, variation selectors, Hangul fillers, etc.).
-// Rejecting ESC (\x1b) also blocks bracketed-paste breakout sequences like \x1b[201~.
 const FORBIDDEN_CONTROL_RE = /[\x00-\x08\x0b-\x1f\x7f\u0080-\u009f\u2028\u2029\u2800\p{Cf}\p{Default_Ignorable_Code_Point}]/u;
 
 /** @param {string} text */

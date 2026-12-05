@@ -27,7 +27,6 @@ export async function watcherHookContext({ input, env = process.env, now = Date.
         try { writePrivateJson(file, { last: now() }); } catch {}
       }
     }
-    // Normal per-turn fast path: no subprocess or HTTP when there is no spool.
     const hasSpool = existsSync(path.join(dir, 'spool.flag'));
     const bashCommand = input.hook_event_name === 'PostToolUse' && input.tool_name === 'Bash' ? input.tool_input?.command : null;
     const readPath = input.hook_event_name === 'PostToolUse' && input.tool_name === 'Read' ? input.tool_input?.file_path : null;
@@ -64,7 +63,7 @@ export async function watcherHookContext({ input, env = process.env, now = Date.
         ...(canvas.length ? { itemIds: canvas.map(item => item.actionId) } : {}),
       });
     }
-  } catch { /* Hook failures must never prevent the orchestrator turn. */ }
+  } catch {}
   return context.length ? { hookSpecificOutput: { hookEventName: input.hook_event_name, additionalContext: context.join('\n') } } : null;
 }
 
@@ -100,7 +99,7 @@ export class WatcherLiveness {
           this.row = null; this.needsLookup = false; this.staleLogged = false;
         }
       }
-    } catch { /* Retried at the next maintenance tick, including after wake. */ }
+    } catch {}
     finally { this.busy = false; }
   }
 }

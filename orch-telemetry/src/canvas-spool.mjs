@@ -38,7 +38,6 @@ function validIds(actionId, canvasId) {
     && typeof canvasId === 'string' && CANVAS_ID_RE.test(canvasId);
 }
 
-/** Validate the entire single-line envelope before it can enter hook context. */
 export function validCanvasClaim(item) {
   try {
     if (item?.kind !== 'canvas_action' || !validIds(item.actionId, item.canvasId)
@@ -69,7 +68,6 @@ export function validateCanvasSpoolItem(body) {
   return { ...body, ttlMs };
 }
 
-/** Preserve worker availability when old canvas validation or replay evidence is invalid. */
 export function normalizeSpoolState(saved, { now = Date.now(), log = (_event) => {} } = {}) {
   if (!saved || !Array.isArray(saved.spool)) throw new Error('invalid_spool_state');
   const next = structuredClone(saved), canvas = [], workers = new Set();
@@ -101,10 +99,8 @@ export function normalizeSpoolState(saved, { now = Date.now(), log = (_event) =>
   const ids = new Set(), keys = new Set(), retained = [];
   let dropped = false;
   for (const item of canvas) {
-    // Expired data may predate today's validator. Never revalidate it at startup.
     if (Number.isSafeInteger(item.expiresAtMs) && item.expiresAtMs <= now) continue;
     const { createdAtMs, expiresAtMs, leaseUntilMs, ...input } = item;
-    // Missing/mismatched evidence must stay fail-closed even after this item is removed.
     if (typeof item.actionId === 'string' && CANVAS_ACTION_ID_RE.test(item.actionId)) {
       const seenEntry = seenEntries.get(item.actionId);
       if (!indexValid || seen.get(item.actionId) !== expiresAtMs
@@ -126,7 +122,6 @@ export function normalizeSpoolState(saved, { now = Date.now(), log = (_event) =>
   next.spool = next.spool.filter(item => workers.has(item) || retainedSet.has(item))
     .map(item => workers.has(item) ? { ...item, kind: 'worker_report' } : item);
   if (replayInvalid) {
-    // Persist the quarantine marker with the original evidence; worker saves must not heal it.
     next.canvasReplayStateInvalid = true;
     diagnostic('canvas.replay_state_invalid');
   } else {
@@ -151,7 +146,6 @@ export function normalizeSpoolState(saved, { now = Date.now(), log = (_event) =>
   return next;
 }
 
-/** Mutates a draft only; callers persist it before emitting callbacks. */
 export function pruneCanvasState(draft, now) {
   const expired = draft.spool.filter(item => spoolKind(item) === 'canvas_action' && item.expiresAtMs <= now);
   draft.spool = draft.spool.filter(item => spoolKind(item) !== 'canvas_action' || item.expiresAtMs > now);

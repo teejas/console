@@ -42,7 +42,6 @@ test('configuration defaults and explicit overrides', () => {
 });
 
 test('key loader rejects missing, empty, insecure, directory and symlink files without leaking', t => {
-  // Fake keys live only in temporary fixtures, never in the working tree.
   const dir = mkdtempSync(path.join(os.tmpdir(), 'console-voice-key-fixture-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = path.join(dir, 'fake-key');

@@ -76,7 +76,6 @@ export async function createLiveWebRTCSession({ apiKey, mode, sdp, config, fetch
         || (apiKey && (id.includes(apiKey) || answer.includes(apiKey)))) {
       throw new UpstreamError(502, 'Voice service returned an invalid session');
     }
-    // Return only the public WebRTC fields, never the upstream object.
     return { session: { id }, transport: { type: 'webrtc', sdp: answer } };
   } catch (error) {
     if (error instanceof UpstreamError) throw error;

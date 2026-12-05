@@ -6,7 +6,6 @@ export function micState(state) {
   return { muted: !(state.active || state.latched), pttActive: state.active && !state.latched, latched: state.latched };
 }
 
-// All time comes from a monotonic caller clock; no Electron or hardware access.
 export function transitionPtt(state, event, { holdDelayMs, doubleTapMs, maxHoldMs }) {
   const now = event.now;
   switch (event.type) {

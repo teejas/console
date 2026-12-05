@@ -1,4 +1,3 @@
-// Isolated bootstrap: production manager/host/guards, no dashboard credentials or voice hooks.
 import { app, BaseWindow, WebContentsView, ipcMain, powerMonitor, protocol, session, screen } from 'electron';
 import { EventEmitter } from 'node:events';
 import { existsSync } from 'node:fs';
@@ -19,7 +18,6 @@ const origin = 'http://127.0.0.1:4799';
 const configPath = join(process.env.CANVAS_FIXTURE_USER_DATA, 'fixture-config.json');
 let config = existsSync(configPath) ? loadConfig(configPath) : saveConfig(configPath, { allowedOrigin: origin });
 
-// Do not await readiness at module scope: Electron emits ready after loading the entry module.
 app.whenReady().then(async () => {
   let overrideDisplays = null;
   const fixtureScreen = Object.assign(new EventEmitter(), {
@@ -116,7 +114,6 @@ app.whenReady().then(async () => {
     onClose: id => manager.applyClose(id), onMissing: () => manager.applyMissing(),
   });
   client.start();
-  // A native window exists; this harness never requests media or TCC permissions.
   app.on('before-quit', () => {
     controller.clearStateForShutdown();
     client.stop(); windows.destroy(); controller.destroy(); manager.destroy();

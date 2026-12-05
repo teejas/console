@@ -71,7 +71,7 @@
     if (navigationTimer !== null) clearTimeout(navigationTimer);
     navigationTimer = null;
     navigationDeadlineMs = 0;
-    if (pendingNavigation) lastReportedStateKey = null; // Retirement must cross dedupe even when manual state is unchanged.
+    if (pendingNavigation) lastReportedStateKey = null;
     pendingNavigation = null;
   }
 
@@ -102,7 +102,7 @@
     const active = findCanvas(selectedId);
     if (crashed || active?.preparing || active?.moving) return;
     if (hostRole === 'detached') {
-      if (!active) return; // Detached host never emits null to avoid stomping other windows.
+      if (!active) return;
       if (pendingNavigation && pendingNavigation.id === active.id && pendingNavigation.htmlRevision === active.htmlRevision) return;
       const knownPage = active.hasManifest ? (pageByKey.get(recoveryKey(active)) ?? null) : null;
       sendStateReport({
@@ -171,7 +171,7 @@
     if (pendingNavigation?.id === active.id && pendingNavigation.htmlRevision === active.htmlRevision) {
       if (navSeq !== pendingNavigation.navSeq || page !== pendingNavigation.page) return;
       clearPendingNavigation();
-    } else if (navSeq !== null) return; // Duplicate/unsolicited delivery acks never become user page changes.
+    } else if (navSeq !== null) return;
     pageByKey.set(recoveryKey(active), page);
     pendingPageReport = {
       id: active.id,
@@ -212,7 +212,6 @@
 
   function postDataToFrame(iframe, data, dataRevision = undefined, interactive = false) {
     if (!iframe || !iframe.contentWindow) return;
-    // Sandboxed iframes without allow-same-origin have an opaque null origin.
     if (interactive && Number.isSafeInteger(dataRevision) && dataRevision >= 0) {
       iframe.contentWindow.postMessage({ type: 'canvas:data-revision', dataRevision }, '*');
     }
@@ -662,7 +661,6 @@
       clearPendingNavigation();
       pendingNavigation = { ...update, sent: false };
       navigationDeadlineMs = Date.now() + NAVIGATION_TIMEOUT_MS;
-      // Bound the entire load/delivery wait, including a frame that never loads.
       navigationTimer = setTimeout(() => {
         clearPendingNavigation();
         reportActiveState();
@@ -682,7 +680,6 @@
       if (pendingNavigation && (collapsed || !canvases.some(item => item.id === pendingNavigation.id
           && item.htmlRevision === pendingNavigation.htmlRevision))) clearPendingNavigation();
       if (collapsed || canvases.length === 0) stopDrag();
-      // Preserve the user's selected tab unless explicit selection was requested or it was closed/evicted.
       if (update.selectActive && update.activeId && findCanvas(update.activeId)) {
         selectedId = update.activeId;
       } else if (!selectedId || !findCanvas(selectedId)) {

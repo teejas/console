@@ -21,8 +21,6 @@ const baseAdapter = createWatcherSpoolAdapter({
   callbackPort: port,
 });
 
-// Optional fault-injection mode controlled by parent IPC for real-SIGKILL crash tests:
-// 'kill_after_enqueue' | 'kill_before_enqueue' | null
 let faultMode = null;
 const streams = new Set();
 process.on('message', msg => {
@@ -39,14 +37,12 @@ process.on('message', msg => {
 const actionSink = async item => {
   if (faultMode === 'kill_before_enqueue') {
     faultMode = null;
-    // Receipt is already persisted to disk (`phase: 'submitting'`). Signal parent to SIGKILL us now!
     process.send?.({ type: 'ready-for-sigkill', stage: 'before_enqueue', actionId: item.actionId });
     await new Promise(() => {});
   }
   const res = await baseAdapter(item);
   if (res?.ok === true && faultMode === 'kill_after_enqueue') {
     faultMode = null;
-    // Watcher already persisted the move. Signal parent to SIGKILL us BEFORE HTTP 200 response!
     process.send?.({ type: 'ready-for-sigkill', stage: 'after_enqueue', actionId: item.actionId });
     await new Promise(() => {});
   }

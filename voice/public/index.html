@@ -207,7 +207,7 @@ function playEarcon(current, kind) {
     const cue = { oscillator, gain }; current.earconNodes ??= new Set(); current.earconNodes.add(cue);
     oscillator.onended = () => { try { oscillator.disconnect(); gain.disconnect(); } catch {} current.earconNodes.delete(cue); };
     oscillator.start(at); oscillator.stop(at + 0.05);
-  } catch { /* Local sound support must never interrupt the call. */ }
+  } catch {}
 }
 function observeInboxSounds(entries) {
   const current = call;
@@ -235,7 +235,6 @@ let dashboardUpdatePending = false, dashboardReloadTimer = null;
 let assetEvents = null, assetPollTimer = null, assetCheckPending = false;
 function maybeReloadDashboard() {
   if (!dashboardUpdatePending || call || phase !== 'idle' || settingsDirty || settingsSaving || dashboardReloadTimer !== null) return;
-  // Let disconnect promises and desktop quit acknowledgements settle first.
   dashboardReloadTimer = setTimeout(() => {
     dashboardReloadTimer = null;
     if (dashboardUpdatePending && !call && phase === 'idle' && !settingsDirty && !settingsSaving) window.location?.reload?.();
@@ -734,9 +733,8 @@ async function submitAskForm(event) {
     });
     const result = await response.json().catch(() => ({}));
     if (!response.ok) {
-      // Clear the nonce on definitive client rejections, but keep it across
-      // timeouts/429/5xx so a retry deduplicates on the server.
-      if (response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429) {
+      const isDefinitiveClientRejection = response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429;
+      if (isDefinitiveClientRejection) {
         pendingAskNonce = null;
         pendingAskText = null;
       }
@@ -804,7 +802,6 @@ window.addEventListener('online', () => { void loadInbox(); void loadTodoit(); }
 const phonePanels = window.matchMedia?.('(max-width: 720px)');
 function collapsePanels(media) { for (const id of ['inboxPanel', 'todoitPanel']) $(id).open = !media.matches; }
 if (phonePanels) { collapsePanels(phonePanels); phonePanels.addEventListener?.('change', collapsePanels); }
-// Keep current-call proof/sound events observed even when the desktop window is hidden.
 setInterval(() => { if (!document.hidden || call) void loadInbox(); }, DASHBOARD_POLL_MS);
 setInterval(() => { if (!document.hidden) void loadTodoit(); }, 60000);
 void loadInbox(); void loadTodoit();
@@ -842,8 +839,6 @@ function matchesCaptionIdentity(turn, { responseId, itemId }) {
   if (responseId && turn.responseId) return responseId === turn.responseId;
   return !!itemId && turn.itemIds.includes(itemId);
 }
-// Pure grouping policy: upstream identities win; Live's id-less streams use
-// independent speaker timelines so overlapping speech never cuts a bubble.
 function findCaptionTurn(turns, role, event) {
   const identity = captionIdentity(event);
   const candidates = turns.filter(turn => turn.role === role);
@@ -1190,7 +1185,6 @@ async function disconnectCall(current) {
   if (!current.started && !current.closedEvent) await waitForStarted(current, 10000);
   let event = current.closedEvent;
   if (current.started && !event && call === current) {
-    // Install the waiter before sending; the acknowledgement may arrive immediately.
     const closed = waitForClosed(current, 10000);
     const sent = sendEvent(current, 'session.close');
     if (!sent) closeViaServer(current);
@@ -1207,7 +1201,6 @@ async function disconnectCall(current) {
   }
   return { closed: !!event || current.serverConfirmed === true };
 }
-// Owns capture only; session, data channel and speaker audio stay on the same peer.
 class MicrophoneCapture {
   constructor({ mediaDevices, getCurrent, isLive, onDevices, onNotice, onClientError = () => {}, setTimer = setTimeout.bind(globalThis), clearTimer = clearTimeout.bind(globalThis) }) {
     Object.assign(this, { mediaDevices, getCurrent, isLive, onDevices, onNotice, onClientError, setTimer, clearTimer });
@@ -1325,7 +1318,6 @@ class MicrophoneCapture {
     if (!this.valid(current) || !current.micSender) return;
     const track = current.mic?.getAudioTracks?.()[0];
     if (track?.readyState === 'ended') { this.reportTrackEnded(current, track); void this.recover(current); return; }
-    // Track.muted is source failure; enabled=false is intentional PTT privacy.
     if (track?.muted && this.isLive(current)) {
       if (!current.micMuteReported) {
         current.micMuteReportTimer = this.setTimer(() => {
@@ -1371,7 +1363,6 @@ class MicrophoneCapture {
       for (const track of opened.stream.getAudioTracks()) track.enabled = !current.muted;
       current.micCandidate = opened.stream;
       this.adopt(current, opened);
-      // Device inventory is optional metadata, not a prerequisite for capture/SDP.
       void this.refresh().then(() => {
         if (this.valid(current) && current.mic === opened.stream && !current.micSwapPending) current.micDefaultSignature = this.defaultSignature;
       }).catch(() => {});
@@ -1405,7 +1396,6 @@ class MicrophoneCapture {
     const pending = this.serial;
     void pending.then(() => {
       if (!this.valid(current) || current.micSender !== sender) return;
-      // Let any newer selection finish first; repair only a stale sender track.
       if (this.serial !== pending) { this.retryLateReplacement(current, sender, expiredTrack); return; }
       if (sender.track === expiredTrack) void this.swap(current, 'Microphone recovered after a delayed switch.', false);
     }, () => {});
@@ -1494,7 +1484,6 @@ async function connect() {
   $('conversation').replaceChildren(); $('conversationEmpty').hidden = false;
   $('mute').textContent = current.muted ? 'Unmute Mic' : 'Mute Mic';
   try {
-    // Unlock audio synchronously in the tap, before awaiting microphone permission.
     const AudioContextImpl = window.AudioContext || window.webkitAudioContext;
     try {
       current.context = new AudioContextImpl();
@@ -1638,7 +1627,6 @@ function applyAppearance(appearance) {
   if (!style || !appearance || typeof appearance !== 'object') return;
   if (typeof appearance.translucency !== 'number' || !Number.isFinite(appearance.translucency)) return;
   const t = Math.min(1, Math.max(0, appearance.translucency));
-  // Keep full precision so no layer reaches zero before the slider reaches 100%.
   const fade = value => String(value * (1 - t));
   style.setProperty('--backdrop-alpha', fade(0.92));
   style.setProperty('--panel-alpha', fade(0.18));
@@ -1694,8 +1682,6 @@ window.addEventListener('pagehide', () => {
   current.cancelled = true;
   clearInterval(current.statusTimer);
   for (const track of current.mic?.getTracks() || []) track.stop();
-  // Leave dc/pc open here so the queued session.close can flush during unload.
-  // The browser owns teardown; client mode also requests server-side closure.
 });
 async function loadHealth() {
   try {

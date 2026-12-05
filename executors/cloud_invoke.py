@@ -1,4 +1,3 @@
-"""Isolated Mini entrypoint. Importing does not initialize boto3 or call AWS."""
 from __future__ import annotations
 
 import argparse
@@ -44,7 +43,6 @@ def sso_token(session):
 
 
 def clear_sso_cache(session, config, *, cache_dir=None):
-    # Match botocore's per-profile SSO token key without reading or printing it.
     profile = session._session.full_config['profiles'][config.sso_profile]
     key = profile.get('sso_session') or profile.get('sso_start_url')
     if not isinstance(key, str) or not key: raise ExecutorError('SSO_CACHE_CONFIG_INVALID')
@@ -195,7 +193,6 @@ def run_main(argv=None, *, session_factory=sdk_session, check_identity=identity_
 
 def safe_main(argv=None, **kwargs):
     argv = list(sys.argv[1:] if argv is None else argv)
-    # Redirect before argparse, SDK import, credentials, parsing, or any exception.
     log = None
     try:
         out = Path(argv[argv.index('--out') + 1])

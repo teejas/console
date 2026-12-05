@@ -4,8 +4,6 @@ import { voiceEnv, voiceSettingsPath, voiceStateDir } from '../src/config.mjs';
 import { effectiveState, readInbox, RETENTION_MS } from '../src/inbox.mjs';
 import { readSettingsFile } from '../src/settings.mjs';
 
-// This command is diagnostic only. It never acknowledges, authenticates a voice
-// instruction, reads hook-token, inspects processes, or contacts the server.
 export async function checkInbox(args, { env = process.env, now = Date.now } = {}) {
   try {
     env = voiceEnv(env);

@@ -8,7 +8,6 @@ import { fileURLToPath } from 'node:url';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 process.chdir(root);
 const baselinePath = 'scripts/typecheck-baseline.json';
-// Desktop has its own baseline so the root count is unchanged whether desktop/ exists or not.
 const desktopBaselinePath = 'scripts/typecheck-desktop-baseline.json';
 const tscBin = path.join(root, 'node_modules/.bin/tsc');
 
@@ -98,7 +97,6 @@ for (const diagnostic of report.generalDiagnostics) {
   diagnostics.push({ file: path.relative(root, diagnostic.file), rule: diagnostic.rule ?? 'pyright', message: diagnostic.message });
 }
 
-// Count identical diagnostics per file, without line numbers that move on edits.
 function summarize(found) {
   const counts = new Map();
   for (const diagnostic of found) {
@@ -109,7 +107,6 @@ function summarize(found) {
   return { version: 1, total: found.length, diagnostics: entries };
 }
 
-/** @returns {number} regressions against the baseline */
 function ratchet(name, found, file, prefixes, update) {
   const current = summarize(found);
   if (update) {
@@ -137,7 +134,6 @@ regressions += ratchet('Root', diagnostics, baselinePath, ['voice/', 'observabil
 if (!existsSync('desktop')) {
   console.log('SKIP desktop typecheck: desktop/ is absent.');
 } else {
-  // Without installed packages the electron import fails to resolve and would be miscounted as baseline errors.
   if (!existsSync('desktop/node_modules/electron/electron.d.ts')) throw new Error('Missing desktop types: run node scripts/desktop.mjs setup');
   regressions += runStrictTsconfigs(['desktop/tsconfig.json']);
   const desktop = typescriptDiagnostics(['scripts/desktop-jsconfig.json']);

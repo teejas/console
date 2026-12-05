@@ -76,7 +76,6 @@ function safeTranscript(turns, maxChars = DEFAULT_SETTINGS.transcriptCapChars) {
     if (turn.length + (prompt ? prompt.length + 1 : 0) > maxChars) {
       if (!prompt) {
         const truncatedPrefix = prefix + '(truncated) ';
-        // A tail slice can begin with the second half of a surrogate pair.
         const tail = text.slice(-(maxChars - truncatedPrefix.length)).replace(/^[\uDC00-\uDFFF]/u, '');
         prompt = truncatedPrefix + tail; hasUser = turns[i].role === 'user';
       }
@@ -85,7 +84,6 @@ function safeTranscript(turns, maxChars = DEFAULT_SETTINGS.transcriptCapChars) {
     prompt = turn + (prompt ? ` ${prompt}` : '');
     hasUser ||= turns[i].role === 'user';
   }
-  // Assistant context must not crowd the latest user request out of the cap.
   const latestUser = turns.findLastIndex(turn => turn.role === 'user');
   if (!hasUser && latestUser >= 0) return safeTranscript(turns.slice(0, latestUser + 1), maxChars);
   return prompt;
@@ -99,8 +97,6 @@ export function spokenReply(message, maxChars = 1400) {
     .replace(/(^|\n)\s*(?:#{1,6}\s+|>\s*|[-*+]\s+|\d+[.)]\s+)/g, ' ')
     .replace(/[*`~]/g, '').replace(/__([^_]+)__/g, '$1')
     .replace(/\s+/g, ' ').trim() || 'Check chat for the details.';
-  // Requested dependency-free estimate: ASCII chars / 2 + non-ASCII bytes.
-  // Leave headroom below 500 tokens while retaining ordinary spoken replies.
   if (text.length <= maxChars && replyWeight(text) <= 480) return text;
   const suffix = clippedSuffix.slice(0, maxChars);
   let prefix = '', weight = 0;
@@ -193,7 +189,6 @@ export class VoiceBridge {
       ...DEFAULT_SETTINGS,
       maxCommentaryChars: 1400, outboxCap: 5, replyStaleMs: 300_000,
       speakConfirmTimeoutMs: 5000, maxSpeakRetries: 2,
-      // Give buffered try1 speech up to 2.5 s after barge-in/echo re-park before firing try2.
       try2GraceMs: 2500,
       ...config,
     };
@@ -260,8 +255,6 @@ export class VoiceBridge {
       total: manifest?.pages?.length, tainted: this.canvasTainted });
   }
 
-  // All future narrator sends must enter here, before emit can synchronously
-  // produce another event or fail. Turning narration off never clears taint.
   appendCanvas(type, content, eventId) {
     if (this.closed) return;
     if (!['session.thinking.append', 'session.commentary.append'].includes(type)) throw new TypeError('Invalid canvas append');
@@ -283,8 +276,6 @@ export class VoiceBridge {
 
   updateTranscriptRetention() {
     const busy = this.pending || this.inFlight || this.followUps.length || this.followUpTimer !== null;
-    // Keep queued snapshots usable. Shrinking is deferred until the next idle
-    // transcript push, which is the point at which retention can prune data.
     const windowMs = busy ? Math.max(this.transcript.maxWindowMs, this.transcriptWindowMs) : this.transcriptWindowMs;
     if (windowMs !== this.transcript.maxWindowMs) this.transcript.maxWindowMs = windowMs;
   }
@@ -301,7 +292,6 @@ export class VoiceBridge {
     try { this.log({ event, sessionId: this.sessionId, requestId: requestId ?? null,
       ...(span ? { trace_id: span.traceId, span_id: span.spanId, correlation_id: requestId } : {}), ...details }); } catch {}
     if (this.telemetry && !['reply_draining', 'reply_requeued', 'reply_dropped'].includes(event)) {
-      // N5: error_class comes strictly from details.reason (or details.kind on blocked/error), never details.outcome.
       const errorClass = typeof details.reason === 'string' ? details.reason
         : (event === 'blocked' && typeof details.kind === 'string' ? details.kind : undefined);
       const durationMs = Number.isFinite(details.duration_ms) ? details.duration_ms
@@ -520,8 +510,6 @@ export class VoiceBridge {
     if (result.changed) this.scheduleDrain();
   }
 
-  // source is supplied only by the server narrator's output attribution, never
-  // from an event property controlled by a remote peer or canvas frame.
   /**
    * @param {{ type: string, event_id?: string, delta?: string, start_ms?: number, end_ms?: number, offset_ms?: number, source?: string, delegation?: { target?: string, id?: string } | null }} event
    * @param {{ source?: 'narration' | null }} [options]
@@ -645,7 +633,6 @@ export class VoiceBridge {
         maxWindowMs: pending.settings?.transcriptWindowMs });
     if (speech.echoDroppedSeqs?.some(seq => !this.reportedEchoSeqs.has(seq))) {
       for (const seq of speech.echoDroppedSeqs) this.reportedEchoSeqs.add(seq);
-      // Only retained transcript seqs can recur; bound the caption dedup cache.
       while (this.reportedEchoSeqs.size > 2000) this.reportedEchoSeqs.delete(this.reportedEchoSeqs.values().next().value);
       this.echoCaption = { seq: ++this.echoCaptionSeq, text: 'Ignored as possible narration echo', expiresAtMs: this.now() + 6000 };
     }
@@ -657,8 +644,6 @@ export class VoiceBridge {
       const match = text.match(withdrawal);
       if (!match) continue;
       const tail = match[1].trim();
-      // Without a comma or period, the trailing words may name the thing to
-      // cancel. Forward the complete instruction, never turn it into an action.
       const remainder = plainWithdrawal(text) ? '' : /^[,.]\s*(.*)$/s.exec(tail)?.[1] ?? text;
       return { remainder, original: text };
     }
@@ -779,7 +764,6 @@ export class VoiceBridge {
 
   scheduleFollowUp() {
     if (this.closed || this.inFlight || this.pending || !this.followUps.length || this.followUpTimer !== null) return;
-    // Queue the accepted answer on the voice channel before dispatching more work.
     this.followUpTimer = this.setTimer(() => {
       this.followUpTimer = null;
       if (!this.closed && !this.inFlight && !this.pending && this.followUps.length) this.start(this.followUps.shift());
@@ -832,8 +816,6 @@ export class VoiceBridge {
 
   start(job) {
     job = { ...job, settings: job.settings ?? this.snapshotSettings() };
-    // A queued follow-up may have been assembled before its parent was sent.
-    // Rebase it on confirmed delivery, retaining the parent text if delivery failed.
     if (!job.withdrawal && (this.canvasTainted || job.afterMs < this.consumedThroughMs)) {
       const transcript = this.speech(job);
       if (transcript.empty) {
@@ -908,7 +890,6 @@ export class VoiceBridge {
     if (this.closed || this.inFlight !== active) return;
     if (!active.sent) {
       active.sent = true; active.sending = false; active.stillWorkingSent = false;
-      // Unsent jobs never consume speech, so supersede/failure keeps their text available.
       this.consumedThroughMs = Math.max(this.consumedThroughMs, active.transcriptEndMs ?? -Infinity);
       const sentAtMs = this.now();
       try { this.writePendingRequest({ id: active.requestId, sentAtMs, ...active.context }); active.sentAtMs = sentAtMs; }
@@ -996,7 +977,7 @@ export class VoiceBridge {
       this.record('hook_rejected', this.retiredReasons.has(id) || this.deliveredIds.has(id) ? id : active?.requestId, { reason });
       return { accepted: false };
     }
-    this.markSent(active); // A matching reply is itself proof the request reached orch.
+    this.markSent(active);
     const withdrawing = this.pending && this.withdrawalFrom(this.speech(this.pending));
     if (withdrawing) {
       if (active.deferredReply) { this.record('hook_rejected', id, { reason: 'duplicate_held' }); return { accepted: false }; }
@@ -1048,7 +1029,6 @@ export class VoiceBridge {
   }
 
   /**
-   * Enqueue a durable orchestrator reply (in-flight or same-session late) into the floor-gated outbox.
    * @param {{ id?: string, requestId?: string, delegationId?: string | null, spokenText?: string, priority?: 'urgent' | 'normal', originTurnSeq?: number, queuedAtMs?: number, late?: boolean, traceparent?: string, replyKind?: 'answer' | 'receipt' | 'update' | 'notice' }} [options]
    */
   enqueueReply({ id, requestId = undefined, delegationId = null, spokenText, priority = 'normal', originTurnSeq, queuedAtMs, late = false, traceparent, replyKind = 'answer' } = {}) {
@@ -1104,7 +1084,6 @@ export class VoiceBridge {
   }
 
   /**
-   * Enqueue an ephemeral status notice or blocked alert into the same floor-gated outbox.
    * @param {{ key?: string, requestId?: string | null, delegationId?: string | null, content?: string, priority?: 'urgent' | 'normal', eventId?: string, staleMs?: number, onEmit?: () => void, progress?: boolean, genericWorking?: boolean }} [options]
    */
   enqueueNotice({ key, requestId = null, delegationId = null, content, priority = 'normal', eventId, staleMs, onEmit, progress = false, genericWorking = false } = {}) {
@@ -1147,7 +1126,6 @@ export class VoiceBridge {
     this.replyOutbox = this.replyOutbox.filter(item => item.kind !== 'notice' || item.key !== key);
   }
 
-  /** A metadata marker expresses intent, not proof of a successful send. */
   watchEscalation(requestId, wasSent) {
     if (this.closed || this.escalationWatches.has(requestId)) return false;
     const timer = this.setTimer(() => {
@@ -1328,9 +1306,6 @@ export class VoiceBridge {
   observeOutputTranscript(event) {
     if (this.closed) return;
     if (Number.isFinite(event.end_ms)) this.maxOutputEndMs = Math.max(this.maxOutputEndMs, event.end_ms);
-    // Match against both the active draining reply and any previously emitted
-    // reply that was re-parked (e.g. after barge-in or echo) so late try1 speech
-    // confirms it instead of triggering a duplicate try2.
     this.progressUtterances = this.progressUtterances.filter(item => this.now() - item.emittedAtMs < PROGRESS_CONFIRM_MS);
     const candidates = [
       ...this.progressUtterances,

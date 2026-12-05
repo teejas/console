@@ -29,7 +29,6 @@ export function formatSpikeFailure(error) {
     state_directory_not_directory: 'VOICE_STATE_DIR must name a real directory, not a file or symlink.',
     hook_token_invalid: 'hook-token must be an owner-only regular file with mode 0600 and valid token contents.',
   };
-  // Never interpolate the original error message, a configured path, or file contents.
   const hc = error instanceof SpikeError && ['get', 'send'].includes(error.hc?.command) ? error.hc : null;
   const diagnostic = hc ? `hc ${hc.command} exit_code=${Number.isInteger(hc.exitCode) ? hc.exitCode : 'unavailable'}`
     + (typeof hc.errorCode === 'string' && /^(?:E[A-Z0-9_]+|ABORT_ERR)$/.test(hc.errorCode) ? ` error_code=${hc.errorCode}` : '')
@@ -79,7 +78,6 @@ export async function runSpike({ stateDir = voiceStateDir(), port = Number(proce
       if (value?.id !== pending.id || value?.message !== 'pong' || value.hookEvent !== 'Stop' || value.failed === true) {
         reply(200, { ok: true, accepted: false }); return;
       }
-      // Only the exact successful spike reply is printed; discard extra fields.
       const payload = { id: value.id, message: value.message, hookEvent: 'Stop', matchedBy: 'tag', failed: false, error: null };
       const result = inbox.answer(pending.id, { replyText: value.message, spokenText: value.message, replySpoken: false });
       if (!result.accepted) { reply(409, result); return; }

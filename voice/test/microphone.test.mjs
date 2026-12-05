@@ -283,7 +283,6 @@ test('MicrophoneCapture reports audio device errors, track ended, 3 s sustained 
   }
   errors.length = 0;
 
-  // Acquire succeeds; track mute does not report before 3000 ms, reports once at 3000 ms while unmuted.
   await capture.acquire(current);
   current.micSender = { track: nextTrack, async replaceTrack(t) { this.track = t; } };
   capture.syncHealth(current);
@@ -293,7 +292,6 @@ test('MicrophoneCapture reports audio device errors, track ended, 3 s sustained 
   time.advance(1);
   assert.deepEqual(errors, [{ errorClass: 'audio_track_muted', sessionId: 'live_mic_err' }]);
   nextTrack.unmute();
-  // Re-mute while PTT muted must not report.
   current.muted = true;
   capture.syncEnabled(current);
   nextTrack.mute();
@@ -303,7 +301,6 @@ test('MicrophoneCapture reports audio device errors, track ended, 3 s sustained 
   current.muted = false;
   capture.syncEnabled(current);
 
-  // Track ended reports audio_track_ended and triggers recovery; failing recovery reports audio_capture_recovery_failed.
   nextErr = Object.assign(new Error('busy'), { name: 'NotReadableError' });
   nextTrack.end();
   await flush();

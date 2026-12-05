@@ -31,7 +31,7 @@ test('inbox folds pending → delivered → acked → answered, with same-sessio
   assert.equal(f.inbox.deliver('v-1', 'hook-inject', identity), null);
   assert.equal(f.inbox.ack('v-1', identity).valid, true);
   const before = readFileSync(f.inbox.file, 'utf8');
-  assert.equal(f.inbox.ack('v-1', identity).valid, true); // compact/resume can re-check.
+  assert.equal(f.inbox.ack('v-1', identity).valid, true);
   assert.equal(f.inbox.ack('v-1', { ...identity, sessionId: 'different-session' }).valid, false);
   assert.equal(readFileSync(f.inbox.file, 'utf8'), before);
   assert.deepEqual(f.inbox.answer('v-1', { replyText: 'fake answer' }), { accepted: true });
@@ -484,7 +484,7 @@ test('inbox-check reads pending TTL from settings and falls back to defaults wit
   const f = fixture(t); f.create(); f.time += 60000;
   const env = { ...f.env, VOICE_INBOX_PENDING_TTL_MS: '1' };
   const status = async () => (await checkInbox(['v-1'], { env, now: () => f.time })).output;
-  assert.match(await status(), /^STATUS pending/); // Missing file uses the default, not the old env value.
+  assert.match(await status(), /^STATUS pending/);
   writeFileSync(f.env.VOICE_SETTINGS_PATH, '{"pendingTtlMs":60000}', { mode: 0o600 });
   assert.match(await status(), /^STATUS expired/);
   for (const content of ['{invalid', '{"pendingTtlMs":1}', '{"requestTimeoutMs":35000}']) {
@@ -550,7 +550,6 @@ test('reply outbox states survive compaction and restart while staying compatibl
   f.inbox.deliver('v-current', 'hc-send');
   f.inbox.answer('v-current', { replyText: 'Current session.', spokenText: 'Current session.', replySpoken: false, late: false });
 
-  // Non-answered entry ignores markReplyState.
   f.create('v-pending', { sessionId: 'sess-2' });
   assert.equal(f.inbox.markReplyState('v-pending', 'spoken'), null);
   assert.equal(f.inbox.markReplyState('v-missing', 'spoken'), null);
@@ -562,18 +561,15 @@ test('reply outbox states survive compaction and restart while staying compatibl
   assert.equal(restored.entries.get('v-withdrawn').replyState, 'withdrawn');
   assert.equal(restored.entries.get('v-urgent').replyPriority, 'urgent');
 
-  // queuedReplies orders urgent first, then FIFO, surviving restart.
   assert.deepEqual(restored.queuedReplies('sess-1').map(e => e.id), ['v-urgent', 'v-normal']);
   assert.deepEqual(restored.queuedReplies('sess-2').map(e => e.id), ['v-current']);
 
-  // unspokenPriorReplies returns both non-late and late unspoken replies from prior calls in chronological order.
   const prior = restored.unspokenPriorReplies('sess-2', 5);
   assert.deepEqual(prior.map(e => e.id), ['v-normal', 'v-urgent']);
   restored.markReplyState('v-normal', 'surfaced_silent');
   assert.equal(restored.entries.get('v-normal').lateSurfacedAtMs, f.time);
   assert.deepEqual(restored.unspokenPriorReplies('sess-2', 5).map(e => e.id), ['v-urgent']);
 
-  // inbox-check remains backward compatible with state === 'answered'.
   const status = await checkInbox(['v-normal'], { env: f.env, now: () => f.time });
   assert.match(status.output, /^STATUS answered /);
 });

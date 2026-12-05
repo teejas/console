@@ -1,8 +1,6 @@
 export const CLIENT_ERROR_CLASSES = Object.freeze([
-  // Audio / CoreAudio — main process (2)
   'audio_service_gone',
   'mic_os_permission_denied',
-  // Audio / CoreAudio — renderer / browser (9)
   'audio_device_not_found',
   'audio_device_not_readable',
   'audio_device_overconstrained',
@@ -12,7 +10,6 @@ export const CLIENT_ERROR_CLASSES = Object.freeze([
   'audio_context_failed',
   'audio_input_silent',
   'audio_capture_recovery_failed',
-  // Browser WebRTC & session (8)
   'webrtc_failed',
   'mic_denied',
   'ice_timeout',
@@ -21,19 +18,16 @@ export const CLIENT_ERROR_CLASSES = Object.freeze([
   'session_start_timeout',
   'autoplay_blocked',
   'close_unconfirmed',
-  // Electron main / voice view (6)
   'renderer_gone_crashed',
   'renderer_gone_oom',
   'renderer_gone_killed',
   'renderer_gone_other',
   'child_process_gone',
   'app_start_failed',
-  // Canvas (4)
   'canvas_renderer_gone',
   'canvas_crash_loop',
   'canvas_subframe_recovery',
   'canvas_sse_error',
-  // PTT helper (4)
   'ptt_helper_stopped',
   'ptt_helper_timeout',
   'ptt_helper_unavailable',
@@ -99,7 +93,6 @@ export function classifyPttHelperReason(reason) {
 }
 
 /**
- * Lightweight main-process telemetry forwarder (zero Electron OTel SDK).
  * @param {{ origin: string, fetchImpl: typeof fetch, timeoutMs?: number, onWarn?: (message: string) => void }} options
  */
 export function createTelemetryClient({ origin, fetchImpl, timeoutMs = 1500, onWarn = () => {} }) {

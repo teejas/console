@@ -6,7 +6,6 @@ const all = () => Object.fromEntries(components.map(name => [name, true]));
 const git = args => execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
 
 function detect(event, eventName) {
-  // Only PRs can skip work. Pushes, manual runs, and unknown events run everything.
   if (eventName !== 'pull_request') return all();
   const base = event.pull_request?.base.sha;
   const head = event.pull_request?.head.sha;
@@ -14,8 +13,6 @@ function detect(event, eventName) {
     if (typeof sha !== 'string' || !/^[0-9a-f]{40}$/.test(sha)) throw new Error('Missing or invalid commit SHA');
     git(['cat-file', '-e', `${sha}^{commit}`]);
   }
-  // Diff the whole PR from its merge base, never just the latest push. Disable
-  // rename detection so moving code into docs still includes its deleted path.
   const mergeBase = git(['merge-base', base, head]).trim();
   const files = git(['diff', '--name-only', '-z', '--no-renames', mergeBase, head, '--']).split('\0').filter(Boolean);
   const changed = Object.fromEntries(components.map(name => [name, false]));
@@ -33,9 +30,8 @@ function detect(event, eventName) {
     else if (file.startsWith('desktop/')) changed.desktop = true;
     else if (/^(?:executors|cloud-worker)\//.test(file) || ['.coveragerc', 'pytest.ini', 'pyrightconfig.json'].includes(file)) changed.python = true;
     else if (file.startsWith('observability/')) changed.observability = true;
-    else return all(); // New or unclassified inputs fail open.
+    else return all();
   }
-  // Desktop canvas also runs the voice canvas suite; it needs no native helper.
   changed.desktop_canvas = changed.desktop || changed.voice;
   changed.typecheck = changed.voice || changed.desktop || changed.python || changed.observability;
   changed.monitoring = changed.typecheck;

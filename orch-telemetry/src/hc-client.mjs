@@ -28,7 +28,6 @@ export function rpcOnce(method, params = {}, { hcBin = 'hc', spawnImpl = spawn }
 }
 
 export class HcClient {
-  /** @param {any} options */
   constructor({ watcher, hcBin = 'hc', spawnImpl = spawn, rpc = rpcOnce, execImpl = exec }) {
     this.watcher = watcher; this.hcBin = hcBin; this.spawnImpl = spawnImpl; this.rpc = rpc; this.execImpl = execImpl; this.closed = false; this.refreshing = false;
   }

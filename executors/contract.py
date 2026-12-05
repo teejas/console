@@ -1,4 +1,3 @@
-"""Executor API and crash-safe, final-state-only transitions."""
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
@@ -53,7 +52,6 @@ class RunHandle:
 
 
 def infer_run_routing(state, settings=None, *, state_root=None):
-    """Recover v4 routing without treating a legacy remote run as local."""
     transport, target = state.get('transport'), state.get('target')
     if transport is not None and target is not None:
         return transport, target
@@ -66,7 +64,6 @@ def infer_run_routing(state, settings=None, *, state_root=None):
         if cloud_config is not None and cloud_config.is_file():
             transport = 'cloud'
         elif state.get('state') == 'queued' and not state.get('out'):
-            # v4 laptop starts can stop here before assigning a name or terminal.
             transport = 'hc'
         else:
             transport = 'cloud' if state.get('name') is None and state.get('harness_bin') is None else 'hc'
@@ -213,7 +210,6 @@ def executor_event(run_id, transport, event):
 
 
 def __getattr__(name):
-    # Preserve existing imports without a circular dependency or eager SDK load.
     if name == 'CloudTransport':
         from .cloud_transport import CloudTransport
         return CloudTransport

@@ -43,7 +43,6 @@ export function normalizeIp(raw: unknown): string {
   return groups.map(group => group.padStart(4, '0')).join(':');
 }
 
-/** Literal IPv4 only; mapped IPv6 is deliberately not accepted for a bind host. */
 export function isTailscaleIpv4(raw: unknown): boolean {
   if (typeof raw !== 'string' || !isIPv4(raw)) return false;
   const [a, b] = raw.split('.').map(Number);
@@ -98,9 +97,7 @@ export function createTailnetWhois({ tailscaleBin, allowedLogin, timeoutMs, posi
                   || !value.UserProfile || typeof value.UserProfile !== 'object' || Array.isArray(value.UserProfile)) throw new Error();
             } catch { resolve(failed('whois_parse_error')); return; }
             const node = value.Node, user = value.UserProfile;
-            // Peer whois nodes can omit this field; only an explicit denial is authoritative.
             if (node.MachineAuthorized === false) resolve(denied('whois_unauthorized_node'));
-            // Malformed tags must not accidentally grant access.
             else if (node.Tags != null && (!Array.isArray(node.Tags) || node.Tags.length > 0)) resolve(denied('whois_tagged_node'));
             else if (node.Hostinfo?.ShareeNode === true) resolve(denied('whois_sharee_node'));
             else if (!Array.isArray(node.Addresses) || !node.Addresses.some((cidr: unknown) =>

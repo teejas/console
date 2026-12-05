@@ -5,9 +5,6 @@ import { ensureStateDirectory, writePrivateJson } from '../../voice/src/private-
 
 const pause = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
-// Same unique-owner publication/recovery pattern as secretary escalation locks.
-// Only a proven dead owner's unique file is removed. rmdir/rename cannot replace
-// a new owner's nonempty directory when multiple processes race to recover.
 export function acquireProcessLock(dir, name, { killImpl = process.kill, waitMs = 0 } = {}) {
   ensureStateDirectory(dir);
   const lock = path.join(dir, name), staging = mkdtempSync(path.join(dir, `.${name}-`));

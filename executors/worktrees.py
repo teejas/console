@@ -1,4 +1,3 @@
-"""Operator-selected worktree layouts; no repository hooks or bootstrap scripts."""
 from __future__ import annotations
 
 import dataclasses
@@ -50,7 +49,6 @@ class WorktreePolicy:
 
 
 def checked_worktree_path(anchor, relative_root, path, expected=None):
-    """Self-contained so this exact implementation can also run on the target."""
     from pathlib import Path, PurePosixPath
     if (not isinstance(path, str) or not path.startswith('/') or any(char in path for char in '\0\n\r~')
             or '..' in PurePosixPath(path).parts):
@@ -75,7 +73,6 @@ def checked_worktree_path(anchor, relative_root, path, expected=None):
 
 
 def copy_worktree_includes(repo, worktree, names):
-    """Copy only bounded literal includes; reject links, escapes and overwrites."""
     import os
     import subprocess
     from pathlib import Path, PurePosixPath
@@ -138,7 +135,6 @@ def copy_worktree_includes(repo, worktree, names):
     copied = 0
     for source, target in pairs:
         target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        # Exclusive creation refuses an existing file or symlink at the leaf.
         descriptor = os.open(source, os.O_RDONLY | os.O_NOFOLLOW)
         with os.fdopen(descriptor, 'rb') as incoming, target.open('xb') as outgoing:
             os.chmod(target, 0o700 if source.stat().st_mode & 0o100 else 0o600)
@@ -153,7 +149,6 @@ def copy_worktree_includes(repo, worktree, names):
 
 
 def remote_helper(function):
-    # Only checked-in executor code is sent; paths/data travel as a JSON argument.
     return (inspect.getsource(function) + '\nimport json, sys\n'
             + 'print(json.dumps(' + function.__name__ + '(*json.loads(sys.argv[1]))))\n')
 
@@ -201,7 +196,6 @@ class WorktreeManager:
         planned = self.path(task.repo, task.branch, repo, home, policy)
         if policy.mode == 'wt':
             binary = validate_wt_bin(self.transport.settings.get('wt_bin'))
-            # Child Git processes keep the same hook/fsmonitor restrictions.
             config = ['core.hooksPath=/dev/null', 'core.fsmonitor=', 'diff.external=', 'core.attributesFile=/dev/null']
             env = ['/usr/bin/env', '-u', 'GIT_DIR', '-u', 'GIT_WORK_TREE', '-u', 'GIT_INDEX_FILE',
                    '-u', 'GIT_COMMON_DIR', '-u', 'GIT_OBJECT_DIRECTORY', '-u', 'GIT_ALTERNATE_OBJECT_DIRECTORIES',
@@ -209,7 +203,6 @@ class WorktreeManager:
             for i, entry in enumerate(config):
                 key, value = entry.split('=', 1)
                 env += [f'GIT_CONFIG_KEY_{i}={key}', f'GIT_CONFIG_VALUE_{i}={value}']
-            # Persist only at the mutation boundary; failed trust checks create nothing.
             self.transport.store.update(task.run_id, worktree_unverified=True)
             response = self.transport.exec(*env, binary, 'new', task.branch, '--base', task.base_sha,
                                            '--cwd', repo, cwd=repo, check=False)

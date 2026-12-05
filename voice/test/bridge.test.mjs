@@ -369,7 +369,7 @@ test('a sent reply during noise grace is accepted immediately and delivered once
 test('a sent reply arriving during grace is spoken before the later follow-up dispatch', () => {
   const f = fixture(); const first = ask(f); delegate(f, 'delegation-2', 6000);
   assert.equal(f.bridge.onHookReply({ id: first.requestId, message: 'Original answer.' }).accepted, true);
-  assert.equal(f.events.length, 0); // Waits while pending delegation / user speech is active.
+  assert.equal(f.events.length, 0);
   f.time.advance(200); transcript(f, 'user', 'The corrected request.', 6000); f.time.advance(350);
   assert.equal(f.requests.length, 2); assert.match(f.requests[1].text, /Follow-up to/);
   f.time.advance(1500);
@@ -512,7 +512,7 @@ test('live -7/-8/-9 sequence preserves the original 44-second answer and queues 
   assert.equal(f.requests.length, 1); assert.equal(f.pending.id, original.requestId);
   transcript(f, 'user', 'What did the planner find?', 42_000, 42_300); delegate(f, 'delegation-9', 42_300); f.time.advance(350);
   assert.equal(f.requests.length, 1); assert.equal(f.bridge.followUps.length, 1);
-  f.time.advance(3475); // 44,525 ms: original request is still inside its reply deadline.
+  f.time.advance(3475);
   assert.deepEqual(f.bridge.onHookReply({ id: original.requestId, message: 'The brief is written and the planner is running.' }), { accepted: true });
   assert.equal(f.events.at(-1).content, 'Back on that: The brief is written and the planner is running.');
   assert.equal(f.requests.length, 1); f.time.advance(0);
@@ -766,18 +766,15 @@ test('idle claim gets the normal six-second still-working receipt instead of the
 test('reply arriving mid-utterance waits until continuous 1500 ms floor hold-off with zero interruptions', () => {
   const f = fixture();
   const q1 = ask(f, 'Check deploy status?', 'd1', 1000);
-  f.time.advance(2000); // Floor is now idle; Q1 still in flight.
+  f.time.advance(2000);
 
-  // User starts speaking Q2 across continuous deltas and audio energy over 2 seconds.
   transcript(f, 'user', 'And also ', 3000, 3400, 'u-q2-1');
   f.bridge.onAudioActivity({ role: 'user', rms: 0.08 });
   f.time.advance(500);
   transcript(f, 'user', 'check the staging ', 3500, 3900, 'u-q2-2');
-  // Q1 Stop hook arrives right in the middle of Q2!
   assert.deepEqual(f.bridge.onHookReply({ id: q1.requestId, message: 'Prod deploy succeeded on branch alpha.' }), { accepted: true });
   assert.equal(f.events.length, 0);
 
-  // User continues speaking for another 1.5 seconds.
   for (let i = 0; i < 3; i++) {
     f.time.advance(500);
     f.bridge.onAudioActivity({ role: 'user', rms: 0.06 });
@@ -786,7 +783,6 @@ test('reply arriving mid-utterance waits until continuous 1500 ms floor hold-off
   }
   assert.equal(f.events.filter(event => event.type === 'session.instructions.append').length, 0);
 
-  // User finishes speaking: 1499 ms later still zero emissions; at 1500 ms Q1 drains once with topic anchor!
   f.time.advance(1499);
   assert.equal(f.events.length, 0);
   f.time.advance(1);
@@ -807,18 +803,15 @@ test('barge-in while draining re-parks reply in outbox without instructions.appe
   assert.equal(f.events.length, 1);
   assert.equal(f.spokenIds.length, 0);
 
-  // Unrelated output receipt does not confirm the answer.
   transcript(f, 'assistant', 'Checking with your orchestrator.', 2500, 2700, 'out-receipt');
   assert.equal(f.spokenIds.length, 0);
 
-  // User speaks before GPT-Live speaks the answer -> re-parks without instructions.append!
   transcript(f, 'user', 'Wait hold on', 3000, 3200, 'u1');
   assert.equal(f.bridge.drainingReply, null);
   assert.equal(f.bridge.replyOutbox.length, 1);
   assert.ok(f.logs.some(event => event.event === 'reply_requeued' && event.reason === 'user_speech'));
   assert.equal(f.events.filter(event => event.type === 'session.instructions.append').length, 0);
 
-  // Waits bounded try2GraceMs (2500 ms, > 1500 ms user hold-off), then retries cleanly via commentary.append with fresh event_id.
   f.time.advance(2499);
   assert.equal(f.events.length, 1);
   f.time.advance(1);
@@ -827,14 +820,12 @@ test('barge-in while draining re-parks reply in outbox without instructions.appe
   assert.equal(f.events[1].event_id, `ans_${request.requestId}_try2`);
   assert.equal(f.events.filter(event => event.type === 'session.instructions.append').length, 0);
 
-  // Streaming matching output fragments confirm the answer and stop further retries.
   transcript(f, 'assistant', 'Staging deploy ', 5000, 5100, 'out-1');
   assert.equal(f.spokenIds.length, 0);
   transcript(f, 'assistant', 'succeeded on branch alpha.', 5100, 5400, 'out-2');
   assert.deepEqual(f.spokenIds, [request.requestId]);
   assert.equal(f.replyStates.at(-1).state, 'spoken');
 
-  // Subsequent user speech does not re-park an already-spoken answer.
   transcript(f, 'user', 'Thanks!', 6000, 6200, 'u3');
   f.time.advance(2000);
   assert.equal(f.events.length, 2);
@@ -848,12 +839,10 @@ test('multiple queued replies drain one at a time in FIFO order with 800 ms assi
   f.bridge.enqueueReply({ id: 'r2', spokenText: 'Blue.', originTurnSeq: 1 });
   assert.equal(f.events.length, 0);
 
-  // After user hold-off, only the first reply drains.
   f.time.advance(1500);
   assert.equal(f.events.length, 1);
   assert.equal(f.events[0].event_id, 'ans_r1');
 
-  // One assistant utterance confirms only r1; r2 waits 800 ms assistant hold-off.
   transcript(f, 'assistant', 'Blue.', 3000, 3200, 'out-blue-1');
   assert.deepEqual(f.spokenIds, ['r1']);
   f.time.advance(799);
@@ -875,18 +864,15 @@ test('urgent replies and blocked notices jump ahead of normal replies without in
   f.bridge.enqueueNotice({ key: 'blocked_status', content: 'Orchestrator blocked.', priority: 'urgent', eventId: 'orch_alert_1' });
   assert.equal(f.events.length, 0);
 
-  // At idle, urgent reply (enqueued before blocked notice) drains first.
   f.time.advance(1500);
   assert.equal(f.events.length, 1);
   assert.equal(f.events[0].event_id, 'ans_urgent-1');
   transcript(f, 'assistant', 'Urgent failure notice.', 3000, 3200, 'out-u1');
 
-  // After 800 ms assistant hold-off, urgent blocked notice drains before normal reply.
   f.time.advance(800);
   assert.equal(f.events.length, 2);
   assert.equal(f.events[1].event_id, 'orch_alert_1');
 
-  // After another 800 ms assistant hold-off, normal reply drains last.
   f.time.advance(800);
   assert.equal(f.events.length, 3);
   assert.equal(f.events[2].event_id, 'ans_normal-1');
@@ -895,12 +881,10 @@ test('urgent replies and blocked notices jump ahead of normal replies without in
 test('withdrawal drops queued and draining replies and marks them withdrawn', () => {
   const f = fixture();
   const req = ask(f, 'First question?', 'd1', 1000);
-  // Reply arrives right after user speech -> parked in outbox during hold-off.
   f.bridge.onHookReply({ id: req.requestId, message: 'Must not be spoken.' });
   assert.equal(f.events.length, 0);
   assert.equal(f.bridge.replyOutbox.length, 1);
 
-  // User says never mind before hold-off expires.
   ask(f, 'never mind', 'withdraw-1', 2000);
   assert.equal(f.bridge.replyOutbox.length, 0);
   assert.ok(f.replyStates.some(item => item.id === req.requestId && item.state === 'withdrawn'));
@@ -908,7 +892,6 @@ test('withdrawal drops queued and draining replies and marks them withdrawn', ()
   f.time.advance(5000);
   assert.ok(!f.events.some(event => event.content === 'Must not be spoken.'));
 
-  // Withdrawal also cancels a currently draining reply.
   const g = fixture();
   const req2 = ask(g, 'Second question?', 'd2', 1000);
   g.time.advance(2000);
@@ -921,7 +904,6 @@ test('withdrawal drops queued and draining replies and marks them withdrawn', ()
 });
 
 test('stale TTL, outbox cap, silence-stall retry limit, and session close deferral', () => {
-  // Stale TTL drops a reply that waited too long while user kept talking.
   const f = fixture({ config: { replyStaleMs: 3000 } });
   transcript(f, 'user', 'Talking', 1000, 1100, 'u-start');
   f.bridge.enqueueReply({ id: 'stale-1', spokenText: 'Too old.', originTurnSeq: 1 });
@@ -934,7 +916,6 @@ test('stale TTL, outbox cap, silence-stall retry limit, and session close deferr
   assert.ok(f.replyStates.some(item => item.id === 'stale-1' && item.state === 'stale'));
   assert.ok(f.logs.some(event => event.event === 'reply_dropped' && event.reason === 'stale'));
 
-  // Outbox cap (5) demotes the oldest normal reply while keeping urgent replies.
   const c = fixture({ config: { outboxCap: 2 } });
   transcript(c, 'user', 'Busy', 1000, 1100, 'u-cap');
   c.bridge.enqueueReply({ id: 'cap-u', spokenText: 'Urgent.', priority: 'urgent', originTurnSeq: 1 });
@@ -943,7 +924,6 @@ test('stale TTL, outbox cap, silence-stall retry limit, and session close deferr
   assert.deepEqual(c.bridge.replyOutbox.map(item => item.id), ['cap-u', 'cap-n2']);
   assert.ok(c.replyStates.some(item => item.id === 'cap-n1' && item.state === 'stale'));
 
-  // Silence-stall timeout (5000 ms) retries once at IDLE then marks speak_failed.
   const s = fixture({ config: { speakConfirmTimeoutMs: 5000, maxSpeakRetries: 2 } });
   s.bridge.enqueueReply({ id: 'stall-1', spokenText: 'Unspoken by model.', originTurnSeq: 0 });
   assert.equal(s.events.length, 1);
@@ -958,7 +938,6 @@ test('stale TTL, outbox cap, silence-stall retry limit, and session close deferr
   assert.ok(s.replyStates.some(item => item.id === 'stall-1' && item.state === 'speak_failed'));
   assert.equal(s.time.timers.size, 0);
 
-  // Session close clears timers and reverts draining reply back to queued.
   const g = fixture();
   g.bridge.enqueueReply({ id: 'close-1', spokenText: 'In progress.', originTurnSeq: 0 });
   g.bridge.enqueueReply({ id: 'close-2', spokenText: 'Still queued.', originTurnSeq: 0 });
@@ -974,20 +953,17 @@ test('muted PTT uses shorter 500 ms hold-off and ignores pre-mute user audio; st
   const f = fixture();
   const req = ask(f, 'Check build?', 'd1', 1000);
   f.time.advance(5500);
-  // User starts talking just before stillWorkingMs (6000 ms) fires.
   f.bridge.onAudioActivity({ role: 'user', rms: 0.08 });
-  f.time.advance(500); // t = 6350: stillWorkingMs fires while user is active!
-  assert.equal(f.events.length, 0); // Must NOT interrupt user!
+  f.time.advance(500);
+  assert.equal(f.events.length, 0);
 
-  // Real answer arrives while user is still actively speaking -> drops stale still-working notice.
   f.bridge.onAudioActivity({ role: 'user', rms: 0.08 });
   f.bridge.onHookReply({ id: req.requestId, message: 'Build green.' });
   assert.equal(f.events.length, 0);
 
-  // User releases PTT (muted); pre-mute reflected loud audio is ignored; drains after 500 ms!
   f.bridge.onSidebandEvent({ type: 'session.input_audio.muted', event_id: 'mute-1' });
   f.time.advance(100);
-  f.bridge.onAudioActivity({ role: 'user', rms: 0.5 }); // pre-mute reflection, ignored
+  f.bridge.onAudioActivity({ role: 'user', rms: 0.5 });
   f.time.advance(399);
   assert.equal(f.events.length, 0);
   f.time.advance(1);
@@ -996,37 +972,32 @@ test('muted PTT uses shorter 500 ms hold-off and ignores pre-mute user audio; st
 });
 
 test('try1 speech arriving after barge-in or echo re-park confirms spoken once and suppresses try2', () => {
-  // Case 1: full try1 output arrives after user barge-in re-park.
   const f = fixture();
   const req = ask(f, 'Check deploy status?', 'd1', 1000);
   f.time.advance(2000);
   f.bridge.onHookReply({ id: req.requestId, message: 'Staging deploy succeeded on branch alpha.' });
   assert.equal(f.events.length, 1);
   assert.equal(f.events[0].event_id, `ans_${req.requestId}`);
-  // User speaks before any output matches -> reply is re-parked.
   transcript(f, 'user', 'One second', 3000, 3200, 'u-barge');
   assert.equal(f.bridge.drainingReply, null);
   assert.equal(f.bridge.replyOutbox.length, 1);
-  // GPT-Live still holds try1 and speaks it after the user pauses.
   f.time.advance(500);
   transcript(f, 'assistant', 'Staging deploy succeeded on branch alpha.', 3700, 4100, 'out-try1-late');
   assert.deepEqual(f.spokenIds, [req.requestId]);
   assert.equal(f.bridge.replyOutbox.length, 0);
   assert.equal(f.replyStates.filter(item => item.state === 'spoken').length, 1);
-  // Advance past both user and assistant hold-offs: no try2 is ever sent!
   f.time.advance(5000);
   assert.equal(f.events.length, 1);
   assert.equal(f.events.filter(event => event.event_id?.includes('_try2')).length, 0);
   assert.equal(f.spokenIds.length, 1);
 
-  // Case 2: partial try1 output arrives, echo re-parks mid-sentence, remaining words finish try1.
   const g = fixture();
   const req2 = ask(g, 'Check prod status?', 'd2', 1000);
   g.time.advance(2000);
   g.bridge.onHookReply({ id: req2.requestId, message: 'Production cluster healthy across three regions.' });
   assert.equal(g.events.length, 1);
   transcript(g, 'assistant', 'Production cluster ', 3000, 3100, 'out-part1');
-  g.bridge.onAudioActivity({ role: 'user', rms: 0.08 }); // Echo above userRmsThreshold re-parks.
+  g.bridge.onAudioActivity({ role: 'user', rms: 0.08 });
   assert.equal(g.bridge.drainingReply, null);
   assert.equal(g.bridge.replyOutbox.length, 1);
   transcript(g, 'assistant', 'healthy across three regions.', 3200, 3500, 'out-part2');
@@ -1042,7 +1013,6 @@ test('topic-anchored reply respects 480-weight cap and outbox rejects duplicates
   g.time.advance(2000);
   transcript(g, 'user', 'Second topic', 3500, 3600, 'u-topic');
   g.bridge.onHookReply({ id: req.requestId, message: 'Long answer word '.repeat(20) });
-  // Duplicate enqueue and invalid inputs are rejected cleanly.
   assert.equal(g.bridge.enqueueReply({ id: req.requestId, spokenText: 'Duplicate.' }), false);
   assert.equal(g.bridge.enqueueReply({ id: '', spokenText: 'Bad id.' }), false);
   assert.equal(g.bridge.enqueueNotice({ content: '   ' }), false);
@@ -1050,7 +1020,6 @@ test('topic-anchored reply respects 480-weight cap and outbox rejects duplicates
   g.time.advance(1500);
   assert.ok(g.events[0].content.startsWith('Back on that: '));
   assert.ok(g.events[0].content.length <= 80);
-  // Direct drop of draining reply marks superseded and clears draining slot.
   assert.equal(g.bridge.dropOutboxReplyById(req.requestId, 'superseded'), req.requestId);
   assert.equal(g.bridge.drainingReply, null);
   assert.ok(g.replyStates.some(item => item.id === req.requestId && item.state === 'superseded'));
@@ -1325,11 +1294,10 @@ test('delegations capture window settings without overwriting shared retention',
   const next = ask(f, 'Next question.', 'next', 2000);
   assert.equal(f.bridge.followUps[0].settings.transcriptWindowMs, 120000);
   assert.equal(f.bridge.transcript.maxWindowMs, 600000);
-  assert.equal(next.settings.transcriptWindowMs, 600000); // The first request is still active.
+  assert.equal(next.settings.transcriptWindowMs, 600000);
   f.bridge.onSidebandEvent({ type: 'session.closed' });
 });
 
-// A disabled real emitter supplies W3C IDs; the wrapper observes lifecycle calls.
 function telemetryProbe() {
   const disabled = createTelemetry({ env: {} }), spans = [], counters = [], logs = [];
   return { spans, counters, logs,
@@ -1416,7 +1384,6 @@ test('each empty transcript increments the counter, including the stalled path, 
 
 test('empty_transcript distinguishes zero_input_audio from untranscribed_audio and ignores muted or zero-RMS frames', () => {
   const telemetry = telemetryProbe(), f = fixture({ telemetry });
-  // Zero-RMS frame and muted non-zero frame still classify as zero_input_audio.
   f.bridge.onAudioActivity({ role: 'user', rms: 0 });
   f.bridge.onSidebandEvent({ type: 'session.input_audio.muted' });
   f.bridge.onAudioActivity({ role: 'user', rms: 0.2 });
@@ -1426,14 +1393,12 @@ test('empty_transcript distinguishes zero_input_audio from untranscribed_audio a
   assert.deepEqual(telemetry.counters.at(-1), ['empty_transcript', 1, { error_class: 'zero_input_audio' }]);
   assert.equal(telemetry.logs.filter(([name]) => name === 'empty_transcript').at(-1)[1].error_class, 'zero_input_audio');
 
-  // Non-zero unmuted audio followed by empty delegation classifies as untranscribed_audio, then resets.
   f.bridge.onAudioActivity({ role: 'user', rms: 0.08 });
   delegate(f, 'empty-untranscribed', 2000);
   f.time.advance(350);
   assert.deepEqual(telemetry.counters.at(-1), ['empty_transcript', 1, { error_class: 'untranscribed_audio' }]);
   assert.equal(telemetry.logs.filter(([name]) => name === 'empty_transcript').at(-1)[1].error_class, 'untranscribed_audio');
 
-  // Next silent delegation resets back to zero_input_audio.
   delegate(f, 'empty-reset', 3000);
   f.time.advance(350);
   assert.deepEqual(telemetry.counters.at(-1), ['empty_transcript', 1, { error_class: 'zero_input_audio' }]);
@@ -1465,25 +1430,21 @@ test('reply outbox telemetry links voice.reply.delivery to voice.request and rec
   assert.equal(deliverySpan.ends.length, 0);
   assert.ok(telemetry.counters.some(([name]) => name === 'reply_outbox_enqueued'));
 
-  // Drain emits allowlisted reply.draining log.
   f.time.advance(1150);
   assert.ok(telemetry.logs.some(([name, attrs, ctx]) => name === 'reply.draining'
     && attrs['voice.request_id'] === req.requestId && attrs.duration_ms === 1150
     && ctx.traceparent === deliverySpan.span.traceparent));
 
-  // Barge-in re-parks and increments reply_outbox_requeued.
   transcript(f, 'user', 'Hold on', 3000, 3100, 'u-barge-tel');
   assert.ok(telemetry.counters.some(([name, value, attrs]) => name === 'reply_outbox_requeued'
     && value === 1 && attrs['failure.count'] === 1));
 
-  // Matching output confirms spoken and ends voice.reply.delivery once with event.name = spoken.
   transcript(f, 'assistant', 'Deploy succeeded on staging.', 3500, 3900, 'out-spoken-tel');
   assert.equal(deliverySpan.ends.length, 1);
   assert.equal(deliverySpan.ends[0]['event.name'], 'spoken');
   assert.equal(deliverySpan.ends[0]['orch.session_id'], 'fake-orch-session');
   assert.ok(deliverySpan.ends[0].duration_ms >= 1150);
 
-  // Dropped reply (withdrawn) ends voice.reply.delivery with withdrawn and increments reply_outbox_dropped.
   const req2 = ask(f, 'Second check?', 'd2', 5000);
   f.bridge.onHookReply({ id: req2.requestId, message: 'Never speak this secret text.' });
   const deliverySpan2 = telemetry.spans.at(-1);
@@ -1497,7 +1458,6 @@ test('reply outbox telemetry links voice.reply.delivery to voice.request and rec
 
 test('pre-send output watermark (including while idle) ignores stale deltas and prevents try1 text from confirming try2', () => {
   const f = fixture();
-  // Output spoken while nothing is draining still raises maxOutputEndMs.
   transcript(f, 'assistant', 'Staging deploy succeeded on branch alpha.', 1000, 1500, 'out-idle');
   assert.equal(f.bridge.maxOutputEndMs, 1500);
 
@@ -1506,12 +1466,10 @@ test('pre-send output watermark (including while idle) ignores stale deltas and 
   assert.equal(f.events.length, 1);
   assert.equal(f.bridge.drainingReply.minOutputEndMs, 1500);
 
-  // Trailing/replayed delta at or before minOutputEndMs cannot confirm wm-1.
   transcript(f, 'assistant', 'Staging deploy succeeded on branch alpha.', 1200, 1500, 'out-stale');
   assert.deepEqual(f.spokenIds, []);
   assert.equal(f.bridge.drainingReply?.id, 'wm-1');
 
-  // Partial try1 output arrives at end_ms = 2400, then user interrupts, then try2 fires at +2500 ms.
   transcript(f, 'assistant', 'Staging deploy ', 2100, 2400, 'out-try1-partial');
   transcript(f, 'user', 'Hold on', 2500, 2600, 'u-int');
   f.time.advance(2500);
@@ -1520,7 +1478,6 @@ test('pre-send output watermark (including while idle) ignores stale deltas and 
   assert.equal(f.bridge.drainingReply.minOutputEndMs, 2400);
   assert.equal(f.bridge.drainingReply.output, '');
 
-  // Pre-try2 tail (end_ms <= 2400) cannot confirm try2; fresh post-try2 output does.
   transcript(f, 'assistant', 'Staging deploy succeeded on branch alpha.', 2200, 2400, 'out-pre-try2');
   assert.deepEqual(f.spokenIds, []);
   transcript(f, 'assistant', 'Staging deploy succeeded on branch alpha.', 5200, 5600, 'out-post-try2');
@@ -1529,10 +1486,8 @@ test('pre-send output watermark (including while idle) ignores stale deltas and 
 
 test('matchSpokenAnswer accepts GPT-Live opening paraphrases and rejects tail-only or reversed matches with reply_match_anchor_miss', () => {
   const answer = 'The build passed on branch alpha after three retries in CI.';
-  // Realistic GPT-Live paraphrases keep >= 2 of the first 4 content tokens in order within 10 words.
   assert.ok(matchSpokenAnswer(answer, "Your build's done and passed on branch alpha after three retries in CI."));
   assert.ok(matchSpokenAnswer(answer, 'Back on that: it passed on branch alpha after three retries.'));
-  // Widely separated opening words (> 10 words apart) or reversed opening words reject.
   let misses = 0;
   assert.equal(matchSpokenAnswer(
     answer,
@@ -1547,7 +1502,6 @@ test('matchSpokenAnswer accepts GPT-Live opening paraphrases and rejects tail-on
   ), null);
   assert.equal(misses, 2);
 
-  // Tail-only match on the bridge increments low-cardinality reply_match_anchor_miss once per attempt.
   const telemetry = telemetryProbe();
   const f = fixture({ telemetry });
   f.bridge.enqueueReply({
@@ -1562,7 +1516,6 @@ test('matchSpokenAnswer accepts GPT-Live opening paraphrases and rejects tail-on
   assert.equal(anchorMisses.length, 1);
   assert.deepEqual(anchorMisses[0], ['reply_match_anchor_miss', 1, { error_class: 'opening_anchor_miss' }]);
 
-  // Once the opening words arrive in order, the reply confirms spoken.
   transcript(f, 'assistant', 'Your database migration completed cleanly across staging cluster nodes.', 1600, 2000, 'out-full');
   assert.deepEqual(f.spokenIds, ['anchor-1']);
 });
@@ -1572,12 +1525,10 @@ test('try2 barge-in records interrupted instead of speak_failed while try2 timeo
   const f = fixture({ telemetry, config: { maxSpeakRetries: 2, try2GraceMs: 2500 } });
   f.bridge.enqueueReply({ id: 'int-1', spokenText: 'Staging deploy succeeded on branch alpha.', originTurnSeq: 0 });
   assert.equal(f.events.length, 1);
-  // Barge-in on try1 -> requeued, then try2 drains after try2GraceMs.
   transcript(f, 'user', 'One moment', 1000, 1100, 'u-1');
   f.time.advance(2500);
   assert.equal(f.events.length, 2);
   assert.equal(f.events[1].event_id, 'ans_int-1_try2');
-  // Second barge-in on try2 -> terminal outcome is 'interrupted', NOT 'speak_failed'.
   transcript(f, 'user', 'Wait again', 4000, 4100, 'u-2');
   assert.equal(f.bridge.drainingReply, null);
   assert.equal(f.bridge.replyOutbox.length, 0);
@@ -1589,19 +1540,17 @@ test('try2 barge-in records interrupted instead of speak_failed while try2 timeo
 });
 
 test('slow try1 speech arriving at t + 2000 ms suppresses try2 while silence past 2500 ms sends try2', () => {
-  // Case 1: slow try1 arrives at t + 2000 ms (after 1500 ms floor hold-off, before 2500 ms try2GraceMs) -> suppresses try2.
   const f = fixture();
   f.bridge.enqueueReply({ id: 'slow-1', spokenText: 'Staging deploy succeeded on branch alpha.', originTurnSeq: 0 });
   transcript(f, 'user', 'Uh huh', 1000, 1100, 'u-slow');
   assert.equal(f.bridge.drainingReply, null);
   f.time.advance(2000);
-  assert.equal(f.events.length, 1); // try2 has NOT fired yet at +2000 ms!
+  assert.equal(f.events.length, 1);
   transcript(f, 'assistant', 'Staging deploy succeeded on branch alpha.', 3100, 3500, 'out-slow-try1');
   assert.deepEqual(f.spokenIds, ['slow-1']);
   f.time.advance(3000);
-  assert.equal(f.events.length, 1); // try2 never fires.
+  assert.equal(f.events.length, 1);
 
-  // Case 2: silence past 2500 ms sends try2.
   const g = fixture();
   g.bridge.enqueueReply({ id: 'silent-1', spokenText: 'Staging deploy succeeded on branch alpha.', originTurnSeq: 0 });
   transcript(g, 'user', 'Uh huh', 1000, 1100, 'u-silent');
@@ -1780,32 +1729,26 @@ test('bridge.record mirrors lifecycle events to OTLP with N5 error_class rules, 
   });
   const req = ask(f, 'Check deploy status?', 'd-n5', 1000);
   f.bridge.onHookReply({ id: req.requestId, message: 'Deploy is healthy.' });
-  // N5: request.finished has details.outcome = 'answered', which must NEVER become error_class.
   const finished = telemetry.logs.find(([name]) => name === 'request.finished');
   assert.ok(finished);
   assert.equal(finished[1].error_class, undefined);
   assert.equal(finished[1]['voice.request_id'], req.requestId);
-  // blocked maps details.kind -> error_class.
   const blocked = telemetry.logs.find(([name]) => name === 'blocked');
   assert.ok(blocked);
   assert.equal(blocked[1].error_class, 'permission');
-  // reply_draining is emitted by recordReplyEvent as reply.draining, NOT double-emitted as reply_draining.
   f.time.advance(2500);
   assert.ok(telemetry.logs.some(([name]) => name === 'reply.draining'));
   assert.equal(telemetry.logs.some(([name]) => name === 'reply_draining'), false);
-  // sideband_send_failed emits both log and counter.
   const origSend = f.bridge.sendSideband;
   f.bridge.sendSideband = () => { throw new Error('ws down'); };
   f.bridge.emit('session.thinking.append', null, 'Ping');
   f.bridge.sendSideband = origSend;
   assert.ok(telemetry.logs.some(([name]) => name === 'sideband_send_failed'));
   assert.ok(telemetry.counters.some(([name]) => name === 'sideband_send_failed'));
-  // superseded emits OTLP-only log without adding a JSONL superseded row.
   const req2 = ask(f, 'Start another check', 'd-sup', 4000);
   f.bridge.retire('superseded');
   assert.ok(telemetry.logs.some(([name, attrs]) => name === 'superseded' && attrs['voice.request_id'] === req2.requestId));
   assert.equal(f.logs.some(row => row.event === 'superseded'), false);
-  // question.completed omits error_class on answered and sets it on non-answered.
   f.bridge.questions.start({ sessionId: 's', terminalId: 't', interactivePid: 1, toolUseId: 'tu-1', questionsHash: 'a'.repeat(64), voiceRequestId: 'v-q-1' },
     [{ header: 'Go', question: 'Proceed?', options: [{ label: 'Yes', description: 'Run' }, { label: 'No', description: 'Stop' }] }], 10_000);
   f.bridge.questions.cancel('timeout');
@@ -1818,7 +1761,6 @@ test('bridge.record mirrors lifecycle events to OTLP with N5 error_class rules, 
 test('voice.transcript coalesces deltas per turn, correlates request/traceparent, and catches speaker self-answers without false positives', () => {
   const telemetry = telemetryProbe();
   const f = fixture({ telemetry });
-  // Coalesce multiple user deltas into one turn flushed at dispatch() with request_id + traceparent.
   transcript(f, 'user', 'Check whether', 100, 150, 'u-c1');
   transcript(f, 'user', 'the staging build passed.', 160, 220, 'u-c2');
   assert.equal(telemetry.logs.filter(([name]) => name === 'voice.transcript').length, 0);
@@ -1833,20 +1775,17 @@ test('voice.transcript coalesces deltas per turn, correlates request/traceparent
   assert.equal(userTranscripts[0][1].input_bytes, Buffer.byteLength('Check whether the staging build passed.', 'utf8'));
   assert.equal(userTranscripts[0][2].traceparent, reqSpan.span.traceparent);
 
-  // R2-5 negative: scripted reassurance > 6 words while delegated must NOT emit voice.speaker_unprompted.
   transcript(f, 'assistant', 'Still working on your last request,', 1500, 1600, 'a-reassure-1');
   transcript(f, 'assistant', 'one moment please.', 1610, 1700, 'a-reassure-2');
   f.bridge.onSidebandEvent({ type: 'session.output_transcript.done' });
   assert.equal(telemetry.logs.some(([name]) => name === 'voice.speaker_unprompted'), false);
 
-  // R2-4 negative: assistant turn spoken right after an emitted notice must NOT emit voice.speaker_unprompted.
   f.bridge.enqueueNotice({ key: 'status_notice', content: 'A custom multi word notice emitted by backend.', priority: 'urgent' });
   f.time.advance(2000);
   transcript(f, 'assistant', 'A custom multi word notice emitted by backend.', 3800, 4000, 'a-notice-1');
   f.bridge.onSidebandEvent({ type: 'session.output_transcript.done' });
   assert.equal(telemetry.logs.some(([name]) => name === 'voice.speaker_unprompted'), false);
 
-  // Positive Cause 1: unprompted > 6-word speaker self-answer while delegation is in flight.
   transcript(f, 'assistant', 'The staging build actually already succeeded earlier', 4200, 4400, 'a-self-1');
   transcript(f, 'assistant', 'with all checks green on main.', 4410, 4600, 'a-self-2');
   f.bridge.onSidebandEvent({ type: 'session.output_transcript.done' });
@@ -1867,17 +1806,14 @@ test('voice.transcript coalesces deltas per turn, correlates request/traceparent
   f.bridge.onSidebandEvent({ type: 'session.output_transcript.done' });
   assert.equal(telemetry.logs.filter(([name]) => name === 'voice.speaker_unprompted').length, 1);
 
-  // F2: an unprompted self-answer buffered right before drainNext emits a reply/notice must still fire voice.speaker_unprompted.
   const req2 = ask(f, 'Check release status?', 'd-c2', 8000);
   transcript(f, 'assistant', 'The release was already tagged and published earlier today with zero errors.', 9500, 9700, 'a-self-drain');
-  // No *.done yet — now the real reply arrives and drains immediately, flushing the buffered self-answer.
   f.bridge.onHookReply({ id: req2.requestId, message: 'Release check complete.', replyKind: 'answer' });
   f.time.advance(1600);
   const unpromptedAll = telemetry.logs.filter(([name]) => name === 'voice.speaker_unprompted');
   assert.equal(unpromptedAll.length, 2);
   assert.equal(unpromptedAll[1][1]['voice.request_id'], req2.requestId);
 
-  // Silence timer flushes coalesced turn after 2000 ms without *.done.
   const beforeCount = telemetry.logs.filter(([name]) => name === 'voice.transcript').length;
   transcript(f, 'user', 'Follow up silence flush', 12000, 12100, 'u-sil');
   f.time.advance(1999);
@@ -1899,7 +1835,6 @@ test('reply.spoken and update replies preserve parent voice.request_id, voice.re
   assert.equal(receiptSpoken[1]['reply.attempt'], 1);
   assert.equal(receiptSpoken[1].output_bytes, Buffer.byteLength('Sent to orch.', 'utf8'));
 
-  // Escalation update with distinct updateId keeps requestId = req.requestId and replyKind = 'update'.
   f.bridge.enqueueReply({
     id: 'update_abc123',
     requestId: req.requestId,
@@ -1915,7 +1850,6 @@ test('reply.spoken and update replies preserve parent voice.request_id, voice.re
   assert.equal(updateSpoken[1].correlation_id, req.requestId);
   assert.equal(updateSpoken[1]['reply.attempt'], 1);
 
-  // Drop a queued reply and check reply_outbox_enqueued / reply_outbox_dropped carry ONLY low-cardinality labels (F1).
   f.bridge.enqueueReply({ id: 'v-drop-card', spokenText: 'A reply of distinct byte length 41 chars.', replyKind: 'answer' });
   f.bridge.dropOutboxReplyById('v-drop-card', 'withdrawn');
   for (const [name, , attrs] of telemetry.counters.filter(([n]) => ['reply_outbox_enqueued', 'reply_outbox_dropped', 'reply_outbox_requeued'].includes(n))) {
@@ -1925,7 +1859,6 @@ test('reply.spoken and update replies preserve parent voice.request_id, voice.re
     assert.equal(attrs['voice.request_id'], undefined, `${name} must not label voice.request_id`);
   }
 
-  // Alert notice floor_replaced emits voice.alert.decision; closed bridge returns false without double-logging (BlockedAlerts owns bridge_closed).
   f.bridge.onAudioActivity({ role: 'user', active: true });
   f.bridge.enqueueNotice({ key: 'blocked_status', content: 'First blocked alert.', priority: 'urgent' });
   f.bridge.enqueueNotice({ key: 'blocked_status', content: 'Second blocked alert.', priority: 'urgent' });

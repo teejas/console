@@ -23,7 +23,6 @@ interface SseClient {
   hash: string | null;
 }
 
-// The dashboard's CSS and JS are inline: index.html is the only served asset.
 export class DashboardAssets {
   file: string;
   debounceMs: number;
@@ -77,7 +76,6 @@ export class DashboardAssets {
     const { hash } = this.read();
     if (!this.watcher) {
       this.watcher = this.watchImpl(path.dirname(this.file), { persistent: false }, (_event, filename) => {
-        // Watch the directory so atomic editor replacements keep working.
         if (filename !== null && filename !== undefined && filename.toString() !== path.basename(this.file)) return;
         if (this.timer) clearTimeout(this.timer);
         this.timer = setTimeout(() => {
@@ -85,7 +83,7 @@ export class DashboardAssets {
           try {
             const next = this.read().hash;
             for (const client of this.clients) this.send(client, next);
-          } catch {} // An incomplete save is retried on the next file event.
+          } catch {}
         }, this.debounceMs);
         this.timer.unref?.();
       });

@@ -15,7 +15,6 @@ export class PrivateStateError extends Error {
 export function ensureStateDirectory(dir: string, { create = true }: { create?: boolean } = {}): void {
   let stat;
   try {
-    // mkdir does not change the permissions of an existing directory.
     if (create) mkdirSync(dir, { recursive: true, mode: 0o700 });
     stat = lstatSync(dir);
   } catch (error) {

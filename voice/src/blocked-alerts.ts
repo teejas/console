@@ -256,7 +256,7 @@ export class BlockedAlerts {
     try {
       const rows = await this.readWorkers!({ signal: this.controller!.signal });
       if (this.running) this.observeWorkers(rows);
-    } catch { /* An unavailable snapshot cannot re-arm existing episodes. */ }
+    } catch {}
     finally { this.readingWorkers = false; }
   }
   observeWorkers(rows: ManagedTerminalRow[] | null | undefined): void {
@@ -360,7 +360,6 @@ export class BlockedAlerts {
 
 const managedRoles = ['implementation', 'pr-review', 'pr-watch', 'planning'];
 
-// ls omits labels in its JSON output, so use the documented server-side filter.
 export async function readManagedTerminals({ hcBin = 'hc', execFileImpl = execFile as ManagedExecFile, signal }: ReadManagedTerminalsOptions = {}): Promise<ManagedTerminalRow[]> {
   const groups = await Promise.all(managedRoles.map(role => new Promise<ManagedTerminalRow[]>((resolve, reject) => {
     try {

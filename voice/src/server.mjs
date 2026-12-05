@@ -112,7 +112,6 @@ async function readJson(req) {
   }
   const chunks = [];
   let size = 0;
-  // Avoid destroying the socket on overflow so the client can receive the 413.
   await new Promise((resolve, reject) => {
     req.on('data', chunk => {
       size += chunk.length;
@@ -253,8 +252,6 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     const isStop = ['Stop', 'StopFailure'].includes(hookEvent);
     const stopMs = meta.stopMs ?? now();
     const state = isStop ? 'idle' : 'working';
-    // Record a Stop once: a duplicate Stop while already idle keeps its original
-    // idleSinceMs and does not re-log or re-arm timers.
     if (isStop && prevState === 'idle' && prev?.sessionId === sessionId && prev?.terminalId === terminalId) {
       return state;
     }
@@ -421,7 +418,6 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
         || !wasEscalationSent(stateDir, id, checkedAtMs, config.escalationUpdateTtlMs)) {
       return { status: 409, body: { accepted: false } };
     }
-    // A timeout can leave the caller unsure whether its first POST committed.
     if (direct && entry.updates?.some(update => update.replyText === message)) {
       return { status: 200, body: { ok: true, accepted: true, duplicate: true } };
     }
@@ -432,7 +428,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     const isFirstUpdate = entry.updates.length === 1;
     if (direct && isFirstUpdate) {
       try { recordEscalationHandback(stateDir, id, receivedAtMs, config.escalationUpdateTtlMs, { telemetry }); }
-      catch { /* Optional handback bookkeeping must not prevent result delivery. */ }
+      catch {}
     }
     const timingDetails = isFirstUpdate
       ? escalationTimingDetails(stateDir, id, update.queuedAtMs, config.escalationUpdateTtlMs, direct ? receivedAtMs : undefined) : {};
@@ -607,7 +603,6 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     if (session.confirmed) {
       emitSessionClose(session, true, 200);
       recordUsage(session);
-      // Briefly retain ended status for the browser's one-second poll.
       if (stopping) forgetSession(session);
       else {
         session.pruneTimer = setTimeout(() => forgetSession(session), statusRetentionMs);
@@ -696,7 +691,6 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
       clearTimeout(timer); finishSession(session, confirmed);
       record(confirmed ? 'session.closed' : 'session.close_unconfirmed', session.id, confirmed ? 200 : 504);
       if (!confirmed) emitSessionClose(session, false, 504);
-      // Keep failed closure retryable without retaining a dead active bridge.
       const remaining = session.retryDeadlineMs - now();
       if (!confirmed && remaining <= 0) forgetSession(session);
       else if (!confirmed && !stopping) {
@@ -972,7 +966,6 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
         if (pathname !== '/internal/question' && !waiting) { req.resume(); json(res, 404, { error: 'Not found' }); return; }
         if (req.method !== 'POST') { req.resume(); json(res, 405, { error: 'Method not allowed' }, { Allow: 'POST' }); return; }
         const body = await readJson(req);
-        // This path cannot represent permission, trust, ExitPlanMode, or worker prompts.
         if (Object.hasOwn(body, 'agent_id') || body.hookEvent !== 'PreToolUse' || body.toolName !== 'AskUserQuestion') {
           json(res, 400, { error: 'AskUserQuestion top-level PreToolUse required' }); return;
         }
@@ -1073,9 +1066,6 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
               let withdrew = false;
               for (const entry of inbox.entries.values()) {
                 if (entry.kind !== 'typed' || inbox.state(entry) !== 'acked' || !sameSession(entry, body)) continue;
-                // Queued terminal input while the active turn is still running fires UserPromptSubmit
-                // with the active turn's prompt_id before Stop; only a different prompt_id (or untracked
-                // prompt) means the previous typed turn was interrupted.
                 if (entry.orchPromptId && promptId && entry.orchPromptId === promptId) continue;
                 inbox.withdraw(entry.id, 'interrupted');
                 withdrew = true;
@@ -1106,7 +1096,6 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
           if (typeof body.id !== 'string' || !/^[A-Za-z0-9_-]+$/.test(body.id) || typeof body.message !== 'string') {
             throw new RequestError(400, 'Invalid hook reply');
           }
-          // Invalid telemetry metadata must not interfere with reply delivery.
           requestId = body.id;
           let orchSessionId = body.orch_session_id;
           if (Object.hasOwn(body, 'orch_session_id') && (typeof orchSessionId !== 'string'
@@ -1571,7 +1560,6 @@ export function main({ config = loadConfig(), apiKey = loadApiKey(config.keyPath
       server.recordCrash?.(errorClass);
       shuttingDown = true;
       server.close(); server.tlsServer?.close();
-      // Flush server.crash log + counter before session closes can consume the 2 s budget.
       await resolvedTelemetry.flush({ timeoutMs: 1000 });
       let timer;
       await Promise.race([

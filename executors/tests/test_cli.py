@@ -167,7 +167,6 @@ class CLITests(unittest.TestCase):
         self.assertEqual((code, output), (9, '')); self.assertEqual(json.loads(error)['error']['code'], 'RUN_BLOCKED')
         self.fake.screen = b'Ready\n'
         value = self.start('--no-prime'); self.app.hc('local').prime_timeout_s = 0
-        # The direct prime API uses its own explicit default; an unknown OSC status never sends.
         self.fake.terminal_info[value['terminal']]['status'] = None
         backend = self.app.hc('local'); original = backend.prime
         backend.prime = lambda handle: original(handle, timeout_s=0)
@@ -320,7 +319,7 @@ class CLITests(unittest.TestCase):
         from test_cloud import CONFIG
         self.app.cloud_override = None
         self.app.settings['cloud_config_file'] = str(self.root / 'missing-cloud.json')
-        self.start()  # Optional cloud configuration must not break hc runs.
+        self.start()
         code, _, error = self.invoke(['start', '--target', 'cloud', '--repo', 'fixture/poc', '--base-sha', BASE,
                                       '--harness', 'claude', '--model', 'claude-sonnet-5-5', '--brief', 'fixture'])
         self.assertEqual(code, 1); self.assertEqual(json.loads(error)['error']['code'], 'CLOUD_CONFIG_REQUIRED')

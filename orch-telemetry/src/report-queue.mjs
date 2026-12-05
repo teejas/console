@@ -16,7 +16,6 @@ function receiptReason(error) {
   return receiptReasons.get(error?.message) ?? 'io_error';
 }
 function logReason(log, event, error) {
-  // Only closed-enum reasons leave the process, never error messages or paths.
   try { log({ event, reason: receiptReason(error) }); } catch {}
 }
 
@@ -50,8 +49,6 @@ export function drainReceipts(watcher, { log = logReceiptEvent } = {}) {
         unlinkSync(file); result.processed++; break;
       } catch (error) {
         if (error?.code === 'LOCK_BUSY' && attempt === 0) continue;
-        // A malformed, insecure, or rejected receipt cannot starve later receipts,
-        // reconciliation, or heartbeat writes. Preserve its bytes locally for review.
         try {
           const quarantine = path.join(watcher.store.dir, 'report-quarantine'); ensureStateDirectory(quarantine);
           const stat = lstatSync(file);

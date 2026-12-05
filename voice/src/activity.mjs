@@ -1,4 +1,3 @@
-// This snapshot is deliberately limited to enum/numeric data, never request text.
 export function sessionActivity(bridge, entries, sentAtMs, now) {
   const empty = { phase: 'closed', elapsedMs: 0, floorState: 'idle', activeEscalations: 0 };
   if (!bridge || bridge.closed) return empty;

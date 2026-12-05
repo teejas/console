@@ -59,14 +59,12 @@ export function withCsp(headers = {}) {
     'Content-Security-Policy': [CSP] };
 }
 
-// Inject Electron objects so the actual guard wiring can be tested without a GUI.
 export function installGuards(voiceSession, contents, allowedOrigin, requestMicrophone = async () => true) {
   voiceSession.setPermissionCheckHandler((wc, permission, origin, details) =>
     allowPermissionCheck(wc, permission, origin, details, contents, allowedOrigin));
   voiceSession.setPermissionRequestHandler((wc, permission, callback, details) => {
     if (!allowPermissionRequest(wc, permission, details, contents, allowedOrigin)) { callback(false); return; }
     Promise.resolve().then(requestMicrophone).then(granted => {
-      // Recheck identity/origin after the asynchronous macOS permission prompt.
       callback(granted === true && !contents.isDestroyed()
         && allowPermissionRequest(wc, permission, details, contents, allowedOrigin));
     }, () => callback(false));

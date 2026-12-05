@@ -642,7 +642,6 @@ export class CanvasStore {
         } else if (item?.interactionsHtmlRevision !== undefined && item?.interactionsHtmlRevision !== null) {
           changed = true;
         }
-        // Migrate without emitting a render: persisted records must never open desktop UI.
         const instanceId = typeof item.instanceId === 'string'
           && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(item.instanceId)
           ? item.instanceId : randomUUID();
@@ -749,7 +748,7 @@ export class CanvasStore {
         || navigation.navSeq !== valid.navSeq || navigation.page !== valid.page || navigation.acknowledged)) {
       return { ignored: true, state: this.getUiState() };
     }
-    if (valid.navSeq === null) this.navigations.clear(); // Manual state supersedes an unacknowledged command, including a tab switch.
+    if (valid.navSeq === null) this.navigations.clear();
     if (navigation) navigation.acknowledged = true;
     this.uiState = {
       activeCanvasId: valid.id,
@@ -823,7 +822,6 @@ export class CanvasStore {
     }
   }
 
-  // Reconnect may retry only recent delivery; it must not resurrect an abandoned command.
   getPendingNavigations() {
     this.pruneNavigations();
     return [...this.navigations.values()].filter(item => !item.acknowledged)
@@ -856,7 +854,7 @@ export class CanvasStore {
     if (this.navigationSeq === Number.MAX_SAFE_INTEGER) throw new CanvasError(409, 'Canvas navigation sequence exhausted');
     const navigation = { id, htmlRevision: record.htmlRevision, page, navSeq: ++this.navigationSeq };
     this.persist();
-    this.navigations.clear(); // One visible canvas: a newer target supersedes pending delivery to any other tab.
+    this.navigations.clear();
     this.navigations.set(id, { ...navigation, acknowledged: false, expiresAtMs: this.now() + NAVIGATION_DELIVERY_TTL_MS });
     this.emit('navigate', navigation);
     return { navigation };

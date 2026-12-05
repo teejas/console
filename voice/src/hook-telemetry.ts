@@ -22,8 +22,6 @@ export interface EmitHookErrorOptions {
   now?: () => number;
 }
 
-// Ephemeral hooks cannot wait for the SDK's periodic exporter. Keep draining
-// within the command-hook deadline, and never change a tool policy decision.
 export async function closeHookTelemetry(telemetry: HookTelemetryCloser): Promise<void> {
   try { await telemetry.flush({ timeoutMs: 200 }); } catch {}
   try { await telemetry.close({ timeoutMs: 200 }); } catch {}
@@ -49,12 +47,6 @@ function readPersistedRateLimit(file: string | null): number | null {
   } catch { return null; }
 }
 
-/**
- * Emit a rate-limited hook.error log + counter for an authenticated hook identity.
- * Silent no-op when identity is null/missing or rate-limited within 60 s per errorClass.
- * Rate-limit timestamps are persisted in VOICE_STATE_DIR (when present) before loading
- * the OTel SDK so repeated CLI hook failures never pay SDK startup on every tool call.
- */
 export async function emitHookError({ errorClass, identity, requestId = null, env = process.env, telemetry = null, now = Date.now }: EmitHookErrorOptions): Promise<boolean> {
   if (!identity || typeof errorClass !== 'string' || !HOOK_ERROR_CLASS_RE.test(errorClass)) return false;
   if (!telemetry && !env?.OTEL_EXPORTER_OTLP_ENDPOINT) return false;

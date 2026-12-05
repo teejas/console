@@ -258,7 +258,6 @@ test('inbox renders an unread pill for answered entries with replySpoken false a
   assert.equal(rows()[0].children[0].children[2].textContent, 'unread');
   assert.equal(rows()[1].children[0].children.length, 2);
 
-  // Transitioning replySpoken from false to true removes the unread badge in place.
   const rowRef = rows()[0];
   b.context.renderInbox([
     { id: 'v-unread', createdAtMs: 2000, state: 'answered', transcript: 'Unread Q', replyText: 'Unread A.', replySpoken: true, replyState: 'spoken' },
@@ -346,7 +345,6 @@ test('background inbox polls never flash refresh disabled and diff rows in place
   b.context.fetch = () => new Promise(resolve => {
     releaseFetch = () => resolve(new Response(JSON.stringify({ entries })));
   });
-  // Background poll: button must never disable even while fetch is in flight.
   const poll1 = b.context.loadInbox();
   assert.deepEqual(disabledWrites, []);
   releaseFetch(); await poll1;
@@ -355,12 +353,10 @@ test('background inbox polls never flash refresh disabled and diff rows in place
   assert.equal(list.replaceCount, 0);
   const firstRow = list.children[0];
   assert.equal(firstRow.children[0].children[1].textContent, 'pending');
-  // Unchanged background poll: zero replacements, same row identity.
   const poll2 = b.context.loadInbox();
   releaseFetch(); await poll2;
   assert.equal(list.children[0], firstRow);
   assert.equal(list.replaceCount, 0);
-  // In-place state transition + prepended new entry: firstRow is preserved and updated in place.
   entries = [
     { id: 'v-2', createdAtMs: 2000, state: 'pending', transcript: 'Second question', replyText: null },
     { id: 'v-1', createdAtMs: 1000, state: 'answered', transcript: 'First question', replyText: 'First answer.' },
@@ -373,7 +369,6 @@ test('background inbox polls never flash refresh disabled and diff rows in place
   assert.equal(firstRow.children[2].textContent, 'First answer.');
   assert.equal(list.replaceCount, 0);
   assert.deepEqual(disabledWrites, []);
-  // Manual Refresh click toggles disabled only during the manual fetch.
   const manual = b.context.loadInbox({ manual: true });
   assert.deepEqual(disabledWrites, [true]);
   releaseFetch(); await manual;
@@ -398,7 +393,6 @@ test('translucency CSS variables use a more translucent default and update from 
   const atDefault = Number(b.styles.get('--panel-alpha'));
   assert.ok(atDefault > 0 && atDefault < 0.08);
   assert.equal(Number(b.styles.get('--backdrop-alpha')), 0.92 * (1 - 0.7));
-  // Translucency 0 (opaque) raises alphas; translucency 1 (max glass) lowers them and clamps out-of-range values.
   onAppearance({ translucency: -5 });
   const opaquePanel = Number(b.styles.get('--panel-alpha'));
   const opaqueBackdrop = Number(b.styles.get('--backdrop-alpha'));
@@ -407,7 +401,6 @@ test('translucency CSS variables use a more translucent default and update from 
   onAppearance({ translucency: 2 });
   assert.ok(Number(b.styles.get('--panel-alpha')) < atDefault);
   assert.equal(b.styles.get('--backdrop-alpha'), '0');
-  // Invalid payloads are ignored without corrupting CSS variables.
   const before = b.styles.get('--panel-alpha');
   for (const bad of [null, undefined, {}, { translucency: NaN }, { translucency: '0.5' }]) onAppearance(bad);
   assert.equal(b.styles.get('--panel-alpha'), before);
@@ -459,7 +452,6 @@ test('asset version and SSE endpoints enforce client auth, debounce bursts, surv
       return emitter;
     } });
   const f = await apiFixture(t, { env: { ALLOW_TAILSCALE: '1' }, dashboardAssets: assets });
-  // Auth & method checks happen before any watcher subscription.
   for (const route of ['/api/assets/version', '/api/assets/events']) {
     assert.equal((await f.get(route, { Host: 'evil.example.test' })).status, 403);
     assert.equal((await f.get(route, { Host: 'voice.example.test', 'Tailscale-User-Login': 'wrong@example.com' })).status, 403);
@@ -467,14 +459,12 @@ test('asset version and SSE endpoints enforce client auth, debounce bursts, surv
     assert.equal(post.status, 405); assert.equal(post.headers.allow, 'GET');
   }
   assert.equal(watchers, 0);
-  // Served HTML embeds the exact SHA-256 hash returned by /api/assets/version.
   const ver1 = await f.get('/api/assets/version');
   assert.equal(ver1.status, 200);
   assert.match(ver1.body.hash, /^[a-f0-9]{64}$/);
   const served = await f.get('/');
   assert.equal(served.status, 200);
   assert.ok(served.text.includes(`<meta id="dashboardVersion" name="console-voice-version" content="${ver1.body.hash}">`));
-  // Open SSE stream over Tailscale-authorized request.
   const events = [];
   const sse = await new Promise((resolve, reject) => {
     const req = http.request(`${f.url}/api/assets/events`, {
@@ -502,7 +492,6 @@ test('asset version and SSE endpoints enforce client auth, debounce bursts, surv
   await waitFor(() => events.length === 1);
   assert.equal(events[0], ver1.body.hash);
   assert.equal(watchers, 1);
-  // Rapid burst of writes debounces to a single SSE version event; atomic rename works.
   const tmp = path.join(assetDir, 'index.html.tmp');
   writeFileSync(page, '<html><head></head><body>v2</body></html>'); fireWatch('index.html');
   writeFileSync(tmp, '<html><head></head><body>v3</body></html>'); renameSync(tmp, page); fireWatch('index.html');
@@ -513,11 +502,9 @@ test('asset version and SSE endpoints enforce client auth, debounce bursts, surv
   const ver3 = await f.get('/api/assets/version');
   assert.equal(events[1], ver3.body.hash);
   assert.notEqual(ver3.body.hash, ver1.body.hash);
-  // Unchanged rewrite emits no duplicate event.
   fireWatch('index.html');
   await new Promise(resolve => setTimeout(resolve, 60));
   assert.equal(events.length, 2);
-  // Closing the last SSE client tears down the directory watcher.
   sse.req.destroy();
   await waitFor(() => closedWatchers === 1);
 });
@@ -531,18 +518,16 @@ test('hot reload reloads when idle, never reloads mid-call, and reloads right af
     close() { this.closed = true; }
     emit(hash) { this.listeners.version?.({ data: JSON.stringify({ hash }) }); }
   }
-  // Idle page reloads on version change.
   const idle = await browserFixture({ initialVersion: hashA, EventSourceImpl: FakeEventSource });
   assert.equal(sources.at(-1).url, '/api/assets/events');
   sources.at(-1).emit(hashA);
   idle.runTimers();
   assert.equal(idle.reloads, 0);
   sources.at(-1).emit(hashB);
-  assert.equal(idle.reloads, 0); // Deferred to macrotask so pending promises settle.
+  assert.equal(idle.reloads, 0);
   idle.runTimers();
   assert.equal(idle.reloads, 1);
 
-  // Active call never reloads mid-call, shows notice, and reloads right after disconnect.
   const active = await browserFixture({ initialVersion: hashA, EventSourceImpl: FakeEventSource });
   const es = sources.at(-1);
   vm.runInContext(`
@@ -561,18 +546,16 @@ test('hot reload reloads when idle, never reloads mid-call, and reloads right af
   assert.equal(active.get('updateNotice').textContent, 'Update available, reloads after you disconnect');
   const disconnected = await vm.runInContext('disconnect()', active.context);
   assert.equal(disconnected.closed, true);
-  assert.equal(active.reloads, 0); // Settled disconnect promise before reload timer fires.
+  assert.equal(active.reloads, 0);
   active.runTimers();
   assert.equal(active.reloads, 1);
 
-  // Immediate reconnect before the queued reload timer fires aborts the reload.
   const reconnect = await browserFixture({ initialVersion: hashA, EventSourceImpl: FakeEventSource });
   sources.at(-1).emit(hashB);
   vm.runInContext(`call = { muted: false }; setPhase('connecting', 'Connecting…');`, reconnect.context);
   reconnect.runTimers();
   assert.equal(reconnect.reloads, 0);
 
-  // Reverting to original hash cancels pending update; EventSource error falls back to 10s polling.
   const fallback = await browserFixture({ initialVersion: hashA, EventSourceImpl: FakeEventSource });
   const fbEs = sources.at(-1);
   vm.runInContext(`call = { muted: false }; setPhase('connecting', 'Connecting…');`, fallback.context);

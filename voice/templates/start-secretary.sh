@@ -1,5 +1,4 @@
 #!/bin/sh
-# Operator template only. Install the secretary project/settings before invoking.
 set -eu
 SECRETARY_DIR=${SECRETARY_DIR:-"$HOME/secretary"}
 if hc get secretary --json 2>/dev/null | node -e 'let s="";for await(const c of process.stdin)s+=c;process.exit(JSON.parse(s).state==="live"?0:1)' --input-type=module; then

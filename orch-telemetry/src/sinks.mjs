@@ -39,6 +39,5 @@ export function todoitSink({ bin = process.env.ORCH_TODOIT_BIN || 'todoit', mach
 }
 
 export async function voiceSink(notice) {
-  // Reuse the deployed loopback notice client and its independent voice token.
   await notify(['--key', notice.key, '--urgent', notice.text]);
 }

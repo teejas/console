@@ -220,7 +220,6 @@ test('sideband computes RMS audio activity without leaking frames into onEvent o
   assert.equal(activities[0].startMs, null);
   assert.deepEqual(activities[1], { role: 'assistant', rms: 0, startMs: 100, endMs: 120 });
   assert.deepEqual(activities[2], { role: 'user', rms: 0, startMs: null, endMs: null });
-  // Ensure no raw audio payload leaked onto activity objects.
   assert.ok(!JSON.stringify(activities).includes(loudBase64));
   sideband.dispose();
 });

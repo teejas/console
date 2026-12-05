@@ -20,17 +20,15 @@ export function createJsonlLogger(config, { output = process.stdout, telemetry =
       writeFileSync(fd, text);
     } finally { closeSync(fd); }
   }
-  append(''); // Fail before starting a session if the log cannot be opened safely.
+  append('');
   return entry => {
     const line = `${JSON.stringify(entry)}\n`;
     append(line); output.write(line);
-    // Separate JSONL copies from named lifecycle events to preserve event counts.
-    // Exporter drop diagnostics must not feed back into the exporter itself.
     if (entry?.event !== 'telemetry.dropped') {
       try {
         telemetry?.log('server.log', entry, { body: typeof entry?.message === 'string' ? entry.message : line.slice(0, -1),
           traceparent: entry?.traceparent });
-      } catch { /* OTLP must not interrupt local logging or server operation. */ }
+      } catch {}
     }
   };
 }

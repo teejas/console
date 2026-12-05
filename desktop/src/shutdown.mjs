@@ -1,4 +1,3 @@
-// One bounded shutdown, even when menu Quit and Cmd+Q arrive together.
 export function createShutdown({ disconnect, timeoutMs = 25000, setTimer = setTimeout, clearTimer = clearTimeout }) {
   let pending;
   return () => {

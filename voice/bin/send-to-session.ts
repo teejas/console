@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-// Spike against Claude Code 2.1.335. Socket closure is not a delivery receipt.
 import { randomUUID } from 'node:crypto';
 import { lstat } from 'node:fs/promises';
 import net from 'node:net';
@@ -30,8 +29,6 @@ export async function sendToSession(socketPath: string, text: string, { token, t
   const frame = `${auth}${JSON.stringify(message)}\n`;
   if (Buffer.byteLength(frame) > 1_000_000) throw new Error('message_too_large');
 
-  // Limit accidental disclosure to an unsafe endpoint. This does not authenticate
-  // the receiver process or protect against another process running as this user.
   let endpoint, parent;
   try { [endpoint, parent] = await Promise.all([lstat(socketPath), lstat(dirname(socketPath))]); }
   catch { throw new Error('endpoint_unavailable'); }
@@ -55,7 +52,6 @@ export async function sendToSession(socketPath: string, text: string, { token, t
     };
     const timer = setTimeout(() => finish('send_timeout'), timeoutMs);
     socket.on('error', () => finish('connection_failed'));
-    // Drain any data; this protocol has no in-band delivery acknowledgement.
     socket.on('data', () => {});
     socket.on('connect', () => socket.end(frame, () => { flushed = true; }));
     socket.on('close', () => finish(flushed ? undefined : 'connection_closed_before_write'));

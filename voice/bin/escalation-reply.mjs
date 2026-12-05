@@ -18,7 +18,6 @@ export async function escalationReply(args, { env = process.env, fetchImpl = fet
       method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify(result), redirect: 'error', signal: AbortSignal.timeout(3000),
     });
-    // Fixed outcomes only: no response body, result text, ID or token is echoed.
     if (response.status === 409) return { code: 3, output: 'not_accepted' };
     if (response.status === 200 && (await response.json()).accepted === true) return { code: 0, output: 'accepted' };
   } catch {}

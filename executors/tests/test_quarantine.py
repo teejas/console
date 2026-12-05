@@ -114,7 +114,6 @@ class QuarantineTests(unittest.TestCase):
         git.run('init'); (repo / 'README.md').write_text('fixture\n')
         git.run('add', '--all'); git.run('-c', 'commit.gpgsign=false', 'commit', '-m', 'base')
         base = git.run('rev-parse', 'HEAD').stdout.decode().strip()
-        # Deliberately fake, never verified against GitHub or any other API.
         (repo / 'fixture.txt').write_text('github_token=ghp_' + 'zH8q5Kf6Mr9W2Yb4Ne7Ts3Va1Lc0Qd8Px6Jz' + '\n')
         git.run('add', '--all'); git.run('-c', 'commit.gpgsign=false', 'commit', '-m', 'fake secret')
         head = git.run('rev-parse', 'HEAD').stdout.decode().strip()

@@ -3,7 +3,6 @@ import { voiceEnv, voiceStateDir } from '../src/config.mjs';
 import { recordEscalationHandback } from '../src/secretary-escalations.mjs';
 import { isTopLevelHook, readHookInput } from './hook-client.mjs';
 
-// Install on orch PostToolUse/SendMessage. Reads only the leading ID, never stores message text.
 export function recordHandback({ input, env = process.env, now = Date.now }) {
   try {
     env = voiceEnv(env);

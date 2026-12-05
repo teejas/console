@@ -92,7 +92,6 @@ test('body limit handles both declared and chunked requests', async t => {
 test('authorization happens before routing or upstream calls', async t => {
   const { url, post, calls } = await fixture(t);
   assert.equal((await post(JSON.stringify({ sdp: offer }), { headers: { Origin: 'https://evil.example' } })).status, 403);
-  // Node's fetch replaces Host; use raw HTTP to exercise a forged Host header.
   const forgedHostStatus = await new Promise((resolve, reject) => {
     http.get(`${url}/api/health`, { headers: { Host: 'evil.example' } }, res => {
       res.resume();
@@ -443,7 +442,6 @@ test('an open channel stays connecting until session.started; Mute sends no comm
   assert.equal(browser.run('call.dc.readyState'), 'open');
   assert.equal(browser.run('phase'), 'connecting');
   assert.equal(browser.get('mute').disabled, true);
-  // N5 explicitly keeps Disconnect enabled as Cancel while connecting.
   assert.equal(browser.get('disconnect').disabled, false);
   browser.get('mute').listeners.click();
   assert.equal(browser.run('sendEvent(call, "session.input_audio.mute")'), false);
@@ -1019,7 +1017,6 @@ test('sound opt-in and mic state never replay old events, other-call results or 
 });
 
 test('renderer reports WebRTC, audio, and 5 s outbound-rtp silence errors via desktop IPC or browser fetch', async () => {
-  // 1. Desktop renderer routes through desktop.reportClientEvent (no browser fetch to /api/client-event).
   const ipcEvents = [];
   let command;
   const desktopBrowser = browserFixture({
@@ -1038,8 +1035,6 @@ test('renderer reports WebRTC, audio, and 5 s outbound-rtp silence errors via de
     };
   `);
   await desktopBrowser.run('connect()');
-  // Unmute and feed 5 s of realistic Chrome W3C stats: outbound-rtp has rising bytesSent (no audioLevel),
-  // while linked media-source (kind: 'audio') reports audioLevel: 0 -> fires audio_input_silent once per unmute episode.
   command('set-mic', { muted: false, pttActive: true, latched: false });
   desktopBrowser.run(`
     var fakeNow = 10_000, fakeBytes = 100, fakeLevel = 0, fakeEnergy = 0, includeLevel = true;
@@ -1063,7 +1058,6 @@ test('renderer reports WebRTC, audio, and 5 s outbound-rtp silence errors via de
   assert.deepEqual(ipcEvents, [{ errorClass: 'audio_input_silent', sessionId: 'live_browser_fake' }]);
   assert.equal(desktopBrowser.run('clientFetches.length'), 0);
 
-  // Mute -> unmute resets the silence episode; non-zero audio resets silentSinceMs; flat totalAudioEnergy (without audioLevel) triggers after 5 s.
   command('set-mic', { muted: true, pttActive: false, latched: false });
   command('set-mic', { muted: false, pttActive: true, latched: false });
   desktopBrowser.run('includeLevel = false; fakeEnergy = 0.5; fakeNow = 20_000');
@@ -1077,11 +1071,9 @@ test('renderer reports WebRTC, audio, and 5 s outbound-rtp silence errors via de
   await desktopBrowser.run('pollInputSilence(call)');
   assert.equal(ipcEvents.filter(e => e.errorClass === 'audio_input_silent').length, 2);
 
-  // Unexpected data channel close reports data_channel_closed.
   desktopBrowser.run('call.dc.onclose()');
   assert.ok(ipcEvents.some(e => e.errorClass === 'data_channel_closed' && e.sessionId === 'live_browser_fake'));
 
-  // 2. Standalone browser POSTs to /api/client-event with source='browser' and keepalive=true.
   const browser = browserFixture();
   installWebRtcMocks(browser);
   browser.run(`

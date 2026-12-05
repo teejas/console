@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-// Explicit operator probe only. Importing or asking for help starts no sessions.
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -11,8 +10,6 @@ import { pathToFileURL } from 'node:url';
 import { sendToSession } from '../bin/send-to-session.ts';
 const exec = promisify(execFile);
 
-// The probe records hook input locally and always denies SendMessage. No real
-// peer receives canary traffic; secretary and orch are never addressed by hc.
 export const probeSource = `
 import { appendFileSync, writeFileSync } from 'node:fs';
 let text='';for await(const chunk of process.stdin)text+=chunk;
@@ -58,7 +55,6 @@ export async function runCanary({ execImpl = exec, sendImpl = sendToSession, sle
     stopCount = stops();
     await send(`CANARY_WORK: Run node ${dir}/work.mjs once, then briefly explain the result.`);
     await wait(() => events().some(event => event.hook_event_name === 'PreToolUse' && event.tool_name === 'Bash'));
-    // Queue during the tool. It must reach UserPromptSubmit after this turn.
     await send('CANARY_MID: Reply CANARY_MID_OK.');
     await wait(() => prompts().some(event => event.prompt?.includes('CANARY_MID')) && stops() >= stopCount + 2);
     const postCount = events().filter(event => event.hook_event_name === 'PostToolUse').length;
@@ -66,7 +62,6 @@ export async function runCanary({ execImpl = exec, sendImpl = sendToSession, sle
     await wait(() => events().filter(event => event.hook_event_name === 'PostToolUse').length > postCount);
     await send('CANARY_LATE: Reply CANARY_LATE_OK.');
     await wait(() => prompts().some(event => event.prompt?.includes('CANARY_LATE')));
-    // Block while a frame is queued behind a working turn.
     const bashCount = events().filter(event => event.hook_event_name === 'PreToolUse' && event.tool_name === 'Bash').length;
     await send(`CANARY_BLOCK_SETUP: Run node ${dir}/work.mjs once then reply done.`);
     await wait(() => events().filter(event => event.hook_event_name === 'PreToolUse' && event.tool_name === 'Bash').length > bashCount);

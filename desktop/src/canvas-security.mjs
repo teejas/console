@@ -18,8 +18,6 @@ const ACTION_STATUS_VALUES = new Set(['pending', 'queued', 'delivered', 'uncerta
 export const CANVAS_HOST_CSP = "default-src 'none'; script-src 'self'; style-src 'self'; frame-src app://canvas-frame; connect-src 'none'; img-src 'none'; font-src 'none'; media-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 export const CANVAS_FRAME_CSP = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-src 'none'; object-src 'none'; webrtc 'block'";
 
-// Proxy rule without scheme prefixes covers every protocol in Chromium;
-// <-loopback> removes Chromium's implicit loopback bypass for localhost/127.0.0.1.
 export const CANVAS_DEAD_PROXY = Object.freeze({
   mode: 'fixed_servers',
   proxyRules: '127.0.0.1:0',
@@ -206,8 +204,6 @@ export function installCanvasViewGuards(contents, { hasCanvasId } = {}) {
       event.preventDefault();
       return;
     }
-    // Allow only the host main frame's initial load of each iframe; block self-navigation
-    // (including meta-refresh and location assignments on the same FrameTreeNode).
     if (event.initiator && event.initiator !== contents.mainFrame) {
       event.preventDefault();
       return;

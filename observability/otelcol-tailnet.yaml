@@ -1,8 +1,3 @@
-# Optional merge overlay loaded via compose.tailnet.yaml:
-#   --config=/etc/otelcol/otelcol.yaml --config=/etc/otelcol/otelcol-tailnet.yaml
-# Binds 0.0.0.0:4319 inside the container (separate from otlp's 4318) and
-# compose.tailnet.yaml publishes it ONLY to ${CONSOLE_OTLP_TAILNET_IP}:4318.
-# Never use a wildcard host publish. Tailscale encrypts this hop; restrict ACLs.
 receivers:
   otlp/tailnet:
     protocols:

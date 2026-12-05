@@ -1,4 +1,3 @@
-"""Apply into an isolated Mini worktree, then inspect changed paths only."""
 from __future__ import annotations
 
 import dataclasses
@@ -66,7 +65,7 @@ class QuarantineApply:
             raise ExecutorError('PATCH_SIZE_MISMATCH')
         if hashlib.sha256(patch).hexdigest() != result.patch_sha256:
             raise ExecutorError('PATCH_HASH_MISMATCH')
-        assert result.base_sha is not None  # A validated non-null patch requires repository SHAs.
+        assert result.base_sha is not None
         self.git.run('cat-file', '-e', result.base_sha + '^{commit}')
         parent = Path(tempfile.mkdtemp(prefix='executor-quarantine-', dir=self.scratch_root))
         worktree = parent / 'worktree'; created = False

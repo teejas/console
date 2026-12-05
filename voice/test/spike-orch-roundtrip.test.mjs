@@ -13,8 +13,6 @@ import { OrchestratorTransport } from '../src/orchestrator-transport.mjs';
 const fakeToken = 'obviously-fake-spike-token-not-a-credential';
 const hookPath = new URL('../hooks/stop-voice-reply.mjs', import.meta.url).pathname;
 const spikePath = new URL('../scripts/spike-orch-roundtrip.mjs', import.meta.url).pathname;
-// A round trip starts two real Node hooks and their identity helpers. Allow
-// scheduler contention in the parallel suite; deadline failures have separate tests.
 const hookTimeoutMs = 10_000;
 
 function state(t) {
@@ -136,7 +134,6 @@ test('0755 CLI startup fails specifically before token creation or hc; 0700 reac
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const dir = path.join(root, 'do-not-echo-this-path');
   mkdirSync(dir); chmodSync(dir, 0o755);
-  // The PATH override prevents this regression from reaching any live terminal.
   const stub = stubHcEnv(root); const marker = stub.VOICE_TEST_HC_MARKER;
   const invoke = () => spawnSync(process.execPath, [spikePath, '--transport', 'hc'], {
     env: { ...process.env, ...stub, VOICE_STATE_DIR: dir, PORT: '0' }, encoding: 'utf8', timeout: 5000,

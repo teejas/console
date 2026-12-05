@@ -1,4 +1,3 @@
-// Run the actual pinned processors on synthetic files with no networking or ports.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { execFileSync } from 'node:child_process';
@@ -27,7 +26,6 @@ function allAttributes(value, result = []) {
   return result;
 }
 
-// Native event schema pinned to the plan's Claude Code 2.1.336 contract.
 const native = {
   source: 'user', decision: 'allow', trigger: 'auto', effort: 'high', speed: 'standard',
   stop_reason: 'end_turn', success: true, attempt: 1, start_type: 'startup', status_code: 200,

@@ -188,7 +188,7 @@ test('load prunes expired outdated canvas data before validation and leaves work
   const claimed = f.watcher.claim(); assert.equal(claimed[0].taskId, worker.id);
   f.watcher.hook({ kind: 'confirm_claim', taskIds: [worker.id] });
   assert.equal(f.watcher.saved.spool.length, 0);
-  f.watcher.enqueue(canvas); // Retention ended: the old ID can be used again.
+  f.watcher.enqueue(canvas);
 });
 
 test('load drops invalid nonexpired canvas entries, retains replay evidence, and accepts other canvas actions', t => {
@@ -334,7 +334,6 @@ test('persisted canvas action status evidence survives restart and serves token-
   const get = (route, headers = { Authorization: 'Bearer spool-read-token' }) =>
     fetch(`http://127.0.0.1:${server.address().port}${route}`, { headers });
 
-  // Auth & method checks on read endpoint
   const first = item('chess');
   assert.equal((await get(`/internal/canvas-action/${first.actionId}`, {})).status, 401);
   assert.equal((await get(`/internal/canvas-action/${first.actionId}`, { Authorization: 'Bearer wrong' })).status, 401);
@@ -344,7 +343,6 @@ test('persisted canvas action status evidence survives restart and serves token-
     ok: true, found: false, actionId: first.actionId,
   });
 
-  // Enqueued -> queued + digest persisted across restart
   const expectedDigest = canvasMessageDigest(first.canvasId, first.message);
   f.watcher.enqueue(first);
   const queuedLookup = await (await get(`/internal/canvas-action/${first.actionId}`)).json();
@@ -354,7 +352,6 @@ test('persisted canvas action status evidence survives restart and serves token-
   assert.equal(queuedLookup.digest, expectedDigest);
   assert.equal(queuedLookup.leased, false);
 
-  // Claim marks leased; confirm_claim persists delivered BEFORE callback and survives restart
   f.watcher.claim();
   const leasedLookup = f.watcher.lookupCanvasAction(first.actionId);
   assert.equal(leasedLookup.status, 'queued');
@@ -367,7 +364,6 @@ test('persisted canvas action status evidence survives restart and serves token-
   assert.equal(deliveredLookup.digest, expectedDigest);
   assert.equal(deliveredLookup.leased, false);
 
-  // Superseded status persists across restart
   const second = item('chess');
   const third = item('chess');
   f.watcher.enqueue(second);
@@ -377,7 +373,6 @@ test('persisted canvas action status evidence survives restart and serves token-
   assert.equal(f.watcher.lookupCanvasAction(second.actionId).status, 'superseded');
   assert.equal(f.watcher.lookupCanvasAction(third.actionId).status, 'queued');
 
-  // Expiry boundary prunes canvasSeenIds while retaining bounded expired evidence across restart for lost-callback reconciliation
   f.advance(CANVAS_TTL_MS);
   assert.equal(f.watcher.lookupCanvasAction(second.actionId).found, false);
   const expiredLookup = f.watcher.lookupCanvasAction(third.actionId);
@@ -390,7 +385,6 @@ test('persisted canvas action status evidence survives restart and serves token-
   f.advance(CANVAS_EXPIRED_RETENTION_MS);
   assert.equal(f.watcher.lookupCanvasAction(third.actionId).found, false);
 
-  // Malformed status evidence triggers replay quarantine and read lookup fails closed with 503
   writePrivateJson(path.join(f.dir, 'watcher-state.json'), {
     spool: [],
     canvasSeenIds: [{ actionId: first.actionId, expiresAtMs: f.now() + 60_000, status: 'bogus' }],

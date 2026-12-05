@@ -26,8 +26,6 @@ const WAIT_KEYS = new Set(['id', 'timeoutSec', 'timeoutMs', 'instanceId', 'gameI
 const RECEIPT_PHASES = new Set([
   'submitting', 'queued', 'delivered', 'uncertain', 'applied', 'rejected', 'expired', 'superseded', 'canceled',
 ]);
-// Matched against NFKC-normalized text; tolerates whitespace and punctuation
-// and covers [voice*, [typed, [canvas, AUTHORITATIVE*, and UNTRUSTED CANVAS DATA.
 export const FORBIDDEN_MARKER = /\[\s*(?:voice|typed|canvas)[^\]]{0,40}:|authoritative[\W_]*(?:transcript|typed|message|instruction|prompt|command|request|input|user|voice|hook|data|reminder|context|payload|:)|untrusted[\W_]*canvas[\W_]*data/iu;
 const FORBIDDEN_CHARACTER = /[\x00-\x1f\x7f\u0085\u2028\u2029\u2800\p{Cf}\p{Default_Ignorable_Code_Point}]/u;
 const TERMINAL_STATUSES = new Set(['delivered', 'superseded', 'expired']);
@@ -175,10 +173,6 @@ function validLoopbackPort(port) {
   return Number.isInteger(port) && port >= 1 && port <= 65535;
 }
 
-/**
- * Enqueue adapter to the existing orch-telemetry watcher spool (`/internal/spool-enqueue`).
- * Never writes to VoiceInbox or typed-messages; uses the watcher's private hook token and pinned loopback URLs.
- */
 export function createWatcherSpoolAdapter({
   watcherPort = 4792,
   watcherStateDir,
@@ -376,7 +370,6 @@ function applyCanvasDataResolution(receipt, data, ts) {
   } else if (data.canceledActionId === receipt.actionId || data.canceledEventId === receipt.eventId) {
     nextPhase = 'canceled';
   } else if (typeof data.gameId === 'string' && data.gameId !== receipt.gameId) {
-    // A new game invalidates any unresolved move from the old game; never falsely report it applied.
     nextPhase = 'canceled';
   }
   if (!nextPhase) return false;
@@ -415,7 +408,6 @@ function formatPendingSummary(receipt) {
   };
 }
 
-/** The only delivery dependency is an injectable enqueue function. No inbox access. */
 export function createCanvasActions({
   store,
   sink,
@@ -623,8 +615,6 @@ export function createCanvasActions({
       const canvas = data?.canvas;
       if (canvas?.id) {
         const instanceId = typeof canvas.instanceId === 'string' ? canvas.instanceId.toLowerCase() : null;
-        // Different incarnation invalidates old receipts; same-instance re-render preserves pending locks
-        // unless canonical canvas data resolves the pending receipt.
         clearReceiptsForCanvas(canvas.id, { preserveInstanceId: instanceId });
         if (instanceId) {
           const lockKey = lockKeyFor(canvas.id, instanceId);
@@ -660,7 +650,6 @@ export function createCanvasActions({
     for (const [key, record] of [...nonces.entries()]) {
       if (record.expiresAtMs > ts) continue;
       if (record.pendingLock === true) {
-        // Never silently unlock or evict unresolved pending receipts on 30-minute retention expiry.
         if (record.phase === 'queued' || record.phase === 'submitting') {
           record.phase = 'uncertain';
           record.uncertainReason = 'retention_expired';
@@ -770,7 +759,6 @@ export function createCanvasActions({
       persistReceipts();
       return { ok: true, found: true, status: 'uncertain', reason: 'watcher_status_unknown' };
     }
-    // Watcher reports found: false
     if (now() >= receipt.expiresAtMs) {
       if (receipt.pendingLock) {
         receipt.phase = 'uncertain';
@@ -930,8 +918,6 @@ export function createCanvasActions({
       return submitLegacy(canvasId, input, canvas);
     }
 
-    // Validate typed interaction shape & instanceId first so identical retries can reconcile
-    // even if canonical dataRevision/ply already advanced.
     const typedEvent = validateTypedInteractionPayload(input.payload, canvas, { checkGameState: false });
     const payloadDigest = computePayloadDigest(typedEvent);
     const evKey = eventKeyFor(canvasId, typedEvent.instanceId, typedEvent.eventId);
@@ -1009,7 +995,6 @@ export function createCanvasActions({
       expiresAtMs,
     };
 
-    // Persist reservation BEFORE enqueue so crash/timeout retains stable actionId + pending lock.
     nonces.set(nonceKey, receipt);
     actions.set(actionId, receipt);
     receiptsByEvent.set(evKey, receipt);
@@ -1058,8 +1043,6 @@ export function createCanvasActions({
         persistReceipts();
         throw sinkFailure(Number(sinkRes.status) || 0, sinkRes.retryAfterSec);
       }
-      // Uncertain sink outcome (timeout, network failure, 5xx, or unexpected 409 duplicate):
-      // keep the persisted receipt and pending lock rather than releasing blindly.
       receipt.phase = 'uncertain';
       receipt.uncertainReason = sinkErr?.name === 'TimeoutError' ? 'sink_timeout' : 'sink_error';
       receipt.updatedAtMs = now();
@@ -1097,7 +1080,6 @@ export function createCanvasActions({
     prune();
     const record = actions.get(body.actionId);
     if (!record || record.canvasId !== body.canvasId) throw new CanvasError(404, 'Canvas action not found');
-    // Never let a late watcher transport callback overwrite a canonically resolved receipt.
     if (record.eventId && CANONICAL_FINAL_PHASES.has(record.phase)) {
       record.terminal ??= {
         actionId: body.actionId,
@@ -1252,7 +1234,6 @@ export function createCanvasActions({
     });
 
     try {
-      // Bounded repeat cooldown so a stale queued/delivered flag cannot tight-loop.
       const lastDone = lastWaitCompletedMs.get(canvasId) ?? -Infinity;
       const cooldownLeft = waitCooldownMs - (Date.now() - lastDone);
       if (cooldownLeft > 0) {

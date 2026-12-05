@@ -1,8 +1,6 @@
 #!/bin/sh
 set -eu
 
-# Official v3.99.9 release, matching the security workflow. Checksum is from
-# https://github.com/trufflesecurity/trufflehog/releases/download/v3.99.9/trufflehog_3.99.9_checksums.txt
 version=3.99.9
 archive="trufflehog_${version}_linux_amd64.tar.gz"
 checksum=12050095c8063bf4d34f9f6cbce6ba9fa8d0deea9d503d0570364feba093658e

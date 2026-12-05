@@ -1,10 +1,4 @@
 #!/usr/bin/env node
-// Isolated end-to-end CDP smoke test verifying canvases open only on demand:
-// starts a second voice server in a temporary 0700 VOICE_STATE_DIR (never touching
-// port 4791 or ~/.config/console-voice), pre-renders 2 canvases, verifies both the
-// dashboard and desktop canvas-host open 0 tabs on load in headless Chrome via CDP,
-// then verifies live renders and explicit re-renders open on demand and fresh loads
-// stay empty.
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';

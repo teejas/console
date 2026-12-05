@@ -63,7 +63,6 @@ test('reservation expiry permits retry, but stale failure cannot clear a newer r
   f.create('v-2'); assert.equal(await decision({ ...f.options, input: f.input('PreToolUse', 'v-2') }), 'allow');
   f.inbox.answer('v-2', {}); f.advance(300001);
   assert.equal(await decision({ ...f.options, input: f.input('PreToolUse', 'v-2', 'after-five-minutes') }), 'deny');
-  // Sent records expire without losing a newer active request's reservation.
   assert.equal(reserveEscalation(f.dir, 'v-new', 'new', f.now + 86_400_001), true);
   assert.equal(readEscalations(f.dir).records.some(record => record.id === 'v-1'), false);
 });
@@ -511,7 +510,7 @@ test('sent provenance survives housekeeping for a configured update window longe
   const f = fixture(t); f.create(); f.inbox.answer('v-1', { spokenText: 'Receipt', replySpoken: true });
   reserveEscalation(f.dir, 'v-1', 'seed', f.now); finishEscalation(f.dir, 'v-1', 'seed', true, f.now);
   f.advance(8 * 3_600_000);
-  reserveEscalation(f.dir, 'v-other', 'other', f.now); // Exercises ordinary state-file housekeeping.
+  reserveEscalation(f.dir, 'v-other', 'other', f.now);
   assert.equal(wasEscalationSent(f.dir, 'v-1', f.now), false);
   assert.equal(wasEscalationSent(f.dir, 'v-1', f.now, 86_400_000), true);
   const longWindow = new VoiceInbox({ stateDir: f.dir, now: () => f.now, escalationUpdateTtlMs: 86_400_000 });
@@ -534,7 +533,7 @@ test('stale locks recover only with dead owners and emit fixed diagnostics plus 
   assert.deepEqual(metrics, [['voice_secretary_escalation_lock_recovered', 1]]);
   assert.deepEqual(signals, ['secretary.escalation_lock_recovered']);
   assert.ok(!JSON.stringify(events).includes(f.dir));
-  oldRelease(); // A replaced holder cannot remove the new owner's lock.
+  oldRelease();
   assert.equal(existsSync(path.join(f.dir, 'secretary-escalations.lock')), true);
   assert.throws(() => acquireEscalationLock(f.dir, f.now));
   release(); release(); assert.equal(existsSync(path.join(f.dir, 'secretary-escalations.lock')), false);
@@ -545,7 +544,7 @@ test('young, live, unknown-liveness and unsafe stale locks remain fail closed', 
   const release = acquireEscalationLock(f.dir, f.now);
   const dead = () => { throw Object.assign(new Error(), { code: 'ESRCH' }); };
   assert.throws(() => acquireEscalationLock(f.dir, f.now + 29999, { killImpl: dead }));
-  f.advance(31001); assert.throws(() => acquireEscalationLock(f.dir, f.now)); // Current PID is alive.
+  f.advance(31001); assert.throws(() => acquireEscalationLock(f.dir, f.now));
   assert.throws(() => acquireEscalationLock(f.dir, f.now, { killImpl: () => { throw Object.assign(new Error(), { code: 'EPERM' }); } }));
   chmodSync(lock, 0o755); assert.throws(() => acquireEscalationLock(f.dir, f.now, { killImpl: dead })); chmodSync(lock, 0o700);
   const owner = path.join(lock, readdirSync(lock)[0]); writeFileSync(owner, '{}');

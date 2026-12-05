@@ -1,4 +1,3 @@
-"""Local and named hc transports with injectable external calls for offline tests."""
 from __future__ import annotations
 
 import dataclasses
@@ -24,11 +23,18 @@ from .exec_runner import (ExecutorError, GIT_FLAGS, Git, MAX_REPORT, RunResult, 
 from .worktrees import WorktreeManager, WorktreePolicy, validate_wt_bin
 from .planning import PlanningManager
 
+HC_EXIT_OK = 0
+HC_EXIT_NOT_FOUND = 3
+HC_EXIT_BLOCKED = 9
+HC_EXIT_FINISHED = 11
+HC_EXIT_TIMEOUT = 124
+HC_WAIT_EXPECTED_EXITS = (HC_EXIT_OK, HC_EXIT_BLOCKED, HC_EXIT_NOT_FOUND, HC_EXIT_FINISHED, HC_EXIT_TIMEOUT)
+
 
 @dataclasses.dataclass(frozen=True)
 class Repository:
     mini_path: Path
-    laptop_path: str | None = None  # Relative to the target HOME, or absolute.
+    laptop_path: str | None = None
     machines: dict[str, str] = dataclasses.field(default_factory=dict)
     worktree: WorktreePolicy = dataclasses.field(default_factory=WorktreePolicy)
 
@@ -153,7 +159,6 @@ def opencode_ready(screen: str) -> bool:
     lines = clean_report(screen).splitlines()
     footer = '\n'.join(lines[-4:])
     composer = '\n'.join(lines[-8:])
-    # A footer can remain visible behind a modal. Require an empty composer too.
     return bool(OPENCODE_READY_FOOTER_RE.search(footer) and OPENCODE_IDLE_PROMPT_RE.search(composer)
                 and not OPENCODE_BUSY_FOOTER_RE.search(composer) and detect_opencode_dialog(screen) is None)
 
@@ -166,7 +171,6 @@ def opencode_body(screen: str) -> str:
 
 
 def opencode_permission_rules(screen: str, agent: str) -> list[dict]:
-    # Native agent list output is an agent heading followed by a JSON rule array.
     screen = clean_report(screen)
     headings = list(re.finditer(r'(?m)^([A-Za-z0-9][A-Za-z0-9_-]{0,63}) \((?:all|primary|subagent)\)\s*$', screen))
     if not headings:
@@ -205,7 +209,6 @@ def terminal_turn(terminal: dict) -> int | None:
 
 
 def screen_excerpt(text: str) -> str:
-    # Retain recent prompt context without persisting unrelated terminal output.
     text = clean_report(text)
     excerpt = '\n'.join(line[:200] for line in text.splitlines()[-5:])
     return excerpt + ('\n' if excerpt and text.endswith(('\n', '\r')) else '')
@@ -318,8 +321,6 @@ class HcTransport(InteractiveTransport):
     def find_task_terminals(self, run_id: str, *, terminals_snapshot=None) -> list[dict]:
         if terminals_snapshot is not None:
             rows = self.scoped_terminals(self.snapshot_rows(terminals_snapshot, 'terminals'))
-            # A null label set cannot prove identity or exclude duplicate matches.
-            # Keep the server-side label lookup authoritative in that case.
             if all(isinstance(row.get('labels'), dict) for row in rows):
                 matches = [row for row in rows if row['labels'].get('exec.run_id') == run_id]
                 if matches:
@@ -508,8 +509,6 @@ class HcTransport(InteractiveTransport):
             cwd = worktree; handoff_root = None; mode = repository.worktree.mode
         name = 'exec-' + task.run_id[:8]
         binary = self.harness_bin(task.harness)
-        # Persist before any remote mutation, including preparation. A drop must
-        # be reconciled, never turned into a second launch.
         try:
             self.store.update(task.run_id, 'starting', expected='queued',
                               worktree=worktree, repo_path=repo, out=out, name=name, worktree_mode=mode,
@@ -550,8 +549,6 @@ class HcTransport(InteractiveTransport):
                       'executor': 'laptop' if self.target == self.settings.get('laptop_machine') else self.target}
             labels.update({'cwd': cwd} if planner else {'repo': task.repo, 'branch': task.branch, 'worktree': worktree})
             self.store.update(task.run_id, labels=labels)
-            # Keep default --parent (orch) and omit --no-notify so the session is
-            # visible under orch in Herdr and auto-notifies on blocked/error/exit.
             args = ['run', '--bg', '--json', *self.on_args, '--cwd', cwd,
                     '--name', name, '--outlive-parent']
             for key, value in labels.items():
@@ -625,8 +622,6 @@ class HcTransport(InteractiveTransport):
         elif SPAWN_NOT_FOUND_RE.search(response.stderr.decode('utf-8', 'replace')):
             raise ExecutorError('HARNESS_NOT_FOUND')
         if rules is None:
-            # Config files cannot prove the built-in effective policy has no asks.
-            # A readable configured agent may start, but steering stays disabled.
             found = False
             for path in (absolute_remote(self.resolve_home(), '.config/opencode/opencode.json'), cwd + '/opencode.json'):
                 config = self.hc('file', 'read', *self.on_args, path, check=False)
@@ -666,7 +661,6 @@ class HcTransport(InteractiveTransport):
     def prime(self, handle: RunHandle, *, timeout_s: float = 30.0) -> RunState:
         state = self.store.read(handle.run_id)
         self.require_run_target(state)
-        # Legacy runs received their positional brief before this field existed.
         if state.get('primed', True):
             raise ExecutorError('ALREADY_PRIMED')
         if state['state'] in TERMINAL or state.get('cleaned'):
@@ -890,7 +884,6 @@ class HcTransport(InteractiveTransport):
             raise ExecutorError('RUN_BLOCKED')
         if status_state not in ('idle', 'done', None):
             raise ExecutorError('SESSION_NOT_IDLE')
-        # Trust/startup prompts may precede the first OSC status update.
         screen = self.hc('read', '--lines', '0', terminal).stdout.decode('utf-8', 'replace')
         kind = detect_opencode_dialog(screen) if state['task']['harness'] == 'opencode' else detect_screen_prompt(screen)
         if kind is not None:
@@ -947,7 +940,6 @@ class HcTransport(InteractiveTransport):
                 agent_status = terminal.get('status') if isinstance(terminal.get('status'), dict) else {}
                 status_state = agent_status.get('state')
                 if status_state == 'blocked':
-                    # Non-scrolling read; orch surfaces this to the operator and never answers prompts.
                     screen = clean_report(self.hc('read', '--lines', '0', address).stdout.decode('utf-8', 'replace'))
                     kind = agent_status.get('kind') or agent_status.get('blocked_kind')
                     self.store.update(handle.run_id, 'blocked', terminal=address, terminal_name=term_name,
@@ -968,9 +960,6 @@ class HcTransport(InteractiveTransport):
                     or (type(turn) is int and turn > state.get('launch_turn', 0))
                 )
                 if status_state is None or not advanced:
-                    # Pre-first-turn launch errors (command not found) or modal dialogs
-                    # (trust/directory prompts) can appear while hc get reports status
-                    # null or idle at turn 0; inspect screen non-scrolling.
                     screen = clean_report(self.hc('read', '--lines', '0', address).stdout.decode('utf-8', 'replace'))
                     if status_state in (None, 'error') and not advanced and SPAWN_NOT_FOUND_RE.search(screen):
                         detail = f"Harness binary '{binary}' not found on {self.machine}"
@@ -1086,10 +1075,8 @@ class HcTransport(InteractiveTransport):
                     yield {'type': 'snapshot', 'run_id': handle.run_id, 'text': text}
                     previous = text
                 if agent_status == 'working':
-                    # hc wait returns the program's exit code (9 = blocked, 11 = finished,
-                    # 124 = timeout, or non-zero program exit); never check=True.
                     wait_resp = self.hc('wait', '--json', '--timeout', '30', terminal, check=False)
-                    if wait_resp.returncode in (0, 9, 3, 11, 124):
+                    if wait_resp.returncode in HC_WAIT_EXPECTED_EXITS:
                         backoff = 5.0
                         prev_wait_nonzero = False
                     else:
@@ -1098,7 +1085,6 @@ class HcTransport(InteractiveTransport):
                             backoff = min(backoff * 2, 30.0)
                         prev_wait_nonzero = True
                 else:
-                    # Session is idle/done/error/unknown; back off instead of polling hc wait.
                     prev_wait_nonzero = False
                     self.sleep(backoff)
                     backoff = min(backoff * 2, 30.0)
@@ -1160,7 +1146,6 @@ class HcTransport(InteractiveTransport):
             finished_at=iso_now(),
             diff_stat=diff_stat,
         )
-        # Keep terminal, worktree, and branch open for walkthrough in the Herdr Changes panel.
         for directory in (self.store.root / handle.run_id, self.handoff / handle.run_id):
             directory.mkdir(parents=True, exist_ok=True, mode=0o700)
             private_write(directory / 'report.md', cleaned.encode('utf-8'))
@@ -1169,7 +1154,7 @@ class HcTransport(InteractiveTransport):
         return result
 
     def cleanup(self, handle, *, dismiss_failed=False):
-        self.store.read(handle.run_id)  # Validate the UUID before building a local path.
+        self.store.read(handle.run_id)
         lock_path = self.store.root / handle.run_id / '.prime.lock'
         try:
             lock = lock_path.open('r+')
@@ -1209,8 +1194,6 @@ class HcTransport(InteractiveTransport):
             self.worktrees.check_cleanup(state)
         terminal = state.get('terminal')
         if not terminal and no_terminal_unknown:
-            # If a launch drop actually created a terminal, kill/rm it before
-            # removing the worktree; if none exists, proceed cleanly.
             matches = self.find_task_terminals(handle.run_id)
             if len(matches) > 1:
                 raise ExecutorError('AMBIGUOUS_TERMINAL')
@@ -1245,7 +1228,6 @@ class HcTransport(InteractiveTransport):
 
 
 class LaptopTransport(HcTransport):
-    """Backward-compatible named laptop transport, independent of default_target."""
     def __init__(self, repositories, *, machine=None, settings=None, **kwargs):
         settings = validate_executor_settings(settings) if settings is not None else load_executor_settings()
         target = machine if machine is not None else settings.get('laptop_machine')
@@ -1290,7 +1272,6 @@ class ExecutorRouter:
 
     def start(self, task):
         task = TaskSpec.from_dict(task.to_dict())
-        # Valid env TRACEPARENT takes precedence over caller-supplied traceparent and correlation_id.
         parent = self.environ.get('TRACEPARENT')
         if valid_traceparent(parent):
             task = dataclasses.replace(task, traceparent=parent, correlation_id=parent.split('-')[1])

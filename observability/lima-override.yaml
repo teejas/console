@@ -1,11 +1,4 @@
-# Colima 0.10.3 / Lima 2.3.0: install before starting the VM as
-# ${COLIMA_HOME:-$HOME/.colima}/_lima/_config/override.yaml (see README.md).
-# Overrides precede Colima's generated forwarding rules on every VM start.
-# This applies to ALL Colima profiles in that Colima home.
 portForwards:
-  # Keep guest DNS inside the VM; also match IPv4/IPv6 loopback listeners.
-  # A loopback hostIP alone still uses a wildcard listener for privileged
-  # ports with Lima's macOS SSH pseudoloopback forwarder.
   - guestIP: 0.0.0.0
     guestIPMustBeZero: false
     guestPort: 53

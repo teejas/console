@@ -88,7 +88,6 @@ test('a settled choice, observed read-back audio, and separate yes return the bo
   assert.deepEqual(answer, { ...f.opened, outcome: 'answered', answers: { 'Which color?': 'Forest green' } });
   assert.equal(f.session.active, false); assert.equal(f.requests.length, 0);
   assert.ok(!JSON.stringify(f.logs).includes('Forest green'));
-  // An answer's later delegation cannot become an unrelated orchestrator request.
   f.bridge.onSidebandEvent({ type: 'session.delegation.created', offset_ms: f.bridge.consumedThroughMs, delegation: { id: 'answer', target: 'client' } });
   f.time.advance(1000); assert.equal(f.requests.length, 0);
 });

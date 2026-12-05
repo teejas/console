@@ -1,4 +1,3 @@
-// Voice's public entrypoint cannot widen its attribute contract or service identity.
 import {
   createVoiceTelemetryForWrapper as createTelemetryCore,
   safeAttributes as filterAttributes,

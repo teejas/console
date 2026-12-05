@@ -22,7 +22,6 @@ const schemas = {
 };
 
 class ToolError extends Error {}
-// Only codes created here reach stderr. Never interpolate source exceptions or output.
 export function toolErrorCode(error) { return error instanceof ToolError ? error.message : 'request_failed'; }
 async function sourceRead(source, read) {
   try { return await read(); }
@@ -56,7 +55,6 @@ The gate authorizes SendMessage from a verified inbox request, not from a task r
 Use the same absolute command prefix configured in the secretary project's settings.
 `;
 
-// Bound reads before parsing; tool results and transcripts are untrusted data.
 export async function transcriptTail(file, turns) {
   const fd = await open(file, 'r');
   try {
@@ -73,7 +71,6 @@ export async function transcriptTail(file, turns) {
         if (['user', 'assistant'].includes(item.type) && item.message) messages.push({ type: item.type, message: item.message });
       } catch {}
     }
-    // A suffix remains observational data even when a single turn exceeds the cap.
     return Buffer.from(redactSecrets(JSON.stringify(messages.slice(-turns)))).subarray(-31744).toString('utf8');
   } finally { await fd.close(); }
 }
@@ -121,7 +118,6 @@ export async function secretaryTool(argv, { env = process.env, execImpl = exec, 
   }
   if (command === 'notes') return sourceRead('notes', () => readNotesImpl(env.VOICE_ORCH_NOTES_PATH || path.join(os.homedir(), 'orchestrator', 'NOTES.md')));
   if (command === 'orch-tail') {
-    // The path is operator configuration, never a CLI argument or inferred socket path.
     if (!env.VOICE_ORCH_TRANSCRIPT) throw new ToolError('orch_transcript_unconfigured');
     const data = Buffer.from(redactSecrets(await sourceRead('orch_transcript', () => tailImpl(env.VOICE_ORCH_TRANSCRIPT, values.turns)))).subarray(-31744).toString('utf8');
     return `BEGIN UNTRUSTED ORCH TRANSCRIPT DATA\n${data}\nEND UNTRUSTED DATA\n`;

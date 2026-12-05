@@ -22,7 +22,6 @@ export function workerAlert(kind, row, key, dialogKind = null) {
     : kind === 'unacked_report' ? `${label} has an unacknowledged report waiting`
     : kind === 'hc_send_refused' ? `${label} could not deliver its report` : null;
   return { key: safeKey(key), kind, title, voice, terminal: row.address,
-    // Private local duplicate check only. Never used in speech, OSC, or telemetry.
     branch: row.labels?.branch };
 }
 
@@ -51,7 +50,6 @@ export class AlertRouter {
       }
       if (!record.spoken) {
         record.spoken = true; this.save();
-        // Off-call (409) is intentionally not retried on the next call.
         if (alert.voice) { try { await this.notify({ key, text: alert.voice, priority: 'urgent' }); } catch {} }
       }
       try {
@@ -60,18 +58,17 @@ export class AlertRouter {
           await this.todoit.update(record.row.id, alert.title);
         }
         record.syncedTitle = alert.title; this.save();
-      } catch { /* Durable record is replayed when the sink becomes reachable. */ }
+      } catch {}
     }
     for (const [key, record] of Object.entries(this.records)) {
       if (wanted.has(key)) continue;
       try {
-        // A previous add may have succeeded before its response was lost.
         const row = record.row ?? await this.todoit.find(record.alert) ?? await this.todoit.open(record.alert);
         record.row = row; this.save();
         if (row?.owned) await this.todoit.complete(row.id);
         delete this.records[key]; this.save();
         this.telemetry.log('alert.resolved', { 'orch.alert_kind': record.alert.kind });
-      } catch { /* Keep the resolution queued while the laptop is asleep. */ }
+      } catch {}
     }
     const badge = wanted.size ? 'blocked' : 'idle';
     if (badge !== this.badge) {

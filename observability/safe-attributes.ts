@@ -1,4 +1,3 @@
-// Source-specific producer boundaries; collector accepts only this exact union.
 export const COMMON_SAFE_ATTRIBUTE_KEYS: readonly string[] = Object.freeze([
   'service.name', 'service.version', 'service.namespace', 'deployment.environment',
   'telemetry.sdk.name', 'telemetry.sdk.language', 'telemetry.sdk.version', 'host.arch', 'os.type',
@@ -6,7 +5,6 @@ export const COMMON_SAFE_ATTRIBUTE_KEYS: readonly string[] = Object.freeze([
   'failure.count', 'queue.depth', 'spool.oldest_age_s',
   'console.role', 'orch.state', 'orch.dialog_kind',
 ]);
-// Preserve the existing voice contract, including newer floor/handback fields.
 export const VOICE_SAFE_ATTRIBUTE_KEYS: readonly string[] = Object.freeze([
   'service.name', 'service.version', 'service.namespace', 'deployment.environment',
   'telemetry.sdk.name', 'telemetry.sdk.language', 'telemetry.sdk.version', 'host.arch', 'os.type',
@@ -48,7 +46,6 @@ export const CLAUDE_SAFE_ATTRIBUTE_KEYS: readonly string[] = Object.freeze([
 export const COLLECTOR_ALLOWED_KEYS: readonly string[] = Object.freeze([...new Set([
   ...VOICE_SAFE_ATTRIBUTE_KEYS, ...ORCH_SAFE_ATTRIBUTE_KEYS, ...CLAUDE_SAFE_ATTRIBUTE_KEYS,
 ])]);
-// These identifiers remain available on logs/spans, never metric data or resources.
 export const METRIC_IDENTIFIER_KEYS: readonly string[] = Object.freeze([
   'task.id', 'parent_task.id', 'prompt.id', 'tool_use_id', 'session.id',
   'branch.hash', 'hc.terminal', 'worker.session_id',

@@ -1,5 +1,3 @@
-// Reproducible startup-time and RSS benchmark for voice/src/telemetry.ts.
-// Runs isolated child Node processes for baseline, disabled, and enabled modes.
 import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 

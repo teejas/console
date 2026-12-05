@@ -34,7 +34,6 @@ test('poison receipts are quarantined individually while valid delivery, alerts,
   const now = () => clock, store = new TaskStore(dir, { now });
   const task = store.create({ terminal: 't1', role: 'implementation', harness: 'codex', reportPath: path.join(dir, 'report.md') });
   const receipt = { taskId: task.id, source: 't1', target: 'orch', message: 'valid report' };
-  // This is the reviewer's original poison path: legacy/manual receipt >16 KiB.
   queueReceipt({ ...receipt, message: 'x'.repeat(17000) }, { env: { ORCH_WATCH_STATE_DIR: dir } });
   const inbox = path.join(dir, 'report-inbox');
   const bad = [JSON.stringify({ ...receipt, message: '' }), JSON.stringify({ ...receipt, target: 'other' }), '{', 'null',
@@ -42,7 +41,6 @@ test('poison receipts are quarantined individually while valid delivery, alerts,
   bad.forEach((body, i) => {
     const file = path.join(inbox, `${i.toString(16).padStart(24, '0')}.json`);
     writeFileSync(file, body, { mode: 0o600 });
-    // The deliberately insecure fixture must not depend on the caller's umask.
     if (i === 5) chmodSync(file, 0o644);
   });
   const target = path.join(dir, 'untouched.txt'); writeFileSync(target, 'untouched fixture', { mode: 0o600 });

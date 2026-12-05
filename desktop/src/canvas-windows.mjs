@@ -472,7 +472,7 @@ export function createCanvasWindowManager({
         if (!isTrustedCanvasIpc(event, wc) || !shell.committed || shell.crashedFallback) return;
         const parsed = validateCanvasStatePayload(payload, cid => (cid === id && manager.isOwner(wc, cid) ? manager.getRecord(cid) : null));
         if (!parsed) return;
-        if (parsed.id === null) return; // Ignore detached background null/blur reports.
+        if (parsed.id === null) return;
         const retiredByManualState = shell.pendingNavigation !== null && parsed.navSeq === null;
         if (retiredByManualState || (shell.pendingNavigation?.id === parsed.id
             && shell.pendingNavigation.htmlRevision === parsed.htmlRevision
@@ -532,7 +532,6 @@ export function createCanvasWindowManager({
       manager.reportDetachedState(id, { eligible: false });
       const ts = now();
       if (shell.crashedFallback) {
-        // Fallback stays sticky until explicit Retry, with bounded backoff and a hard respawn cap.
         shell.fallbackCrashCount += 1;
         if (shell.fallbackCrashCount > maxCrashRecoveries) {
           onLog(`canvas detached fallback recovery cap reached id=${id}`);
@@ -595,7 +594,6 @@ export function createCanvasWindowManager({
     });
     if (!targetDisplay?.workArea) return false;
     if (win.isMaximized?.()) {
-      // Preserve maximized state whenever the window still sits on an existing display.
       const onExistingDisplay = !current || (allDisplays && allDisplays.length > 0
         ? allDisplays.some(display => overlapArea(current, display.workArea) > 0)
         : overlapArea(current, targetDisplay.workArea) > 0);
@@ -797,11 +795,9 @@ export function createCanvasWindowManager({
           rollbackTransfer(id, shell.transferGeneration, 'window_closed');
           return;
         }
-        // Native close returns the canvas to the main window without surfacing a hidden main window.
         event?.preventDefault?.();
         const attached = manager.getAttachedHost();
         if (!attached || attached.contents.getURL?.() !== CANVAS_HOST_URL) {
-          // Main host is mid-recovery: return directly so Cmd-W is never swallowed.
           manager.attachDirect(id, { revealMain: false });
           destroyShell(shell);
           return;
@@ -827,7 +823,6 @@ export function createCanvasWindowManager({
         if (!wasCommitted && pendingGen) {
           rollbackTransfer(id, pendingGen, 'window_destroyed');
         } else if (wasCommitted && manager.getPresentation(id)?.placement === 'detached') {
-          // A window destroyed without a close event returns the canvas instead of stranding it.
           manager.attachDirect(id, { revealMain: false });
         }
         onWindowsChange?.();
@@ -862,7 +857,6 @@ export function createCanvasWindowManager({
         const existing = activeTransfers.get(id);
         return existing ? existing.promise : Promise.resolve({ ok: false, status: 'rejected', reason: 'transfer_active' });
       }
-      // Rapid reattach while detach is still preparing cancels the detach; canvas stays attached.
       rollbackTransfer(id, presentation.transfer.generation, 'cancelled_by_reattach');
       if (revealMain) onRevealAttached?.(id);
       return Promise.resolve({ ok: true, status: 'reattached' });
@@ -974,7 +968,6 @@ export function createCanvasWindowManager({
     shell.pendingNavigation = { id: payload.id, htmlRevision: payload.htmlRevision, page: payload.page, navSeq: payload.navSeq };
     shell.navigationTimer = setTimer(() => { clearShellPendingNavigation(shell); }, CANVAS_NAVIGATION_TIMEOUT_MS);
     shell.navigationTimer?.unref?.();
-    // Never steal native focus or create windows when navigating a detached canvas.
     sendHostUpdate(shell.webContents, { type: 'navigate', ...shell.pendingNavigation });
     return true;
   }

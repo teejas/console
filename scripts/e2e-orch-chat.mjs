@@ -1,10 +1,4 @@
 #!/usr/bin/env node
-// Isolated end-to-end CDP test for the typed "Ask your orchestrator" chat box:
-// starts a second voice server on PORT 4799 in a temporary 0700 VOICE_STATE_DIR
-// with a stub hc binary (never touching port 4791 or ~/.config/console-voice),
-// drives the real dashboard in headless Chrome over CDP, runs the real hook
-// modules against the live server, verifies cursor polling & restart recovery,
-// runs all negative security/correctness checks, and writes results + screenshot.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -236,11 +230,9 @@ async function main() {
   }
 
   try {
-    // 1. Start server on 4799 with stub hc
     serverProc = await startServer();
     results.checks.serverStarted = true;
 
-    // 2. Launch headless Chrome and load /
     chromeProc = spawn(chrome, [
       '--headless=new',
       '--disable-gpu',
@@ -284,7 +276,6 @@ async function main() {
     await cdp.send('Page.navigate', { url: `${origin}/` });
     await waitFor(() => cdp.evalJs('document.readyState === "complete" && Boolean(document.getElementById("askInput"))'), { label: 'dashboard load' });
 
-    // Type a multi-line message into #askInput (Line 1 + Shift+Enter + Line 2 + Enter)
     const multiLine = 'Check staging status\nSummarize open PRs';
     await cdp.evalJs('document.getElementById("askInput").focus()');
     await cdp.send('Input.insertText', { text: 'Check staging status' });
@@ -294,7 +285,6 @@ async function main() {
     await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
     await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
 
-    // Assert one POST with real Sec-Fetch headers and stub hc delivery
     await waitFor(() => readHcSends().length >= 1, { label: 'stub hc send for typed message 1' });
     const messagePosts = observedRequests.filter(r => r.method === 'POST' && r.url === `${origin}/api/orch/message`);
     assert.equal(messagePosts.length, 1);
@@ -309,7 +299,6 @@ async function main() {
     assert.ok(!firstSend.includes('\n'), 'hc preview must be single-line');
     const id1 = firstSend.match(/^\[typed:(t-[a-f0-9-]+)\]/)[1];
 
-    // Assert pill transitions to 'sent' (delivered) in #typedThread
     await waitFor(async () => {
       const pill = await cdp.evalJs(`document.querySelector('#typedThread .typed-turn[data-id="${id1}"] .state-pill')?.textContent || ''`);
       return pill === 'sent';
@@ -325,7 +314,6 @@ async function main() {
       },
     };
 
-    // 3. Run real inject-voice-inbox.mjs on the UserPromptSubmit the stub recorded
     const injectOut = await injectVoiceInbox({
       env: hookEnv,
       interactiveImpl: async () => process.pid,
@@ -350,7 +338,6 @@ async function main() {
       return pill === 'working';
     }, { label: 'working pill after ack' });
 
-    // r3 #1 check: untagged UserPromptSubmit queued mid-turn with SAME prompt_id does NOT withdraw!
     await injectVoiceInbox({
       env: hookEnv,
       interactiveImpl: async () => process.pid,
@@ -365,7 +352,6 @@ async function main() {
 
     results.checks.step3_injectAndQueuedTurnSafe = true;
 
-    // 4. Run real stop-voice-reply.mjs with an untagged last_assistant_message
     const reply1 = 'Staging is healthy.\n\nOpen PRs:\n- #42 ready for review';
     const stopOk = await stopVoiceReply({
       env: hookEnv,
@@ -385,31 +371,26 @@ async function main() {
       return reply === reply1;
     }, { label: 'reply bubble in #typedThread' });
 
-    // Verify cursor polling (?since=) is used
     const sincePolls = observedRequests.filter(r => r.method === 'GET' && r.url.startsWith(`${origin}/api/inbox?since=`));
     assert.ok(sincePolls.length >= 1, 'dashboard must poll /api/inbox?since=');
 
-    // Take screenshot while answered thread is visible
     mkdirSync(outDir, { recursive: true });
     const shot = await cdp.send('Page.captureScreenshot', { format: 'png' });
     const screenshotPath = path.join(outDir, 'e2e-screenshot.png');
     writeFileSync(screenshotPath, Buffer.from(shot.data, 'base64'));
 
-    // Verify reply survives a page reload
     await cdp.send('Page.reload', { ignoreCache: true });
     await waitFor(async () => {
       const reply = await cdp.evalJs(`document.querySelector('#typedThread .typed-turn[data-id="${id1}"] .typed-reply')?.textContent || ''`);
       return reply === reply1;
     }, { label: 'reply survives reload' });
 
-    // Verify open page recovers across a server restart (new bootId -> reset snapshot) WITHOUT reloading
     const pageTokenBeforeRestart = await cdp.evalJs('window.__e2eNoReloadMarker = "alive"');
     assert.equal(pageTokenBeforeRestart, 'alive');
     const preRestartInboxCalls = observedRequests.filter(r => r.url.startsWith(`${origin}/api/inbox?since=`)).length;
     await stopServer(serverProc);
     serverProc = await startServer();
 
-    // Create a new message after restart via API (with real Sec-Fetch headers) so we can confirm the open page sees it via reset snapshot
     const afterRestartNonce = randomUUID();
     const afterRestartRes = await rawHttp(`${origin}/api/orch/message`, {
       method: 'POST',
@@ -425,7 +406,6 @@ async function main() {
     assert.equal(afterRestartRes.status, 202);
     const id2 = afterRestartRes.body.id;
 
-    // Wait for open page (without reloading!) to render id2
     await waitFor(async () => {
       const exists = await cdp.evalJs(`Boolean(document.querySelector('#typedThread .typed-turn[data-id="${id2}"]'))`);
       return exists === true;
@@ -439,8 +419,6 @@ async function main() {
       screenshotPath,
     };
 
-    // 5. Negative checks
-    // 5a. Forged Origin without Sec-Fetch headers -> 403
     const noSecFetch = await rawHttp(`${origin}/api/orch/message`, {
       method: 'POST',
       headers: { Origin: origin, 'Content-Type': 'application/json' },
@@ -449,7 +427,6 @@ async function main() {
     assert.equal(noSecFetch.status, 403);
     assert.equal(noSecFetch.body.error, 'fetch_metadata_rejected');
 
-    // 5b. Loopback request carrying Tailscale-User-Login -> 403 typed_tailnet_disabled
     const serveRes = await rawHttp(`${origin}/api/orch/message`, {
       method: 'POST',
       headers: {
@@ -466,7 +443,6 @@ async function main() {
     assert.equal(serveRes.status, 403);
     assert.equal(serveRes.body.error, 'typed_tailnet_disabled');
 
-    // 5c. Second typed message: ack with p-2, then untagged UserPromptSubmit with p-3 -> interrupted; following Stop records no answer
     await waitFor(() => readHcSends().some(s => s.text.includes(`[typed:${id2}]`)), { label: 'hc send for id2' });
     const send2 = readHcSends().find(s => s.text.includes(`[typed:${id2}]`)).text;
     const ack2 = await injectVoiceInbox({
@@ -476,7 +452,6 @@ async function main() {
     });
     assert.ok(ack2?.hookSpecificOutput?.additionalContext?.includes('Second typed message'));
 
-    // Untagged prompt with new prompt_id triggers S-A interrupted withdrawal
     await injectVoiceInbox({
       env: hookEnv,
       interactiveImpl: async () => process.pid,
@@ -485,7 +460,6 @@ async function main() {
     assert.equal(readInbox(stateDir).get(id2).state, 'withdrawn');
     assert.equal(readInbox(stateDir).get(id2).reason, 'interrupted');
 
-    // Following Stop records no answer
     const stopAfterInterrupt = await stopVoiceReply({
       env: hookEnv,
       interactiveImpl: async () => process.pid,
@@ -494,13 +468,11 @@ async function main() {
     assert.equal(stopAfterInterrupt, false);
     assert.equal(readInbox(stateDir).get(id2).state, 'withdrawn');
 
-    // Dashboard displays interrupted, resend
     await waitFor(async () => {
       const note = await cdp.evalJs(`document.querySelector('#typedThread .typed-turn[data-id="${id2}"] .typed-note')?.textContent || ''`);
       return note === 'interrupted, resend';
     }, { label: 'interrupted, resend in dashboard' });
 
-    // Re-acking an interrupted typed prompt blocks fail-closed (r3 #2)
     const blockedReack = await injectVoiceInbox({
       env: hookEnv,
       interactiveImpl: async () => process.pid,
@@ -508,7 +480,6 @@ async function main() {
     });
     assert.equal(blockedReack?.decision, 'block');
 
-    // 5d. Canvas action containing [typed: -> 400
     const canvasToken = readFileSync(path.join(stateDir, 'canvas-token'), 'utf8').trim();
     const renderRes = await rawHttp(`${origin}/internal/canvas/render`, {
       method: 'POST',
@@ -523,7 +494,6 @@ async function main() {
     });
     assert.equal(badCanvasAction.status, 400);
 
-    // 5d2. Forged voice-hook reminder / authority markers -> 400 (B1 & B1-r2: ASCII, CGJ, [voice-escalation:)
     const typedProbeHeaders = {
       Origin: origin,
       'Content-Type': 'application/json',
@@ -552,7 +522,6 @@ async function main() {
     });
     assert.equal(forgedEscalation.status, 400);
 
-    // 5e. Stop before ack (third typed entry still 'delivered') records no answer
     const nonce3 = randomUUID();
     const res3 = await rawHttp(`${origin}/api/orch/message`, {
       method: 'POST',
@@ -576,7 +545,6 @@ async function main() {
     assert.equal(stopUnacked, false);
     assert.equal(readInbox(stateDir).get(id3).state, 'delivered');
 
-    // 5f. Replayed nonce creates no duplicate
     const replay3 = await rawHttp(`${origin}/api/orch/message`, {
       method: 'POST',
       headers: {
@@ -592,7 +560,6 @@ async function main() {
     assert.equal(replay3.body.id, id3);
     assert.equal(replay3.body.duplicate, true);
 
-    // 5g. Inbox ends with exactly the 3 expected entries
     const finalInbox = readInbox(stateDir);
     assert.equal(finalInbox.size, 3);
     assert.equal(finalInbox.get(id1).state, 'answered');

@@ -1,6 +1,3 @@
-// Monitoring coverage: enumerate instrumentable points from source, compare them with
-// observability/instrumentation.json, and prove every `covered` entry emits through an
-// in-memory OTLP/HTTP receiver. Offline: loopback only, no collector or live service.
 import net from 'node:net';
 import { createJsonlLogger } from '../voice/src/log.mjs';
 import { ORCH_SIGNALS } from '../orch-telemetry/src/telemetry.mjs';
@@ -187,10 +184,7 @@ function stripTypeDeclarations(src) {
   return out.join('\n');
 }
 
-// --- Enumeration -----------------------------------------------------------------
 
-// HTTP routes are declared by the server's method map, hook allowlist, method
-// guards and session regex. Canvas delegates have their own operation map.
 /** @param {string} src @returns {{ method: string, route: string }[]} */
 export function enumerateCanvasRoutes(src) {
   const result = new Map();
@@ -275,8 +269,6 @@ export function enumerateTransportPhases(src) {
   return [...new Set([...src.matchAll(/this\.progress\([^,]+,\s*'([a-z_]+)'/g)].map(m => m[1]))].sort();
 }
 
-// Structured lifecycle events: every string literal in the first argument of
-// record(...)/this.record(...) plus `event: '...'` properties.
 /** @param {string} src @returns {string[]} */
 export function enumerateEvents(src) {
   const code = stripTypeDeclarations(src);
@@ -322,8 +314,6 @@ export function resolvePython(env = process.env) {
   throw new Error('Python 3.11+ required for executor enumeration; set PYTHON=/absolute/path/to/python');
 }
 
-// Executor phases come from the real classes, not text: run state values, the
-// abstract transport API, and the quarantine's public methods.
 /** @param {string} [python] @returns {ExecutorPoints} */
 export function enumerateExecutor(python = resolvePython()) {
   const script = `import sys, json, inspect
@@ -460,7 +450,6 @@ export function enumerateAll({ executor = enumerateExecutor(), sources = {} } = 
   return points;
 }
 
-// --- Manifest checks ----------------------------------------------------------------
 
 const SIGNAL_TYPES = new Set(['span', 'counter', 'log']);
 const signalName = /^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$/;
@@ -510,8 +499,6 @@ export function checkCompleteness(points, manifest) {
   return errors;
 }
 
-// A covered entry may not become pending or disappear while its code still exists,
-// unless the change is acknowledged in allowed_downgrades with a reason.
 /** @param {Manifest | null} base @param {Manifest} current @param {Point[]} points @returns {string[]} */
 export function checkDowngrades(base, current, points) {
   if (!base) return [];
@@ -533,10 +520,6 @@ const runGit = args => execFileSync('git', args, { cwd: repoRoot, encoding: 'utf
 const ZERO_REF = '0'.repeat(40);
 
 /**
- * Baseline for the downgrade ratchet. Fails closed: an explicit MONITORING_BASE_REF
- * must resolve to a commit, and a manifest present at the base must be valid JSON.
- * Skips only for the exact all-zero ref (initial push), a valid base without the
- * manifest (first addition), or an unset ref when no default base branch exists.
  * @param {NodeJS.ProcessEnv} [env]
  * @param {(args: string[]) => string} [git]
  * @returns {{ ref: string | null, manifest: Manifest | null, note: string }}
@@ -568,7 +551,6 @@ export function loadBaseManifest(env = process.env, git = runGit) {
   return { ref, manifest, note: `ratchet against ${ref}` };
 }
 
-// --- In-memory OTLP/HTTP receiver and covered scenarios -------------------------------
 
 /** @param {string} signal @param {any} body @returns {[string, string | undefined, any][]} */
 function namesFrom(signal, body) {
@@ -601,7 +583,6 @@ export async function startReceiver() {
     close: () => new Promise(resolve => { server.closeAllConnections(); server.close(() => resolve()); }) };
 }
 
-// These scenarios drive production paths; only external IO and clocks are fake.
 async function escalationWatchdogScenario(env) {
   const telemetry = createTelemetry({ env });
   let now = 0;
@@ -729,7 +710,6 @@ async function hookScenario(env, mode) {
     socket.emit({ type: 'session.delegation.created', offset_ms: 1000, delegation: { id: 'fake-delegation', target: 'client' } });
     if (mode === 'unacked') {
       await waitFor(() => logs.some(row => row.event === 'inbox.socket_unacked'));
-      // A second request proves the production breaker's OPEN transition and counter.
       socket.emit({ type: 'session.input_transcript.delta', start_ms: 3000, end_ms: 3000, delta: 'Second fake request.' });
       socket.emit({ type: 'session.delegation.created', offset_ms: 3000, delegation: { id: 'fake-second', target: 'client' } });
       await waitFor(() => logs.some(row => row.event === 'inbox.socket_circuit_open'));
@@ -889,7 +869,7 @@ async function socketRecoveryScenario(env) {
     const pending = queue.poll(); await new Promise(resolve => setImmediate(resolve));
     now += DEFAULT_SETTINGS.requestTimeoutMs; assert.ok(timer); timer(); await pending;
     queue.breaker.recordUnacked();
-    queue.ack('recovery', identity); // Production late-ack path closes the open breaker.
+    queue.ack('recovery', identity);
     now++; queue.onTargetStop(identity.terminalId, now); now += 5000; timer();
     await telemetry.flush();
     return async () => { queue.close(); await telemetry.close(); rmSync(stateDir, { recursive: true, force: true }); };
@@ -1049,7 +1029,6 @@ async function sessionLifecycleScenario(env) {
     server.listen(0, '127.0.0.1'); await once(server, 'listening');
     const port = /** @type {import('node:net').AddressInfo} */ (server.address()).port;
     const origin = `http://127.0.0.1:${port}`;
-    // Session 1: open, heartbeat, sideband parse error, hook state transition, clean close, usage, prune.
     const created1 = await fetch(`${origin}/api/session`, { method: 'POST', headers: { Origin: origin }, body: JSON.stringify({ sdp: 'v=0\r\ns=fake-offer\r\n' }) });
     assert.equal(created1.status, 201); await created1.arrayBuffer();
     await new Promise(resolve => setTimeout(resolve, 60));
@@ -1062,7 +1041,6 @@ async function sessionLifecycleScenario(env) {
       body: JSON.stringify({ ...identity, hookEvent: 'Stop' }) })).arrayBuffer();
     await (await fetch(`${origin}/api/history`)).arrayBuffer();
     await (await fetch(`${origin}/api/todoit`)).arrayBuffer();
-    // Non-200 checks for quiet routes so every route emits http.request cleanly.
     for (const quietPath of ['/', '/api/inbox', '/api/assets/version', '/api/assets/events']) {
       const resp = await fetch(`${origin}${quietPath}`, { method: 'POST', headers: { Origin: origin } });
       assert.equal(resp.status, 405); await resp.arrayBuffer();
@@ -1073,7 +1051,6 @@ async function sessionLifecycleScenario(env) {
     assert.equal(closed1.status, 200); await closed1.arrayBuffer();
     await new Promise(resolve => setTimeout(resolve, 50));
 
-    // Session 2: sideband error + unconfirmed close.
     autoClose = false;
     const created2 = await fetch(`${origin}/api/session`, { method: 'POST', headers: { Origin: origin }, body: JSON.stringify({ sdp: 'v=0\r\ns=fake-offer\r\n' }) });
     assert.equal(created2.status, 201); await created2.arrayBuffer();
@@ -1105,12 +1082,10 @@ async function bridgeEventsScenario(env) {
     },
   }));
   const runZeroTimers = () => { while (dueTimers.length) dueTimers.shift()(); };
-  // transcript_rejected + empty_transcript + transcript_stalled (fires on 3rd empty delegation)
   bridge.onSidebandEvent({ type: 'session.input_transcript.delta', event_id: 'bad-ts', start_ms: -1, end_ms: 10, delta: 'bad' });
   bridge.dispatch({ delegationId: 'd-empty-1', offsetMs: 0, afterMs: -Infinity, settings: DEFAULT_SETTINGS });
   bridge.dispatch({ delegationId: 'd-empty-2', offsetMs: 100, afterMs: -Infinity, settings: DEFAULT_SETTINGS });
   bridge.dispatch({ delegationId: 'd-empty-3', offsetMs: 150, afterMs: -Infinity, settings: DEFAULT_SETTINGS });
-  // delegation_received -> sent, busy, blocked, pending_write_failed, follow_up_queued, hook_rejected, withdrawn, pending_clear_failed, sideband_send_failed
   bridge.onSidebandEvent({ type: 'session.input_transcript.delta', event_id: 'u1', start_ms: 100, end_ms: 200, delta: 'Check build status.' });
   bridge.onSidebandEvent({ type: 'session.delegation.created', event_id: 'del1', offset_ms: 200, delegation: { id: 'del1', target: 'client' } });
   runZeroTimers();
@@ -1125,7 +1100,6 @@ async function bridgeEventsScenario(env) {
   throwSideband = true;
   bridge.emit('session.thinking.append', null, 'Synthetic ping');
   throwSideband = false;
-  // question.completed
   bridge.questions.start({ sessionId: 's', terminalId: 't', interactivePid: 42, toolUseId: 'tu1', questionsHash: 'a'.repeat(64), voiceRequestId: 'v-q1' },
     [{ header: 'Deploy', question: 'Ship now?', options: [{ label: 'Yes', description: 'Go' }, { label: 'No', description: 'Hold' }] }], 10_000);
   bridge.questions.cancel('declined');
@@ -1164,18 +1138,16 @@ async function inboxTransportScenario(env) {
   try {
     const id = 'v-inbox-1';
     inbox.create({ id, sessionId: 'call', targetName: 'orch', transcript: 'Fake request' });
-    await delivery.poll(); // busy -> transport.busy + inbox.delivery.requeued
-    await delivery.poll(); // blocked -> transport.blocked + inbox.delivery.requeued
-    await delivery.poll(); // sent -> transport.sending + transport.sent + inbox.delivered + orch.delivery
+    await delivery.poll();
+    await delivery.poll();
+    await delivery.poll();
     inbox.ack(id, { sessionId: 'orch-s', terminalId: 'orch', interactivePid: 42 });
     inbox.answer(id, { replyText: 'Done', spokenText: 'Done' });
-    // Second request: unconfirmed -> withdrawn
     inbox.create({ id: 'v-inbox-2', sessionId: 'call', targetName: 'orch', transcript: 'Timeout request' });
     const unconfirmedPoll = delivery.poll();
     await new Promise(resolve => setTimeout(resolve, 25));
     if (timerFn) timerFn();
     await unconfirmedPoll;
-    // Third request: expired
     inbox.create({ id: 'v-inbox-3', sessionId: 'call', targetName: 'orch', transcript: 'Expire request' });
     now += DEFAULT_SETTINGS.pendingTtlMs + 1;
     inbox.expire();
@@ -1219,12 +1191,10 @@ async function settingsCanvasHooksScenario(env) {
     const port = /** @type {import('node:net').AddressInfo} */ (server.address()).port;
     const actionPort = /** @type {import('node:net').AddressInfo} */ (actionServer.address()).port;
     const origin = `http://127.0.0.1:${port}`;
-    // Settings changed + rejected
     assert.equal((await fetch(`${origin}/api/settings`, { method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json' },
       body: JSON.stringify({ answerTimeoutMs: 65_000 }) })).status, 200);
     assert.equal((await fetch(`${origin}/api/settings`, { method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json' },
       body: JSON.stringify({ answerTimeoutMs: -1 }) })).status, 400);
-    // Canvas routes and their real lifecycle events
     const hAuth = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
     assert.equal((await fetch(`${origin}/internal/canvas/render`, { method: 'POST', headers: hAuth,
       body: JSON.stringify({ id: 'mon-c1', title: 'Monitor', html: '<input class="pg-r" type="radio">',
@@ -1265,7 +1235,6 @@ async function settingsCanvasHooksScenario(env) {
     });
     assert.equal((await fetch(`${origin}/internal/canvas/close`, { method: 'POST', headers: hAuth,
       body: JSON.stringify({ id: 'mon-c1' }) })).status, 200);
-    // Question endpoints + voiceAsk hook + injectVoiceInbox hook
     const qInput = { session_id: identity.sessionId, hook_event_name: 'PreToolUse', tool_name: 'AskUserQuestion', tool_use_id: 'tu-mon',
       tool_input: { questions: [{ header: 'Ship', question: 'Deploy now?', multiSelect: false, options: [{ label: 'Yes', description: 'Go' }, { label: 'No', description: 'Hold' }] }] } };
     await voiceAsk({ input: qInput, env: { ...env, VOICE_STATE_DIR: stateDir, PORT: String(port) }, identityImpl: async () => identity });
@@ -1382,7 +1351,6 @@ async function clientEventScenario(env) {
   } catch (error) { await cleanup(); throw error; }
 }
 
-// Each scenario drives real code with the given environment.
 /** @type {Record<string, (env: NodeJS.ProcessEnv) => void | (() => void | Promise<unknown>) | Promise<void | (() => void | Promise<unknown>)>>} */
 export const scenarios = {
   'voice-jsonl-log': async env => {

@@ -28,7 +28,6 @@ export function readInbox(stateDir) {
   const content = loadPrivateFile(file, { exactMode: 0o600, requireOwner: true });
   const entries = new Map();
   const lines = content.split('\n');
-  // Appends always end in a newline. An interrupted last write is discarded.
   lines.pop();
   for (const line of lines) {
     if (!line) continue;
@@ -67,14 +66,13 @@ export class VoiceInbox {
     const { stateDir } = this;
     try { this.entries = readInbox(stateDir); }
     catch (error) {
-      // Only a genuinely absent file starts an empty inbox; unsafe files fail closed.
       try { const fd = openSync(this.file, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600); closeSync(fd); }
       catch { throw error; }
       this.entries = new Map();
     }
     this.sequence = Math.max(0, ...[...this.entries.values()].map(entry => entry.seq));
     this.entryChangeSeq = new Map([...this.entries.keys()].map(id => [id, this.changeSeq]));
-    this.compact(); // Also repairs a torn trailing append before any new writes.
+    this.compact();
   }
 
   append(event) {

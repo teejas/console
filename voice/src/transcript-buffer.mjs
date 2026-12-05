@@ -52,7 +52,6 @@ export class TranscriptBuffer {
       : event?.type === 'session.output_transcript.delta' ? 'assistant' : null;
     if (!role || typeof event.delta !== 'string' || !Number.isFinite(event.start_ms)
         || !Number.isFinite(event.end_ms) || event.start_ms < 0 || event.end_ms < event.start_ms) return reject('invalid');
-    // Compare with session elapsed time, never with a potentially bad event.
     if (event.end_ms > ceilingMs) return reject('ceiling');
     const id = event.event_id;
     if (typeof id === 'string' && id) {
@@ -60,7 +59,6 @@ export class TranscriptBuffer {
       this.#seenIds.add(id);
       if (this.#seenIds.size > 2000) this.#seenIds.delete(this.#seenIds.values().next().value);
     }
-    // Use the greatest event timestamp, so late arrivals cannot rewind retention.
     this.#latestMs = Math.max(this.#latestMs ?? event.end_ms, event.end_ms);
     const cutoff = this.#latestMs - this.maxWindowMs;
     this.#segments = this.#segments.filter(segment => segment.endMs >= cutoff);
@@ -87,10 +85,6 @@ export class TranscriptBuffer {
     const lastByRole = new Map();
     for (const segment of segments) {
       const previous = lastByRole.get(segment.role);
-      // Same-start adjacent deltas share an utterance. Per-delta timestamps can
-      // continue unfinished speech across a backchannel within 1.5 s; a larger
-      // gap or completed sentence with a new start begins a fresh turn. M4b-5
-      // must confirm this heuristic against captured transcript timestamps.
       const sameTimestamp = previous?.lastStartMs === segment.startMs;
       const sameStart = previous === turns.at(-1) && sameTimestamp;
       if (previous && segment.startMs - previous.endMs <= 1500
@@ -102,9 +96,6 @@ export class TranscriptBuffer {
         turns.push(turn); lastByRole.set(segment.role, turn);
       }
     }
-    // Find turns before applying the consumed boundary, so a late tail brings
-    // its complete user turn with it. A delivered boundary replaces look-back;
-    // the first request defaults to the whole retained buffer.
     const isNew = segment => segment.startMs > afterMs
       && (Number.isFinite(afterMs) || segment.startMs >= offsetMs - lookbackMs);
     const candidates = turns.filter(turn => turn.role === 'user' && turn.segments.some(isNew));
@@ -120,7 +111,6 @@ export class TranscriptBuffer {
         if (tokens.length && tokens.filter(token => outputTokens.has(token)).length / tokens.length >= 0.5) echoed.add(turn);
       }
     }
-    // Drop the whole utterance, never an echoed prefix with an actionable tail.
     const userTurns = candidates.filter(turn => !echoed.has(turn));
     const firstUser = userTurns[0];
     const selectedUserTurns = new Set(userTurns);
@@ -137,8 +127,6 @@ export class TranscriptBuffer {
     }).sort((a, b) => a.startMs - b.startMs || a.seq - b.seq);
     const selected = dialogue.flatMap(turn => turn.segments).sort((a, b) => a.endMs - b.endMs);
     const promptTurns = dialogue.map(turn => ({ role: turn.role, text: turn.text }));
-    // Classification uses only new speech; rewound context must not conceal a
-    // withdrawal or turn filler into a repeated request.
     const newUserTexts = userTurns.map(turn => canonicalCommands.get(turn) ?? segmentText(turn.segments.filter(isNew)));
     const latestUserTurn = userTurns.at(-1);
     const latestUserText = latestUserTurn ? (canonicalCommands.get(latestUserTurn) ?? latestUserTurn.text) : '';

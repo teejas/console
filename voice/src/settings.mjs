@@ -4,8 +4,6 @@ import { loadPrivateFile } from './config.mjs';
 import { ensureStateDirectory, writePrivateJson } from './private-state.ts';
 import { DEFAULT_SETTINGS, SETTINGS_RANGES, SettingsValidationError, validateSettings } from './settings-schema.ts';
 
-// One-shot readers use defaults on missing/invalid files. A running store can
-// retain its last good snapshot and report why a reload was rejected.
 export function readSettingsFile(file, { previous = DEFAULT_SETTINGS, defaults = DEFAULT_SETTINGS, onRejected = () => {} } = {}) {
   try {
     try { lstatSync(file); }
@@ -31,7 +29,6 @@ export class VoiceSettings {
   describe() { return { values: this.values, defaults: this.defaults, ranges: SETTINGS_RANGES }; }
 
   reportRejected(source, error) {
-    // Fixed reasons and schema keys only: never log file contents or paths.
     const reason = error instanceof SettingsValidationError ? 'validation' : error instanceof SyntaxError ? 'invalid_json' : 'unsafe_or_unreadable_file';
     this.log({ event: 'settings.rejected', source, reason,
       ...(error instanceof SettingsValidationError ? { errors: Object.fromEntries(
@@ -58,7 +55,6 @@ export class VoiceSettings {
     let next;
     try { next = validateSettings(patch, this.values); }
     catch (error) { this.reportRejected('api', error); throw error; }
-    // Publish only after a successful atomic, private write.
     writePrivateJson(this.file, next);
     this.swap(next, 'api'); this.startWatching();
     return this.describe();
@@ -68,7 +64,6 @@ export class VoiceSettings {
     if (this.closed || this.watcher) return;
     clearTimeout(this.retryTimer);
     try {
-      // Directory watching survives atomic saves and deletion/recreation.
       this.watcher = watch(path.dirname(this.file), { persistent: false }, (_event, name) => {
         if (name != null && name.toString() !== path.basename(this.file)) return;
         clearTimeout(this.timer);
@@ -76,7 +71,6 @@ export class VoiceSettings {
         this.timer.unref?.();
       });
       this.watcher.on('error', () => { this.watcher?.close(); this.watcher = null; this.startWatching(); });
-      // Catch a save made while the directory was missing or the watch was down.
       this.reload();
     } catch {
       this.retryTimer = setTimeout(() => this.startWatching(), 1000);

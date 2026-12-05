@@ -1,4 +1,3 @@
-"""POC wire validation and viewer projection; no AWS imports or I/O on import."""
 from __future__ import annotations
 
 import base64
@@ -89,7 +88,6 @@ def cloud_task(value):
 
 
 def cloud_wire_task(task):
-    """Project the control-plane task onto the deployed v4 worker contract."""
     if getattr(task, 'no_worktree', False):
         raise ExecutorError('CLOUD_WORKTREE_REQUIRED')
     task = cloud_task(task.to_dict())
@@ -110,7 +108,6 @@ def viewer_event(value):
         safe['tool_name'] = tool if isinstance(tool, str) and tool in TOOLS else 'unknown'
     for key in COUNTS:
         number = value.get(key)
-        # Do not call arbitrary __int__ or echo arbitrary strings or huge ints.
         if type(number) is int and 0 <= number <= 2**63 - 1:
             safe[key] = number
         elif type(number) is float and 0 <= number <= 2**63 - 1:
@@ -134,16 +131,11 @@ def save_artifacts(out, task, event):
     if len(patch) != result.patch_bytes or hashlib.sha256(patch).hexdigest() != result.patch_sha256:
         raise ExecutorError('PATCH_HASH_MISMATCH')
     private_write(out / 'report.md', report); private_write(out / 'changes.patch', patch)
-    atomic_json(out / 'result.json', result.to_dict())  # Completion marker is last.
+    atomic_json(out / 'result.json', result.to_dict())
     return result
 
 
 def summary_reader(report, result):
-    """No-tools, fixed-schema reader. Worker prose is deliberately not interpreted.
-
-    Tests claimed by a worker remain unverified. File changes are reviewed in the
-    quarantine, not inferred from untrusted prose. No raw text crosses this gate.
-    """
     if len(report) > MAX_REPORT:
         raise ExecutorError('ARTIFACT_TOO_LARGE')
     return {'status': result.status, 'files_changed': [], 'tests_run': 'not_verified',

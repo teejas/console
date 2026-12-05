@@ -15,7 +15,6 @@ import { CANVAS_ACTION_ID_RE } from '../../voice/src/canvas-actions.mjs';
 
 export const noopTelemetry = { log() {}, count() {}, span() {} };
 const reportStat = file => { try { const s = statSync(file); return s.isFile() && s.size > 0 ? s.mtimeMs : 0; } catch { return 0; } };
-// Bound filesystem work; never follow symlinks or descend into dependency trees.
 export function worktreeStamp(root) {
   if (!root) return 0;
   let latest = 0, remaining = 2000;
@@ -29,7 +28,7 @@ export function worktreeStamp(root) {
         if (entry.isDirectory()) walk(file, depth + 1);
         else latest = Math.max(latest, statSync(file).mtimeMs);
       }
-    } catch { /* A disappearing worktree is handled by its terminal state. */ }
+    } catch {}
   };
   walk(root, 0); return latest;
 }
@@ -45,7 +44,6 @@ export class HcWatcher {
   constructor({ store, router, now = Date.now, readScreen = async () => '', telemetry = noopTelemetry, receiptLog = undefined,
     persistState = writePrivateJson, notifyCanvasStatus = async () => {}, canvasCallbackPort = undefined,
     canvasStateLog = event => process.stderr.write(`${JSON.stringify({ event })}\n`),
-    // Safe NB1 default until a harness has passed the trusted no-prompt probe.
     startupWithoutTask = [], retryMode = 'B', sendIdle = null, readOrch = null, modeAValidated = false, modeAStillValid = () => modeAValidated }) {
     if (retryMode === 'A' && (!modeAValidated || !sendIdle || !readOrch)) throw new Error('mode_a_requires_probe');
     this.store = store; this.router = router; this.now = now; this.readScreen = readScreen; this.telemetry = telemetry; this.receiptLog = receiptLog; this.persistState = persistState; this.notifyCanvasStatus = notifyCanvasStatus; this.canvasCallbackPort = canvasCallbackPort; this.canvasStateLog = canvasStateLog; this.startupWithoutTask = startupWithoutTask; this.retryMode = retryMode; this.sendIdle = sendIdle; this.readOrch = readOrch; this.modeAStillValid = modeAStillValid;
@@ -64,7 +62,6 @@ export class HcWatcher {
       this.lastSaved = serialized;
     }
     this.saved = next;
-    // The durable item is accepted even if a flag write fails; the next tick retries it.
     try { this.syncFlag(); } catch { this.safeLog('spool.flag_failed'); }
   }
   save() { this.commitSaved(this.saved); }
@@ -97,7 +94,6 @@ export class HcWatcher {
   disconnect() { this.connected = false; }
   snapshot(rows) {
     const next = new Map(rows.map(row => [row.address, row]));
-    // Authoritative snapshots also acknowledge removed terminals, even after restart.
     for (const task of this.store.list()) {
       if (!task.closed && ((!next.has(task.terminal) && !task.terminal.includes('/')) || (next.has(task.terminal) && next.get(task.terminal).state !== 'live'))) {
         this.ack(task.id, 'terminal_closed', true);
@@ -116,7 +112,6 @@ export class HcWatcher {
       if (row.state !== 'live' || !MANAGED_ROLES.includes(row.labels?.role)) continue;
       let worker = this.workers.get(row.address);
       if (!worker) {
-        // NB5: startup begins when the managed role label first lands.
         worker = { row, firstSeenAtMs: this.now(), seenKnownState: false, lastChangeMs: this.now(),
           lastPollMs: -Infinity, hash: null, turn: row.turn, block: this.saved.episodes[row.address] ?? null };
         this.workers.set(row.address, worker);
@@ -127,7 +122,6 @@ export class HcWatcher {
         if (task && (worker.previousState !== 'working' || task.lastWorkObservedAtMs == null)) {
           this.store.update(task.id, current => {
             current.lastWorkStartMs = this.now();
-            // Registration's initial timestamp is not evidence that work ran.
             current.lastWorkObservedAtMs = current.lastWorkStartMs;
           });
         }
@@ -273,7 +267,6 @@ export class HcWatcher {
     return { ok: true, found: false, actionId };
   }
   claim() {
-    // Lease both kinds durably; Mode A leaves worker reports for its existing sender.
     const next = structuredClone(this.saved), events = pruneCanvasState(next, this.now());
     const items = next.spool.filter(item => (this.retryMode === 'B' || spoolKind(item) === 'canvas_action')
       && (!item.leaseUntilMs || item.leaseUntilMs <= this.now())).slice(0, 10);
@@ -381,7 +374,7 @@ export class HcWatcher {
         if (worker.block?.immediate && ['trust_prompt', 'confirm_prompt'].includes(worker.block.kind)
             && row.status?.state !== 'blocked' && !matched && hash !== worker.block.hash) worker.block = null;
         if (worker.block && !['unknown', 'blocked'].includes(stateOf(row)) && hash !== worker.block.hash) worker.block = null;
-      } catch { /* Screen read errors never become screen contents or alerts. */ }
+      } catch {}
     }
     if (row.status?.state === 'blocked') worker.block ??= { since: this.now(), kind: ['permission', 'question', 'auth'].includes(row.status.kind)
       ? row.status.kind : 'permission', immediate: false, hash: worker.hash };
@@ -406,7 +399,6 @@ export class HcWatcher {
       if (!this.saved.spool.some(current => spoolKind(current) === 'worker_report' && current.taskId === item.taskId)) continue;
       try { await this.sendIdle(item.message); this.ack(item.taskId, 'hc_send_delivered'); }
       catch {
-        // Canvas transactions can replace saved while a worker send is awaiting I/O.
         const current = this.saved.spool.find(entry => spoolKind(entry) === 'worker_report' && entry.taskId === item.taskId);
         if (!current) continue;
         current.nextAttemptMs = this.now() + [10_000, 30_000, 60_000][Math.min(current.attempts++, 2)]; this.save();
@@ -423,7 +415,6 @@ export class HcWatcher {
     });
     this.scanReports();
     const desired = [];
-    // Two reads at a time; each injected production read has a bounded timeout.
     const workers = [...this.workers.values()];
     for (let i = 0; i < workers.length; i += 2) desired.push(...(await Promise.all(workers.slice(i, i + 2).map(worker => this.pollWorker(worker)))).flat());
     const orch = this.orch();

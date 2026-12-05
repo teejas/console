@@ -3,8 +3,6 @@ import { DEFAULT_SETTINGS } from './settings-schema.ts';
 const base64Pattern = /^[A-Za-z0-9+/]+={0,2}$/;
 
 /**
- * Compute normalized PCM16LE RMS in [0, 1] from a base64 audio frame.
- * Malformed or empty inputs fail safe to 0. Retains no audio bytes.
  * @param {unknown} base64
  * @returns {number}
  */
@@ -23,11 +21,6 @@ export function pcm16Rms(base64) {
   return Math.sqrt(sumSq / samples);
 }
 
-/**
- * Server-side conversational floor detector.
- * Tracks user and assistant speech via audio RMS, transcript deltas,
- * mute state, and pending delegations to compute safe idle windows.
- */
 export class FloorGate {
   /**
    * @param {{
@@ -86,7 +79,6 @@ export class FloorGate {
    */
   onAudioActivity({ role, active, rms } = {}) {
     if (role !== 'user' && role !== 'assistant') return { role: null, active: false, changed: false };
-    // Reflected input_audio.append is pre-mute on GPT-Live; ignore user energy while muted.
     if (role === 'user' && this.inputMuted) return { role, active: false, changed: false };
     const t = this.now();
     if (typeof rms === 'number' && Number.isFinite(rms)) {
@@ -171,7 +163,7 @@ export class FloorGate {
     return this.assistantAudioActive || t < this.assistantHangUntilMs;
   }
 
-  /** The blocker with the longest remaining hold-off; ties prefer the user. @param {number} [t] */
+  /** @param {number} [t] */
   blockReason(t = this.now()) {
     if (this.hasPendingDelegation()) return 'pending_delegation';
     const userHoldOff = this.inputMuted ? this.pttUserHoldOffMs : this.userHoldOffMs;

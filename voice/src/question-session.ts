@@ -134,7 +134,6 @@ export function validQuestions(questions: unknown): questions is [QuestionItem] 
     return Boolean(opt && typeof opt.label === 'string' && opt.label.trim() && opt.label.length <= 80
       && typeof opt.description === 'string' && opt.description.length <= 1000);
   })) return false;
-  // A redacted or normalized collision cannot be distinguished in the read-back.
   const labels = q.options.map(o => normalized(spoken(o.label)));
   return labels.every(Boolean) && new Set(labels).size === q.options.length;
 }
@@ -161,8 +160,6 @@ export function matchOption(text: string, options: readonly QuestionOption[]): Q
     ? { kind: 'option', index: scores[0].index } : { kind: 'ambiguous' };
 }
 
-// One question per live voice session. Input and audio timestamps share the
-// session clock. No model output, HTTP answer body, or permission event selects.
 export class QuestionSession {
   now: () => number;
   setTimer: (fn: () => void, ms: number) => QuestionTimerHandle;
@@ -224,8 +221,6 @@ export class QuestionSession {
       if (q.turn) { q.turn.startMs = Math.min(q.turn.startMs, start); this.scheduleTurn(q); }
     }
     if (sample.role !== 'assistant' || q.phase !== 'reading') return;
-    // Without a timestamped audio frame after emission, transcript text alone
-    // can never open confirmation. Require audio through the read-back's end.
     if (Number.isFinite(sample.startMs) && Number.isFinite(sample.endMs)
         && sample.startMs! >= (q.emittedAtMs ?? 0) - this.sessionStartMs && sample.endMs! >= sample.startMs!) {
       q.audioSeen ||= sample.active === true || (sample.rms ?? 0) >= (this.floor.assistantRmsThreshold ?? 0);
@@ -279,8 +274,6 @@ export class QuestionSession {
       else this.finish(q, 'ambiguous');
       return;
     }
-    // Capture phase at utterance start, and re-check all later audio before
-    // accepting a settled turn. A pre-read-back or overlapping yes is inert.
     const endMs = Math.max(q.audioEndMs ?? Infinity, q.textEndMs ?? Infinity);
     if (turn.phase !== 'reading' || q.phase !== 'reading' || !q.audioSeen
         || turn.startMs <= endMs || this.now() < this.sessionStartMs + endMs

@@ -27,9 +27,6 @@ export function readEscalations(stateDir) {
 export const STALE_LOCK_MS = 30_000;
 const lockOwnerSchema = z.object({ pid: z.number().int().positive(), acquiredAtMs: z.number().finite().nonnegative() }).strict();
 
-// Publish a directory which already contains its unique owner file. A release
-// or recovery removes only that owner's file; rmdir cannot remove a replacement
-// owner's nonempty directory. This also serializes competing stale recoveries.
 export function acquireEscalationLock(stateDir, now = Date.now(), { killImpl = process.kill,
   telemetry = createTelemetry(), log = (_event) => {} } = {}) {
   ensureStateDirectory(stateDir);
@@ -51,7 +48,6 @@ export function acquireEscalationLock(stateDir, now = Date.now(), { killImpl = p
       if (now - prior.acquiredAtMs <= STALE_LOCK_MS) throw new Error('escalation_lock_busy');
       try { killImpl(prior.pid, 0); throw new Error('escalation_lock_busy'); }
       catch (liveness) { if (liveness.code !== 'ESRCH') throw liveness; }
-      // Only the contender which removes this unique stale owner may recover.
       unlinkSync(path.join(lock, files[0]));
       try { rmdirSync(lock); } catch (replaced) {
         if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(replaced.code)) throw replaced;
@@ -78,8 +74,6 @@ export function acquireEscalationLock(stateDir, now = Date.now(), { killImpl = p
   };
 }
 
-// Sent provenance remains available for the full configurable update window;
-// its send-dedupe validity is still four hours.
 function change(stateDir, now, update, options) {
   const release = acquireEscalationLock(stateDir, now, options);
   try {
@@ -111,7 +105,6 @@ export function finishEscalation(stateDir, id, owner, sent, now = Date.now(), op
     return true;
   }, options);
 }
-// A fresh per-request snapshot shares the exact provenance predicate with auth checks.
 export function sentEscalations(stateDir, now = Date.now(), ttlMs = SENT_TTL_MS) {
   try {
     return readEscalations(stateDir).records.filter(record => record.status === 'sent'
@@ -122,7 +115,6 @@ export function wasEscalationSent(stateDir, id, now = Date.now(), ttlMs = SENT_T
   return sentEscalations(stateDir, now, ttlMs).some(record => record.id === id);
 }
 
-// Observational only: existing sent provenance is required; no inbox authority is granted.
 export function recordEscalationHandback(stateDir, id, now = Date.now(), ttlMs = SENT_TTL_MS, options = {}) {
   return change(stateDir, now, records => {
     const record = records.find(record => record.id === id && record.status === 'sent'

@@ -1,4 +1,3 @@
-// Check index contents without rewriting files or disturbing partial staging.
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
@@ -30,8 +29,6 @@ async function main() {
   try {
     for (const file of files) {
       const entry = git(['ls-files', '--stage', '-z', '--', file]);
-      // Submodules have no staged file body. Snapshot symlink text as a regular
-      // file so neither the linter nor the scanner follows an external target.
       const mode = entry.split(' ')[0];
       if (mode === '160000') continue;
       const content = run('git', ['show', `:${file}`], { encoding: null });
@@ -65,12 +62,11 @@ async function main() {
     }
     const scan = run('trufflehog', ['filesystem', snapshot, '--json', '--no-verification', '--no-update', '--fail', '--fail-on-scan-errors']);
     if (scan.status !== 0) {
-      // Never echo scanner output: it can contain the credential itself.
       for (const line of (scan.stdout || '').split('\n').filter(Boolean)) {
         try {
           const finding = JSON.parse(line).SourceMetadata?.Data?.Filesystem;
           if (finding?.file) console.error(`${path.relative(snapshot, finding.file)}:${finding.line ?? '?'}: possible secret`);
-        } catch { /* Ignore non-finding output; the scan still fails closed. */ }
+        } catch {}
       }
       throw new Error(scan.error?.code === 'ENOENT'
         ? 'TruffleHog is required on PATH for staged secret scanning.'

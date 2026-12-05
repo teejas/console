@@ -10,7 +10,6 @@ async function exists(file) {
   try { const stat = await lstat(file); if (!stat.isFile()) throw new Error('unsafe_install_target'); return true; }
   catch (error) { if (error.code === 'ENOENT') return false; throw error; }
 }
-// Operator-only installer. Never launches sessions or changes the voice server.
 export async function installSecretary({ project, stateDir, consoleRoot = checkout }) {
   if (![project, consoleRoot].every(value => typeof value === 'string' && path.isAbsolute(value))
       || !/^[A-Za-z0-9_./-]+$/.test(project)) throw new Error('invalid_install_path');
@@ -28,7 +27,6 @@ export async function installSecretary({ project, stateDir, consoleRoot = checko
   }
   if (stateDir !== undefined) settings.env.VOICE_STATE_DIR = stateDir;
   if (!path.isAbsolute(settings.env.VOICE_STATE_DIR) || settings.env.VOICE_STATE_DIR.startsWith('/path/to/')) throw new Error('state_directory_required');
-  // JSON round-trip keeps rendered paths as data, including quotes/backslashes.
   const render = value => value.replaceAll('/path/to/console', consoleRoot.replace(/\/$/, '')).replaceAll('/path/to/secretary', project);
   const commands = value => {
     if (typeof value === 'string') return render(value);
@@ -48,7 +46,6 @@ export async function installSecretary({ project, stateDir, consoleRoot = checko
     const wrapper = path.join(project, 'bin', command);
     files.set(wrapper, `#!/bin/sh\nexport VOICE_SECRETARY_TOOL_PATH=${quote(path.join(project, 'bin/secretary-tool'))}\nexec node ${quote(path.join(consoleRoot, 'voice/bin', command + '.mjs'))} "$@"\n`);
   }
-  // Check every destination before replacing any. Preserve reviewable backups.
   const present = new Map();
   for (const file of files.keys()) {
     present.set(file, await exists(file));

@@ -24,7 +24,6 @@ export function classifierRule(reason) {
   return 'other';
 }
 
-// Inspect only a literal command prefix. The message/body is never returned.
 export function failedSendTarget(input) {
   if (input?.tool_name !== 'Bash' || typeof input.tool_input?.command !== 'string') return undefined;
   const match = /^\s*(?:[^\s'";|&]+\/)?hc\s+send\s+(?:--json\s+)?([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)?)(?=\s|$)/.exec(input.tool_input.command);

@@ -31,8 +31,6 @@ export function computePanelLayout({ width, height, openCount, detachedCount = 0
   };
 }
 
-// Child views overlay the dashboard; opening, closing and dragging never change
-// the native window or the dashboard's content width.
 export function createCanvasWindowLayout({ parentWindow, applyLayout }) {
   return {
     update(options) {

@@ -153,7 +153,7 @@ export async function verifyCanvasWaitDeliveryPath({
       parsedAnySettings = true;
       const found = findPostToolUseCanvasHookCommand(parsedSettings);
       if (found) { hookCommand = found; break; }
-    } catch { /* Missing or unreadable layer; check remaining settings layers. */ }
+    } catch {}
   }
   if (!hookCommand) {
     return {
@@ -450,7 +450,6 @@ export async function runCanvasCli({
         stderr.write(`Error: delivery_unavailable${detail}\n`);
         return 1;
       }
-      // Verify matching game participation before entering wait (read-only list).
       const listRes = await fetchImpl(`${baseUrl}/internal/canvas`, {
         method: 'GET',
         headers: { Authorization: `Bearer ${token}` },

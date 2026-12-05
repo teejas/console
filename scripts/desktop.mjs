@@ -1,4 +1,3 @@
-// Runs desktop CI steps from the repo root. Skips only when desktop/ is absent.
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, rmSync } from 'node:fs';
 import path from 'node:path';
@@ -24,7 +23,6 @@ const steps = {
     run('make', ['test']);
   },
   'test-canvas'() {
-    // The voice half lives on the voice branch; skip that suite alone, never the desktop one.
     if (VOICE_CANVAS_SUITES.some(suite => existsSync(path.join(root, suite)))) return run('make', ['test-canvas']);
     console.log(`SKIP ${VOICE_CANVAS_SUITES[1]}: file absent; running desktop canvas suite only.`);
     run(process.execPath, ['--test', 'test/canvas.test.{mjs,ts}']);

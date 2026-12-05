@@ -1,12 +1,4 @@
 #!/usr/bin/env node
-// Real Chrome/CDP probe. Run against an isolated voice server, never the live port:
-// node scripts/e2e-connect.mjs --url http://127.0.0.1:4799 --output /tmp/connect.json
-// --port defaults to 4799; use --port 4797 for another isolated loopback instance.
-// Add --device non-default to exercise a named fake microphone on picker clients.
-// --trace off keeps only error/rejection listeners; --bind-timers yes is a diagnostic runtime repair.
-// Exit 0 requires exactly one POST, observed for three more seconds, and no page errors/rejections.
-// A session POST does not prove that a voice session opened.
-// Use a separate VOICE_STATE_DIR/settings file and a synthetic broker key on the test server.
 import { spawn } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';

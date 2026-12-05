@@ -8,7 +8,6 @@ import { test } from 'node:test';
 
 const script = fileURLToPath(new URL('./desktop.mjs', import.meta.url));
 
-// The helper finds the repo from its own location, so each fixture gets its own copy.
 function fixture(t, { desktop = true, packages = true, voiceCanvas = false, makeTest = 'exit 0' } = {}) {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'console-desktop-gate-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -24,7 +23,6 @@ function fixture(t, { desktop = true, packages = true, voiceCanvas = false, make
     if (packages) mkdirSync(path.join(dir, 'desktop/node_modules'));
   }
   if (voiceCanvas) write(voiceCanvas === true ? 'voice/test/canvas.test.mjs' : voiceCanvas, '');
-  // Drop the parent runner's context so the nested node --test prints its own report.
   const { NODE_TEST_CONTEXT, ...env } = process.env;
   return step => spawnSync(process.execPath, [path.join(dir, 'scripts/desktop.mjs'), step], { encoding: 'utf8', env });
 }
@@ -56,7 +54,6 @@ test('canvas runs the desktop suite alone and reports the skipped voice suite', 
   const result = fixture(t)('test-canvas');
   assert.equal(result.status, 0);
   assert.match(result.stdout, /SKIP voice\/test\/canvas\.test\.mjs: file absent/);
-  // Node 22 defaults to TAP; Node 26 defaults to the spec reporter.
   assert.match(result.stdout, /^(?:#|ℹ) pass 1$/m);
   assert.doesNotMatch(result.stdout, /MAKE-TEST-CANVAS/);
 });

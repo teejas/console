@@ -126,7 +126,6 @@ async function loadLocalAssets() {
   ]);
 }
 function respawnPttHelper() {
-  // Always clear any held/latched state before replacing the helper so no key sticks down.
   ptt?.handle('cancel');
   ptt?.handle('up');
   ptt?.reset();
@@ -422,8 +421,6 @@ if (!app.requestSingleInstanceLock()) {
       transparent: true, backgroundColor: '#00000000',
       titleBarStyle: 'hiddenInset',
     });
-    // BrowserWindow's primary renderer fills the native window independently
-    // of contentView. Own both views so the dashboard can keep its bounds.
     voiceView = new WebContentsView({
       webPreferences: {
         session: voiceSession,

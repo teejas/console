@@ -20,7 +20,6 @@ export function typedReminder(entry, eventName) {
   const reply = `\nReply normally in this turn's final message; no tag is needed.`;
   const quoted = ensureAsciiJsonString(typeof entry.transcript === 'string' ? entry.transcript : '');
   const full = `${header}AUTHORITATIVE TYPED MESSAGE (quoted JSON string literal; non-ASCII escaped):\n${quoted}${reply}`;
-  // Do not turn a truncated message into a different actionable request.
   const additionalContext = full.length < 10000 ? full
     : `${header}The typed message is too long to inject. Do not execute the request or use CLI output as a substitute. Ask the user to repeat it briefly.${reply}`;
   return { hookSpecificOutput: { hookEventName: eventName, additionalContext } };

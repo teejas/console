@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Generic private-launcher building block. This file is not installed or run.
 set -u
 if [ "$#" -eq 0 ]; then
   printf '%s\n' 'usage: run-with-telemetry.example.sh command [args...]' >&2

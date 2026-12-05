@@ -1,6 +1,5 @@
 import { validMicrophoneId } from './config.mjs';
 
-// Device labels/IDs are local renderer data, never command text or telemetry.
 export function sanitizeMicrophones(value) {
   if (!Array.isArray(value) || value.length > 64) return null;
   const seen = new Set();

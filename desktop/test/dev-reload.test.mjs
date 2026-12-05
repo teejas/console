@@ -121,7 +121,6 @@ test('updates defer while a call or PTT hold is active, notify user, and flush o
   assert.deepEqual(actions, []);
   assert.deepEqual(deferredEvents, [true]);
 
-  // Still busy: flush is a no-op and does not duplicate the notice.
   assert.equal(reloader.flush(), false);
   assert.deepEqual(actions, []);
   assert.deepEqual(deferredEvents, [true]);
@@ -166,7 +165,6 @@ test('helper respawn clears any active or held PTT state with cancel/up before s
   });
   reloader.recordChange('build/ptt-helper');
   assert.equal(respawnLog.length, 0, 'must wait while call/hold is active');
-  // Even after disconnecting, held state must clear before respawning without leaving a stuck key.
   connected = false;
   assert.equal(reloader.flush(), false, 'must wait while PTT held is still true');
   ptt.reset();

@@ -16,8 +16,6 @@ function fixture(t, initial) {
   return { dir, file, logs, settings };
 }
 async function until(predicate, timeoutMs = 10_000) {
-  // Filesystem events may be coalesced or delayed under parallel CI load.
-  // Poll the observed state until a monotonic deadline; never repeat the write.
   const deadline = performance.now() + timeoutMs;
   while (performance.now() < deadline) {
     if (predicate()) return;
@@ -26,8 +24,6 @@ async function until(predicate, timeoutMs = 10_000) {
   assert.ok(predicate(), 'Settings did not reload before the deadline');
 }
 async function watcherReady({ dir, settings }) {
-  // Confirm the native watcher has delivered an event before testing a save.
-  // Only this unrelated probe repeats; every settings write below happens once.
   const watcher = settings.watcher;
   let ready = false;
   const changed = () => { ready = true; };

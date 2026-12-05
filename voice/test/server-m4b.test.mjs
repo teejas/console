@@ -91,7 +91,6 @@ async function mockSideband(bus, { autoStart = true, autoClose = true } = {}) {
     close: () => new Promise(resolve => { for (const socket of sockets) socket.destroy(); server.close(resolve); }) };
 }
 
-// Child CLI servers must not discover the coordinator or its live workers.
 function mockHcForCli(stateDir) {
   const file = path.join(stateDir, 'mock-hc');
   writeFileSync(file, `#!/bin/sh
@@ -552,7 +551,6 @@ test('session.closed logs upstream active usage once with the configured minute 
 test('shutdown without session.closed records previously known usage once without estimating active time', async t => {
   const f = await fixture(t, { autoClose: false }); await f.create();
   f.upstream.clients[0].send({ type: 'session.usage', usage: { seconds: 24 } });
-  // A following delegation is observed after the usage event on the same socket.
   await f.delegate(); await f.server.shutdown(); await f.server.shutdown();
   const usage = f.logs.filter(entry => entry.event === 'session.usage');
   assert.equal(usage.length, 1); assert.equal(usage[0].reason, 'server_shutdown');
@@ -617,7 +615,6 @@ test('history uses client authorization, no-store, bounds, since filtering, and 
 
 test('authenticated hook claim, atomic ack retries, and failed answers use the durable inbox', async t => {
   const f = await fixture(t, { sendResult: { status: 'busy' } }); await f.create(); const request = await f.delegate();
-  // Wait for the hc attempt to release its delivering guard.
   await until(f.bus, () => f.upstream.clients[0].received.some(event => event.content?.startsWith('Got it')));
   const identity = { sessionId: 'fake-orch-session', terminalId: 'fake-orch', interactivePid: 42 };
   const post = (route, body, token = hookToken) => fetch(`${f.url}/internal/hook/${route}`, { method: 'POST',
@@ -655,7 +652,7 @@ test('late replies persist without an active call and surface on session.started
   assert.equal(updates.length, 1); assert.equal(updates[0].delegation_id, null);
   assert.match(updates[0].content, /Answer after disconnect/); assert.ok(!updates[0].content.includes('More details'));
   assert.equal(typeof readInbox(second.stateDir).get(request.requestId).lateSurfacedAtMs, 'number');
-  assert.equal(second.requests.length, 0); // answered history is never delivered again.
+  assert.equal(second.requests.length, 0);
 });
 
 test('inbox expiry rejects answers after thirty minutes and server startup purges old text', async t => {
@@ -825,7 +822,6 @@ test('barge-in while draining re-parks reply via outbox without instructions.app
   await until(f.bus, () => client.received.some(event => event.event_id === `ans_${request.requestId}`));
   assert.equal(readInbox(f.stateDir).get(request.requestId).replySpoken, false);
   assert.equal(readInbox(f.stateDir).get(request.requestId).replyState, 'draining');
-  // User speaks before matching output -> re-parked and retried via commentary.append after hold-off, never instructions.append.
   client.send({ type: 'session.input_transcript.delta', event_id: 'interrupt-1', start_ms: 2000, end_ms: 2200, delta: 'Hey wait' });
   await until(f.bus, () => client.received.some(event => event.event_id === `ans_${request.requestId}_try2`));
   assert.ok(!client.received.some(event => event.type === 'session.instructions.append'));
@@ -849,23 +845,18 @@ test('same-session late answer and blocked alert wait for floor idle while updat
   const client = f.upstream.clients[0];
   const request = await f.delegate();
 
-  // Loud user PCM16 audio keeps floor busy while orchestrator becomes blocked.
   const loudBuf = Buffer.alloc(480);
   for (let i = 0; i < 240; i++) loudBuf.writeInt16LE(Math.round(Math.sin(i / 4) * 16000), i * 2);
   const loudAudio = loudBuf.toString('base64');
   client.send({ type: 'session.input_audio.append', audio: loudAudio });
   state = { state: 'blocked', kind: 'permission' };
-  // Visual status banner updates immediately even while user is speaking.
   await until(f.bus, () => f.logs.some(entry => entry.event === 'orchestrator.blocked'));
   const statusRes = await (await fetch(`${f.url}/api/session/live_test1/status`)).json();
   assert.deepEqual(statusRes.orchestrator, { state: 'blocked', kind: 'permission' });
-  // Sideband must NOT have spoken the blocked alert yet while user audio is within hold-off.
   assert.equal(client.received.filter(event => event.event_id?.startsWith('orch_alert_')).length, 0);
-  // Once user hold-off passes, blocked alert drains politely via commentary.append.
   await until(f.bus, () => client.received.some(event => event.event_id?.startsWith('orch_alert_')));
   assert.ok(!client.received.some(event => event.type === 'session.instructions.append'));
 
-  // Now simulate call closing while a reply is still queued in the outbox.
   client.send({ type: 'session.input_audio.append', audio: loudAudio });
   await f.hook({ id: request.requestId, message: 'Queued answer before hangup.' });
   const inboxBeforeClose = await (await fetch(`${f.url}/api/inbox`)).json();
@@ -874,7 +865,6 @@ test('same-session late answer and blocked alert wait for floor idle while updat
   assert.equal(item.replySpoken, false);
   assert.equal(item.replyState, 'queued');
 
-  // Start next call (closes call 1 while reply is unspoken); next session.started surfaces it silently via thinking.append!
   state = { state: 'idle' };
   await f.create();
   const second = f.upstream.clients[1];
@@ -885,7 +875,7 @@ test('same-session late answer and blocked alert wait for floor idle while updat
 
 test('late answer arriving during a different live session uses thinking.append without forcing speech', async t => {
   const f = await fixture(t); await f.create(); const request = await f.delegate();
-  await f.create(); // Starts live_test2, closing live_test1.
+  await f.create();
   const second = f.upstream.clients[1];
   const response = await f.hook({ id: request.requestId, message: 'Answer from prior call.' });
   assert.equal(response.status, 200);
@@ -922,10 +912,7 @@ test('hook idle delivery requires Stop, no newer prompt/tool, settle window, sta
     headers: { Authorization: `Bearer ${hookToken}`, 'Content-Type': 'application/json' },
     body: JSON.stringify(body) });
   const id = { sessionId: 'orch-sess-1', terminalId: 'fake-orch', interactivePid: 42 };
-  // Subagent cannot report idle state.
   assert.equal((await postState({ ...id, hookEvent: 'Stop', agent_id: 'sub-1' })).status, 403);
-  // Multiple mid-turn UserPromptSubmits (folded into one turn by Claude Code) leave no sticky counter:
-  // a single Stop still transitions to idle, and a duplicate Stop is recorded only once.
   assert.equal((await (await postState({ ...id, hookEvent: 'UserPromptSubmit' })).json()).state, 'working');
   assert.equal((await (await postState({ ...id, hookEvent: 'UserPromptSubmit' })).json()).state, 'working');
   const hookStateLogsBefore = f.logs.filter(entry => entry.event === 'orch.hook_state').length;
@@ -933,7 +920,6 @@ test('hook idle delivery requires Stop, no newer prompt/tool, settle window, sta
   assert.equal((await (await postState({ ...id, hookEvent: 'Stop' })).json()).state, 'idle');
   assert.equal(f.logs.filter(entry => entry.event === 'orch.hook_state').length, hookStateLogsBefore + 1);
   assert.equal(existsSync(path.join(f.stateDir, 'orch-idle.flag')), true);
-  // UserPromptSubmit after Stop flips back to working and blocks delivery.
   assert.equal((await (await postState({ ...id, hookEvent: 'UserPromptSubmit' })).json()).state, 'working');
   assert.equal(existsSync(path.join(f.stateDir, 'orch-idle.flag')), false);
   client.send({ type: 'session.input_transcript.delta', event_id: 'i1', start_ms: 1000, end_ms: 1100, delta: 'Secret voice prompt one' });
@@ -941,19 +927,16 @@ test('hook idle delivery requires Stop, no newer prompt/tool, settle window, sta
   await until(f.bus, () => f.logs.some(entry => entry.event === 'inbox.requeued' && entry.status === 'busy'));
   assert.equal(hcCalls.filter(args => args[0] === 'send').length, 0);
   assert.ok(!JSON.stringify(f.logs).includes('Secret voice prompt one'));
-  // Stop + settle, but changing screen blocks delivery (requeues as busy without sending).
   assert.equal((await (await postState({ ...id, hookEvent: 'Stop' })).json()).state, 'idle');
   time += 60;
   await until(f.bus, () => f.logs.filter(entry => entry.event === 'inbox.requeued' && entry.status === 'busy').length >= 2);
   assert.equal(hcCalls.filter(args => args[0] === 'send').length, 0);
-  // hc read error also fails closed (requeues without sending).
   screenMode = 'error';
   assert.equal((await postState({ ...id, hookEvent: 'PostToolUse' })).status, 200);
   assert.equal((await postState({ ...id, hookEvent: 'Stop' })).status, 200);
   time += 60;
   await until(f.bus, () => f.logs.filter(entry => entry.event === 'inbox.requeued' && entry.status === 'busy').length >= 3);
   assert.equal(hcCalls.filter(args => args[0] === 'send').length, 0);
-  // Stable screen + mismatch on --if working requeues cleanly.
   screenMode = 'stable'; sendMismatch = true;
   assert.equal((await postState({ ...id, hookEvent: 'PostToolUse' })).status, 200);
   assert.equal((await postState({ ...id, hookEvent: 'Stop' })).status, 200);
@@ -965,7 +948,6 @@ test('hook idle delivery requires Stop, no newer prompt/tool, settle window, sta
   const firstId = [...readInbox(f.stateDir).keys()][0];
   await until(f.bus, () => f.logs.filter(entry => entry.event === 'inbox.requeued' && entry.status === 'busy').length >= 4);
   assert.equal(readInbox(f.stateDir).get(firstId).state, 'pending');
-  // Stable screen + settled Stop delivers cleanly and unlinks orch-idle.flag.
   sendMismatch = false;
   assert.equal((await postState({ ...id, hookEvent: 'PostToolUse' })).status, 200);
   assert.equal((await postState({ ...id, hookEvent: 'Stop' })).status, 200);
@@ -1074,7 +1056,7 @@ test('Stop session joins the request span and JSONL context, with transcript tex
   await until(sink.bus, () => requestSpans().length === 1);
   const span = requestSpans()[0], attrs = spanAttributes(span);
   assert.equal(span.name, 'voice.request'); assert.equal(span.traceId, context.traceId); assert.equal(span.spanId, context.spanId);
-  assert.equal(span.parentSpanId, undefined); // Stop's purported parent is ignored.
+  assert.equal(span.parentSpanId, undefined);
   assert.equal(attrs['orch.session_id'], orchIdentity.sessionId);
   assert.equal(attrs['event.name'], 'answered'); assert.equal(attrs.correlation_id, request.requestId);
   assert.equal(attrs['voice.request_id'], request.requestId);
@@ -1266,7 +1248,7 @@ test('SIGTERM flushes exactly one server.stop to a responsive OTLP sink before e
 });
 
 test('SIGTERM exits within ~2.5 s when the OTLP sink hangs', async t => {
-  const hungServer = http.createServer(() => { /* intentionally never responds */ });
+  const hungServer = http.createServer(() => {});
   hungServer.listen(0, '127.0.0.1'); await once(hungServer, 'listening');
   t.after(() => { hungServer.closeAllConnections(); hungServer.close(); });
   const endpoint = `http://127.0.0.1:${hungServer.address().port}`;
@@ -1561,7 +1543,7 @@ test('direct escalation result authenticates and validates before accepting only
   reserveEscalation(f.stateDir, request.requestId, 'direct-tool', time);
   assert.equal((await post(value)).status, 409);
   finishEscalation(f.stateDir, request.requestId, 'direct-tool', true, time);
-  assert.equal((await post(value)).status, 409); // The grounded secretary receipt has not arrived yet.
+  assert.equal((await post(value)).status, 409);
   assert.equal((await f.hook({ id: request.requestId, message: 'Synthetic receipt.' })).status, 200);
   time += 100;
   const response = await post(value); assert.equal(response.status, 200); assert.equal((await response.json()).accepted, true);
@@ -1834,7 +1816,6 @@ test('http.request exports static route templates, suppresses quiet 200s, and al
 });
 
 test('server.crash records inbox_corrupt and re-entry-guarded uncaught_exception without emitting server.stop', async t => {
-  // 1. Corrupt inbox triggers inbox_corrupt crash log + counter and skips server.stop.
   const sink1 = await mockTelemetry(t);
   const corruptDir = mkdtempSync(path.join(os.tmpdir(), 'voice-corrupt-'));
   t.after(() => rmSync(corruptDir, { recursive: true, force: true }));
@@ -1856,7 +1837,6 @@ test('server.crash records inbox_corrupt and re-entry-guarded uncaught_exception
   assert.ok(sink1.metrics.some(m => m.name === 'server.crash'));
   assert.equal(sink1.logs.some(r => spanAttributes(r)['event.name'] === 'server.stop'), false);
 
-  // 2. main() emits telemetryEnabled in server.listening and handles re-entrant uncaughtException via stopForCrash.
   const sink2 = await mockTelemetry(t);
   const mainDir = mkdtempSync(path.join(os.tmpdir(), 'voice-main-crash-'));
   t.after(() => rmSync(mainDir, { recursive: true, force: true }));
@@ -1983,10 +1963,8 @@ test('session lifecycle exports voice.session.create, session.{open,heartbeat,cl
   assert.equal((await f.create('ptt')).status, 201);
   await until(sink.bus, () => sink.logs.some(r => spanAttributes(r)['event.name'] === 'session.heartbeat'));
   const client = f.upstream.clients[0];
-  // Malformed sideband JSON triggers sideband_parse_error counter without crashing.
   client.socket.write(frame(Buffer.from('{not-valid-json')));
   await until(sink.bus, () => sink.metrics.some(m => m.name === 'sideband_parse_error'));
-  // Close with abnormal reason 'session_limit' -> session.usage includes error_class: 'session_limit'.
   client.send({ type: 'session.closed', reason: 'session_limit', usage: { seconds: 60 } });
   await until(sink.bus, () => sink.logs.some(r => spanAttributes(r)['event.name'] === 'session.pruned'));
   await sink.flush();
@@ -2024,7 +2002,6 @@ test('session lifecycle exports voice.session.create, session.{open,heartbeat,cl
   assert.ok(prunedRow);
   assert.equal(prunedRow['session.close_confirmed'], true);
 
-  // Upstream failure during POST /api/session ends voice.session.create with error_class.
   failCreate = true;
   assert.equal((await f.create()).status, 502);
   await sink.flush();
@@ -2036,20 +2013,17 @@ test('orch.hook_state dedupes transitions, orch_session_changed emits request.lo
   const f = await fixture(t, { telemetry: sink.telemetry });
   assert.equal((await f.create()).status, 201);
   const req1 = await f.delegate();
-  // Transition working -> duplicate working (deduped) -> idle.
   const postState = hookEvent => fetch(`${f.url}/internal/hook/state`, {
     method: 'POST', headers: { Authorization: `Bearer ${hookToken}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ ...orchIdentity, hookEvent }),
   });
   assert.equal((await postState('UserPromptSubmit')).status, 200);
   assert.equal((await postState('PostToolUse')).status, 200);
-  // Claim with Stop while req1 is still delivered/unanswered triggers hook.stop_without_reply BEFORE claim!
   const claimResp = await fetch(`${f.url}/internal/hook/claim`, {
     method: 'POST', headers: { Authorization: `Bearer ${hookToken}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ ...orchIdentity, hookEvent: 'Stop' }),
   });
   assert.equal(claimResp.status, 200);
-  // Acknowledge req1 with orchIdentity, then send Stop from a DIFFERENT sessionId -> request.lost.
   assert.equal((await fetch(`${f.url}/internal/hook/ack`, {
     method: 'POST', headers: { Authorization: `Bearer ${hookToken}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ ...orchIdentity, id: req1.requestId, hookEvent: 'UserPromptSubmit' }),
@@ -2079,7 +2053,6 @@ test('emitHookError silently no-ops when identity is null and persists its 60 s 
   assert.equal(statSync(marker).mode & 0o777, 0o600);
   assert.equal(readFileSync(marker, 'utf8').trim(), '1000000');
 
-  // A fresh child process with OTLP configured must hit the persisted disk limit before loading @opentelemetry.
   const childCode = `import { createRequire } from 'node:module';
     import { emitHookError } from ${JSON.stringify(new URL('../src/hook-telemetry.ts', import.meta.url).href)};
     const emitted = await emitHookError({
@@ -2168,7 +2141,6 @@ test('orch.delivery span joins voice.request trace, and settings/canvas OTLP exp
   assert.deepEqual(settingsChanged, { 'event.name': 'settings.changed', 'executor.transport': 'hc' });
   const canvasRender = decodedLogs.find(a => a['event.name'] === 'canvas.render');
   assert.deepEqual(canvasRender, { 'event.name': 'canvas.render', 'queue.depth': 1 });
-  // Assert on decoded attributes (never raw timeUnixNano) so numeric values cannot collide with timestamps.
   for (const attrs of [...decodedLogs, ...decodedSpans]) {
     assert.equal(Object.hasOwn(attrs, 'answerTimeoutMs'), false);
     for (const value of Object.values(attrs)) {
@@ -2194,13 +2166,11 @@ test('escalation e2e emits hook join, bounded voice.escalation.orch and voice.es
   const req = await f.delegate();
   const entry = readInbox(f.stateDir).get(req.requestId);
   const rootCtx = parseTraceparent(entry.traceparent);
-  // Acknowledge request so gateSecretarySendMessage allows escalation.
   assert.equal((await fetch(`${f.url}/internal/hook/ack`, {
     method: 'POST', headers: { Authorization: `Bearer ${hookToken}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ ...orchIdentity, id: req.requestId, hookEvent: 'UserPromptSubmit' }),
   })).status, 200);
 
-  // Secretary escalates to orch at +1500 ms -> hook logs join voice.request_id + escalation_dispatch_ms + traceparent.
   clock += 1500;
   const gateInput = {
     session_id: orchIdentity.sessionId,
@@ -2224,7 +2194,6 @@ test('escalation e2e emits hook join, bounded voice.escalation.orch and voice.es
   }), true);
   const escalatedAtMs = clock;
 
-  // Secretary speaks receipt -> tagged voice.reply_kind = 'receipt'.
   clock += 500;
   assert.equal((await f.hook({ id: req.requestId, message: 'Sent to orch.', escalationIntended: true })).status, 200);
   const client = f.upstream.clients[0];
@@ -2232,7 +2201,6 @@ test('escalation e2e emits hook join, bounded voice.escalation.orch and voice.es
   client.send({ type: 'session.output_transcript.delta', event_id: 'out-rcpt-e2e', start_ms: 2100, end_ms: 2300, delta: 'Sent to orch.' });
   await until(f.bus, () => readInbox(f.stateDir).get(req.requestId).replyState === 'spoken');
 
-  // Orch completes work (+10s) and hands back to secretary -> secretary posts update (+2s).
   clock += 10_000;
   const handbackAtMs = clock;
   assert.equal(recordHandback({
@@ -2253,7 +2221,6 @@ test('escalation e2e emits hook join, bounded voice.escalation.orch and voice.es
   await until(f.bus, () => readInbox(f.stateDir).get(req.requestId).updates?.[0]?.replyState === 'spoken');
   await sink.flush();
 
-  // Verify bounded voice.escalation.orch span timestamps & traceId.
   const orchSpan = sink.spans.find(s => s.name === 'voice.escalation.orch');
   assert.ok(orchSpan);
   assert.equal(orchSpan.traceId, rootCtx.traceId);
@@ -2262,7 +2229,6 @@ test('escalation e2e emits hook join, bounded voice.escalation.orch and voice.es
   assert.equal(BigInt(orchSpan.endTimeUnixNano), BigInt(handbackAtMs) * 1_000_000n);
   assert.equal(spanAttributes(orchSpan).orch_work_ms, 10_500);
 
-  // Verify voice.escalation span starts at entry.createdAtMs and parents voice.reply.update.
   const escSpan = sink.spans.find(s => s.name === 'voice.escalation');
   const updSpan = sink.spans.find(s => s.name === 'voice.reply.update');
   assert.ok(escSpan && updSpan);
@@ -2270,7 +2236,6 @@ test('escalation e2e emits hook join, bounded voice.escalation.orch and voice.es
   assert.equal(BigInt(escSpan.startTimeUnixNano), BigInt(entry.createdAtMs) * 1_000_000n);
   assert.equal(updSpan.parentSpanId, escSpan.spanId);
 
-  // Verify hook join, canonical escalation.completed, and receipt+update reply.spoken share one voice.request_id.
   const decoded = sink.logs.map(spanAttributes);
   const policyLog = decoded.find(a => a['event.name'] === 'secretary.message_policy');
   assert.equal(policyLog['voice.request_id'], req.requestId);
@@ -2291,7 +2256,6 @@ test('escalation e2e emits hook join, bounded voice.escalation.orch and voice.es
   const spokenReplies = decoded.filter(a => a['event.name'] === 'reply.spoken' && a['voice.request_id'] === req.requestId);
   assert.deepEqual(spokenReplies.map(a => a['voice.reply_kind']), ['receipt', 'update']);
 
-  // F1: real OTLP reply_outbox_* metric datapoints must stay strictly low-cardinality (no output_bytes, reply.attempt, queue.depth, or IDs).
   const replyMetrics = sink.metrics.filter(m => ['reply_outbox_enqueued', 'reply_outbox_requeued', 'reply_outbox_dropped'].includes(m.name));
   assert.ok(replyMetrics.length > 0);
   for (const metric of replyMetrics) {
@@ -2318,12 +2282,10 @@ test('real createTelemetry OTLP export keeps reply_outbox_{enqueued,requeued,dro
     telemetry: sink.telemetry,
   });
   bridge.onSidebandEvent({ type: 'session.started' });
-  // Enqueue and drop two distinct byte lengths -> reply_outbox_enqueued + reply_outbox_dropped.
   bridge.onAudioActivity({ role: 'user', active: true });
   bridge.enqueueReply({ id: 'v-c1', spokenText: 'Short answer.', replyKind: 'answer' });
   bridge.enqueueReply({ id: 'v-c2', spokenText: 'A much longer update with completely different byte length.', replyKind: 'update' });
   bridge.dropOutboxReplyById('v-c1', 'withdrawn');
-  // Drain v-c2 then barge-in to trigger reply_outbox_requeued, then drop on close.
   bridge.onAudioActivity({ role: 'user', active: false });
   clock += 2000;
   bridge.drainNext(clock);
@@ -2358,18 +2320,15 @@ test('POST /api/client-event enforces auth, closed 33-enum validation, 60/min ra
     body: JSON.stringify(body),
   });
 
-  // Auth and method guards.
   assert.equal((await fetch(`${f.url}/api/client-event`, { headers: { Origin: f.url } })).status, 405);
   assert.equal((await postEvent({ errorClass: 'audio_service_gone', source: 'desktop_main' }, { Origin: 'https://evil.example' })).status, 403);
   assert.equal((await postEvent({ errorClass: 'not_allowed', source: 'desktop_main' })).status, 400);
   assert.equal((await postEvent({ errorClass: 'audio_service_gone', source: 'desktop_main', extra: 'no' })).status, 400);
 
-  // Accepted event exports OTLP client.error log (with sessionId) and low-cardinality counter (without sessionId).
   const ok = await postEvent({ errorClass: 'audio_device_not_readable', source: 'desktop_renderer', sessionId: 'live_airpods_1' });
   assert.equal(ok.status, 200);
   assert.deepEqual(await ok.json(), { ok: true });
 
-  // Exhaust remaining 59 slots of the 60/min window (invalid 400s do not consume slots; 1 + 59 = 60), then verify 61st hits 429.
   for (let i = 0; i < 59; i++) {
     const res = await postEvent({ errorClass: 'audio_track_muted', source: 'browser' });
     assert.equal(res.status, 200);
@@ -2377,7 +2336,6 @@ test('POST /api/client-event enforces auth, closed 33-enum validation, 60/min ra
   const limited = await postEvent({ errorClass: 'audio_track_muted', source: 'browser' });
   assert.equal(limited.status, 429);
   assert.ok(Number(limited.headers.get('retry-after')) >= 1);
-  // Advance past 60 s window and verify recovery.
   clock += 60_001;
   assert.equal((await postEvent({ errorClass: 'audio_service_gone', source: 'desktop_main' })).status, 200);
 

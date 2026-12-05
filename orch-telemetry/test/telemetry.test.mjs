@@ -283,7 +283,6 @@ for (const evidence of ['report', 'pending']) test(`${evidence} evidence opens h
   const logs = [], spans = [], store = new TaskStore(dir, { now: () => clock });
   const watcher = new HcWatcher({ store, now: () => clock, router: { reconcile: async () => {} }, readScreen: async () => 'progress',
     telemetry: { log: (name, attrs) => logs.push({ name, attrs }), count() {}, span: (name, start, end) => spans.push({ name, start, end }) } });
-  // A cached working row predates registration and cannot establish this task's work start.
   watcher.snapshot([{ address: 't1', state: 'live', labels: { role: 'implementation' }, status: { app: 'codex', state: 'working' } }]);
   const task = store.create({ terminal: 't1', role: 'implementation', harness: 'codex', reportPath: path.join(dir, 'report.md') });
   clock += 60_000; await watcher.tick();

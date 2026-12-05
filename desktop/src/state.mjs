@@ -14,7 +14,6 @@ export function transition(state, event) {
       return { state: validReport(event.value) ? { ...state, phase: event.value.phase, muted: event.value.muted, pttActive: event.value.pttActive } : state,
         commands: validReport(event.value) && event.value.userAction === 'toggle-mute' && state.phase === 'connected' && !state.quitting ? ['toggle-mute'] : [] };
     case 'toggle-mute':
-      // The renderer reports actual mic state; never display an optimistic unmute.
       return { state, commands: state.phase === 'connected' && !state.quitting ? ['toggle-mute'] : [] };
     case 'disconnect':
       return { state, commands: state.phase !== 'idle' && !state.quitting ? ['disconnect'] : [] };

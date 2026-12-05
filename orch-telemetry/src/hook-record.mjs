@@ -27,7 +27,6 @@ export function makeHookRecord(input, env = process.env) {
 export function sanitizeHookRecord(input) {
   if (!input || input.kind !== 'telemetry_hook' || !hookEvents.has(input.event)) return null;
   const projected = Object.fromEntries(Object.entries(input.attributes && typeof input.attributes === 'object' ? input.attributes : {}).filter(([key]) => hookAttributeKeys.has(key)));
-  // Tool-use IDs use the core's stricter pattern; session/agent IDs permit . and :.
   const attributes = safeAttributes(projected, ORCH_SAFE_ATTRIBUTE_KEYS);
   for (const key of ['orch.session_id', 'worker.session_id']) {
     if (attributes[key] !== undefined && !opaqueId(attributes[key])) delete attributes[key];

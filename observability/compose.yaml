@@ -1,6 +1,3 @@
-# Local observability stack (Docker Compose: Colima on macOS, Docker Engine on Linux).
-# Every published port binds 127.0.0.1 only. Private credentials live outside this repo
-# in ~/.config/console-observability/{openobserve,collector}.env (mode 0600).
 services:
   openobserve:
     image: public.ecr.aws/zinclabs/openobserve:v1.2.0@sha256:896361d533cac56ef346d940b1ddd6664e04d5f9606bd80b4a2e28069a33020e
@@ -23,9 +20,7 @@ services:
       ZO_CORS_ALLOWED_ORIGINS: http://127.0.0.1:5080,http://localhost:5080
       ZO_COMPACT_DATA_RETENTION_DAYS: "30"
       ZO_TELEMETRY: "false"
-      # Disable startup and periodic model-pricing syncs from GitHub (v1.2.0).
       ZO_MODEL_PRICING_ENABLED: "false"
-      # Disable automatic MaxMind GeoIP database/checksum downloads (v1.2.0).
       ZO_MMDB_DISABLE_DOWNLOAD: "true"
       ZO_KEYEVENT_TELEMETRY_URL: ""
       ZO_USAGE_REPORTING_ENABLED: "false"
@@ -52,9 +47,6 @@ services:
   otelcol:
     image: otel/opentelemetry-collector-contrib:0.166.0@sha256:3e18fe04181de50bdd72e23ad4a4d6214b54351e63d496f1c58127cc4541ad7f
     restart: unless-stopped
-    # Image is FROM scratch (default UID 10001); match Docker's 0:0 named-volume
-    # ownership with zero capabilities and a read-only rootfs so file_storage works
-    # without an extra init image.
     user: "0:0"
     read_only: true
     cap_drop:

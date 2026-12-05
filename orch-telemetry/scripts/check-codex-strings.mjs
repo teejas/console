@@ -5,7 +5,6 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 export function checkPinnedStrings(binary) {
-  // Trust UI only. Confirmation prose inside prompt templates cannot satisfy this.
   return ['Trust this folder?', 'Trust and continue'].every(text => binary.includes(Buffer.from(text)));
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

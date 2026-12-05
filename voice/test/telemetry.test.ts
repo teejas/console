@@ -197,7 +197,6 @@ test('disabled, invalid, and remote endpoints load zero OTel packages and act as
   }
   assert.equal(loads, 0);
 
-  // Also verify in a fresh child process that zero @opentelemetry modules are loaded when endpoint is unset.
   const code = `import { createRequire } from 'node:module';
     import { createTelemetry } from ${JSON.stringify(new URL('../src/telemetry.ts', import.meta.url).href)};
     const t = createTelemetry({ env: {} });
@@ -333,22 +332,19 @@ test('HTTP 400 is not retried and increments telemetry.dropped across spans, log
   telemetry.counter('empty_transcript');
   await telemetry.flush();
 
-  // HTTP 400 must never be retried (1 attempt each).
   assert.equal(counts['/v1/traces'], 1);
   assert.equal(counts['/v1/logs'], 1);
   assert.equal(counts['/v1/metrics'], 1);
 
-  // Next metric flush succeeds and exports cumulative telemetry.dropped for all 3 classes.
   failMetrics = false;
   await telemetry.flush();
 
   const { latest, temporality } = extractDropped(metricPayloads);
-  assert.equal(temporality, 2); // CUMULATIVE
+  assert.equal(temporality, 2);
   assert.equal(latest.get('span_export_failed'), 2);
   assert.equal(latest.get('log_export_failed'), 1);
   assert.ok((latest.get('metric_export_failed') ?? 0) >= 1);
 
-  // onDrop was called once per error_class; another drop inside 60 s is rate-limited.
   assert.equal(drops.filter(d => d.error_class === 'span_export_failed').length, 1);
   telemetry.startSpan('voice.request').end();
   await telemetry.flush();
@@ -369,12 +365,9 @@ test('queue-full drops overflow without throwing and exports span_queue_full and
         res.end('{}');
         return;
       }
-      // Hold trace/log exports briefly so the queue fills up.
       heldResponses.push(res);
     });
   });
-  // First 4 items fill maxExportBatchSize (triggering an in-flight export stalled at the sink),
-  // next 4 fill maxQueueSize, and the last 3 overflow synchronously -> 3 dropped per signal.
   const telemetry = createTelemetry({
     env: { OTEL_EXPORTER_OTLP_ENDPOINT: endpoint },
     maxQueueSize: 4,
@@ -392,7 +385,6 @@ test('queue-full drops overflow without throwing and exports span_queue_full and
     assert.equal(telemetry.startSpan('voice.request').end(), true);
     assert.equal(telemetry.log('session.close'), true);
   }
-  // Release held responses after metrics flush so close() settles cleanly.
   setTimeout(() => { for (const res of heldResponses) { try { res.end('{}'); } catch {} } }, 50);
   await telemetry.flush();
 
@@ -409,7 +401,6 @@ test('multi-cycle 503 outage preserves exact cumulative telemetry.dropped total 
   const endpoint = await sink(t, (req, res) => {
     readJsonBody(req, body => {
       if (outage) {
-        // Retry-After exceeding exportTimeoutMs aborts retries quickly so each cycle fails once.
         res.writeHead(503, { 'Retry-After': '60' });
         res.end('{}');
         if (req.url === '/v1/metrics') failedMetricExports++;
@@ -428,7 +419,6 @@ test('multi-cycle 503 outage preserves exact cumulative telemetry.dropped total 
   });
   t.after(() => telemetry.close());
 
-  // 3 consecutive failed export cycles during outage: 2 spans + 1 log + counter each cycle.
   for (let cycle = 0; cycle < 3; cycle++) {
     telemetry.startSpan('voice.request').end();
     telemetry.startSpan('voice.reply').end();
@@ -439,7 +429,6 @@ test('multi-cycle 503 outage preserves exact cumulative telemetry.dropped total 
   assert.equal(failedMetricExports, 3);
   assert.equal(metricPayloads.length, 0);
 
-  // Collector recovers -> next flush exports exact cumulative totals across all 3 cycles.
   outage = false;
   await telemetry.flush({ timeoutMs: 2000 });
   const { latest, temporality } = extractDropped(metricPayloads);
@@ -450,7 +439,6 @@ test('multi-cycle 503 outage preserves exact cumulative telemetry.dropped total 
 });
 
 test('close flushes responsive sinks, bounds hung sinks to timeoutMs, suppresses unsampled spans, and caps counters', async t => {
-  // Responsive sink: close() flushes pending span/log/metric before resolving.
   const received: Array<{ url: string; body: OtlpPayload }> = [];
   const responsive = await sink(t, (req, res) => {
     readJsonBody(req, body => { received.push({ url: req.url ?? '', body }); res.end('{}'); });
@@ -478,7 +466,6 @@ test('close flushes responsive sinks, bounds hung sinks to timeoutMs, suppresses
   assert.ok(received.some(r => r.url === '/v1/logs'));
   assert.ok(received.some(r => r.url === '/v1/metrics'));
 
-  // Hung sink: close({ timeoutMs: 200 }) resolves within deadline without rejecting.
   const hung = await sink(t, () => {});
   const stalled = createTelemetry({
     env: { OTEL_EXPORTER_OTLP_ENDPOINT: hung },
@@ -597,7 +584,6 @@ test('transcripts redact before capping bytes; other strings export and invalid 
   assert.match(bodies[0], /Synthetic before/); assert.match(bodies[0], /synthetic after/);
   assert.equal(bodies[1], '界'.repeat(2730)); assert.equal(bodies[2], ' '.repeat(8191));
   assert.equal(bodies[3], ' '.repeat(8180) + '[redacted]');
-  // Ordinary SDK bodies pass through; the collector redacts and caps every body.
   assert.equal(bodies[4], secretBody); assert.deepEqual(bodies.slice(5), ['', '', '']);
   assert.ok(bodies.every(body => Buffer.byteLength(body) <= TRANSCRIPT_BODY_MAX_BYTES));
   assert.ok(!JSON.stringify(records).includes('must-never-be-an-attribute'));

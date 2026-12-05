@@ -16,7 +16,7 @@ export async function hcReport(args, { env = process.env, execImpl = exec, post 
         { encoding: 'utf8', timeout: 10_000, maxBuffer: 64 * 1024, shell: false });
       const send = JSON.parse(result.stdout);
       delivered = Number.isInteger(send.turn) && !send.error;
-    } catch { /* Any uncertain/refused send is spooled without printing the body. */ }
+    } catch {}
     if (delivered) {
       try { await post('report-delivered', { taskId: values.task }, { env }); }
       catch { queue({ taskId: values.task, source: values.source, delivered: true }, { env }); }

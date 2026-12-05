@@ -41,7 +41,6 @@ export async function startWatcher({ env = process.env } = {}) {
     closed = true; watcher?.telemetryStep(() => watcher.lifecycle.flushState()); clearInterval(timer); client?.close(); server?.closeAllConnections(); server?.close(); release(); await telemetry?.close();
   };
   try {
-    // Own the lock before touching shared alert state or the pending-work flag.
     telemetry = createWatcherTelemetry({ env });
     const router = new AlertRouter({ telemetry, dir, todoit: todoitSink({ hcBin }), osc: text => process.stdout.write(text), notify: voiceSink });
     const canvasCallbackPort = Number(env.ORCH_CANVAS_CALLBACK_PORT);

@@ -260,7 +260,6 @@ test('a blocked request reports its kind and retries only after the dialog clear
 
 test('hook-confirmed idle requires a stable screen and guards send with --if working, failing closed on change, read error, mismatch, or blocked', async () => {
   const stableScreen = Array.from({ length: 20 }, (_, i) => `line ${i}`).join('\n');
-  // Stable screen across two snapshots -> sends with --if working.
   const hcStableCalls = [];
   const hcStable = {
     execFileImpl: (_file, args, _options, callback) => {
@@ -277,7 +276,6 @@ test('hook-confirmed idle requires a stable screen and guards send with --if wor
   ]);
   assert.ok(hcStableCalls.every(args => !args.includes('--force')));
 
-  // Changing screen (spinner/timer advancing) blocks delivery and never sends.
   let reads = 0;
   const hcChangingCalls = [];
   const changingTransport = new OrchestratorTransport({
@@ -292,7 +290,6 @@ test('hook-confirmed idle requires a stable screen and guards send with --if wor
   assert.deepEqual(await changingTransport.send({ ...request, retry: false }), { status: 'busy' });
   assert.equal(hcChangingCalls.filter(args => args[0] === 'send').length, 0);
 
-  // hc read error fails closed (returns busy, never sends).
   const hcReadErrCalls = [];
   const errTransport = new OrchestratorTransport({
     screenStabilityMs: 10, isHookIdle: () => true,
@@ -306,7 +303,6 @@ test('hook-confirmed idle requires a stable screen and guards send with --if wor
   assert.deepEqual(await errTransport.send({ ...request, retry: false }), { status: 'busy' });
   assert.equal(hcReadErrCalls.filter(args => args[0] === 'send').length, 0);
 
-  // If a dialog opens between hc get and hc send, --if working returns status_mismatch and maps to busy.
   const hcMismatchCalls = [];
   const mismatchTransport = new OrchestratorTransport({
     screenStabilityMs: 10, isHookIdle: () => true,
@@ -320,7 +316,6 @@ test('hook-confirmed idle requires a stable screen and guards send with --if wor
   assert.deepEqual(await mismatchTransport.send({ ...request, retry: false }), { status: 'busy' });
   assert.deepEqual(hcMismatchCalls.at(-1), ['send', 'orch', '--if', 'working', '--json', request.text]);
 
-  // Blocked target still refuses immediately without reading or sending.
   const hcBlocked = hcStub(() => ({ address: 't1k', state: 'live', status: { app: 'claude-code', state: 'blocked', kind: 'permission' } }));
   const blockedTransport = new OrchestratorTransport({ ...hcBlocked, screenStabilityMs: 10, isHookIdle: () => true });
   const res = await blockedTransport.send({ ...request, retry: false });
@@ -354,7 +349,6 @@ test('real Claude Code idle screen with ticking background-agent timers delivers
     '  ⏵⏵ auto mode on · 1 background agent · ↓ to manage',
   ].join('\n');
 
-  // Idle transcript above the input box stays identical while the footer agent timer ticks -> sends with --if working.
   let idleReads = 0;
   const idleCalls = [];
   const idleTransport = new OrchestratorTransport({
@@ -371,7 +365,6 @@ test('real Claude Code idle screen with ticking background-agent timers delivers
     ['get', 'orch', '--json'], ['read', 'orch'], ['read', 'orch'], ['send', 'orch', '--if', 'working', '--json', request.text],
   ]);
 
-  // Active top-level spinner above the input box's top rule still blocks delivery.
   let activeReads = 0;
   const activeScreen = secs => [
     '❯ run the tests',
@@ -396,7 +389,6 @@ test('real Claude Code idle screen with ticking background-agent timers delivers
   assert.deepEqual(await activeTransport.send({ ...request, retry: false }), { status: 'busy' });
   assert.equal(activeCalls.filter(args => args[0] === 'send').length, 0);
 
-  // Stable permission and question dialogs refuse to send even when hc still reports working.
   const dialogs = [
     [
       '⏺ Running command',
@@ -435,7 +427,6 @@ test('real Claude Code idle screen with ticking background-agent timers delivers
     assert.equal(dialogCalls.filter(args => args[0] === 'send').length, 0);
   }
 
-  // Captured idle screen with a half-typed single-line or multi-line draft in the input box refuses to send.
   const draftScreens = [
     [
       '✻ Churned for 1m 49s · done 1:08 AM · 1 monitor still running',

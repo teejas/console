@@ -34,8 +34,6 @@ const watcherToken = 'e2e-fixture-watcher-hook-token-987654';
 writeFileSync(path.join(watcherDir, 'hook-token'), `${watcherToken}\n`, { mode: 0o600 });
 const heartbeatPath = path.join(watcherDir, 'watcher-heartbeat.json');
 writeFileSync(heartbeatPath, JSON.stringify({ updated_at_ms: Date.now() }), { mode: 0o600 });
-// Deployed project-settings layout: PostToolUse hook lives in <project>/.claude/settings.json
-// with ORCH_WATCH_HEARTBEAT_PATH set inline on the hook command (NOT in session env!).
 writeFileSync(path.join(projectDir, '.claude', 'settings.json'), JSON.stringify({
   hooks: {
     PostToolUse: [{
@@ -140,7 +138,6 @@ function waitForSigkillPoint() {
 }
 
 try {
-  // Real HcWatcher + createWatcherServer + createCanvasStatusNotifier on ephemeral loopback port
   watcher = new HcWatcher({
     store: new TaskStore(watcherDir),
     router: { reconcile: async () => {} },
@@ -184,7 +181,6 @@ try {
   assert.equal(snapshot.canvases[0].instanceId, rendered.canvas.instanceId);
   assert.equal(snapshot.canvases[0].revision, rendered.canvas.revision);
   assert.equal('html' in snapshot.canvases[0], false);
-  // Hidden fixture window: dispatch a DOM click through the actual toolbar/preload/IPC path.
   await host.getByRole('button', { name: 'Close Live', exact: true }).dispatchEvent('click');
   await until(async () => (await host.locator('iframe').count()) === 0, 'local dismissal');
   await new Promise((resolve, reject) => {
@@ -201,8 +197,6 @@ try {
   assert.equal(await host.locator('iframe').count(), 0, 'data preserves dismissal');
   assert.deepEqual(await application.evaluate(() => globalThis.canvasFixture.manager.getOpenCanvases()), []);
 
-  // PR 2: Detach Chess while Notes stays attached; assert one enabled Chess frame, two native windows, main placeholder;
-  // live data updates detached Chess; reattach preserves canonical data and closes shell; destination failure rolls back.
   await post('render', { id: 'notes', title: 'Notes', html: '<p data-bind="note"></p>', data: { note: 'Attached note' } });
   await post('render', { id: 'chess', title: 'Chess', html: '<p data-bind="position"></p>', data: { position: 'startpos' } });
   await host.getByRole('tab', { name: 'Chess', exact: true }).waitFor({ state: 'attached' });
@@ -231,11 +225,9 @@ try {
   assert.equal(await host.getByRole('button', { name: 'Reattach Chess', exact: true }).count(), 1);
   assert.equal(await application.evaluate(({ BaseWindow }) => BaseWindow.getAllWindows().length), 2);
 
-  // Live canonical data update while detached reaches the detached Chess frame
   await post('set-data', { id: 'chess', data: { position: 'e2e4 e7e5' } });
   await until(async () => (await detachedHost.frameLocator('iframe[src^="app://canvas-frame/chess?"]').locator('[data-bind]').textContent()) === 'e2e4 e7e5', 'detached chess live set-data');
 
-  // Reattach preserves canonical data and closes the detached shell
   await detachedHost.getByRole('button', { name: 'Reattach canvas', exact: true }).dispatchEvent('click');
   await until(async () => (await application.evaluate(({ BaseWindow }) => BaseWindow.getAllWindows().length)) === 1, 'detached shell closed on reattach');
   await until(async () => (await host.frameLocator('iframe[src^="app://canvas-frame/chess?"]').locator('[data-bind]').textContent()) === 'e2e4 e7e5', 'reattached chess preserves canonical data');
@@ -244,7 +236,6 @@ try {
   assert.equal(await host.locator('#detachedList .detached-item').count(), 0, 'placeholder removed after reattach');
   assert.deepEqual(await application.evaluate(() => globalThis.canvasFixture.windows.getDetachedIds()), []);
 
-  // Inject destination load failure and verify fast rollback (< 2 s, load failure reason, not 3 s timeout)
   await application.evaluate(() => { globalThis.canvasFixture.logs.length = 0; globalThis.canvasFixture.failNextDetachedLoad = true; });
   const failStartMs = Date.now();
   await host.getByRole('button', { name: 'Detach canvas', exact: true }).dispatchEvent('click');
@@ -264,7 +255,6 @@ try {
   assert.equal(await host.frameLocator('iframe[src^="app://canvas-frame/chess?"]').locator('[data-bind]').textContent(), 'e2e4 e7e5');
   assert.equal(await host.getByRole('button', { name: 'Detach canvas', exact: true }).isDisabled(), false);
 
-  // PR 3: Native close returns board to hidden main without surfacing it
   await application.evaluate(() => { globalThis.canvasFixture.mainWindow.hide(); });
   await host.getByRole('button', { name: 'Detach canvas', exact: true }).dispatchEvent('click');
   await until(async () => (await application.evaluate(({ BaseWindow }) => BaseWindow.getAllWindows().length)) === 2, 'second detach for native close');
@@ -273,7 +263,6 @@ try {
   await until(async () => (await host.frameLocator('iframe[src^="app://canvas-frame/chess?"]').locator('[data-bind]').textContent()) === 'e2e4 e7e5', 'native close preserves canonical data');
   assert.equal(await application.evaluate(() => globalThis.canvasFixture.mainWindow.isVisible()), false, 'native close keeps hidden main window hidden');
 
-  // PR 3: Inject screen removal while detached window is on secondary display -> relocates to reachable primary bounds, and persists geometry
   await application.evaluate(() => {
     globalThis.canvasFixture.setDisplays([
       { id: 1, workArea: { x: 0, y: 25, width: 1200, height: 800 } },
@@ -300,13 +289,11 @@ try {
   assert.ok(relocatedBounds.x >= 0 && relocatedBounds.x + relocatedBounds.width <= 1200, `x reachable after display removal: ${JSON.stringify(relocatedBounds)}`);
   assert.ok(relocatedBounds.y >= 25 && relocatedBounds.y + relocatedBounds.height <= 825, `y reachable after display removal: ${JSON.stringify(relocatedBounds)}`);
 
-  // PR 3: Explicit Close canvas in detached window removes it locally (does not reattach)
   await detachedForLifecycle.getByRole('button', { name: 'Close Chess', exact: true }).dispatchEvent('click');
   await until(async () => (await application.evaluate(({ BaseWindow }) => BaseWindow.getAllWindows().length)) === 1, 'explicit close destroys detached shell');
   assert.equal(await host.locator('iframe[src^="app://canvas-frame/chess?"]').count(), 0, 'explicit close does not return board to main');
   assert.equal(await application.evaluate(() => globalThis.canvasFixture.manager.getPresentation('chess')), null);
 
-  // PR 3: Server close wins race against an in-flight transfer
   await post('render', { id: 'race', title: 'Race', html: '<p>Race</p>' });
   await until(async () => (await application.evaluate(() => Boolean(globalThis.canvasFixture.manager.getPresentation('race')))), 'race canvas opened');
   const raceResultPromise = application.evaluate(() => globalThis.canvasFixture.windows.detach('race'));
@@ -315,7 +302,6 @@ try {
   assert.equal(raceResult.ok, false, 'server close cancels in-flight transfer');
   await until(async () => (await application.evaluate(({ BaseWindow }) => BaseWindow.getAllWindows().length === 1 && !globalThis.canvasFixture.manager.getPresentation('race'))), 'server close leaves zero race windows or presentations');
 
-  // PR 4 (Electron): Enabled chess fixture reaches authenticated fixture spool once, with credentials absent from frame
   const chessGameHtml = `<!doctype html><html><body>
     <button id="moveBtn" type="button">Move e2e4</button>
     <button id="move2Btn" type="button">Move d2d4</button>
@@ -384,22 +370,16 @@ try {
   assert.match(spoolItems[0].message, /"from":"e2","to":"e4"/);
   await until(async () => ((await gameFrame.locator('#statuses').textContent()) || '').includes('queued'), 'queued status relayed to frame');
 
-  // Second move while first is unresolved is rejected with move_pending and never hits spool
   await gameFrame.locator('#move2Btn').dispatchEvent('click');
   await until(async () => ((await gameFrame.locator('#statuses').textContent()) || '').includes('rejected:move_pending'), 'single_pending move_pending rejection');
   assert.equal(spoolItems.length, 1, 'second move did not reach spool');
 
-  // Authenticated action-status callback relays delivered status through SSE to owner frame
   await post('action-status', { actionId: spoolItems[0].actionId, canvasId: 'chess-game', status: 'delivered' });
   await until(async () => ((await gameFrame.locator('#statuses').textContent()) || '').includes('delivered'), 'delivered action-status relayed to frame');
-  // Drain PR 4 fixture item from watcher spool and close chess-game before PR 5 reliable loop
   const pr4Claimed = watcher.claim();
   if (pr4Claimed.length) watcher.hook({ kind: 'confirm_claim', itemIds: pr4Claimed.map(i => i.actionId) });
   await post('close', { id: 'chess-game' });
 
-  // PR 5: Reliable game loop (attached full loop -> midflight detach -> real SIGKILL after enqueue -> real SIGKILL before enqueue)
-  // Notice: agentCliEnv intentionally omits ORCH_WATCH_HEARTBEAT_PATH and CLAUDE_SETTINGS_PATH!
-  // canvas wait discovers <projectDir>/.claude/settings.json from cwd and parses ORCH_WATCH_HEARTBEAT_PATH from the hook command (B2).
   const agentCliEnv = {
     PORT: '4799',
     VOICE_STATE_DIR: stateDir,
@@ -408,7 +388,6 @@ try {
     ORCH_WATCH_STATE_DIR: watcherDir,
     ORCH_WATCH_PORT: String(watcherPort),
   };
-  // Hook process env simulates Claude Code executing the PostToolUse hook command (which sets ORCH_WATCH_HEARTBEAT_PATH inline)
   const agentHookEnv = {
     ...agentCliEnv,
     ORCH_WATCH_HEARTBEAT_PATH: heartbeatPath,
@@ -437,7 +416,6 @@ try {
     return { actionId: match[2], payload: JSON.parse(match[3]) };
   };
 
-  // Render canonical chess canvas via voice/examples/chess-canvas.mjs
   const loopRender = await post('render', {
     id: 'chess-loop',
     title: 'Reliable Chess',
@@ -452,7 +430,6 @@ try {
   await loopAttachedFrame.locator('button[data-square="e2"]').waitFor({ state: 'visible' });
   await until(async () => ((await loopAttachedFrame.locator('#status').textContent()) || '') === 'Your move', 'initial chess-loop board ready');
 
-  // Scenario A: Attached full loop e2->e4 -> receipt -> wait (deployed project settings, no injected env vars) -> hook claim/confirm -> legal reply CAS set-data -> SSE
   const t0 = performance.now();
   await loopAttachedFrame.locator('button[data-square="e2"]').dispatchEvent('click');
   await loopAttachedFrame.locator('button[data-square="e4"]').dispatchEvent('click');
@@ -469,7 +446,6 @@ try {
   assert.equal(wait1Json.payload, undefined, 'wait returns IDs/status only, never payload');
   const tWaitMs = Math.round(performance.now() - t0);
 
-  // Real PostToolUse hook claims & confirms from watcher
   const hook1 = await watcherHookContext({
     input: { hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: { command: 'canvas wait chess-loop --timeout 5' } },
     env: agentHookEnv,
@@ -481,7 +457,6 @@ try {
   await until(async () => ((await loopAttachedFrame.locator('#status').textContent()) || '') === 'Orch received the move', 'delivered status after hook confirm');
   const tHookMs = Math.round(performance.now() - t0);
 
-  // Validate move legality + choose legal reply + commit via CAS set-data (also verify stale CAS fails 409)
   const currentRecord1 = await getCanvas('chess-loop');
   const step1 = validateAndApplyChessMove(currentRecord1.data, parsedMove1.payload, { actionId: parsedMove1.actionId });
   assert.equal(step1.ok, true);
@@ -500,11 +475,9 @@ try {
   const tVisibleMs = Math.round(performance.now() - t0);
   console.log(`PR 5 latency stages (attached e2e4->e7e5): pending=${tPendingMs}ms queued=${tQueuedMs}ms wait=${tWaitMs}ms hook=${tHookMs}ms visible=${tVisibleMs}ms`);
 
-  // Scenario B: Repeat while detaching mid-flight (d2->d4)
   await loopAttachedFrame.locator('button[data-square="d2"]').dispatchEvent('click');
   await loopAttachedFrame.locator('button[data-square="d4"]').dispatchEvent('click');
   await until(async () => ((await loopAttachedFrame.locator('#status').textContent()) || '') === 'Move queued', 'd2d4 queued before mid-flight detach');
-  // Detach chess-loop while d2d4 is still unresolved in spool!
   await host.getByRole('button', { name: 'Detach canvas', exact: true }).dispatchEvent('click');
   await until(async () => (await application.evaluate(({ BaseWindow }) => BaseWindow.getAllWindows().length)) === 2, 'detached window created mid-flight');
   let loopDetachedHost;
@@ -539,7 +512,6 @@ try {
   await until(async () => ((await loopDetachedFrame.locator('#moves').textContent()) || '').includes('e2e4 e7e5 d2d4 d7d5'), 'SSE updated detached owner board after midflight detach');
   await until(async () => ((await loopDetachedFrame.locator('#status').textContent()) || '') === 'Your move', 'detached board unlocked after reply');
 
-  // Scenario C1: Real SIGKILL of voice child process AFTER watcher persisted enqueue, BEFORE HTTP response (g1->f3)
   const spoolCountBeforeKill1 = spoolItems.length;
   await armVoiceFault('kill_after_enqueue');
   const sigkillPoint1 = waitForSigkillPoint();
@@ -552,7 +524,6 @@ try {
   await until(async () => ((await loopDetachedFrame.locator('#status').textContent()) || '') === 'Checking move status…', 'detached frame shows honest uncertain/pending state after after-enqueue SIGKILL');
   assert.equal(await loopDetachedFrame.locator('button[data-square="b1"]').isDisabled(), true, 'board stays locked in uncertain state');
 
-  // Restart fresh voice child process on 127.0.0.1:4799 from same stateDir -> startup & SSE reconnect reconcile receipt with watcher!
   await startVoiceServer();
   await until(async () => ((await loopDetachedFrame.locator('#status').textContent()) || '') === 'Move queued', 'restarted child server reconciles persisted receipt with watcher to Move queued');
   assert.equal(spoolItems.length, spoolCountBeforeKill1 + 1, 'exactly one spool item enqueued across after-enqueue SIGKILL/restart');
@@ -580,8 +551,6 @@ try {
   await until(async () => ((await loopDetachedFrame.locator('#moves').textContent()) || '').includes('g1f3'), 'SSE applied exactly one move after after-enqueue SIGKILL/restart');
   await until(async () => ((await loopDetachedFrame.locator('#status').textContent()) || '') === 'Your move', 'board ready after crash-recovered move');
 
-  // Scenario C2 (B1 / S2): Real SIGKILL of voice child process BEFORE watcher received enqueue (b1->c3)
-  // Proves persisted payload auto-resubmits the exact same actionId on restart so user is NEVER stuck on 'Checking move status…'!
   const spoolCountBeforeKill2 = spoolItems.length;
   await armVoiceFault('kill_before_enqueue');
   const sigkillPoint2 = waitForSigkillPoint();
@@ -593,7 +562,6 @@ try {
   assert.equal(spoolItems.length, spoolCountBeforeKill2, 'watcher has NOT received move before SIGKILL');
   await until(async () => ((await loopDetachedFrame.locator('#status').textContent()) || '') === 'Checking move status…', 'detached frame shows honest uncertain state after before-enqueue SIGKILL');
 
-  // Restart fresh voice child process -> startup auto-resubmits persisted receipt with exact same actionId!
   await startVoiceServer();
   await until(() => spoolItems.length === spoolCountBeforeKill2 + 1, 'restarted child server auto-resubmitted persisted move to watcher');
   assert.equal(spoolItems.at(-1).actionId, killInfo2.actionId, 'auto-resubmit preserved exact same actionId');
@@ -623,7 +591,6 @@ try {
   await until(async () => ((await loopDetachedFrame.locator('#status').textContent()) || '') === 'Your move', 'board ready after before-enqueue SIGKILL recovery');
   assert.equal((await getCanvas('chess-loop')).data.ply, 8, 'exactly 4 human moves + 4 replies applied');
 
-  // PR 3: Relaunch against the same server records + saved detached geometry opens zero canvases
   await application.close();
   application = null;
   application = await electron.launch({ timeout: 30_000, executablePath: require('electron'), args: [fileURLToPath(new URL('./canvas-app.mjs', import.meta.url))], env });
@@ -637,8 +604,6 @@ try {
   await application.close();
   application = null;
 
-  // PR 4 (Headless Chromium): sandboxed malicious fixture cannot use network, popup, nested frame, or parent DOM;
-  // forged sibling frame is rejected by the real desktop/src/canvas-host.js
   const realHostHtml = readFileSync(new URL('../src/canvas-host.html', import.meta.url), 'utf8');
   const realHostCss = readFileSync(new URL('../src/canvas-host.css', import.meta.url), 'utf8');
   const realHostJs = readFileSync(new URL('../src/canvas-host.js', import.meta.url), 'utf8');
@@ -749,7 +714,6 @@ try {
   assert.equal(popupHits, 0, 'no popup request escaped frame');
   assert.equal(nestedHits, 0, 'frame-src none blocked nested iframe');
 
-  // Verify real desktop/src/canvas-host.js rejects forged sibling-frame canvas:interaction messages
   const realHostPage = await browser.newPage();
   await realHostPage.goto(`http://127.0.0.1:${sandboxPort}/real-host`, { waitUntil: 'load' });
   await realHostPage.locator('#stage iframe').waitFor({ state: 'attached' });
@@ -763,7 +727,6 @@ try {
   await until(() => realHostPage.evaluate(() => window.__siblingMessagesSeen >= 1), 'sibling frame posted forged interaction to real canvas-host.js');
   assert.deepEqual(await realHostPage.evaluate(() => window.__realHostSubmitted), [], 'real canvas-host.js rejected forged sibling-frame message');
 
-  // Positive control (PR 4 carry-over): the exact same message from the mounted #stage iframe IS accepted by real canvas-host.js
   await realHostPage.evaluate(() => {
     const mounted = document.querySelector('#stage iframe');
     if (!mounted || !mounted.contentWindow) throw new Error('missing mounted iframe');

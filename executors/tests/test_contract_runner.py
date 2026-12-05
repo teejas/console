@@ -308,7 +308,6 @@ class RunnerTests(unittest.TestCase):
             ticks = iter([0, 2, 3])
             runner = self.runner(process, killpg=lambda pid, sig: kills.append((pid, sig)), monotonic=lambda: next(ticks))
             if cancelled:
-                # Simulate the HUP/TERM handler after Popen, before the loop.
                 def popen(argv, **kwargs): runner.process = process; runner.cancel(); return process
                 runner.popen = popen
             result = runner.run(dataclasses.replace(self.cloud_spec(), timeout_s=1))
@@ -448,7 +447,6 @@ class LifetimeGuardTests(unittest.TestCase):
         import executors.exec_runner as module
         with tempfile.TemporaryDirectory() as tmp:
             marker = Path(tmp) / 'ready'
-            # A local Python sleeper stands in for Claude. No harness/API call.
             child = "import os,pathlib,signal,sys,time; signal.signal(signal.SIGTERM,lambda *_:(pathlib.Path(sys.argv[1]).write_text('stopped'),sys.exit(0))); pathlib.Path(sys.argv[1]+'.pid').write_text(str(os.getpid())); pathlib.Path(sys.argv[1]).write_text('ready'); time.sleep(60)"
             parent = "import os,subprocess,sys,time; r,w=os.pipe(); p=subprocess.Popen([sys.executable,sys.argv[1],'--guard',str(r),sys.argv[2],sys.executable,'-c',sys.argv[3],sys.argv[4]],pass_fds=(r,),start_new_session=True); os.close(r); print(p.pid,flush=True); time.sleep(60)"
             process = subprocess.Popen([sys.executable, '-c', parent, module.__file__, '60' if parent_dies else '1', child, str(marker)],

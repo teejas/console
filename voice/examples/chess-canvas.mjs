@@ -1,10 +1,3 @@
-/**
- * Canonical interactive chess canvas example.
- * Note: this example validator implements standard piece geometry, promotions, and king-in-check
- * verification; castling and en passant are intentionally omitted from the example validator.
- * Trusted cancel/reset: orch can clear an unresolved move via CAS set-data with
- * `{ canceledEventId, canceledActionId }` or a new `gameId`.
- */
 export const INITIAL_CHESS_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
 
 export const CHESS_INTERACTIONS_CONFIG = Object.freeze({
@@ -177,9 +170,6 @@ function isPseudoLegalMove(board, side, from, to) {
   return canPieceAttack(board, from.row, from.col, to.row, to.col);
 }
 
-/**
- * Validate a typed chess.move against canonical game data and return the next canonical data object.
- */
 export function validateAndApplyChessMove(data, move, { actionId = null } = {}) {
   const base = data && typeof data === 'object' ? data : null;
   const parsed = parseFenBoard(base?.fen);

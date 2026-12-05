@@ -76,11 +76,9 @@ test('covered entries fail when the code path emits nothing', async () => {
   const receiver = await startReceiver();
   try {
     const covered = manifest.entries.filter(e => e.status === 'covered');
-    // Telemetry without an endpoint is a silent no-op: nothing may count as covered.
     const silent = await verifyCovered(manifest, { env: {}, received: receiver.received, waitMs: 300 });
     assert.equal(silent.length, covered.length);
     for (const r of silent) assert.equal(r.ok, false, r.id);
-    // A covered entry whose expected signal name is never emitted also fails.
     const wrong = { ...manifest, entries: covered.map(e => ({ ...e, signal: { ...e.signal, name: 'never.emitted' } })) };
     const misnamed = await verifyCovered(wrong, { env: { OTEL_EXPORTER_OTLP_ENDPOINT: receiver.endpoint },
       received: receiver.received, waitMs: 300 });

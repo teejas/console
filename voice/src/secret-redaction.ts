@@ -1,5 +1,3 @@
-// RE2-compatible patterns mirrored by the collector's blocked_values policy.
-// validate_policy.mjs checks exact parity so producer and collector cannot drift.
 export const SECRET_TOKEN_PATTERNS = Object.freeze([
   '(?i)bearer\\s+\\S+',
   '(?i)sk-[a-z0-9_-]{8,}',
@@ -31,8 +29,6 @@ function awsSecretMatches(value: string): SecretMatch[] {
     const start = match.index + (/^[^A-Za-z0-9/+]/.test(match[0]) ? 1 : 0);
     const end = match.index + match[0].length - (/[^A-Za-z0-9/+=]$/.test(match[0]) ? 1 : 0);
     matches.push({ start, end, value: value.slice(start, end) });
-    // Reuse the trailing delimiter for the next adjacent token, including when
-    // the previous token was an exempt SHA and did not change the text.
     regex.lastIndex = end;
   }
   return matches;

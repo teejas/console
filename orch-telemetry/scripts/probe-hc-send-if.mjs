@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-// Explicit activation-time diagnostic only. Never run by tests or orch-watch.
 import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -48,8 +47,6 @@ setInterval(()=>{},1000);`, { mode: 0o600 });
   };
   try {
     const waitRacePassed = await runTrial('wait'), enterRacePassed = await runTrial('enter');
-    // A private hook probe must independently confirm this event after an
-    // answered scratch AskUserQuestion. No real trust/permission dialog is answered.
     const hook = process.env.ORCH_HOOK_PROBE_FILE ? readPrivateJson(process.env.ORCH_HOOK_PROBE_FILE) : null;
     const hookVerified = hook?.hook_event_name === 'PostToolUse' && hook.tool_name === 'AskUserQuestion'
       && hook.verified === true && hook.checkedAtMs <= Date.now() && Date.now() - hook.checkedAtMs < 86_400_000;

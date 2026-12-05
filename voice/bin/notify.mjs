@@ -19,7 +19,6 @@ export async function notify(args, { env = process.env, fetchImpl = fetch, loadT
       method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify(notice), redirect: 'error', signal: AbortSignal.timeout(3000),
     });
-    // Only the fixed status/outcome is surfaced; never echo source bodies or text.
     if (response.status === 409) return { code: 3, output: 'no_session' };
     if (response.status === 200) return { code: 0, output: 'accepted' };
     return { code: 1, output: response.status === 429 ? 'rate_limited' : 'notice_failed' };

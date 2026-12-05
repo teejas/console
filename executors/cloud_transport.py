@@ -1,4 +1,3 @@
-"""Direct Mini transport; local hc is a viewer, never an AWS credential hop."""
 from __future__ import annotations
 
 import hashlib
@@ -53,7 +52,7 @@ class CloudTransport(ExecutorTransport):
             raise ExecutorError('CLOUD_WORKTREE_REQUIRED')
         self.require_config(); cloud_wire_task(task); task = cloud_task(task.to_dict())
         if task.repo != self.config.public_repo: raise ExecutorError('POC_PUBLIC_REPO_ONLY')
-        assert task.repo is not None and task.base_sha is not None  # cloud_task requires repository fields.
+        assert task.repo is not None and task.base_sha is not None
         state = self.store.create(task, transport='cloud', target='cloud')
         if state['state'] != 'queued': return self.handle(task.run_id)
         out = (self.store.root / task.run_id).resolve()
@@ -84,8 +83,6 @@ class CloudTransport(ExecutorTransport):
             git.run('fetch', 'origin', task.base_sha); git.run('cat-file', '-e', task.base_sha + '^{commit}')
             if self.store.read(task.run_id)['cancel_requested']:
                 self.store.update(task.run_id, 'cancelled'); return self.handle(task.run_id)
-            # Keep the default parent and exit notification; the viewer emits only
-            # the allowlisted JSON projection from cloud_invoke.
             args = ['run', '--bg', '--json', '--cwd', str(out),
                     '--name', 'exec-' + task.run_id[:8], '--outlive-parent']
             for key, value in labels.items():
@@ -117,8 +114,6 @@ class CloudTransport(ExecutorTransport):
         self.require_config(); state = self.store.read(handle.run_id)
         if state['state'] in TERMINAL or state['state'] == 'queued': return RunState(state['state'])
         try:
-            # Legacy cloud state predates exec.run_id; caller task labels can now
-            # contain human-readable metadata, just as in HcTransport.
             key = 'exec.run_id' if state.get('labels', {}).get('exec.run_id') == handle.run_id else 'task'
             rows = json.loads(self.hc('ls', '--all', '--json', '--label', f'{key}={handle.run_id}').stdout)['terminals']
             rows = [row for row in rows if '/' not in row.get('address', '') and row.get('address')]
@@ -149,7 +144,6 @@ class CloudTransport(ExecutorTransport):
             state = self.status(handle)
             if state != RunState.RUNNING:
                 if (state == RunState.SUCCEEDED and last_type == 'result') or (error_seen and state.value in TERMINAL): return
-                # State is an enum; no terminal stderr or worker text is returned.
                 yield (dict(FAILURE) if state in {RunState.FAILED, RunState.TIMED_OUT, RunState.RATE_LIMITED, RunState.OUTCOME_UNKNOWN}
                        else {'event_type': 'result' if state.value in TERMINAL else 'progress'}); return
             try:
@@ -179,8 +173,6 @@ class CloudTransport(ExecutorTransport):
                 self.status(handle); state = self.store.read(handle.run_id)
             if state['terminal']: self.hc('kill', self.address(state['terminal']))
         finally:
-            # Always stop directly too: a vanished/killed viewer cannot prove that
-            # the AgentCore session was stopped by its signal/finally handler.
             if self.stop_fallback:
                 self.stop_fallback(self.config, handle.run_id)
             else:
@@ -224,6 +216,4 @@ class CloudTransport(ExecutorTransport):
             raise ExecutorError('KEEP_FAILED_WORKTREE')
         if state.get('cleaned'): return
         if state['terminal']: self.hc('rm', self.address(state['terminal']))
-        # Keep the quarantine for the operator walkthrough; only remove it explicitly
-        # via QuarantineApply.cleanup after review.
         self.store.update(handle.run_id, cleaned=True)

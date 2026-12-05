@@ -1,5 +1,3 @@
-// Best-effort, local OTLP/HTTP JSON via the lean OpenTelemetry JS SDK.
-// Lazy-loaded only when a valid loopback endpoint is configured; fail-open if absent.
 import { containsSecret, redactSecrets, SECRET_TOKEN_PATTERNS } from '../voice/src/secret-redaction.ts';
 import { randomBytes } from 'node:crypto';
 import http from 'node:http';
@@ -196,7 +194,6 @@ const attributionIntegers = new Map<string, { min: number; max: number }>([
 const identifier = /^[a-zA-Z0-9_.:/+-]{1,128}(?![\s\S])/;
 const signalName = /^[a-zA-Z][a-zA-Z0-9_.-]{0,63}(?![\s\S])/;
 export const TRANSCRIPT_BODY_MAX_BYTES = 8192;
-// A whole JWT must be removed before the base64-secret rule can match a component.
 const transcriptJwtPattern = new RegExp(SECRET_TOKEN_PATTERNS[7], 'g');
 function transcriptBody(text: string): string {
   const redacted = redactSecrets(text.replace(transcriptJwtPattern, '[redacted]'));
@@ -237,7 +234,6 @@ export function safeAttributes(attributes: Record<string, unknown> = {}, allowed
   ))) as SafeAttributes;
 }
 
-// Version 00 only; reject zero IDs, whitespace, uppercase and future extensions.
 export function parseTraceparent(value: unknown): TraceContext | null {
   if (typeof value !== 'string' || value.length !== 55) return null;
   const match = /^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$/.exec(value);
@@ -261,7 +257,7 @@ function parseLoopbackEndpoint(raw: unknown): string | null {
       && !url.username && !url.password && !url.search && !url.hash) {
       return `${url.origin}${url.pathname.replace(/\/$/, '')}`;
     }
-  } catch { /* Unset or invalid configuration is a silent no-op. */ }
+  } catch {}
   return null;
 }
 
@@ -318,7 +314,6 @@ function buildTelemetry({
 }: TelemetryOptions = {}, wrapperToken?: symbol): TelemetryClient {
   if (!signalName.test(serviceName) || containsSecret(serviceName) || !signalName.test(scopeName) || containsSecret(scopeName)
       || !Array.isArray(allowedKeys) || allowedKeys.some(key => !producerAllowed.has(key))) throw new TypeError('Invalid telemetry profile');
-  // Only the clamped voice entrypoint can supply this module-private capability.
   const voiceTranscriptProfile = wrapperToken === voiceWrapperToken && allowedKeys === VOICE_SAFE_ATTRIBUTE_KEYS && serviceName === 'console-voice';
   const profile = Object.freeze([...allowedKeys]);
   const metricProfile = profile.filter(key => !METRIC_IDENTIFIER_KEYS.includes(key));
@@ -605,8 +600,6 @@ export function createTelemetry(options: TelemetryOptions = {}): TelemetryClient
   return buildTelemetry(options);
 }
 
-// Internal bridge used only by voice/src/telemetry.ts. Importing the deliberate
-// voice API remains the producer boundary; generic options cannot forge its token.
 export function createVoiceTelemetryForWrapper(options: TelemetryOptions = {}): TelemetryClient {
   return buildTelemetry({ ...options, serviceName: 'console-voice', scopeName: 'console.voice', allowedKeys: VOICE_SAFE_ATTRIBUTE_KEYS }, voiceWrapperToken);
 }

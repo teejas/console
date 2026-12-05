@@ -60,8 +60,6 @@ test('documented examples use the allowed absolute prefix and validate with mock
   const commands = [];
   for (const example of examples) {
     assert.ok(example.startsWith(`${prefix} `));
-    // These controlled examples use double-quoted text and plain tokens; they
-    // are passed directly to the validator, never evaluated by a shell.
     const args = [...example.slice(prefix.length + 1).matchAll(/"([^"]*)"|(\S+)/g)].map(match => match[1] ?? match[2]);
     commands.push(args[0]);
     await secretaryTool(args, { env: { VOICE_ORCH_TRANSCRIPT: '/configured/transcript' },

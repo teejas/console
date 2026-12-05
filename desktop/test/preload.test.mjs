@@ -178,7 +178,6 @@ test('preload reportClientEvent forwards only allowlisted renderer error classes
     ['voice:client-event', { errorClass: 'audio_input_silent' }],
   ]);
 
-  // 17/17 parity between preload.cjs and RENDERER_CLIENT_ERROR_CLASSES (and all 16 main-only classes rejected).
   sent.length = 0;
   for (const errorClass of CLIENT_ERROR_CLASSES) bridge.reportClientEvent(errorClass);
   assert.deepEqual(

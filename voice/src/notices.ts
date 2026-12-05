@@ -58,7 +58,6 @@ export interface NoticeRouteResult {
   };
 }
 
-// Ephemeral, bounded admission state. No notice text is persisted or exported.
 export class VoiceNotices {
   getSession: () => NoticeSessionLike | null | undefined;
   now: () => number;

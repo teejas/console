@@ -1,4 +1,3 @@
-"""JSON command-line interface for managed executor resources."""
 from __future__ import annotations
 
 import argparse
@@ -79,7 +78,6 @@ def parse_labels(values):
 
 
 class CloudStart:
-    """Defer optional cloud configuration until routing actually selects it."""
     def __init__(self, factory):
         self.factory = factory
     def start(self, task):

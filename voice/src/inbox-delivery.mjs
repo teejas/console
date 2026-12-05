@@ -22,7 +22,6 @@ export class SocketCircuitBreaker {
   }
 }
 
-// All queue mutations run synchronously on the server's event loop. Only hc IO yields.
 export class InboxDelivery {
   /** @param {any} options */
   constructor({ inbox, transport, targetName = undefined, now = Date.now, onDelivered = () => {}, onBlocked = () => {}, log = () => {},
@@ -75,7 +74,6 @@ export class InboxDelivery {
       this.socketLog({ event: 'inbox.socket_revived', requestId: id });
     }
     if (result.valid && result.entry?.deliveryMethod === 'session-socket') this.breaker.reset();
-    // An hc ack means orch is working on this request, not on unrelated work.
     if (result.valid && result.state === 'delivered') this.delivered(result.entry, 'idle');
     return result;
   }
@@ -181,7 +179,6 @@ export class InboxDelivery {
       }
     }
     if (['written', 'post_write'].includes(result.status)) {
-      // Even a post-connect write error may have raced a valid hook ack.
       if (['acked', 'answered'].includes(this.inbox.state(entry))) return { status: 'socket_acked', terminalState: result.terminalState };
       if (this.closed) return { status: 'error', reason: 'closed' };
       this.socketLog({ event: 'inbox.socket_unacked', requestId: entry.id });
@@ -209,7 +206,6 @@ export class InboxDelivery {
   }
 
   claim(identity) {
-    // A hook cannot steal an hc send already in progress.
     if (this.closed || this.delivering) return null;
     const entry = this.inbox.oldestPending(this.targetName);
     if (!entry) return null;
@@ -255,8 +251,6 @@ export class InboxDelivery {
         deadlineMs: this.waiters.get(entry.id)?.request.deadlineMs,
         onProgress: event => {
           lastProgress = event;
-          // Persist the attempt before hc can type the message. Orch may run
-          // inbox-check before hc's successful-send callback reaches us.
           if (event.phase === 'sending') {
             try { this.inbox.deliver(entry.id, 'hc-send'); }
             catch (error) { controller.abort(); throw error; }
@@ -287,8 +281,6 @@ export class InboxDelivery {
         this.delivered(this.inbox.entries.get(entry.id), 'idle');
       }
       else if (result.status === 'unconfirmed') {
-        // hc may have typed the request before timing out. Keep it delivered,
-        // reserve the queue, and accept only proof for this exact ID. Never resend.
         this.log({ event: 'inbox.unconfirmed', requestId: entry.id, reason: result.reason, hc: result.hc });
         this.telemetry?.log?.('inbox.delivery.unconfirmed', {
           'voice.request_id': entry.id,
@@ -304,8 +296,6 @@ export class InboxDelivery {
         else { deliveryOutcome = 'failed'; deliveryErrorClass = result.reason; this.failed(entry, result, lastProgress); }
       }
       else if (['busy', 'blocked'].includes(result.status) || result.reason === 'presend_timeout') {
-        // A refused status race or pre-send timeout means hc typed nothing.
-        // Allow a hook or later poll to retry; never roll back an acked request.
         const requeueReason = result.reason ?? lastProgress?.terminalState ?? result.status;
         deliveryOutcome = 'requeued'; deliveryErrorClass = requeueReason;
         this.inbox.requeue(entry.id);
@@ -323,7 +313,6 @@ export class InboxDelivery {
         this.waiters.get(entry.id)?.queued({ ...result, status: result.status === 'error' ? 'busy' : result.status,
           terminalState: result.status === 'busy' ? 'working' : result.status === 'blocked' ? 'blocked' : undefined });
       } else if (result.status === 'error') {
-        // An unconfirmed send must not be blindly repeated. Preserve history.
         deliveryOutcome = 'failed'; deliveryErrorClass = result.reason ?? 'delivery_failed';
         this.failed(entry, result, lastProgress);
       }

@@ -225,7 +225,6 @@ test('ptt: echo filter still drops narration echo when key-up mute arrives befor
   const f = fixture('ptt');
   f.narrate('merge 123 and close TASK-1', 1000, 1500);
   f.open();
-  // PTT release mutes immediately before OpenAI's lagging input_transcript.delta arrives.
   f.mute();
   f.input('merge 123 and close TASK-1 yeah do that', 2000, 2100);
   f.delegate(2100);

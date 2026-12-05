@@ -329,7 +329,6 @@ test('TLS prechecks reject spoofed headers, Host, Origin and every internal rout
   assert.equal(hook.status, 200); await hook.arrayBuffer();
   const canvas = await fetch(`${f.local}/internal/canvas`, { headers: { Authorization: `Bearer ${token}` } });
   assert.equal(canvas.status, 200); await canvas.arrayBuffer();
-  // Loopback 403 emits http.request (non-200 HTTP telemetry), never tailnet auth.* events.
   const authCount = f.events.filter(([name]) => name.startsWith('auth.')).length;
   await new Promise((resolve, reject) => {
     http.get(`${f.local}/api/health`, { headers: { Host: 'evil.example' } }, res => {
@@ -368,7 +367,6 @@ test('credential loading rejects expired/future, insecure, symlinked and mismatc
 test('expiry warning runs at startup and daily, including expired certificates while running', async t => {
   let clock;
   t.mock.timers.enable({ apis: ['setInterval'] });
-  // Freeze after certificate generation so the fixture cannot precede notBefore.
   const f = await fixture(t, { leafDays: 5, options: { now: () => clock ?? Date.now() } });
   clock = Date.now();
   assert.deepEqual(f.events[0], ['tls.cert_expiring', { error_class: 'cert_expiring_soon' }]);
@@ -414,7 +412,6 @@ test('main signal shutdown closes both listeners', async t => {
 test('internal listener guard does not add a spurious route to monitoring enumeration', () => {
   const server = readFileSync(new URL('../src/server.mjs', import.meta.url), 'utf8');
   const canvas = readFileSync(new URL('../src/canvas.mjs', import.meta.url), 'utf8');
-  // Keep the pre-TLS route inventory explicit so shallow checkouts need no remote refs.
   assert.deepEqual(enumerateVoiceRoutes(server, canvas).map(route => `${route.method} ${route.route}`).sort(), [
     'GET /', 'GET /api/assets/events', 'GET /api/assets/version', 'GET /api/canvas', 'GET /api/canvas/events',
     'GET /api/health', 'GET /api/history', 'GET /api/inbox', 'GET /api/session/:id/status', 'GET /api/settings',

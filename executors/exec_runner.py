@@ -1,4 +1,3 @@
-"""Python 3.11+ runner; deploy with the schemas and pinned requirements."""
 from __future__ import annotations
 
 import argparse
@@ -280,7 +279,6 @@ class RunResult:
         patch_fields = (self.patch_sha256, self.patch_bytes, self.patch_path)
         if any(value is None for value in patch_fields) and not all(value is None for value in patch_fields):
             raise ExecutorError('INVALID_RESULT')
-        # JSON Schema numbers do not exclude Python's non-JSON NaN/infinity values.
         if self.usage is not None and any(isinstance(value, float) and not math.isfinite(value)
                                           for value in self.usage.values()):
             raise ExecutorError('INVALID_USAGE')
@@ -291,7 +289,6 @@ class RunResult:
 
     @classmethod
     def from_dict(cls, value):
-        # Validate before dataclass defaults can hide omitted wire fields.
         validate_contract(value, RESULT_VALIDATOR, 'INVALID_RESULT', {'usage': 'INVALID_USAGE'})
         return cls(**value)
 
@@ -365,7 +362,6 @@ OTLP_EXPORTERS = ('OTEL_TRACES_EXPORTER', 'OTEL_METRICS_EXPORTER', 'OTEL_LOGS_EX
 
 
 def local_telemetry_environment(source):
-    # No headers, resource attributes, proxies, file exporters or OTEL_LOG_* flags.
     if not source.get('OTEL_EXPORTER_OTLP_ENDPOINT'):
         return {}
     for key in OTLP_ENDPOINTS:
@@ -439,8 +435,6 @@ def guard_argv(parent_fd, timeout_s, argv):
 
 
 def guard_harness(parent_fd, timeout_s, argv):
-    # The private pipe closes even on runner SIGKILL; the deadline is independent.
-    # Keep the watchdog outside the child group so it can check for survivors.
     stopping = False
     def stop(*_):
         nonlocal stopping
@@ -461,7 +455,7 @@ def guard_harness(parent_fd, timeout_s, argv):
         return child.wait()
     grace_deadline = time.monotonic() + 2
     while True:
-        child.poll()  # Reap the leader before checking for remaining group members.
+        child.poll()
         try:
             os.killpg(child.pid, 0)
         except ProcessLookupError:

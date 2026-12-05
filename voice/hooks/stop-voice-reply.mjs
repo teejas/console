@@ -72,7 +72,6 @@ async function stopVoiceOnly({ input, env = process.env, fetchImpl = fetch, now 
     if (reply || updates.length) {
       lastRequestId = reply?.id ?? updates[0]?.id ?? null;
       const replyBody = reply ? { ...reply, spokenText: reply.matchedBy === 'typed-binding' ? null : spokenReply(reply.message) } : null;
-      // Existing orch hooks must still speak to a pre-Phase-2 server during pull.
       const payload = env.VOICE_ORCH_TERMINAL !== 'secretary' && replyBody && !updates.length
         ? { ...replyBody, ...identity, ...promptField, hookEvent, orch_session_id: input.session_id }
         : { ...identity, ...promptField, hookEvent, orch_session_id: input.session_id, ...(replyBody ? { reply: replyBody } : {}), updates };

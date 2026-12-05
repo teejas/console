@@ -1,10 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 
-// Untrusted event values travel as data, never as interpolated shell code.
 const event = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'));
 const manual = process.env.GITHUB_EVENT_NAME === 'workflow_dispatch';
-// Manual full runs scan all history, and use the normal base branch for ratchets.
 const base = manual ? execFileSync('git', ['rev-parse', 'origin/main'], { encoding: 'utf8' }).trim()
   : event.pull_request?.base.sha ?? event.before;
 const head = manual ? execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
