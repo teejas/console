@@ -53,6 +53,10 @@ export function enumerateCanvasRoutes(src) {
   if (!writes.size || !src.includes("req.method !== 'GET'") || !src.includes("req.method !== 'POST'")) {
     throw new Error('Canvas routing declarations changed; update the monitoring enumerator');
   }
+  if (!src.includes("pathname === '/api/canvas/state'")) {
+    throw new Error('Canvas state routing changed; update the monitoring enumerator');
+  }
+  writes.add('/api/canvas/state');
   for (const match of src.matchAll(/'(\/(?:internal|api)\/canvas(?:\/[a-z-]+)*)'/g)) {
     const route = match[1];
     const method = writes.has(route) ? 'POST' : 'GET';

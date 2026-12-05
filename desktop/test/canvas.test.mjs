@@ -475,7 +475,7 @@ test('preload-canvas exposes frozen M3a host bridge without actions/patch and st
   });
 
   assert.equal(Object.isFrozen(bridge), true);
-  assert.deepEqual(Object.keys(bridge).sort(), ['closeCanvas', 'getSnapshot', 'onCanvasUpdate', 'setCollapsed', 'setPanelWidth', 'togglePin']);
+  assert.deepEqual(Object.keys(bridge).sort(), ['closeCanvas', 'getSnapshot', 'onCanvasUpdate', 'reportState', 'setCollapsed', 'setPanelWidth', 'togglePin']);
   assert.equal('sendAction' in bridge, false, 'M3a preload must not expose M3b actions');
 
   const snap = await bridge.getSnapshot();
@@ -518,6 +518,15 @@ test('preload-canvas exposes frozen M3a host bridge without actions/patch and st
   bridge.togglePin('../bad');
   bridge.closeCanvas('todos');
   bridge.closeCanvas('');
+  bridge.reportState({ id: 'todos', htmlRevision: 1, page: 2, navSeq: 1, autoNarrate: false });
+  bridge.reportState({ id: null, htmlRevision: null, page: null, navSeq: null, autoNarrate: false });
+  bridge.reportState({ id: 'todos', htmlRevision: 1, page: '2' });
+  bridge.reportState({ id: 'todos', htmlRevision: 1, page: 2, extra: 'drop-me' });
+  bridge.reportState({ id: 'todos', htmlRevision: 0, page: 2 });
+  bridge.reportState({ id: 'todos', htmlRevision: 1, page: 201 });
+  bridge.reportState({ id: '../bad', htmlRevision: 1, page: 1 });
+  bridge.reportState({ id: null, htmlRevision: 1, page: null });
+  bridge.reportState({ id: 'todos', htmlRevision: 1, page: 1, autoNarrate: 'yes' });
   assert.deepEqual(JSON.parse(JSON.stringify(sent)), [
     ['canvas:collapse', { collapsed: true }],
     ['canvas:resize', { width: 600 }],
@@ -525,6 +534,8 @@ test('preload-canvas exposes frozen M3a host bridge without actions/patch and st
     ['canvas:resize', { width: 650, toggleFullScreen: true }],
     ['canvas:pin', { id: 'todos' }],
     ['canvas:close', { id: 'todos' }],
+    ['canvas:state', { id: 'todos', htmlRevision: 1, page: 2, navSeq: 1, autoNarrate: false }],
+    ['canvas:state', { id: null, htmlRevision: null, page: null, navSeq: null, autoNarrate: false }],
   ]);
 });
 
@@ -1261,4 +1272,236 @@ test('canvas client handles 404 endpoints quietly and syncs live HTTP + SSE upda
     { visible: false, bounds: { x: 1100, y: 0, width: 0, height: 800 } });
   assert.deepEqual(computeCanvasBounds({ width: 1100, height: 800, openCount: 2, collapsed: true }),
     { visible: true, bounds: { x: 1100 - COLLAPSED_WIDTH, y: 0, width: COLLAPSED_WIDTH, height: 800 } });
+});
+
+test('canvas-host debounces integer-only canvas:page, rate-limits at 5/s, drops frame strings, and syncs tab switch and collapse', async () => {
+  const hostHtml = readFileSync(new URL('../src/canvas-host.html', import.meta.url), 'utf8');
+  assert.doesNotMatch(hostHtml, /narrate|readButton/i, 'PR 1b must not ship dead narration buttons');
+
+  class FakeElement {
+    constructor(tag, id = '') {
+      this.tagName = tag.toUpperCase();
+      this.id = id;
+      this.className = '';
+      this.hidden = false;
+      this.textContent = '';
+      this.title = '';
+      this.src = '';
+      this.style = {};
+      this.attrs = new Map();
+      this.listeners = new Map();
+      this.children = [];
+      this.contentWindow = { postMessage() {} };
+    }
+    setAttribute(k, v) { this.attrs.set(k, String(v)); }
+    getAttribute(k) { return this.attrs.get(k) ?? null; }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    emit(type, ev = {}) { for (const fn of this.listeners.get(type) || []) fn(ev); }
+    append(...nodes) { this.children.push(...nodes); }
+    replaceChildren(...nodes) { this.children = [...nodes]; }
+  }
+
+  const byId = new Map([
+    ['panel', new FakeElement('section', 'panel')],
+    ['collapsedRail', new FakeElement('div', 'collapsedRail')],
+    ['railCount', new FakeElement('span', 'railCount')],
+    ['reloadButton', new FakeElement('button', 'reloadButton')],
+    ['collapseButton', new FakeElement('button', 'collapseButton')],
+    ['expandButton', new FakeElement('button', 'expandButton')],
+    ['tabBar', new FakeElement('nav', 'tabBar')],
+    ['stage', new FakeElement('main', 'stage')],
+    ['resizeHandle', new FakeElement('div', 'resizeHandle')],
+    ['fullScreenButton', new FakeElement('button', 'fullScreenButton')],
+    ['fullScreenIcon', new FakeElement('path', 'fullScreenIcon')],
+  ]);
+  const windowListeners = new Map();
+  let updateCb;
+  const reported = [];
+  const timeouts = new Map();
+  let nextTimerId = 0;
+  let fakeNow = 10_000;
+
+  const snapshot = {
+    type: 'snapshot',
+    canvases: [
+      { id: 'wt', title: 'Walkthrough', pinned: false, htmlRevision: 2, dataRevision: 0, data: null, hasManifest: true, pageCount: 6 },
+      { id: 'plain', title: 'Plain', pinned: false, htmlRevision: 1, dataRevision: 0, data: null, hasManifest: false, pageCount: 0 },
+    ],
+    activeId: 'wt',
+    collapsed: false,
+    panelWidth: 531, windowWidth: 1100, fullScreen: false, dragging: false,
+  };
+
+  vm.runInNewContext(readFileSync(new URL('../src/canvas-host.js', import.meta.url), 'utf8'), {
+    document: {
+      body: new FakeElement('body'),
+      getElementById: id => byId.get(id) || null,
+      createElement: tag => new FakeElement(tag),
+    },
+    window: {
+      consoleCanvasHost: {
+        onCanvasUpdate: fn => { updateCb = fn; return () => {}; },
+        getSnapshot: async () => snapshot,
+        setCollapsed() {},
+        togglePin() {},
+        closeCanvas() {},
+        setPanelWidth() {},
+        reportState: state => reported.push(JSON.parse(JSON.stringify(state))),
+      },
+      innerWidth: 531,
+      addEventListener(type, fn) {
+        if (!windowListeners.has(type)) windowListeners.set(type, []);
+        windowListeners.get(type).push(fn);
+      },
+    },
+    Date: { now: () => fakeNow },
+    setTimeout: (fn, ms) => { const id = ++nextTimerId; timeouts.set(id, { fn, at: fakeNow + ms }); return id; },
+    clearTimeout: id => { timeouts.delete(id); },
+    setInterval: () => 0,
+    clearInterval: () => {},
+  });
+
+  await Promise.resolve();
+  const emitMessage = (source, data) => {
+    for (const fn of windowListeners.get('message') || []) fn({ source, data });
+  };
+  const flushTimers = advanceMs => {
+    fakeNow += advanceMs;
+    for (const [id, timer] of [...timeouts.entries()]) {
+      if (timer.at <= fakeNow) {
+        timeouts.delete(id);
+        timer.fn();
+      }
+    }
+  };
+
+  // Initial snapshot reports active tab with page: null
+  assert.deepEqual(reported, [{ id: 'wt', htmlRevision: 2, page: null, navSeq: null, autoNarrate: false }]);
+  const frameWin = byId.get('stage').children[0].contentWindow;
+
+  // Frame strings, extra fields, out-of-range ints, oversized payloads, and foreign source are dropped
+  emitMessage({ foreign: true }, { type: 'canvas:page', page: 2, total: 6, navSeq: null });
+  emitMessage(frameWin, { type: 'canvas:page', page: '2', total: 6, navSeq: null });
+  emitMessage(frameWin, { type: 'canvas:page', page: 2, total: '6', navSeq: null });
+  emitMessage(frameWin, { type: 'canvas:page', page: 2, total: 6, navSeq: '1' });
+  emitMessage(frameWin, { type: 'canvas:page', page: 2, total: 6, text: 'hostile'.repeat(5000) });
+  emitMessage(frameWin, { type: 'canvas:page', page: 7, total: 7, navSeq: null });
+  emitMessage(frameWin, { type: 'canvas:page', page: 0, total: 6, navSeq: null });
+  flushTimers(500);
+  assert.equal(reported.length, 1, 'malformed and foreign canvas:page messages must be dropped');
+
+  // Rapid valid flips coalesce via 150 ms trailing debounce
+  emitMessage(frameWin, { type: 'canvas:page', page: 2, total: 6, navSeq: null });
+  flushTimers(50);
+  emitMessage(frameWin, { type: 'canvas:page', page: 4, total: 6, navSeq: 3 });
+  assert.equal(reported.length, 1);
+  flushTimers(150);
+  assert.equal(reported.length, 2);
+  assert.deepEqual(reported.at(-1), { id: 'wt', htmlRevision: 2, page: 4, navSeq: 3, autoNarrate: false });
+
+  // Rate limit caps page reports at max 5 per 1 s window
+  const baseCount = reported.length;
+  for (let i = 0; i < 6; i++) {
+    const p = (i % 6) + 1;
+    emitMessage(frameWin, { type: 'canvas:page', page: p, total: 6, navSeq: i + 10 });
+    flushTimers(150);
+  }
+  assert.equal(reported.length - baseCount, 4, 'already used 1 slot in this 1s window; 4 more reach 5/s cap');
+  flushTimers(400);
+  assert.equal(reported.length - baseCount, 5, 'deferred 6th report flushes once 1s window advances');
+
+  // Tab switch to plain canvas reports immediately with page: null and ignores frame canvas:page
+  byId.get('tabBar').children[1].children[0].emit('click');
+  assert.deepEqual(reported.at(-1), { id: 'plain', htmlRevision: 1, page: null, navSeq: null, autoNarrate: false });
+  const plainWin = byId.get('stage').children[0].contentWindow;
+  emitMessage(plainWin, { type: 'canvas:page', page: 1, total: 1, navSeq: null });
+  flushTimers(200);
+  assert.equal(reported.at(-1).id, 'plain');
+  assert.equal(reported.at(-1).page, null);
+
+  // Switching back to walkthrough remembers last page
+  byId.get('tabBar').children[0].children[0].emit('click');
+  assert.equal(reported.at(-1).id, 'wt');
+  assert.equal(reported.at(-1).page, 6);
+
+  // Collapse clears active state; expand restores active walkthrough + page
+  updateCb({ ...snapshot, collapsed: true });
+  assert.deepEqual(reported.at(-1), { id: null, htmlRevision: null, page: null, navSeq: null, autoNarrate: false });
+  updateCb({ ...snapshot, collapsed: false });
+  assert.equal(reported.at(-1).id, 'wt');
+  assert.equal(reported.at(-1).page, 6);
+});
+
+test('canvas view controller validates canvas:state IPC, clears on collapse/close, and canvas client posts Origin to /api/canvas/state', async t => {
+  const states = [];
+  const { controller, ipcMain, send } = await layoutFixture({
+    onStateChange: state => states.push(state),
+  });
+  controller.applyRender({
+    id: 'wt',
+    title: 'Walkthrough',
+    html: '<p>wt</p>',
+    data: null,
+    pinned: false,
+    htmlRevision: 2,
+    dataRevision: 0,
+    hasManifest: true,
+    pageCount: 4,
+  });
+
+  // Untrusted frame IPC rejected
+  ipcMain.emit('canvas:state', { sender: { id: 999 }, senderFrame: null }, { id: 'wt', htmlRevision: 2, page: 2, navSeq: null, autoNarrate: false });
+  assert.equal(states.length, 0);
+
+  // Stale revision, out-of-range page, and extra keys rejected
+  send('canvas:state', { id: 'wt', htmlRevision: 1, page: 2, navSeq: null, autoNarrate: false });
+  send('canvas:state', { id: 'wt', htmlRevision: 2, page: 5, navSeq: null, autoNarrate: false });
+  send('canvas:state', { id: 'wt', htmlRevision: 2, page: 2, extra: 'bad' });
+  assert.equal(states.length, 0);
+
+  // Valid trusted state accepted and deduplicated
+  send('canvas:state', { id: 'wt', htmlRevision: 2, page: 3, navSeq: 1, autoNarrate: false });
+  send('canvas:state', { id: 'wt', htmlRevision: 2, page: 3, navSeq: 1, autoNarrate: false });
+  assert.deepEqual(states, [{ id: 'wt', htmlRevision: 2, page: 3, navSeq: 1, autoNarrate: false }]);
+
+  // Collapse clears server state
+  send('canvas:collapse', { collapsed: true });
+  assert.deepEqual(states.at(-1), { id: null, htmlRevision: null, page: null, navSeq: null, autoNarrate: false });
+
+  // Uncollapse and close clears state
+  send('canvas:collapse', { collapsed: false });
+  send('canvas:state', { id: 'wt', htmlRevision: 2, page: 2, navSeq: null, autoNarrate: false });
+  send('canvas:close', { id: 'wt' });
+  assert.deepEqual(states.at(-1), { id: null, htmlRevision: null, page: null, navSeq: null, autoNarrate: false });
+
+  // createCanvasClient.reportState posts JSON with explicit Origin header
+  let receivedReq = null;
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    receivedReq = {
+      method: req.method,
+      url: req.url,
+      origin: req.headers.origin,
+      body: JSON.parse(Buffer.concat(chunks).toString('utf8')),
+    };
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, ignored: false }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const client = createCanvasClient({ origin });
+  t.after(() => client.stop());
+  const ok = await client.reportState({ id: 'wt', htmlRevision: 2, page: 3, navSeq: 1, autoNarrate: false });
+  assert.equal(ok, true);
+  assert.deepEqual(receivedReq, {
+    method: 'POST',
+    url: '/api/canvas/state',
+    origin,
+    body: { id: 'wt', htmlRevision: 2, page: 3, navSeq: 1, autoNarrate: false },
+  });
 });

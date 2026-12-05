@@ -517,6 +517,15 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     }
   }
 
+  function activeDesktopSession() {
+    for (const session of sessions.values()) {
+      if (!session.ended && !session.closing && session.bridge?.inputMode === 'ptt') return session;
+    }
+    return null;
+  }
+
+  let unsubscribeCanvasState = null;
+
   function shutdown() {
     shutdownPromise ??= (async () => {
       stopping = true;
@@ -527,6 +536,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
       clearTimeout(idleSettleTimer); idleSettleTimer = null;
       syncOrchIdleFlag(false);
       dashboardAssets.close(); settings.close();
+      unsubscribeCanvasState?.(); unsubscribeCanvasState = null;
       canvasHandler?.closeAllStreams();
       clearInterval(deliveryTimer); clearInterval(retentionTimer); clearInterval(watcherMaintenanceTimer); delivery?.close();
       if (creating) { try { await creating; } catch {} }
@@ -951,6 +961,9 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
       store: resolvedCanvasStore,
       canvasToken: resolvedCanvasToken,
       authorizeClient: authorizeRequest,
+    });
+    unsubscribeCanvasState = resolvedCanvasStore.subscribeState(state => {
+      activeDesktopSession()?.bridge?.onCanvasState?.(state);
     });
   }
   server.requestTimeout = 30_000;

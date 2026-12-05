@@ -383,6 +383,21 @@ test('createAppServer wires canvas routes in client mode, persists across restar
   assert.equal(apiJson.canvases.length, 1);
   assert.deepEqual(apiJson.canvases[0].data, { n: 5 });
 
+  // POST /api/canvas/state through createAppServer enforces Origin and updates server state
+  const badStateRes = await fetch(`${baseUrl}/api/canvas/state`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: 'todos', htmlRevision: 1, page: null }),
+  });
+  assert.equal(badStateRes.status, 403);
+  const okStateRes = await fetch(`${baseUrl}/api/canvas/state`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+    body: JSON.stringify({ id: 'todos', htmlRevision: 1, page: null }),
+  });
+  assert.equal(okStateRes.status, 200);
+  assert.equal((await okStateRes.json()).state.activeCanvasId, 'todos');
+
   // Clean shutdown closes active SSE streams without hanging
   ac.abort();
   await server.shutdown();
@@ -414,6 +429,11 @@ test('createAppServer wires canvas routes in client mode, persists across restar
   const respBase = `http://127.0.0.1:${respServer.address().port}`;
   assert.equal((await fetch(`${respBase}/internal/canvas/render`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } })).status, 403);
   assert.equal((await fetch(`${respBase}/api/canvas`)).status, 404);
+  assert.equal((await fetch(`${respBase}/api/canvas/state`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: respBase },
+    body: JSON.stringify({ id: null }),
+  })).status, 404);
 });
 
 function makeManifest(pageCount = 2, overrides = {}) {
@@ -799,4 +819,127 @@ test('CLI voice/bin/canvas.mjs supports --manifest on render and rejects bad man
   assert.throws(() => parseCanvasArgs(['render', 'deck', htmlFile, '--manifest']), /--manifest requires a value/);
   assert.throws(() => parseCanvasArgs(['render', 'deck', htmlFile, '--manifest=']), /--manifest requires a value/);
   assert.throws(() => parseCanvasArgs(['render', 'deck', '-', '--manifest', '-']), /Cannot read both HTML and manifest from stdin/);
+});
+
+test('POST /api/canvas/state enforces Origin, bounds, stale revisions, shared rate limit, and lifecycle updates', async t => {
+  const stateDir = makeTempStateDir(t);
+  let clock = 1_700_000_000_000;
+  const { baseUrl, store } = await startTestCanvasServer(t, {
+    stateDir,
+    now: () => clock,
+    rateLimit: { burst: 20, opsPerWindow: 10, windowMs: 10_000 },
+  });
+
+  const observed = [];
+  const unsubscribe = store.subscribeState(state => observed.push(state));
+  t.after(unsubscribe);
+
+  store.render({ id: 'wt', html: makePaginatedHtml(4), manifest: makeManifest(4) });
+  store.render({ id: 'plain', html: '<p>plain</p>' });
+
+  const postState = (body, headers = {}) => fetch(`${baseUrl}/api/canvas/state`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: baseUrl, ...headers },
+    body: JSON.stringify(body),
+  });
+
+  // Missing or bad Origin -> 403
+  const noOrigin = await fetch(`${baseUrl}/api/canvas/state`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: 'wt', htmlRevision: 1, page: 2 }),
+  });
+  assert.equal(noOrigin.status, 403);
+  assert.equal((await postState({ id: 'wt', htmlRevision: 1, page: 2 }, { Origin: 'https://evil.example' })).status, 403);
+
+  // Wrong method -> 405
+  const wrongMethod = await fetch(`${baseUrl}/api/canvas/state`);
+  assert.equal(wrongMethod.status, 405);
+  assert.equal(wrongMethod.headers.get('allow'), 'POST');
+
+  // Oversized payload (> 2 KiB) -> 413
+  const oversized = await postState({ id: 'wt', htmlRevision: 1, page: 1, extra: 'x'.repeat(3000) });
+  assert.equal(oversized.status, 413);
+
+  // Invalid payloads -> 400; missing canvas -> 404
+  for (const bad of [
+    { id: 'wt', htmlRevision: 1, page: 2, extra: 'drop' },
+    { id: 'wt', htmlRevision: 1, page: '2' },
+    { id: 'wt', htmlRevision: 1, page: 5 },
+    { id: 'wt', htmlRevision: 0, page: 1 },
+    { id: 'wt', htmlRevision: 1, page: 1, navSeq: -1 },
+    { id: 'wt', htmlRevision: 1, page: 1, autoNarrate: 'yes' },
+    { id: 'plain', htmlRevision: 1, page: 1 },
+    { id: null, htmlRevision: 1, page: null },
+  ]) {
+    const res = await postState(bad);
+    assert.equal(res.status, 400, `expected 400 for ${JSON.stringify(bad)}`);
+  }
+  assert.equal((await postState({ id: 'missing', htmlRevision: 1, page: null })).status, 404);
+
+  // Valid walkthrough page update
+  const ok1 = await postState({ id: 'wt', htmlRevision: 1, page: 3, navSeq: 2, autoNarrate: false });
+  assert.equal(ok1.status, 200);
+  const body1 = await ok1.json();
+  assert.equal(body1.ignored, false);
+  assert.deepEqual(body1.state, {
+    activeCanvasId: 'wt',
+    htmlRevision: 1,
+    page: 3,
+    navSeq: 2,
+    autoNarrate: false,
+    updatedAtMs: clock,
+  });
+  assert.equal(observed.at(-1).page, 3);
+
+  // Stale htmlRevision returns 200 { ignored: true } without mutating state
+  const stale = await postState({ id: 'wt', htmlRevision: 99, page: 1 });
+  assert.equal(stale.status, 200);
+  const staleBody = await stale.json();
+  assert.equal(staleBody.ignored, true);
+  assert.equal(store.getUiState().page, 3);
+
+  // Tab switch to plain canvas (page: null) and collapse (id: null)
+  const sw = await postState({ id: 'plain', htmlRevision: 1, page: null, navSeq: null, autoNarrate: false });
+  assert.equal(sw.status, 200);
+  assert.equal(store.getUiState().activeCanvasId, 'plain');
+  assert.equal(store.getUiState().page, null);
+
+  const cleared = await postState({ id: null, htmlRevision: null, page: null, navSeq: null, autoNarrate: false });
+  assert.equal(cleared.status, 200);
+  assert.equal(store.getUiState().activeCanvasId, null);
+
+  // Re-render and close of active canvas keep server uiState consistent
+  await postState({ id: 'wt', htmlRevision: 1, page: 2 });
+  clock += 10_000; // refill bucket
+  store.render({ id: 'wt', html: makePaginatedHtml(4), manifest: makeManifest(4) });
+  assert.equal(store.getUiState().activeCanvasId, 'wt');
+  assert.equal(store.getUiState().htmlRevision, 2);
+  assert.equal(store.getUiState().page, null);
+  store.close({ id: 'wt' });
+  assert.equal(store.getUiState().activeCanvasId, null);
+
+  // TTL expiration of active canvas clears uiState
+  clock += 10_000;
+  store.render({ id: 'exp', html: makePaginatedHtml(2), manifest: makeManifest(2) });
+  await postState({ id: 'exp', htmlRevision: 1, page: 1 });
+  assert.equal(store.getUiState().activeCanvasId, 'exp');
+  clock += CANVAS_TTL_MS + 1;
+  store.pruneExpired();
+  assert.equal(store.getUiState().activeCanvasId, null);
+
+  // Shared CanvasStore.rateLimiter enforces 429 + Retry-After on /api/canvas/state
+  clock += 60_000;
+  store.render({ id: 'rl', html: makePaginatedHtml(2), manifest: makeManifest(2) }); // uses 1 of 20 burst
+  let limited = null;
+  for (let i = 0; i < 25; i++) {
+    const res = await postState({ id: 'rl', htmlRevision: 1, page: (i % 2) + 1 });
+    if (res.status === 429) {
+      limited = res;
+      break;
+    }
+    assert.equal(res.status, 200);
+  }
+  assert.ok(limited, 'POST /api/canvas/state must enforce CanvasStore.rateLimiter');
+  assert.ok(Number(limited.headers.get('retry-after')) >= 1);
 });

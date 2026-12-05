@@ -24,9 +24,11 @@ export const MAX_TITLE_LENGTH = 120;
 const MAX_RENDER_BODY_BYTES = 448 * 1024;
 const MAX_SET_DATA_BODY_BYTES = 80 * 1024;
 const MAX_CLOSE_BODY_BYTES = 4 * 1024;
+const MAX_STATE_BODY_BYTES = 2 * 1024;
 const MANIFEST_SLUG_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,119}$/;
 const MANIFEST_TOP_KEYS = new Set(['version', 'kind', 'title', 'pages']);
 const MANIFEST_PAGE_KEYS = new Set(['index', 'slug', 'title', 'narration', 'facts']);
+const STATE_KEYS = new Set(['id', 'htmlRevision', 'page', 'navSeq', 'autoNarrate']);
 const DISALLOWED_PROSE_CTRL_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
 
 export class CanvasError extends Error {
@@ -375,6 +377,44 @@ export function validateManifest(manifest, html = undefined) {
   };
 }
 
+export function validateCanvasState(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    throw new CanvasError(400, 'Invalid canvas state');
+  }
+  const proto = Object.getPrototypeOf(body);
+  if (proto !== Object.prototype && proto !== null) {
+    throw new CanvasError(400, 'Invalid canvas state');
+  }
+  for (const key of Object.keys(body)) {
+    if (!STATE_KEYS.has(key)) throw new CanvasError(400, `Unknown canvas state field: ${key}`);
+  }
+  const autoNarrate = body.autoNarrate === undefined ? false : body.autoNarrate;
+  if (typeof autoNarrate !== 'boolean') {
+    throw new CanvasError(400, 'Canvas state autoNarrate must be a boolean');
+  }
+  if (body.id === null) {
+    if ((body.htmlRevision !== undefined && body.htmlRevision !== null)
+        || (body.page !== undefined && body.page !== null)
+        || (body.navSeq !== undefined && body.navSeq !== null)) {
+      throw new CanvasError(400, 'Cleared canvas state must not include revision, page, or navSeq');
+    }
+    return { id: null, htmlRevision: null, page: null, navSeq: null, autoNarrate: false };
+  }
+  const id = validateCanvasId(body.id);
+  if (!Number.isSafeInteger(body.htmlRevision) || body.htmlRevision < 1) {
+    throw new CanvasError(400, 'Invalid canvas state htmlRevision');
+  }
+  const page = body.page === undefined ? null : body.page;
+  if (page !== null && (!Number.isSafeInteger(page) || page < 1 || page > MAX_MANIFEST_PAGES)) {
+    throw new CanvasError(400, 'Invalid canvas state page');
+  }
+  const navSeq = body.navSeq === undefined ? null : body.navSeq;
+  if (navSeq !== null && (!Number.isSafeInteger(navSeq) || navSeq < 0)) {
+    throw new CanvasError(400, 'Invalid canvas state navSeq');
+  }
+  return { id, htmlRevision: body.htmlRevision, page, navSeq, autoNarrate };
+}
+
 export class TokenBucket {
   constructor({
     burst = RATE_LIMIT_BURST,
@@ -442,6 +482,15 @@ export class CanvasStore {
     this.rateLimiter = new TokenBucket({ ...rateLimit, now });
     this.canvases = new Map();
     this.listeners = new Set();
+    this.stateListeners = new Set();
+    this.uiState = {
+      activeCanvasId: null,
+      htmlRevision: null,
+      page: null,
+      navSeq: null,
+      autoNarrate: false,
+      updatedAtMs: 0,
+    };
     this.initialized = false;
     if (initialize) this.initialize();
   }
@@ -536,6 +585,80 @@ export class CanvasStore {
     return () => { this.listeners.delete(listener); };
   }
 
+  subscribeState(listener) {
+    this.stateListeners.add(listener);
+    return () => { this.stateListeners.delete(listener); };
+  }
+
+  notifyState() {
+    const snapshot = this.getUiState();
+    for (const listener of this.stateListeners) {
+      try { listener(snapshot); } catch {}
+    }
+  }
+
+  getUiState() {
+    return { ...this.uiState };
+  }
+
+  clearUiState(ts = this.now()) {
+    if (this.uiState.activeCanvasId === null && this.uiState.htmlRevision === null
+        && this.uiState.page === null && this.uiState.navSeq === null && this.uiState.autoNarrate === false) {
+      return;
+    }
+    this.uiState = {
+      activeCanvasId: null,
+      htmlRevision: null,
+      page: null,
+      navSeq: null,
+      autoNarrate: false,
+      updatedAtMs: ts,
+    };
+    this.notifyState();
+  }
+
+  /**
+   * @param {{ id?: any, htmlRevision?: any, page?: any, navSeq?: any, autoNarrate?: any }} [body]
+   */
+  updateState(body = {}) {
+    this.checkRateLimit();
+    const valid = validateCanvasState(body);
+    this.pruneExpired();
+    const ts = this.now();
+    if (valid.id === null) {
+      this.uiState = {
+        activeCanvasId: null,
+        htmlRevision: null,
+        page: null,
+        navSeq: null,
+        autoNarrate: false,
+        updatedAtMs: ts,
+      };
+      this.notifyState();
+      return { ignored: false, state: this.getUiState() };
+    }
+    const record = this.canvases.get(valid.id);
+    if (!record) throw new CanvasError(404, 'Canvas not found');
+    if (record.htmlRevision !== valid.htmlRevision) {
+      return { ignored: true, state: this.getUiState() };
+    }
+    const hasManifest = record.manifest !== null && record.manifestHtmlRevision === record.htmlRevision;
+    if (valid.page !== null) {
+      if (!hasManifest) throw new CanvasError(400, 'Canvas has no walkthrough manifest for page state');
+      if (valid.page > record.manifest.pages.length) throw new CanvasError(400, 'Canvas page out of range');
+    }
+    this.uiState = {
+      activeCanvasId: valid.id,
+      htmlRevision: valid.htmlRevision,
+      page: valid.page,
+      navSeq: valid.navSeq,
+      autoNarrate: valid.autoNarrate,
+      updatedAtMs: ts,
+    };
+    this.notifyState();
+    return { ignored: false, state: this.getUiState() };
+  }
+
   pruneExpired() {
     const ts = this.now();
     const expired = [];
@@ -545,6 +668,9 @@ export class CanvasStore {
     if (expired.length === 0) return expired;
     for (const id of expired) this.canvases.delete(id);
     this.persist();
+    if (this.uiState.activeCanvasId && expired.includes(this.uiState.activeCanvasId)) {
+      this.clearUiState(ts);
+    }
     for (const id of expired) this.emit('close', { id });
     return expired;
   }
@@ -659,6 +785,18 @@ export class CanvasStore {
 
     this.canvases.set(validId, record);
     this.persist();
+    if (evicted && this.uiState.activeCanvasId === evicted) {
+      this.clearUiState(ts);
+    } else if (this.uiState.activeCanvasId === validId) {
+      this.uiState = {
+        ...this.uiState,
+        htmlRevision: record.htmlRevision,
+        page: null,
+        navSeq: null,
+        updatedAtMs: ts,
+      };
+      this.notifyState();
+    }
     const snapshot = cloneCanvas(record);
     this.emit('render', { canvas: snapshot, evicted });
     return { canvas: snapshot, evicted };
@@ -698,6 +836,9 @@ export class CanvasStore {
       throw new CanvasError(404, 'Canvas not found');
     }
     this.persist();
+    if (this.uiState.activeCanvasId === validId) {
+      this.clearUiState();
+    }
     this.emit('close', { id: validId });
     return { id: validId, closed: true };
   }
@@ -860,6 +1001,17 @@ export function createCanvasHandler({
         }
         const body = await readJsonBody(req, 8 * 1024);
         const result = await actions.submit(actionMatch[1], body);
+        sendJson(res, 200, { ok: true, ...result });
+        return true;
+      }
+      if (pathname === '/api/canvas/state') {
+        if (req.method !== 'POST') {
+          req.resume();
+          sendJson(res, 405, { error: 'Method not allowed' }, { Allow: 'POST' });
+          return true;
+        }
+        const body = await readJsonBody(req, MAX_STATE_BODY_BYTES);
+        const result = store.updateState(body);
         sendJson(res, 200, { ok: true, ...result });
         return true;
       }

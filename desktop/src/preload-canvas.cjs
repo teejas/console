@@ -10,6 +10,9 @@ function cleanCanvasMeta(item) {
   if (typeof item.pinned !== 'boolean') return null;
   if (!Number.isInteger(item.htmlRevision) || item.htmlRevision < 1) return null;
   if (!Number.isInteger(item.dataRevision) || item.dataRevision < 0) return null;
+  const hasManifest = item.hasManifest === true;
+  const pageCount = hasManifest && Number.isInteger(item.pageCount) && item.pageCount >= 1 && item.pageCount <= 200
+    ? item.pageCount : 0;
   const updatedAtMs = Number.isFinite(item.updatedAtMs) ? item.updatedAtMs : 0;
   return Object.freeze({
     id: item.id,
@@ -18,6 +21,8 @@ function cleanCanvasMeta(item) {
     htmlRevision: item.htmlRevision,
     dataRevision: item.dataRevision,
     data: item.data === undefined ? null : item.data,
+    hasManifest: hasManifest && pageCount > 0,
+    pageCount,
     updatedAtMs,
   });
 }
@@ -117,5 +122,27 @@ contextBridge.exposeInMainWorld('consoleCanvasHost', Object.freeze({
   closeCanvas(id) {
     if (typeof id !== 'string' || !CANVAS_ID_RE.test(id)) return;
     ipcRenderer.send('canvas:close', { id });
+  },
+  reportState(state) {
+    if (!state || typeof state !== 'object' || Array.isArray(state)) return;
+    for (const key of Object.keys(state)) {
+      if (key !== 'id' && key !== 'htmlRevision' && key !== 'page' && key !== 'navSeq' && key !== 'autoNarrate') return;
+    }
+    const autoNarrate = state.autoNarrate === undefined ? false : state.autoNarrate;
+    if (typeof autoNarrate !== 'boolean') return;
+    if (state.id === null) {
+      if ((state.htmlRevision !== undefined && state.htmlRevision !== null)
+          || (state.page !== undefined && state.page !== null)
+          || (state.navSeq !== undefined && state.navSeq !== null)) return;
+      ipcRenderer.send('canvas:state', { id: null, htmlRevision: null, page: null, navSeq: null, autoNarrate: false });
+      return;
+    }
+    if (typeof state.id !== 'string' || !CANVAS_ID_RE.test(state.id)) return;
+    if (!Number.isSafeInteger(state.htmlRevision) || state.htmlRevision < 1) return;
+    const page = state.page === undefined ? null : state.page;
+    if (page !== null && (!Number.isSafeInteger(page) || page < 1 || page > 200)) return;
+    const navSeq = state.navSeq === undefined ? null : state.navSeq;
+    if (navSeq !== null && (!Number.isSafeInteger(navSeq) || navSeq < 0)) return;
+    ipcRenderer.send('canvas:state', { id: state.id, htmlRevision: state.htmlRevision, page, navSeq, autoNarrate });
   },
 }));

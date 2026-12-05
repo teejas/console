@@ -1399,6 +1399,14 @@
         "type": "log",
         "name": "escalation.direct_return"
       }
+    },
+    {
+      "id": "voice.http.POST /api/canvas/state",
+      "component": "voice.http",
+      "kind": "route",
+      "source": "voice/src/canvas.mjs",
+      "status": "pending",
+      "reason": "HTTP route has no OTLP span or log; telemetry producer wiring is pending."
     }
   ]
 }

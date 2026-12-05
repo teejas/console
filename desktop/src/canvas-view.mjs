@@ -40,6 +40,8 @@ function normalizeCanvasRecord(raw) {
   const title = typeof raw.title === 'string' && raw.title.trim() ? raw.title.trim().slice(0, 160) : raw.id;
   const htmlRevision = Number.isInteger(raw.htmlRevision) && raw.htmlRevision >= 1 ? raw.htmlRevision : 1;
   const dataRevision = Number.isInteger(raw.dataRevision) && raw.dataRevision >= 0 ? raw.dataRevision : 0;
+  const hasManifest = raw.hasManifest === true
+    && Number.isInteger(raw.pageCount) && raw.pageCount >= 1 && raw.pageCount <= 200;
   return {
     id: raw.id,
     title,
@@ -48,6 +50,8 @@ function normalizeCanvasRecord(raw) {
     pinned: raw.pinned === true,
     htmlRevision,
     dataRevision,
+    hasManifest,
+    pageCount: hasManifest ? raw.pageCount : 0,
     createdAtMs: Number.isFinite(raw.createdAtMs) ? raw.createdAtMs : 0,
     updatedAtMs: Number.isFinite(raw.updatedAtMs) ? raw.updatedAtMs : 0,
     expiresAtMs: Number.isFinite(raw.expiresAtMs) ? raw.expiresAtMs : 0,
@@ -270,6 +274,23 @@ export function createCanvasClient({
       controller?.abort();
       controller = null;
     },
+    reportState(state) {
+      if (stopped) return Promise.resolve(false);
+      return fetchImpl(`${origin}/api/canvas/state`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: origin,
+        },
+        body: JSON.stringify(state),
+        redirect: 'error',
+        cache: 'no-store',
+        signal: AbortSignal.timeout(5000),
+      }).then(res => {
+        void res.body?.cancel?.().catch(() => {});
+        return res.ok;
+      }).catch(() => false);
+    },
   });
 }
 
@@ -282,6 +303,7 @@ export function createCanvasViewController({
   panelWidth: initialPanelWidth = DEFAULT_PANEL_WIDTH,
   fullScreen: initialFullScreen = false,
   onPanelWidthChange = (_width, _fullScreen) => {},
+  onStateChange = _state => {},
   preloadPath,
   ipcMain,
   loadHostAssets = loadCanvasHostAssets,
@@ -317,6 +339,20 @@ export function createCanvasViewController({
   let subframeTimer;
   let recentCrashCount = 0;
   let lastCrashAtMs = 0;
+  let lastEmittedStateKey = null;
+
+  function emitState(next) {
+    const key = JSON.stringify(next);
+    if (key === lastEmittedStateKey) return;
+    lastEmittedStateKey = key;
+    try { onStateChange(next); } catch {}
+  }
+
+  function clearStateIfEmpty() {
+    if (collapsed || visibleCanvases().length === 0) {
+      emitState({ id: null, htmlRevision: null, page: null, navSeq: null, autoNarrate: false });
+    }
+  }
 
   function visibleCanvases() {
     const items = [];
@@ -331,6 +367,8 @@ export function createCanvasViewController({
         htmlRevision: record.htmlRevision,
         dataRevision: record.dataRevision,
         data: record.data,
+        hasManifest: record.hasManifest,
+        pageCount: record.pageCount,
         updatedAtMs: record.updatedAtMs,
       });
     }
@@ -589,6 +627,7 @@ export function createCanvasViewController({
     if (typeof payload?.collapsed !== 'boolean') return;
     collapsed = payload.collapsed;
     publishSnapshot();
+    clearStateIfEmpty();
   };
   const handleResizeIpc = (event, payload) => {
     if (!isTrustedCanvasIpc(event, view?.webContents) || collapsed || visibleCanvases().length === 0) return;
@@ -636,6 +675,38 @@ export function createCanvasViewController({
     dismissedRevisions.set(record.id, record.htmlRevision);
     if (activeId === record.id) activeId = null;
     publishSnapshot();
+    clearStateIfEmpty();
+  };
+  const handleStateIpc = (event, payload) => {
+    if (!isTrustedCanvasIpc(event, view?.webContents)) return;
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return;
+    for (const key of Object.keys(payload)) {
+      if (key !== 'id' && key !== 'htmlRevision' && key !== 'page' && key !== 'navSeq' && key !== 'autoNarrate') return;
+    }
+    const autoNarrate = payload.autoNarrate === undefined ? false : payload.autoNarrate;
+    if (typeof autoNarrate !== 'boolean') return;
+    if (payload.id === null) {
+      if ((payload.htmlRevision !== undefined && payload.htmlRevision !== null)
+          || (payload.page !== undefined && payload.page !== null)
+          || (payload.navSeq !== undefined && payload.navSeq !== null)) return;
+      emitState({ id: null, htmlRevision: null, page: null, navSeq: null, autoNarrate: false });
+      return;
+    }
+    if (collapsed) return;
+    if (!isValidCanvasId(payload.id)) return;
+    const record = canvases.get(payload.id);
+    if (!record) return;
+    const dismissedRev = dismissedRevisions.get(record.id);
+    if (dismissedRev !== undefined && dismissedRev >= record.htmlRevision) return;
+    if (!Number.isSafeInteger(payload.htmlRevision) || payload.htmlRevision !== record.htmlRevision) return;
+    const page = payload.page === undefined ? null : payload.page;
+    if (page !== null) {
+      if (!Number.isSafeInteger(page) || page < 1 || !record.hasManifest || page > record.pageCount) return;
+    }
+    const navSeq = payload.navSeq === undefined ? null : payload.navSeq;
+    if (navSeq !== null && (!Number.isSafeInteger(navSeq) || navSeq < 0)) return;
+    activeId = record.id;
+    emitState({ id: record.id, htmlRevision: record.htmlRevision, page, navSeq, autoNarrate });
   };
 
   return Object.freeze({
@@ -654,6 +725,7 @@ export function createCanvasViewController({
       ipcMain.on('canvas:resize', handleResizeIpc);
       ipcMain.on('canvas:pin', handlePinIpc);
       ipcMain.on('canvas:close', handleCloseIpc);
+      ipcMain.on('canvas:state', handleStateIpc);
       parentWindow.on('blur', cancelDrag);
       voiceView.webContents.on('did-finish-load', onVoiceLoad);
       for (const name of windowEvents) parentWindow.on(name, onResize);
@@ -728,6 +800,7 @@ export function createCanvasViewController({
       localPins.delete(id);
       if (activeId === id) activeId = null;
       publishSnapshot();
+      clearStateIfEmpty();
     },
     applyMissing() {
       if (destroyed) return;
@@ -740,6 +813,7 @@ export function createCanvasViewController({
       localPins.clear();
       activeId = null;
       publishSnapshot();
+      clearStateIfEmpty();
     },
     async reloadAssets() {
       if (destroyed) return;
@@ -764,6 +838,7 @@ export function createCanvasViewController({
         ipcMain.removeListener?.('canvas:resize', handleResizeIpc);
         ipcMain.removeListener?.('canvas:pin', handlePinIpc);
         ipcMain.removeListener?.('canvas:close', handleCloseIpc);
+        ipcMain.removeListener?.('canvas:state', handleStateIpc);
         parentWindow.removeListener('blur', cancelDrag);
         voiceView.webContents.removeListener('did-finish-load', onVoiceLoad);
         for (const name of windowEvents) parentWindow.removeListener(name, onResize);

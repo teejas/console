@@ -525,6 +525,7 @@ if (!app.requestSingleInstanceLock()) {
         });
         saveQueue = job.catch(() => console.warn('[canvas] Could not save panel width.'));
       },
+      onStateChange: state => { void canvasClient?.reportState(state); },
       preloadPath: fileURLToPath(new URL('./preload-canvas.cjs', import.meta.url)),
       ipcMain,
       getAppMetrics: () => app.getAppMetrics(),

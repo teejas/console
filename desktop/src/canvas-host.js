@@ -7,6 +7,10 @@
   const PING_INTERVAL_MS = 2000;
   const MAX_MISSED_PONGS = 2;
   const MAX_AUTO_RECOVERIES = 3;
+  const PAGE_DEBOUNCE_MS = 150;
+  const PAGE_RATE_LIMIT_MAX = 5;
+  const PAGE_RATE_LIMIT_WINDOW_MS = 1000;
+  const MAX_PAGES = 200;
 
   const panelEl = document.getElementById('panel');
   const railEl = document.getElementById('collapsedRail');
@@ -34,6 +38,93 @@
   let pendingPingSeq = null;
   let missedPongs = 0;
   const recoveryCounts = new Map();
+  const pageByKey = new Map();
+  let pageDebounceTimer = null;
+  let pendingPageReport = null;
+  let pageReportTimestamps = [];
+  let lastReportedStateKey = null;
+
+  function clearPendingPageReport() {
+    if (pageDebounceTimer !== null) {
+      clearTimeout(pageDebounceTimer);
+      pageDebounceTimer = null;
+    }
+    pendingPageReport = null;
+  }
+
+  function sendStateReport(state) {
+    if (typeof api.reportState !== 'function') return;
+    const key = JSON.stringify(state);
+    if (key === lastReportedStateKey) return;
+    lastReportedStateKey = key;
+    api.reportState(state);
+  }
+
+  function reportActiveState() {
+    const active = findCanvas(selectedId);
+    if (collapsed || !active) {
+      clearPendingPageReport();
+      sendStateReport({ id: null, htmlRevision: null, page: null, navSeq: null, autoNarrate: false });
+      return;
+    }
+    const knownPage = active.hasManifest ? (pageByKey.get(recoveryKey(active)) ?? null) : null;
+    sendStateReport({
+      id: active.id,
+      htmlRevision: active.htmlRevision,
+      page: knownPage,
+      navSeq: null,
+      autoNarrate: false,
+    });
+  }
+
+  function flushPendingPageReport() {
+    pageDebounceTimer = null;
+    const report = pendingPageReport;
+    if (!report || collapsed) {
+      pendingPageReport = null;
+      return;
+    }
+    const active = findCanvas(selectedId);
+    if (!active || active.id !== report.id || active.htmlRevision !== report.htmlRevision) {
+      pendingPageReport = null;
+      return;
+    }
+    const now = Date.now();
+    pageReportTimestamps = pageReportTimestamps.filter(ts => now - ts < PAGE_RATE_LIMIT_WINDOW_MS);
+    if (pageReportTimestamps.length >= PAGE_RATE_LIMIT_MAX) {
+      const waitMs = Math.max(1, pageReportTimestamps[0] + PAGE_RATE_LIMIT_WINDOW_MS - now);
+      pageDebounceTimer = setTimeout(flushPendingPageReport, waitMs);
+      return;
+    }
+    pendingPageReport = null;
+    pageReportTimestamps.push(now);
+    sendStateReport(report);
+  }
+
+  function handleFramePageMessage(msg) {
+    if (!mountedFrame || collapsed) return;
+    for (const key of Object.keys(msg)) {
+      if (key !== 'type' && key !== 'page' && key !== 'total' && key !== 'navSeq') return;
+    }
+    const { page, total } = msg;
+    if (!Number.isSafeInteger(page) || !Number.isSafeInteger(total)) return;
+    if (page < 1 || total < 1 || page > total || total > MAX_PAGES) return;
+    const navSeq = msg.navSeq === undefined ? null : msg.navSeq;
+    if (navSeq !== null && (!Number.isSafeInteger(navSeq) || navSeq < 0)) return;
+    const active = findCanvas(mountedFrame.id);
+    if (!active || active.id !== selectedId || active.htmlRevision !== mountedFrame.htmlRevision) return;
+    if (!active.hasManifest || page > active.pageCount) return;
+    pageByKey.set(recoveryKey(active), page);
+    pendingPageReport = {
+      id: active.id,
+      htmlRevision: active.htmlRevision,
+      page,
+      navSeq,
+      autoNarrate: false,
+    };
+    if (pageDebounceTimer !== null) clearTimeout(pageDebounceTimer);
+    pageDebounceTimer = setTimeout(flushPendingPageReport, PAGE_DEBOUNCE_MS);
+  }
 
   function findCanvas(id) {
     return canvases.find(item => item.id === id) || null;
@@ -166,9 +257,11 @@
       selectBtn.textContent = item.title;
       selectBtn.title = item.title;
       selectBtn.addEventListener('click', () => {
+        clearPendingPageReport();
         selectedId = item.id;
         renderTabs();
         syncFrame();
+        reportActiveState();
       });
 
       const pinBtn = document.createElement('button');
@@ -203,6 +296,11 @@
     }
     renderTabs();
     syncFrame();
+    const active = findCanvas(selectedId);
+    if (!pendingPageReport || collapsed || !active
+        || pendingPageReport.id !== active.id || pendingPageReport.htmlRevision !== active.htmlRevision) {
+      reportActiveState();
+    }
   }
 
   function applyLayout(update) {
@@ -267,9 +365,14 @@
   window.addEventListener('message', event => {
     if (!mountedFrame || event.source !== mountedFrame.iframe?.contentWindow) return;
     const msg = event.data;
-    if (msg && typeof msg === 'object' && msg.type === 'canvas:pong' && msg.seq === pendingPingSeq) {
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return;
+    if (msg.type === 'canvas:pong' && msg.seq === pendingPingSeq) {
       pendingPingSeq = null;
       missedPongs = 0;
+      return;
+    }
+    if (msg.type === 'canvas:page') {
+      handleFramePageMessage(msg);
     }
   });
 
