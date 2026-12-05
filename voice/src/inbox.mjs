@@ -4,6 +4,7 @@ import path from 'node:path';
 import { loadPrivateFile } from './config.mjs';
 import { ensureStateDirectory, writePrivateText } from './private-state.ts';
 import { DEFAULT_SETTINGS } from './settings-schema.ts';
+import { canvasContextMetadata } from './canvas-context.ts';
 
 export const RETENTION_MS = 86_400_000;
 export const PENDING_TTL_MS = DEFAULT_SETTINGS.pendingTtlMs;
@@ -140,7 +141,22 @@ export class VoiceInbox {
     }
   }
 
-  create({ id, kind = 'voice', sessionId, transcript, supersedesId = null, followUpTo = null, settings = undefined, traceparent = undefined, correlation_id = undefined, targetName = undefined }) {
+  /**
+   * @param {{
+   *   id: string,
+   *   kind?: 'voice' | 'typed',
+   *   sessionId: string,
+   *   transcript: string,
+   *   supersedesId?: string | null,
+   *   followUpTo?: string | null,
+   *   settings?: Record<string, unknown>,
+   *   traceparent?: string,
+   *   correlation_id?: string,
+   *   targetName?: string,
+   *   canvasContext?: import('./canvas-context.ts').CanvasContextMetadata | null,
+   * }} input
+   */
+  create({ id, kind = 'voice', sessionId, transcript, supersedesId = null, followUpTo = null, settings = undefined, traceparent = undefined, correlation_id = undefined, targetName = undefined, canvasContext = undefined }) {
     this.expire();
     if (this.entries.has(id)) throw new Error('Duplicate voice request');
     for (const entry of this.entries.values()) {
@@ -149,8 +165,10 @@ export class VoiceInbox {
       }
     }
     const normalizedKind = kind === 'typed' ? 'typed' : 'voice';
+    const metadata = canvasContextMetadata(canvasContext);
     return this.append({ op: 'create', id, kind: normalizedKind, seq: ++this.sequence, sessionId, createdAtMs: this.now(),
       state: 'pending', targetName, updates: [], transcript, supersedesId, followUpTo, ...(settings ? { settings } : {}),
+      ...(metadata ? { canvasContext: metadata } : {}),
       ...(traceparent ? { traceparent, correlation_id } : {}), replyText: null, spokenText: null,
       replySpoken: false, replyState: null, replyPriority: null, replyQueuedAtMs: null, replySpokenAtMs: null,
       late: false, lateSurfacedAtMs: null, failed: false, error: null, reason: null });

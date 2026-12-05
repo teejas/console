@@ -696,6 +696,13 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
       notifyBlocked: kind => session.alerts?.observe({ state: 'blocked', kind }),
       isOrchestratorBlocked: () => session.alerts?.snapshot().state === 'blocked',
     });
+    if (inputMode === 'ptt' && resolvedCanvasStore) {
+      const state = resolvedCanvasStore.getUiState();
+      const entry = state.activeCanvasId
+        ? resolvedCanvasStore.getManifest(state.activeCanvasId, { htmlRevision: state.htmlRevision ?? undefined })
+        : null;
+      session.bridge.onCanvasState(state, entry?.manifest ?? null);
+    }
     let alertSequence = 0, blockedTargetAddress = null;
     session.alerts = new BlockedAlerts({ pollMs: config.blockedPollMs,
       telemetry, sessionId: session.id, target: config.blockedTerminal || 'orch', now,
@@ -1203,7 +1210,9 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
           const sentAtMs = new Map(sentEscalations(stateDir, snapshotAtMs, config.escalationUpdateTtlMs).map(record => [record.id, record.atMs]));
           const activity = sessionActivity(session.bridge,
             inbox.snapshot().filter(entry => entry.sessionId === session.id && entry.targetName === config.orchestratorTerminal), sentAtMs, snapshotAtMs);
-          json(res, 200, { ok: true, activity, state: session.ended ? 'ended' : session.closing ? 'closing' : 'active',
+          json(res, 200, { ok: true, activity,
+            echoCaption: session.bridge?.echoCaption?.expiresAtMs > snapshotAtMs ? session.bridge.echoCaption : null,
+            state: session.ended ? 'ended' : session.closing ? 'closing' : 'active',
             closed: session.confirmed, reason: session.reason || null, usageSeconds: session.usageSeconds,
             target: { terminal: config.orchestratorTerminal, state: targetState, socketRegistered: socketRegistered(), circuitState: delivery.breaker.state },
             orchestrator: session.alerts?.snapshot() }); return;
@@ -1370,7 +1379,10 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
       authorizeClient: authorizeRequest,
     });
     unsubscribeCanvasState = resolvedCanvasStore.subscribeState(state => {
-      activeDesktopSession()?.bridge?.onCanvasState?.(state);
+      const entry = state.activeCanvasId
+        ? resolvedCanvasStore.getManifest(state.activeCanvasId, { htmlRevision: state.htmlRevision ?? undefined })
+        : null;
+      activeDesktopSession()?.bridge?.onCanvasState(state, entry?.manifest ?? null);
     });
   }
   server.requestTimeout = 30_000;

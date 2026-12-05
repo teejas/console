@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { blockedNotice } from './blocked-alerts.ts';
 import { FloorGate } from './floor-gate.mjs';
 import { TranscriptBuffer } from './transcript-buffer.mjs';
+import { answerTokens, normalizedWords } from './answer-tokens.ts';
+import { canvasContextMetadata } from './canvas-context.ts';
 import { QuestionSession } from './question-session.ts';
 import { DEFAULT_SETTINGS } from './settings-schema.ts';
 
@@ -117,10 +119,6 @@ function formatOutboxReply(spokenText, anchored, maxChars) {
   return spokenReply(`${topicAnchorPrefix}${spokenText}`, maxChars);
 }
 
-function normalizedWords(text) {
-  return text.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim();
-}
-
 function confirmation(text) {
   return /(?:^|\s)(?:yes|yep|okay|ok|go ahead)(?:\s|$)/.test(normalizedWords(text));
 }
@@ -128,21 +126,6 @@ function confirmation(text) {
 function filler(text) {
   const words = normalizedWords(text);
   return !words || /^(?:(?:hello|hi|hey|go ahead|okay|ok|yes|yep|alright|all right|thanks|thank you|you there|are you there|still there)\s*)+$/.test(words);
-}
-
-const stopWords = new Set([
-  'a', 'an', 'and', 'are', 'as', 'at', 'be', 'been', 'but', 'by', 'd', 'for', 'from',
-  'got', 'had', 'has', 'have', 'he', 'her', 'here', 'his', 'i', 'if', 'in', 'is',
-  'it', 'its', 'just', 'll', 'm', 'me', 'my', 'of', 'on', 'or', 'our', 're', 's',
-  'she', 'so', 't', 'that', 'the', 'their', 'them', 'there', 'they', 'this', 'to',
-  'up', 'us', 've', 'was', 'we', 'were', 'what', 'when', 'will', 'with', 'you', 'your',
-]);
-
-function answerTokens(text) {
-  const words = normalizedWords(text).split(' ').filter(Boolean);
-  if (!words.length) return [];
-  const content = [...new Set(words.filter(word => word.length > 1 && !stopWords.has(word)))];
-  return content.length ? content : [...new Set(words)];
 }
 
 function hasOpeningAnchor(opening, outputWordList) {
@@ -257,6 +240,38 @@ export class VoiceBridge {
     this.seq = 0; this.pending = null; this.inFlight = null; this.closed = false;
     this.consumedThroughMs = -Infinity; this.maxOutputEndMs = -Infinity;
     this.emptyDelegations = 0; this.transcriptRejectReasons = new Set();
+    /** @type {import('./canvas-context.ts').CanvasContextMetadata | null} */
+    this.canvasContext = null;
+    /** @type {string[]} */
+    this.canvasTitles = [];
+    /** @type {{ seq: number, text: string, expiresAtMs: number } | null} */
+    this.echoCaption = null;
+    this.echoCaptionSeq = 0; this.reportedEchoSeqs = new Set();
+  }
+
+  get canvasTainted() { return this.transcript.canvasTainted; }
+
+  /**
+   * @param {{ activeCanvasId?: string | null, page?: number | null, autoNarrate?: boolean, title?: string } | null} state
+   * @param {{ pages?: ReadonlyArray<{ title: string }> } | null} [manifest]
+   */
+  onCanvasState(state, manifest = null) {
+    this.canvasContext = canvasContextMetadata({ id: state?.activeCanvasId, page: state?.page,
+      total: manifest?.pages?.length, tainted: this.canvasTainted });
+    this.canvasTitles = manifest?.pages?.map(page => page.title) ?? [];
+  }
+
+  // All future narrator sends must enter here, before emit can synchronously
+  // produce another event or fail. Turning narration off never clears taint.
+  appendCanvas(type, content, eventId) {
+    if (this.closed) return;
+    if (!['session.thinking.append', 'session.commentary.append'].includes(type)) throw new TypeError('Invalid canvas append');
+    this.transcript.markCanvasTainted();
+    this.emit(type, null, content, eventId);
+  }
+
+  canvasMetadata() {
+    return canvasContextMetadata({ ...this.canvasContext, tainted: this.canvasTainted });
   }
 
   onSettingsReload(settings) {
@@ -501,7 +516,13 @@ export class VoiceBridge {
     if (result.changed) this.scheduleDrain();
   }
 
-  onSidebandEvent(event) {
+  // source is supplied only by the server narrator's output attribution, never
+  // from an event property controlled by a remote peer or canvas frame.
+  /**
+   * @param {{ type: string, event_id?: string, delta?: string, start_ms?: number, end_ms?: number, offset_ms?: number, source?: string, delegation?: { target?: string, id?: string } | null }} event
+   * @param {{ source?: 'narration' | null }} [options]
+   */
+  onSidebandEvent(event, { source = null } = {}) {
     if (this.closed || !event || typeof event.type !== 'string'
         || ['session.input_audio.append', 'session.output_audio.delta'].includes(event.type)) return;
     if (!['session.input_transcript.delta', 'session.output_transcript.delta'].includes(event.type)
@@ -555,7 +576,7 @@ export class VoiceBridge {
     }
     if (['session.input_transcript.delta', 'session.output_transcript.delta'].includes(event.type)) {
       this.updateTranscriptRetention();
-      const result = this.transcript.push(event);
+      const result = this.transcript.push(event, { source });
       if (result.accepted && event.delta.trim()) {
         this.appendTurnTranscript(event.type === 'session.input_transcript.delta' ? 'user' : 'assistant', event);
       }
@@ -610,8 +631,16 @@ export class VoiceBridge {
   }
 
   speech(pending) {
-    return this.transcript.assembleForDelegation(pending.offsetMs,
-      { afterMs: Math.max(pending.afterMs, this.consumedThroughMs), includeUserTurns: true, maxWindowMs: pending.settings?.transcriptWindowMs });
+    const speech = this.transcript.assembleForDelegation(pending.offsetMs,
+      { afterMs: Math.max(pending.afterMs, this.consumedThroughMs), includeUserTurns: true,
+        maxWindowMs: pending.settings?.transcriptWindowMs, canvasTitles: this.canvasTitles });
+    if (speech.echoDroppedSeqs?.some(seq => !this.reportedEchoSeqs.has(seq))) {
+      for (const seq of speech.echoDroppedSeqs) this.reportedEchoSeqs.add(seq);
+      // Only retained transcript seqs can recur; bound the caption dedup cache.
+      while (this.reportedEchoSeqs.size > 2000) this.reportedEchoSeqs.delete(this.reportedEchoSeqs.values().next().value);
+      this.echoCaption = { seq: ++this.echoCaptionSeq, text: 'Ignored as possible narration echo', expiresAtMs: this.now() + 6000 };
+    }
+    return speech;
   }
 
   withdrawalFrom(speech) {
@@ -649,6 +678,14 @@ export class VoiceBridge {
     const { delegationId, offsetMs, protectedId, settings } = pending;
     const current = this.speech(pending);
     const active = this.inFlight;
+    if (current.empty && current.echoOnly) {
+      if (Number.isFinite(current.echoEndMs)) {
+        this.consumedThroughMs = Math.max(this.consumedThroughMs, current.echoEndMs);
+      }
+      this.emit('session.thinking.append', delegationId, 'Ignored narration echo; no reply needed.');
+      this.scheduleFollowUp();
+      return;
+    }
     if (current.empty) {
       this.emptyDelegations++;
       this.telemetry?.counter('empty_transcript');
@@ -785,9 +822,17 @@ export class VoiceBridge {
     job = { ...job, settings: job.settings ?? this.snapshotSettings() };
     // A queued follow-up may have been assembled before its parent was sent.
     // Rebase it on confirmed delivery, retaining the parent text if delivery failed.
-    if (!job.withdrawal && job.afterMs < this.consumedThroughMs) {
+    if (!job.withdrawal && (this.canvasTainted || job.afterMs < this.consumedThroughMs)) {
       const transcript = this.speech(job);
-      if (transcript.empty) { this.scheduleFollowUp(); return; }
+      if (transcript.empty) {
+        if (transcript.echoOnly && Number.isFinite(transcript.echoEndMs)) {
+          this.consumedThroughMs = Math.max(this.consumedThroughMs, transcript.echoEndMs);
+          if (job.delegationId) {
+            this.emit('session.thinking.append', job.delegationId, 'Ignored narration echo; no reply needed.');
+          }
+        }
+        this.scheduleFollowUp(); return;
+      }
       job = { ...job, afterMs: this.consumedThroughMs, promptText: safeTranscript(transcript.promptTurns, job.settings.transcriptCapChars),
         transcriptEndMs: transcript.maxEndMs,
         transcriptTiming: { segmentCount: transcript.segmentCount, firstSegmentStartMs: transcript.firstSegmentStartMs,
@@ -820,7 +865,8 @@ export class VoiceBridge {
         ...(job.supersedesId ? { supersedesId: job.supersedesId } : {}) });
     try {
       this.createRequest?.({ id: active.requestId, sessionId: this.sessionId, transcript: job.promptText,
-        supersedesId: job.supersedesId, followUpTo: job.followUpTo, settings: active.settings, ...context });
+        supersedesId: job.supersedesId, followUpTo: job.followUpTo, settings: active.settings,
+        canvasContext: this.canvasMetadata(), ...context });
       this.writePendingRequest({ id: active.requestId, sentAtMs: active.sentAtMs, ...context });
     }
     catch { this.deliveryFailed(active); return; }

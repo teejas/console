@@ -38,7 +38,7 @@
     .muted { color: var(--muted); font-weight: 500; } .numeric { font-variant-numeric: tabular-nums; }
     .session-summary { position: fixed; right: 14px; bottom: 10px; font-size: 11px; color: var(--quiet); opacity: .7; letter-spacing: .02em; pointer-events: none; }
     #blockedBanner { margin: 16px 0; padding: 12px 16px; border: 1px solid rgba(169,77,85,var(--tint-alpha)); border-radius: 4px; background: rgba(58,31,34,var(--tint-alpha)); color: #ffd9d9; }
-    #notice, #desktopNotice, #microphoneNotice { min-height: 22px; margin: 16px 0; color: #f19a9a; font-size: 14px; }
+    #notice, #desktopNotice, #echoNotice, #microphoneNotice { min-height: 22px; margin: 16px 0; color: #f19a9a; font-size: 14px; }
     .conversation-panel h2 { margin-bottom: 12px; } #conversation { display: flex; flex-direction: column; gap: 14px; min-height: 440px; max-height: 840px; overflow: auto; padding-right: 4px; }
     #conversation:empty { min-height: 0; }
     #conversation:empty + .typed-thread { margin-top: 4px; padding-top: 0; border-top: 0; }
@@ -122,6 +122,7 @@
   <div id="desktopNotice" role="status" aria-live="polite" hidden></div>
   <div id="updateNotice" role="status" aria-live="polite" hidden></div>
   <div id="notice" role="status" aria-live="polite"></div>
+  <div id="echoNotice" role="status" aria-live="polite" hidden></div>
   <div id="microphoneNotice" role="status" aria-live="polite" hidden></div>
   <audio id="remoteAudio" autoplay playsinline></audio>
   <div class="dashboard-grid">
@@ -937,6 +938,11 @@ async function pollServerStatus(current) {
     if (!response.ok && ![404, 409].includes(response.status)) return;
     const status = response.ok ? await response.json() : { state: 'ended', closed: false };
     if (call === current && status.orchestrator) renderBlockedBanner(status.orchestrator);
+    if (call === current) {
+      const echoText = status.echoCaption?.text || '';
+      $('echoNotice').textContent = echoText;
+      $('echoNotice').hidden = !echoText;
+    }
     if (call === current && status.state === 'active') renderActivity(status.activity);
     if (call === current && status.state === 'closing' && phase !== 'closing') {
       current.cancelled = true;
@@ -1045,6 +1051,10 @@ function waitForChannel(current) {
   });
 }
 function cleanup(current) {
+  if (call === current) {
+    $('echoNotice').textContent = '';
+    $('echoNotice').hidden = true;
+  }
   if (current.cleaned) return;
   stopEarcons(current);
   current.cleaned = true; finishCaptionTurn(current);
