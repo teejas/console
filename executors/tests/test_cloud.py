@@ -12,7 +12,7 @@ import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from executors import cloud_invoke
 from executors.cloud_protocol import (BOTO3_PIN, COUNTS, FAILURE, MAX_SECONDS,
@@ -184,6 +184,55 @@ class InvokeTests(unittest.TestCase):
         sso.list_accounts.return_value = {'accountList': [{'accountId': ACCOUNT}, {'accountId': '111111111111'}]}
         with self.assertRaisesRegex(ExecutorError, 'SSO_SCOPE_MISMATCH'):
             cloud_invoke.identity_check(session, CONFIG, clear_cache=clear_cache, token_provider=lambda _: 'fake-token', logout=logout)
+
+    def test_identity_sso_page_sizes_and_pagination(self):
+        session = Mock(); sts = Mock(); sso = Mock()
+        session.client.side_effect = lambda name: {'sts': sts, 'sso': sso}[name]
+        sts.get_caller_identity.return_value = {'Account': ACCOUNT,
+            'Arn': f'arn:aws:sts::{ACCOUNT}:assumed-role/AWSReservedSSO_{CONFIG.expected_sso_role}_abc123/{CONFIG.expected_sso_user}'}
+        sso.list_accounts.side_effect = [
+            {'accountList': [], 'nextToken': 'accounts-page-2'},
+            {'accountList': [{'accountId': ACCOUNT}]},
+        ]
+        sso.list_account_roles.side_effect = [
+            {'roleList': [], 'nextToken': 'roles-page-2'},
+            {'roleList': [{'roleName': CONFIG.expected_sso_role}]},
+        ]
+        logout = Mock(); clear_cache = Mock()
+        cloud_invoke.identity_check(session, CONFIG, token_provider=lambda _: 'fake-token',
+                                    logout=logout, clear_cache=clear_cache)
+        sso.list_accounts.assert_has_calls([
+            call(accessToken='fake-token', maxResults=100),
+            call(accessToken='fake-token', maxResults=100, nextToken='accounts-page-2'),
+        ])
+        sso.list_account_roles.assert_has_calls([
+            call(accessToken='fake-token', maxResults=100, accountId=ACCOUNT),
+            call(accessToken='fake-token', maxResults=100, accountId=ACCOUNT, nextToken='roles-page-2'),
+        ])
+        self.assertEqual(sso.list_accounts.call_count, 2)
+        self.assertEqual(sso.list_account_roles.call_count, 2)
+        logout.assert_not_called(); clear_cache.assert_not_called()
+
+    def test_identity_rejects_extra_sso_scope_on_later_pages(self):
+        for extra_scope in ('account', 'role'):
+            with self.subTest(extra_scope=extra_scope):
+                session = Mock(); sts = Mock(); sso = Mock()
+                session.client.side_effect = lambda name: {'sts': sts, 'sso': sso}[name]
+                sts.get_caller_identity.return_value = {'Account': ACCOUNT,
+                    'Arn': f'arn:aws:sts::{ACCOUNT}:assumed-role/AWSReservedSSO_{CONFIG.expected_sso_role}_abc123/{CONFIG.expected_sso_user}'}
+                sso.list_accounts.side_effect = [
+                    {'accountList': [{'accountId': ACCOUNT}], 'nextToken': 'accounts-page-2'},
+                    {'accountList': [{'accountId': '111111111111'}] if extra_scope == 'account' else []},
+                ]
+                sso.list_account_roles.side_effect = [
+                    {'roleList': [{'roleName': CONFIG.expected_sso_role}], 'nextToken': 'roles-page-2'},
+                    {'roleList': [{'roleName': 'OtherRole'}] if extra_scope == 'role' else []},
+                ]
+                logout = Mock(); clear_cache = Mock()
+                with self.assertRaisesRegex(ExecutorError, 'SSO_SCOPE_MISMATCH'):
+                    cloud_invoke.identity_check(session, CONFIG, token_provider=lambda _: 'fake-token',
+                                                logout=logout, clear_cache=clear_cache)
+                logout.assert_called_once(); clear_cache.assert_called_once_with(session, CONFIG)
 
     def test_network_errors_and_expired_tokens_do_not_logout_or_clear_cache(self):
         session = Mock(); logout = Mock(); clear_cache = Mock()

@@ -64,7 +64,7 @@ def identity_check(session, config, *, token_provider=sso_token, logout=subproce
         def pages(method, key, **kwargs):
             values = []; next_token = None
             while True:
-                response = method(accessToken=token, maxResults=1000,
+                response = method(accessToken=token, maxResults=100,
                                   **kwargs, **({'nextToken': next_token} if next_token else {}))
                 values.extend(response[key]); next_token = response.get('nextToken')
                 if not next_token: return values
