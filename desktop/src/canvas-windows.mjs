@@ -527,9 +527,27 @@ export function createCanvasWindowManager({
       detachShellView(shell);
       manager.reportDetachedState(id, { eligible: false });
       const ts = now();
+      if (shell.crashedFallback) {
+        // Fallback stays sticky until explicit Retry, with bounded backoff and a hard respawn cap.
+        shell.fallbackCrashCount += 1;
+        if (shell.fallbackCrashCount > maxCrashRecoveries) {
+          onLog(`canvas detached fallback recovery cap reached id=${id}`);
+          return;
+        }
+        const fallbackDelayMs = Math.min(5000, shell.fallbackCrashCount * 500);
+        clearTimer(shell.recoveryTimer);
+        shell.recoveryTimer = setTimer(() => {
+          shell.recoveryTimer = undefined;
+          if (!shell.destroyed && !destroyed) mountDetachedView(shell, { crashed: true });
+        }, fallbackDelayMs);
+        shell.recoveryTimer?.unref?.();
+        return;
+      }
       shell.crashTimestamps = shell.crashTimestamps.filter(t => ts - t <= crashWindowMs);
       if (shell.crashTimestamps.length >= maxCrashRecoveries) {
         onLog(`canvas detached crash recovery cap reached id=${id}`);
+        shell.crashedFallback = true;
+        shell.fallbackCrashCount = 0;
         mountDetachedView(shell, { crashed: true });
         return;
       }
@@ -555,17 +573,29 @@ export function createCanvasWindowManager({
     if (!shell || shell.destroyed || !shell.committed || shell.window.isDestroyed?.()) return false;
     const win = shell.window;
     if (win.isFullScreen?.() || win.isSimpleFullScreen?.()) return false;
-    const preferred = shell.preferredGeometry || win.getNormalBounds?.() || win.getBounds?.();
+    const current = win.getBounds?.();
+    const preferred = shell.preferredGeometry || win.getNormalBounds?.() || current;
     if (!preferred) return false;
+    let allDisplays = null;
+    try {
+      const raw = screen?.getAllDisplays?.();
+      if (Array.isArray(raw)) allDisplays = raw.filter(display => isValidWorkArea(display?.workArea));
+    } catch {}
     const targetDisplay = resolveTargetDisplay({
       screen,
       savedDisplayId: preferred.displayId ?? null,
-      bounds: preferred,
+      bounds: win.isMaximized?.() && current ? current : preferred,
       parentWindow,
     });
     if (!targetDisplay?.workArea) return false;
+    if (win.isMaximized?.()) {
+      // Preserve maximized state whenever the window still sits on an existing display.
+      const onExistingDisplay = !current || (allDisplays && allDisplays.length > 0
+        ? allDisplays.some(display => overlapArea(current, display.workArea) > 0)
+        : overlapArea(current, targetDisplay.workArea) > 0);
+      if (onExistingDisplay) return false;
+    }
     const clamped = clampDetachedBounds(preferred, targetDisplay.workArea);
-    const current = win.getBounds?.();
     const changed = !current || current.x !== clamped.x || current.y !== clamped.y
       || current.width !== clamped.width || current.height !== clamped.height;
     if (!changed) return false;
@@ -671,6 +701,7 @@ export function createCanvasWindowManager({
         geometryDirty: false,
         geometryTimer: undefined,
         crashTimestamps: [],
+        fallbackCrashCount: 0,
         recoveryTimer: undefined,
         crashedFallback: false,
         pendingNavigation: null,
@@ -968,6 +999,7 @@ export function createCanvasWindowManager({
       if (!shell || shell.destroyed || !shell.committed || !shell.crashedFallback) return;
       if (!manager.isOwner(host.contents, payload.id)) return;
       shell.crashTimestamps = [];
+      shell.fallbackCrashCount = 0;
       shell.crashedFallback = false;
       manager.setHostFrameBlocked(host.contents, false);
       publishShellSnapshot(shell);
@@ -1044,13 +1076,16 @@ export function createCanvasWindowManager({
         }
       }
       for (const [id, shell] of [...shells.entries()]) {
-        if (shell.committed) {
-          if (!manager.isOwner(shell.webContents, id)) destroyShell(shell);
-          else {
-            const record = manager.getRecord(id);
-            if (record) shell.window.setTitle?.(record.title);
-            publishShellSnapshot(shell);
-          }
+        if (!shell.committed) continue;
+        const presentation = manager.getPresentation(id);
+        const stillDetachedHere = presentation?.placement === 'detached'
+          && (shell.recoveryTimer !== undefined || shell.crashedFallback || manager.isOwner(shell.webContents, id));
+        if (!stillDetachedHere) {
+          destroyShell(shell);
+        } else if (shell.webContents && !shell.webContents.isDestroyed?.()) {
+          const record = manager.getRecord(id);
+          if (record) shell.window.setTitle?.(record.title);
+          publishShellSnapshot(shell);
         }
       }
       return;

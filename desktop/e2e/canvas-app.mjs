@@ -105,7 +105,12 @@ app.whenReady().then(async () => {
     getOpenCanvases: () => manager.getOpenCanvases(),
     onRender: (record, evicted) => manager.applyRender(record, evicted),
     onSetData: payload => { manager.applySetData(payload); fixture.dataEvents++; },
-    onNavigate: payload => controller.applyNavigate(payload),
+    onNavigate: payload => {
+      const result = controller.applyNavigate(payload);
+      if (result?.error === 'canvas_not_open') {
+        void client.reportOpenCanvases(manager.getOpenCanvases(), { force: true });
+      }
+    },
     onClose: id => manager.applyClose(id), onMissing: () => manager.applyMissing(),
   });
   client.start();

@@ -2193,8 +2193,18 @@ async function windowedFixture(options = {}) {
     isFullScreen() { return this.fullScreen; }
     isSimpleFullScreen() { return false; }
     isFocused() { return this.focusedFlag; }
-    maximize() { this.maximized = true; this.maximizes++; this.emit('maximize'); }
-    unmaximize() { this.maximized = false; this.emit('unmaximize'); }
+    maximize() {
+      this.maximized = true;
+      this.maximizes++;
+      const display = screen.getDisplayMatching?.(this.bounds);
+      if (display?.workArea) this.bounds = { ...display.workArea };
+      this.emit('maximize');
+    }
+    unmaximize() {
+      this.maximized = false;
+      this.bounds = { ...this.normalBounds };
+      this.emit('unmaximize');
+    }
     restore() { this.minimized = false; this.restores++; this.emit('restore'); }
     show() { this.visible = true; this.shows++; this.emit('show'); }
     focus() { this.focusedFlag = true; this.focuses++; this.emit('focus'); }
@@ -3005,7 +3015,31 @@ test('display clamp with fake screen API relocates off-screen windows, keeps pre
   fx.completeDetach('chess', shell);
   await dp;
   assert.equal(shell.window.maximized, true, 'restores saved maximized state on commit');
+  assert.deepEqual(shell.window.getBounds(), { x: 1440, y: 25, width: 1920, height: 1055 }, 'fake maximize fills display 2 workArea');
   assert.equal(saved.length, 0, 'restoring saved geometry does not trigger redundant write');
+
+  // B1: wake, display plug, work-area change, and leaving fullscreen must NOT unmaximize a maximized window whose display still exists
+  powerMonitor.emit('resume');
+  fakeScreen.emit('display-added');
+  fakeScreen.emit('display-metrics-changed');
+  shell.window.emit('leave-full-screen');
+  clock.advance(GEOMETRY_SAVE_DEBOUNCE_MS);
+  assert.equal(shell.window.maximized, true, 'maximized window stays maximized across wake and display events');
+  assert.deepEqual(shell.window.getBounds(), { x: 1440, y: 25, width: 1920, height: 1055 });
+  assert.equal(saved.length, 0, 'no spurious maximized:false save on wake/display events');
+
+  // Removing display 2 while maximized DOES relocate the off-screen window onto display 1 without overwriting preferred maximized state
+  displays = [{ id: 1, workArea: { x: 0, y: 25, width: 1440, height: 875 } }];
+  fakeScreen.emit('display-removed');
+  const relocatedMax = shell.window.getBounds();
+  assert.ok(relocatedMax.x >= 0 && relocatedMax.x + relocatedMax.width <= 1440, 'off-screen maximized window relocated to remaining display');
+  assert.equal(fx.windows.getShell('chess').preferredGeometry.maximized, true, 'preferred maximized preserved across display-removal clamp');
+  // Restore display 2 and move back before testing user unmaximize/move/resize
+  displays = [
+    { id: 1, workArea: { x: 0, y: 25, width: 1440, height: 875 } },
+    { id: 2, workArea: { x: 1440, y: 25, width: 1920, height: 1055 } },
+  ];
+  shell.window.maximized = true;
 
   // User unmaximizes, moves and resizes -> debounced persistence fires once after 400 ms
   shell.window.unmaximize();
@@ -3075,10 +3109,15 @@ test('detached renderer crash recovery uses bounded backoff and shows trusted Re
   assert.notEqual(currentWc, oldWc);
   assert.equal(fx.windows.getShell('chess').crashedFallback, false);
 
-  // Crash 2 -> 500 ms backoff
+  // Crash 2 -> 500 ms backoff; reconnect snapshot during the recovery gap must NOT strand or destroy the shell (N2)
   fakeNow += 1000;
   currentWc.emit('render-process-gone', {}, { reason: 'crashed' });
-  clock.advance(499);
+  clock.advance(250);
+  assert.equal(fx.windows.getShell('chess').view, null);
+  fx.manager.applySnapshot([identifiedRecord({ id: 'chess', instanceId: INSTANCE_A, title: 'Chess', revision: 1 })]);
+  assert.ok(fx.windows.getShell('chess'), 'reconnect snapshot during crash-recovery backoff must not close detached shell');
+  assert.equal(fx.windows.getShell('chess').window.destroyed, false);
+  clock.advance(249);
   assert.equal(fx.windows.getShell('chess').view, null);
   clock.advance(1);
   currentWc = fx.windows.getShell('chess').view.webContents;
@@ -3098,22 +3137,47 @@ test('detached renderer crash recovery uses bounded backoff and shows trusted Re
   fakeNow += 1000;
   currentWc.emit('render-process-gone', {}, { reason: 'crashed' });
   assert.equal(fx.windows.getShell('chess').crashedFallback, true);
-  const fallbackWc = fx.windows.getShell('chess').view.webContents;
+  let fallbackWc = fx.windows.getShell('chess').view.webContents;
   const fallbackSnap = fx.ipcMain.invoke('canvas:snapshot', { sender: fallbackWc, senderFrame: fallbackWc.mainFrame });
   assert.equal(fallbackSnap.crashed, true);
   assert.equal(fx.allowed({ webContentsId: fallbackWc.id, url: 'app://canvas-frame/chess?rev=1' }), false, 'fallback mode blocks frame reload until user retries');
 
-  // Trusted Retry clears crash cap and re-enables the frame
+  // N3: Crashing the fallback host even > 30 s later keeps fallback sticky with bounded backoff and a hard respawn cap
+  fakeNow += DETACHED_CRASH_WINDOW_MS + 1000;
+  fallbackWc.emit('render-process-gone', {}, { reason: 'crashed' });
+  assert.equal(fx.windows.getShell('chess').view, null, 'fallback respawn backs off instead of tight-looping');
+  assert.equal(fx.windows.getShell('chess').crashedFallback, true);
+  clock.advance(499);
+  assert.equal(fx.windows.getShell('chess').view, null);
+  clock.advance(1);
+  fallbackWc = fx.windows.getShell('chess').view.webContents;
+  assert.ok(fallbackWc);
+  assert.equal(fx.windows.getShell('chess').crashedFallback, true, 'fallback remains sticky after 30 s until explicit Retry');
+  assert.equal(fx.allowed({ webContentsId: fallbackWc.id, url: 'app://canvas-frame/chess?rev=1' }), false, 'frames stay blocked after fallback respawn');
+
+  // Trusted Retry clears crash cap and fallback state and re-enables the frame
   fx.sendFrom(fallbackWc, 'canvas:retry', { id: 'chess' });
   assert.equal(fx.windows.getShell('chess').crashedFallback, false);
   const retriedSnap = fx.ipcMain.invoke('canvas:snapshot', { sender: fallbackWc, senderFrame: fallbackWc.mainFrame });
   assert.equal(retriedSnap.crashed, false);
+  assert.equal(fx.allowed({ webContentsId: fallbackWc.id, url: 'app://canvas-frame/chess?rev=1' }), true);
 
-  // Verify crash window resets after 30 s
-  fakeNow += DETACHED_CRASH_WINDOW_MS + 100;
-  fallbackWc.emit('render-process-gone', {}, { reason: 'crashed' });
-  clock.advance(0);
-  assert.equal(fx.windows.getShell('chess').crashedFallback, false);
+  // Verify fallback hard cap stops respawning after 3 fallback crashes
+  for (let i = 0; i < 4; i++) {
+    const wc = fx.windows.getShell('chess').view.webContents;
+    wc.emit('render-process-gone', {}, { reason: 'crashed' });
+    clock.advance(5000);
+  }
+  assert.equal(fx.windows.getShell('chess').crashedFallback, true);
+  for (let i = 0; i < 4; i++) {
+    const wc = fx.windows.getShell('chess').view?.webContents;
+    if (wc) wc.emit('render-process-gone', {}, { reason: 'crashed' });
+    clock.advance(5000);
+  }
+  assert.equal(fx.windows.getShell('chess').view, null, 'fallback stops respawning once fallback crash cap is reached');
+  // Reconnect snapshot that removes canvas during fallback still cleans up the shell
+  fx.manager.applySnapshot([]);
+  assert.equal(fx.windows.getShell('chess'), null);
 });
 
 test('focus and narration arbitration tracks native focus, retains target on dashboard focus, ignores background nulls, and caches pages per instance/rev', async t => {
@@ -3215,6 +3279,42 @@ test('navigate rejects closed/never-opened canvases with canvas_not_open and rou
   fx.sendFrom(shell.view.webContents, 'canvas:close', { id: 'deck' });
   assert.deepEqual(fx.controller.applyNavigate({ id: 'deck', htmlRevision: 1, page: 2, navSeq: 2 }), { ok: false, error: 'canvas_not_open' });
   assert.deepEqual(fx.manager.getOpenCanvases(), []);
+
+  // N4: forced open-inventory report posts back to /api/canvas/open even when unchanged so server retires closed navigations
+  let openPosts = 0;
+  let enqueueSse;
+  const sseBody = new ReadableStream({ start(c) { enqueueSse = txt => c.enqueue(new TextEncoder().encode(txt)); } });
+  let navRejectedCount = 0;
+  const client = createCanvasClient({
+    origin: 'http://fixture.invalid',
+    fetchImpl: async (url, opts) => {
+      if (url.endsWith('/api/canvas/open') && opts.method === 'POST') {
+        openPosts++;
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response(sseBody, { status: 200 });
+    },
+    getOpenCanvases: () => fx.manager.getOpenCanvases(),
+    onNavigate: payload => {
+      const result = fx.controller.applyNavigate(payload);
+      if (result?.error === 'canvas_not_open') {
+        navRejectedCount++;
+        void client.reportOpenCanvases(fx.manager.getOpenCanvases(), { force: true });
+      }
+    },
+  });
+  t.after(() => client.stop());
+  client.start();
+  await new Promise(resolve => setImmediate(resolve));
+  enqueueSse(`event: snapshot\ndata: ${JSON.stringify({ viewId: '1'.padStart(32, '0'), canvases: [] })}\n\n`);
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(openPosts, 1);
+  enqueueSse(`event: navigate\ndata: ${JSON.stringify({ id: 'deck', htmlRevision: 1, page: 2, navSeq: 3 })}\n\n`);
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(navRejectedCount, 1);
+  assert.equal(openPosts, 2, 'canvas_not_open forces an open-inventory refresh to the server');
 });
 
 test('carry-over fixes: Cmd-W during main recovery, host replacement rollback, destroy without close, and single IPC/protocol registration count', async t => {

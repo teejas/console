@@ -161,11 +161,11 @@ export function createCanvasClient({
   let queuedOpenKey = null;
   let openReports = Promise.resolve(true);
 
-  function reportOpenCanvases(canvases) {
+  function reportOpenCanvases(canvases, { force = false } = {}) {
     const lease = viewId;
     if (stopped || !lease || !controller) return Promise.resolve(false);
     const body = JSON.stringify({ viewId: lease, canvases });
-    if (body === queuedOpenKey) return openReports;
+    if (!force && body === queuedOpenKey) return openReports;
     queuedOpenKey = body;
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]);
     // Serialize inventory changes so a late open report cannot undo a newer close.

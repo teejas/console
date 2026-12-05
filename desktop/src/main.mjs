@@ -621,7 +621,12 @@ if (!app.requestSingleInstanceLock()) {
       getOpenCanvases: () => canvasManager.getOpenCanvases(),
       onRender: (canvas, evicted) => canvasManager.applyRender(canvas, evicted),
       onSetData: payload => canvasManager.applySetData(payload),
-      onNavigate: payload => canvasController.applyNavigate(payload),
+      onNavigate: payload => {
+        const result = canvasController.applyNavigate(payload);
+        if (result?.error === 'canvas_not_open') {
+          void canvasClient.reportOpenCanvases(canvasManager.getOpenCanvases(), { force: true });
+        }
+      },
       onClose: id => canvasManager.applyClose(id),
       onMissing: () => canvasManager.applyMissing(),
     });
