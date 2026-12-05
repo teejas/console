@@ -1,15 +1,16 @@
 import path from 'node:path';
 import { loadPrivateFile } from '../../voice/src/config.mjs';
-import { validCallbackUrl } from './canvas-spool.mjs';
+import { pinnedCallbackUrl, validCallbackPort } from './canvas-spool.mjs';
 
 /** Explicit operator configuration only; never persist token material or its path. */
-export function createCanvasStatusNotifier({ tokenFile, fetchImpl = fetch,
+export function createCanvasStatusNotifier({ tokenFile, callbackPort = undefined, fetchImpl = fetch,
   log = event => process.stderr.write(`${event}\n`) } = {}) {
   const warned = new Set();
   const diagnostic = event => { if (!warned.has(event)) { warned.add(event); try { log(event); } catch {} } };
   return async (item, status) => {
     if (!item.statusCallbackUrl) return;
-    if (!validCallbackUrl(item.statusCallbackUrl)) { diagnostic('canvas_callback_invalid_url'); return; }
+    if (!validCallbackPort(callbackPort)) { diagnostic('canvas_callback_disabled'); return; }
+    if (!pinnedCallbackUrl(item.statusCallbackUrl, callbackPort)) { diagnostic('canvas_callback_invalid_url'); return; }
     let token;
     try {
       if (typeof tokenFile !== 'string' || !path.isAbsolute(tokenFile)) throw new Error();

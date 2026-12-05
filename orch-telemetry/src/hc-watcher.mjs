@@ -8,7 +8,7 @@ import { validReportMessage } from './report-schema.mjs';
 import { drainReceipts } from './report-queue.mjs';
 import { safeKey, workerAlert } from './alert-router.mjs';
 import { MAX_CANVAS_PENDING, MAX_CANVAS_SEEN, SpoolError, normalizeSpoolState,
-  pruneCanvasState, spoolKind, validateCanvasSpoolItem } from './canvas-spool.mjs';
+  pruneCanvasState, spoolKind, validateCanvasSpoolItem, validCallbackPort, pinnedCallbackUrl } from './canvas-spool.mjs';
 
 export const noopTelemetry = { log() {}, count() {}, span() {} };
 const reportStat = file => { try { const s = statSync(file); return s.isFile() && s.size > 0 ? s.mtimeMs : 0; } catch { return 0; } };
@@ -39,13 +39,14 @@ export function localCommandTokens(command) {
 
 export class HcWatcher {
   constructor({ store, router, now = Date.now, readScreen = async () => '', telemetry = noopTelemetry, receiptLog = undefined,
-    persistState = writePrivateJson, notifyCanvasStatus = async () => {},
+    persistState = writePrivateJson, notifyCanvasStatus = async () => {}, canvasCallbackPort = undefined,
+    canvasStateLog = event => process.stderr.write(`${JSON.stringify({ event })}\n`),
     // Safe NB1 default until a harness has passed the trusted no-prompt probe.
     startupWithoutTask = [], retryMode = 'B', sendIdle = null, readOrch = null, modeAValidated = false, modeAStillValid = () => modeAValidated }) {
     if (retryMode === 'A' && (!modeAValidated || !sendIdle || !readOrch)) throw new Error('mode_a_requires_probe');
-    Object.assign(this, { store, router, now, readScreen, telemetry, receiptLog, persistState, notifyCanvasStatus, startupWithoutTask, retryMode, sendIdle, readOrch, modeAStillValid });
+    Object.assign(this, { store, router, now, readScreen, telemetry, receiptLog, persistState, notifyCanvasStatus, canvasCallbackPort, canvasStateLog, startupWithoutTask, retryMode, sendIdle, readOrch, modeAStillValid });
     this.file = path.join(store.dir, 'watcher-state.json');
-    this.saved = normalizeSpoolState(readPrivateJson(this.file, { spool: [], activeOrchBlockedIncident: null, blockedPendingSince: null, episodes: {} }));
+    this.saved = normalizeSpoolState(readPrivateJson(this.file, { spool: [], activeOrchBlockedIncident: null, blockedPendingSince: null, episodes: {} }), { now: now(), log: event => { this.safeLog(event); this.canvasStateLog(event); } });
     this.saved.episodes ??= {};
     this.rows = new Map(); this.workers = new Map(); this.connected = false; this.lastHcHeartbeatMs = null;
     this.lastPruneMs = -Infinity; this.lastHeartbeatWriteMs = -Infinity; this.lastAccountingMs = now(); this.idleSince = null;
@@ -70,7 +71,7 @@ export class HcWatcher {
     }
   }
   expireCanvas() {
-    if (!this.saved.canvasSeenIds.some(entry => entry.expiresAtMs <= this.now())
+    if ((this.saved.canvasReplayStateInvalid || !this.saved.canvasSeenIds.some(entry => entry.expiresAtMs <= this.now()))
         && !this.saved.spool.some(item => spoolKind(item) === 'canvas_action' && item.expiresAtMs <= this.now())) return;
     const next = structuredClone(this.saved), events = pruneCanvasState(next, this.now());
     this.commitSaved(next); this.canvasCallbacks(events);
@@ -148,7 +149,12 @@ export class HcWatcher {
     }
   }
   enqueueCanvas(body) {
+    if (this.saved.canvasReplayStateInvalid) throw new SpoolError(503, 'unavailable');
     const input = validateCanvasSpoolItem(body), now = this.now();
+    if (input.statusCallbackUrl !== undefined) {
+      if (!validCallbackPort(this.canvasCallbackPort)) throw new SpoolError(503, 'unavailable');
+      if (!pinnedCallbackUrl(input.statusCallbackUrl, this.canvasCallbackPort)) throw new SpoolError(400, 'invalid_spool_item');
+    }
     const next = structuredClone(this.saved), events = pruneCanvasState(next, now);
     if (next.canvasSeenIds.some(entry => entry.actionId === input.actionId)) throw new SpoolError(409, 'duplicate');
     if (next.canvasSeenIds.length >= MAX_CANVAS_SEEN) {

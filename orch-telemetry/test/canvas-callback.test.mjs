@@ -23,7 +23,7 @@ const entry = { kind: 'canvas_action', actionId: 'ca_12345678', canvasId: 'rules
 
 test('callback uses configured private canvas-token, exact IDs, no redirects, one-second timeout and treats 404 as best effort', async t => {
   const { tokenFile } = fixture(t), calls = [], logs = [];
-  const notify = createCanvasStatusNotifier({ tokenFile, log: event => logs.push(event), fetchImpl: async (url, init) => {
+  const notify = createCanvasStatusNotifier({ tokenFile, callbackPort: 4791, log: event => logs.push(event), fetchImpl: async (url, init) => {
     calls.push({ url, init }); return { ok: calls.length !== 2 };
   } });
   for (const status of ['delivered', 'superseded', 'expired']) await notify(entry, status);
@@ -40,12 +40,12 @@ test('callback uses configured private canvas-token, exact IDs, no redirects, on
 test('missing, relative, unreadable, insecure and symlink token paths disable callbacks without leaking credentials or paths', async t => {
   const { dir, tokenFile } = fixture(t), link = path.join(dir, 'link'); symlinkSync(tokenFile, link);
   for (const file of [undefined, 'relative-token', path.join(dir, 'missing'), link]) {
-    const logs = [], notify = createCanvasStatusNotifier({ tokenFile: file, fetchImpl: async () => assert.fail('disabled callback'), log: value => logs.push(value) });
+    const logs = [], notify = createCanvasStatusNotifier({ tokenFile: file, callbackPort: 4791, fetchImpl: async () => assert.fail('disabled callback'), log: value => logs.push(value) });
     await notify(entry, 'delivered'); await notify(entry, 'expired');
     assert.deepEqual(logs, ['canvas_callback_disabled']);
   }
   chmodSync(tokenFile, 0o644);
-  const logs = [], notify = createCanvasStatusNotifier({ tokenFile, fetchImpl: async () => assert.fail('insecure callback'), log: value => logs.push(value) });
+  const logs = [], notify = createCanvasStatusNotifier({ tokenFile, callbackPort: 4791, fetchImpl: async () => assert.fail('insecure callback'), log: value => logs.push(value) });
   await notify(entry, 'delivered'); assert.deepEqual(logs, ['canvas_callback_disabled']);
 });
 
@@ -60,8 +60,8 @@ test('actual callback server receives canvas bearer and a late 404 never changes
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   t.after(() => { server.close(); server.closeAllConnections(); });
   const logs = [], completed = [];
-  const poster = createCanvasStatusNotifier({ tokenFile, log: event => logs.push(event) });
-  const watcher = new HcWatcher({ store: new TaskStore(dir), router: { reconcile: async () => {} },
+  const poster = createCanvasStatusNotifier({ tokenFile, callbackPort: server.address().port, log: event => logs.push(event) });
+  const watcher = new HcWatcher({ store: new TaskStore(dir), router: { reconcile: async () => {} }, canvasCallbackPort: server.address().port,
     notifyCanvasStatus: (item, status) => { const promise = poster(item, status); completed.push(promise); return promise; } });
   watcher.enqueue({ ...entry, statusCallbackUrl: `http://127.0.0.1:${server.address().port}/internal/canvas/action-status` });
   watcher.claim(); watcher.hook({ kind: 'confirm_claim', itemIds: [entry.actionId] });
@@ -74,12 +74,24 @@ test('actual callback server receives canvas bearer and a late 404 never changes
 
 test('callback network timeout aborts within one second while confirm/tick complete independently', async t => {
   const { dir, tokenFile } = fixture(t), logs = [], completed = [];
-  const notify = createCanvasStatusNotifier({ tokenFile, log: event => logs.push(event), fetchImpl: async (_url, init) =>
+  const notify = createCanvasStatusNotifier({ tokenFile, callbackPort: 4791, log: event => logs.push(event), fetchImpl: async (_url, init) =>
     new Promise((_resolve, reject) => init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true })) });
-  const watcher = new HcWatcher({ store: new TaskStore(dir), router: { reconcile: async () => {} },
+  const watcher = new HcWatcher({ store: new TaskStore(dir), router: { reconcile: async () => {} }, canvasCallbackPort: 4791,
     notifyCanvasStatus: (item, status) => { const promise = notify(item, status); completed.push(promise); return promise; } });
   watcher.enqueue(entry); watcher.claim(); watcher.hook({ kind: 'confirm_claim', itemIds: [entry.actionId] });
   await watcher.tick(); assert.equal(watcher.saved.spool.length, 0);
   const keepAlive = setTimeout(() => {}, 1500); t.after(() => clearTimeout(keepAlive));
   await Promise.all(completed); assert.deepEqual(logs, ['canvas_callback_failed']);
+});
+
+
+test('callback credentials never leave for an unconfigured or mismatched voice port', async t => {
+  const { tokenFile } = fixture(t), requests = [], logs = [];
+  for (const callbackPort of [undefined, 0, '4791', 4793]) {
+    const notify = createCanvasStatusNotifier({ tokenFile, callbackPort, log: event => logs.push(event),
+      fetchImpl: async (...args) => { requests.push(args); return { ok: true }; } });
+    await notify(entry, 'delivered');
+  }
+  assert.deepEqual(requests, []);
+  assert.deepEqual(logs, ['canvas_callback_disabled', 'canvas_callback_disabled', 'canvas_callback_disabled', 'canvas_callback_invalid_url']);
 });

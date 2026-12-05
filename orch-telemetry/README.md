@@ -213,12 +213,23 @@ permits ID reuse at that original boundary. The index includes pending IDs and
 is capped at 2,000. Full pending/index capacity returns `429 spool_full` or
 `429 dedupe_capacity` with Retry-After; unexpired evidence and worker reports
 are never evicted. A failed canvas state save leaves the prior draft untouched.
-Malformed canvas evidence fails startup closed instead of silently resetting it.
+At startup, expired canvas data is pruned before validation. Invalid pending
+canvas data is dropped with a fixed diagnostic while replay evidence is retained.
+Malformed replay evidence disables only canvas enqueues (503); worker delivery
+and existing valid canvas claims continue. The original evidence and a persisted
+`canvasReplayStateInvalid` quarantine marker survive worker saves and restarts.
+An operator must restore valid replay evidence and remove that marker before
+canvas acceptance can resume; history is never silently reset.
 
 Optional status callbacks use only the exact loopback URL
 `http://127.0.0.1:<port>/internal/canvas/action-status`. To enable them later, an
 operator configures `ORCH_CANVAS_CALLBACK_TOKEN_FILE` to an absolute path to the
 voice server's existing **canvas-token**, distinct from orch-watch's hook-token.
+`ORCH_CANVAS_CALLBACK_PORT` must also be explicitly set to the voice server's
+configured loopback `PORT` (normally 4791). Callback-bearing enqueues return 503
+while the port is unconfigured, and reject a mismatched port with 400. The sender
+independently checks the pin before reading or sending credentials, including
+for older persisted items. No live settings are changed by this build.
 It must be owned by the user, mode 0600, and not a symlink. Neither the token nor
 its path enters enqueue bodies, durable spool state, or logs. Missing/unreadable
 configuration disables callbacks with a fixed diagnostic; delivery continues.
@@ -227,3 +238,8 @@ a one-second timeout and redirects disabled. They are best effort, with no
 additional durable queue. A callback 404 after voice tracking expires (30
 minutes) or voice restarts does not undo delivery. With a longer spool TTL, that
 normal late callback can lose the UI status even without a restart.
+
+A selection can expire while its hook lease is active. The expiry callback can
+therefore say Expired even if the coordinator already saw the data; a late
+confirmation does nothing. Callback status is best effort and is not proof of
+whether the coordinator interpreted a selection.

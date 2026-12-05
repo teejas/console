@@ -20,6 +20,11 @@ export function validCallbackUrl(value) {
   try { return new URL(value).hostname === '127.0.0.1'; } catch { return false; }
 }
 
+export const validCallbackPort = port => Number.isInteger(port) && port >= 1 && port <= 65535;
+export function pinnedCallbackUrl(value, port) {
+  return validCallbackPort(port) && validCallbackUrl(value) && Number(new URL(value).port || 80) === port;
+}
+
 function validIds(actionId, canvasId) {
   return typeof actionId === 'string' && CANVAS_ACTION_ID_RE.test(actionId)
     && typeof canvasId === 'string' && CANVAS_ID_RE.test(canvasId);
@@ -56,36 +61,59 @@ export function validateCanvasSpoolItem(body) {
   return { ...body, ttlMs };
 }
 
-/** Normalize legacy worker state; reject corrupt canvas dedupe evidence at reload. */
-export function normalizeSpoolState(saved) {
+/** Preserve worker availability when old canvas validation or replay evidence is invalid. */
+export function normalizeSpoolState(saved, { now = Date.now(), log = (_event) => {} } = {}) {
   if (!saved || !Array.isArray(saved.spool)) throw new Error('invalid_spool_state');
-  const next = structuredClone(saved);
-  next.spool = next.spool.map(item => {
-    if (!item || typeof item !== 'object' || Array.isArray(item) || !['worker_report', 'canvas_action'].includes(spoolKind(item))) throw new Error('invalid_spool_state');
-    return { ...item, kind: spoolKind(item) };
-  });
-  const canvas = next.spool.filter(item => item.kind === 'canvas_action');
-  if (next.canvasSeenIds === undefined && canvas.length === 0) next.canvasSeenIds = [];
-  if (!Array.isArray(next.canvasSeenIds) || next.canvasSeenIds.length > MAX_CANVAS_SEEN
-      || canvas.length > MAX_CANVAS_PENDING) throw new Error('invalid_canvas_spool_state');
+  const next = structuredClone(saved), canvas = [], workers = new Set();
+  const diagnostic = event => { try { log(event); } catch {} };
+  for (const item of next.spool) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) throw new Error('invalid_spool_state');
+    if (item.kind === 'canvas_action' || (typeof item.actionId === 'string' && CANVAS_ACTION_ID_RE.test(item.actionId))) canvas.push(item);
+    else if (spoolKind(item) === 'worker_report') workers.add(item);
+    else throw new Error('invalid_spool_state');
+  }
+  let replayInvalid = next.canvasReplayStateInvalid === true;
+  if (next.canvasSeenIds === undefined && canvas.length === 0 && !replayInvalid) next.canvasSeenIds = [];
+  let indexValid = Array.isArray(next.canvasSeenIds) && next.canvasSeenIds.length <= MAX_CANVAS_SEEN;
   const seen = new Map();
-  for (const entry of next.canvasSeenIds) {
+  if (indexValid) for (const entry of next.canvasSeenIds) {
     if (!entry || typeof entry.actionId !== 'string' || !CANVAS_ACTION_ID_RE.test(entry.actionId)
         || !Number.isSafeInteger(entry.expiresAtMs) || entry.expiresAtMs < 1 || seen.has(entry.actionId)) {
-      throw new Error('invalid_canvas_spool_state');
+      indexValid = false; break;
     }
     seen.set(entry.actionId, entry.expiresAtMs);
   }
-  const ids = new Set(), keys = new Set();
+  replayInvalid ||= !indexValid;
+  const ids = new Set(), keys = new Set(), retained = [];
+  let dropped = false;
   for (const item of canvas) {
+    // Expired data may predate today's validator. Never revalidate it at startup.
+    if (Number.isSafeInteger(item.expiresAtMs) && item.expiresAtMs <= now) continue;
     const { createdAtMs, expiresAtMs, leaseUntilMs, ...input } = item;
-    validateCanvasSpoolItem(input);
-    if (!Number.isSafeInteger(createdAtMs) || createdAtMs < 0 || !Number.isSafeInteger(expiresAtMs)
-        || expiresAtMs !== createdAtMs + input.ttlMs || seen.get(item.actionId) !== expiresAtMs
-        || (leaseUntilMs !== undefined && (!Number.isSafeInteger(leaseUntilMs) || leaseUntilMs < 0))
-        || ids.has(item.actionId) || keys.has(item.dedupeKey)) throw new Error('invalid_canvas_spool_state');
-    ids.add(item.actionId); keys.add(item.dedupeKey);
+    // Missing/mismatched evidence must stay fail-closed even after this item is removed.
+    if (typeof item.actionId === 'string' && CANVAS_ACTION_ID_RE.test(item.actionId)
+        && (!indexValid || seen.get(item.actionId) !== expiresAtMs)) replayInvalid = true;
+    try {
+      validateCanvasSpoolItem(input);
+      if (!Number.isSafeInteger(createdAtMs) || createdAtMs < 0 || !Number.isSafeInteger(expiresAtMs)
+          || expiresAtMs !== createdAtMs + input.ttlMs
+          || (leaseUntilMs !== undefined && (!Number.isSafeInteger(leaseUntilMs) || leaseUntilMs < 0))
+          || ids.has(item.actionId) || keys.has(item.dedupeKey) || retained.length >= MAX_CANVAS_PENDING) throw new Error();
+      ids.add(item.actionId); keys.add(item.dedupeKey); retained.push(item);
+    } catch { dropped = true; }
   }
+  const retainedSet = new Set(retained);
+  next.spool = next.spool.filter(item => workers.has(item) || retainedSet.has(item))
+    .map(item => workers.has(item) ? { ...item, kind: 'worker_report' } : item);
+  if (replayInvalid) {
+    // Persist the quarantine marker with the original evidence; worker saves must not heal it.
+    next.canvasReplayStateInvalid = true;
+    diagnostic('canvas.replay_state_invalid');
+  } else {
+    delete next.canvasReplayStateInvalid;
+    next.canvasSeenIds = next.canvasSeenIds.filter(entry => entry.expiresAtMs > now);
+  }
+  if (dropped) diagnostic('canvas.spool_item_dropped');
   return next;
 }
 
@@ -93,6 +121,6 @@ export function normalizeSpoolState(saved) {
 export function pruneCanvasState(draft, now) {
   const expired = draft.spool.filter(item => spoolKind(item) === 'canvas_action' && item.expiresAtMs <= now);
   draft.spool = draft.spool.filter(item => spoolKind(item) !== 'canvas_action' || item.expiresAtMs > now);
-  draft.canvasSeenIds = draft.canvasSeenIds.filter(entry => entry.expiresAtMs > now);
+  if (!draft.canvasReplayStateInvalid) draft.canvasSeenIds = draft.canvasSeenIds.filter(entry => entry.expiresAtMs > now);
   return expired.map(item => ({ item, status: 'expired' }));
 }

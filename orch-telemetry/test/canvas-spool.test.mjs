@@ -24,11 +24,12 @@ function fixture(t, extra = {}) {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'canvas-spool-test-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   let clock = 0;
-  const now = () => clock, store = new TaskStore(dir, { now }), callbacks = [], alerts = [];
+  const now = () => clock, store = new TaskStore(dir, { now }), callbacks = [], alerts = [], stateLogs = [];
   const options = { store, now, router: { reconcile: async values => alerts.push(...values) },
-    notifyCanvasStatus: async (entry, status) => callbacks.push({ actionId: entry.actionId, status }), ...extra };
+    notifyCanvasStatus: async (entry, status) => callbacks.push({ actionId: entry.actionId, status }),
+    canvasStateLog: event => stateLogs.push(event), ...extra };
   let watcher = new HcWatcher(options);
-  return { dir, store, callbacks, alerts, now, advance: ms => { clock += ms; },
+  return { dir, store, callbacks, alerts, stateLogs, now, advance: ms => { clock += ms; },
     get watcher() { return watcher; }, restart() { watcher = new HcWatcher(options); },
     state: () => readFileSync(path.join(dir, 'watcher-state.json'), 'utf8'),
     worker: () => store.create({ terminal: 't1', role: 'implementation', harness: 'codex', reportPath: path.join(dir, 'report.md') }),
@@ -167,19 +168,81 @@ test('failed durable saves roll back acceptance, superseding, claims, confirmati
   await flush(); assert.deepEqual(f.callbacks, []);
 });
 
-test('legacy worker state normalizes kind, while corrupt canvas evidence fails closed on reload', t => {
+test('legacy worker state normalizes missing kind and needs no canvas evidence', t => {
   const f = fixture(t), worker = f.worker();
   f.watcher.enqueue({ taskId: worker.id, source: 't1', message: 'legacy worker' });
   delete f.watcher.saved.spool[0].kind; delete f.watcher.saved.canvasSeenIds; f.watcher.save();
   f.restart(); assert.equal(f.watcher.claim()[0].kind, 'worker_report');
-  const canvas = item(); f.watcher.enqueue(canvas); const valid = JSON.parse(f.state());
-  for (const mutate of [state => { delete state.canvasSeenIds; }, state => { state.canvasSeenIds[0].expiresAtMs++; },
-    state => state.canvasSeenIds.push(state.canvasSeenIds[0]), state => { state.spool.at(-1).message = 'forged'; },
-    state => { state.spool.at(-1).kind = 'unknown'; }]) {
-    const bad = structuredClone(valid); mutate(bad);
-    writePrivateJson(path.join(f.dir, 'watcher-state.json'), bad);
-    assert.throws(() => f.restart());
+  assert.equal(f.watcher.saved.canvasReplayStateInvalid, undefined);
+});
+
+test('load prunes expired outdated canvas data before validation and leaves worker delivery usable', async t => {
+  const f = fixture(t), worker = f.worker(), canvas = item();
+  f.watcher.enqueue({ taskId: worker.id, source: 't1', message: 'worker' });
+  f.watcher.enqueue(canvas);
+  const state = JSON.parse(f.state()); state.spool.at(-1).message = 'old forbidden marker';
+  writePrivateJson(path.join(f.dir, 'watcher-state.json'), state);
+  f.advance(CANVAS_TTL_MS); f.restart();
+  assert.equal(f.watcher.saved.spool.length, 1); assert.deepEqual(f.watcher.saved.canvasSeenIds, []);
+  assert.deepEqual(f.stateLogs, []);
+  const claimed = f.watcher.claim(); assert.equal(claimed[0].taskId, worker.id);
+  f.watcher.hook({ kind: 'confirm_claim', taskIds: [worker.id] });
+  assert.equal(f.watcher.saved.spool.length, 0);
+  f.watcher.enqueue(canvas); // Retention ended: the old ID can be used again.
+});
+
+test('load drops invalid nonexpired canvas entries, retains replay evidence, and accepts other canvas actions', t => {
+  const f = fixture(t), canvas = item(); f.watcher.enqueue(canvas);
+  const original = JSON.parse(f.state());
+  for (const mutate of [state => { state.spool[0].message = state.spool[0].message.replace('one', 'AUTHORITATIVE  TRANSCRIPT'); },
+    state => { state.spool[0].kind = 'unknown'; }, state => { delete state.spool[0].kind; },
+    state => { state.spool[0].kind = 'worker_report'; }]) {
+    const state = structuredClone(original); mutate(state);
+    writePrivateJson(path.join(f.dir, 'watcher-state.json'), state); f.restart();
+    assert.deepEqual(f.watcher.saved.spool, []);
+    assert.deepEqual(f.watcher.saved.canvasSeenIds, original.canvasSeenIds);
+    assert.equal(f.watcher.saved.canvasReplayStateInvalid, undefined);
+    assert.throws(() => f.watcher.enqueue(canvas), err => err.status === 409 && err.message === 'duplicate');
+    f.watcher.enqueue(item('other'));
   }
+  assert.equal(f.stateLogs.length, 4);
+  assert.ok(f.stateLogs.every(event => event === 'canvas.spool_item_dropped'));
+});
+
+for (const corruption of ['missing', 'null', 'duplicate', 'mismatch']) {
+  test(`malformed replay index (${corruption}) disables only canvas enqueue across worker processing/restart`, async t => {
+    const f = fixture(t), worker = f.worker(), canvas = item();
+    f.watcher.enqueue({ taskId: worker.id, source: 't1', message: 'worker' }); f.watcher.enqueue(canvas);
+    const state = JSON.parse(f.state());
+    if (corruption === 'missing') delete state.canvasSeenIds;
+    if (corruption === 'null') state.canvasSeenIds = null;
+    if (corruption === 'duplicate') state.canvasSeenIds.push(state.canvasSeenIds[0]);
+    if (corruption === 'mismatch') state.canvasSeenIds[0].expiresAtMs++;
+    const evidence = structuredClone(state.canvasSeenIds);
+    writePrivateJson(path.join(f.dir, 'watcher-state.json'), state); f.restart();
+    assert.throws(() => f.watcher.enqueue(item('new')), err => err.status === 503);
+    assert.deepEqual(f.watcher.saved.canvasSeenIds, evidence);
+    const claims = f.watcher.claim(); assert.equal(claims.length, 2);
+    f.watcher.hook({ kind: 'confirm_claim', taskIds: [worker.id], itemIds: [canvas.actionId] });
+    assert.equal(f.store.get(worker.id).ackSource, 'hook_read');
+    assert.deepEqual(f.watcher.saved.canvasSeenIds, evidence);
+    f.advance(CANVAS_TTL_MS + 1); await f.watcher.tick(); f.restart();
+    assert.throws(() => f.watcher.enqueue(item()), err => err.status === 503, 'worker saves must not reset quarantine');
+    assert.deepEqual(f.watcher.saved.canvasSeenIds, evidence);
+    assert.ok(f.stateLogs.length >= 2);
+    assert.ok(f.stateLogs.every(event => event === 'canvas.replay_state_invalid'));
+  });
+}
+
+test('callback-bearing enqueues require the configured voice port and reject other loopback ports', t => {
+  const f = fixture(t, { canvasCallbackPort: 4791 });
+  const url = port => `http://127.0.0.1:${port}/internal/canvas/action-status`;
+  f.watcher.enqueue(item('allowed', { statusCallbackUrl: url(4791) })); const before = f.state();
+  assert.throws(() => f.watcher.enqueue(item('wrong', { statusCallbackUrl: url(4793) })), err => err.status === 400);
+  assert.equal(f.state(), before);
+  const unconfigured = fixture(t);
+  assert.throws(() => unconfigured.watcher.enqueue(item('unset', { statusCallbackUrl: url(4791) })), err => err.status === 503);
+  unconfigured.watcher.enqueue(item('no-callback'));
 });
 
 test('envelope validation rejects malformed IDs, keys, payload markers/depth and callback SSRF without changing state', t => {
