@@ -483,15 +483,17 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
       notifyBlocked: kind => session.alerts?.observe({ state: 'blocked', kind }),
       isOrchestratorBlocked: () => session.alerts?.snapshot().state === 'blocked',
     });
-    let alertSequence = 0;
+    let alertSequence = 0, blockedTargetAddress = null;
     session.alerts = new BlockedAlerts({ pollMs: config.blockedPollMs,
       readStatus: async options => {
-        const target = await resolveTarget(options);
+        const target = await (readTargetImpl ?? readTarget)({ hcBin: config.hcBin,
+          terminal: config.blockedTerminal || 'orch', ...(hcExecFileImpl ? { execFileImpl: hcExecFileImpl } : {}), ...options });
+        blockedTargetAddress = target?.state === 'live' ? target.address : null;
         return readOrchestratorStatus ? readOrchestratorStatus(options) : summarizeOrchestratorStatus(target);
       },
       readWorkers: options => (readManagedTerminalsImpl ?? readManagedTerminals)({ ...options, hcBin: config.hcBin,
         ...(hcExecFileImpl ? { execFileImpl: hcExecFileImpl } : {}) }),
-      excludeWorkers: () => [config.orchestratorTerminal, activeTargetAddress],
+      excludeWorkers: () => ['orch', config.blockedTerminal || 'orch', blockedTargetAddress, config.orchestratorTerminal, activeTargetAddress],
       speakWorker: (content, address) => session.bridge?.enqueueNotice({ key: `worker:${address}`, content, priority: 'urgent' }),
       cancelWorker: address => session.bridge?.dropNotice(`worker:${address}`),
       log: entry => log({ ts: new Date().toISOString(), sessionId: session.id, ...entry }),

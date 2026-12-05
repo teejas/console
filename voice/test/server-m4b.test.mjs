@@ -1534,3 +1534,46 @@ test('direct results reject sent records belonging to another configured target'
     body: JSON.stringify({ id: 'v-other-target', message: 'Synthetic outcome.' }) });
   assert.equal(response.status, 409);
 });
+
+
+test('blocked orch alerts remain independent of the secretary delivery target', async t => {
+  const reads = [];
+  const f = await fixture(t, {
+    env: { VOICE_ORCH_TERMINAL: 'secretary', VOICE_BLOCKED_POLL_MS: '10' },
+    readTargetImpl: async ({ terminal }) => {
+      reads.push(terminal);
+      return { state: 'live', address: terminal === 'orch' ? 'fixture-orch' : 'fixture-secretary',
+        status: { app: 'claude-code', state: terminal === 'orch' ? 'blocked' : 'working', kind: 'question', msg: 'private dialog text' } };
+    },
+    readManagedTerminalsImpl: async () => ['orch', 'secretary'].map(name => ({ name, address: `fixture-${name}`, state: 'live',
+      status: { state: 'blocked' }, labels: { role: 'implementation' } })),
+  });
+  await f.create();
+  await until(f.bus, () => f.logs.some(entry => entry.event === 'orchestrator.blocked'));
+  await until(f.bus, () => f.upstream.clients[0].received.some(event => event.event_id?.startsWith('orch_alert_')));
+  assert.equal(f.logs.find(entry => entry.event === 'orchestrator.blocked').kind, 'question');
+  const hookState = await fetch(`${f.url}/internal/hook/state`, { method: 'POST', headers: { Authorization: `Bearer ${hookToken}` },
+    body: JSON.stringify({ terminalId: 'fixture-secretary', sessionId: 'fixture-secretary-session', interactivePid: 42, hookEvent: 'UserPromptSubmit' }) });
+  assert.equal(hookState.status, 200); assert.equal((await hookState.json()).state, 'working');
+  assert.ok(reads.includes('secretary')); assert.ok(reads.includes('orch'));
+  const notices = f.upstream.clients[0].received;
+  assert.equal(notices.filter(event => event.event_id?.startsWith('orch_alert_')).length, 1);
+  assert.match(notices.find(event => event.event_id?.startsWith('orch_alert_')).content, /orchestrator.*question/);
+  assert.ok(!notices.some(event => /(?:orch|secretary) is waiting on a permission prompt/.test(event.content || '')));
+  assert.ok(!JSON.stringify([notices, f.logs]).includes('private dialog text'));
+});
+
+test('VOICE_BLOCKED_TERMINAL overrides only alert polling while delivery keeps the secretary target', async t => {
+  const reads = [];
+  const f = await fixture(t, { env: { VOICE_ORCH_TERMINAL: 'secretary', VOICE_BLOCKED_TERMINAL: 'controller' },
+    readTargetImpl: async ({ terminal }) => {
+      reads.push(terminal);
+      return { state: 'live', address: `fixture-${terminal}`, status: { app: 'claude-code', state: terminal === 'controller' ? 'blocked' : 'idle', kind: 'question' } };
+    },
+  });
+  await f.create(); await until(f.bus, () => f.logs.some(entry => entry.event === 'orchestrator.blocked'));
+  const hookState = await fetch(`${f.url}/internal/hook/state`, { method: 'POST', headers: { Authorization: `Bearer ${hookToken}` },
+    body: JSON.stringify({ terminalId: 'fixture-secretary', sessionId: 'fixture-secretary-session', interactivePid: 42, hookEvent: 'UserPromptSubmit' }) });
+  assert.equal(hookState.status, 200); assert.equal((await hookState.json()).state, 'working');
+  assert.ok(reads.includes('controller')); assert.ok(reads.includes('secretary')); assert.ok(!reads.includes('orch'));
+});

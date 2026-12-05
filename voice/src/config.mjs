@@ -92,7 +92,8 @@ export function loadConfig(env = process.env) {
     allowedTailscaleLogin,
     orchTransport, escalationUpdateTtlMs,
     socketTimeoutMs: positiveTimer(env.VOICE_SOCKET_TIMEOUT_MS, 5000),
-    orchestratorTerminal: env.VOICE_ORCH_TERMINAL || 'orch', hcBin: env.VOICE_HC_BIN || 'hc',
+    orchestratorTerminal: env.VOICE_ORCH_TERMINAL || 'orch',
+    blockedTerminal: env.VOICE_BLOCKED_TERMINAL || 'orch', hcBin: env.VOICE_HC_BIN || 'hc',
     tailscaleHost: tailscaleHost.toLowerCase(),
     settingsPath: voiceSettingsPath(env),
     removedSettingsEnv: Object.fromEntries(Object.entries({

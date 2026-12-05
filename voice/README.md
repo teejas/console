@@ -613,6 +613,12 @@ The CLI uses `PORT` (default 4791), `VOICE_STATE_DIR`, and the same private
 should send a text update, and exit 1 means validation, authentication, rate-limit
 or transport failure. It never echoes response bodies, tokens or notice text.
 
+Blocked-alert polling uses `VOICE_BLOCKED_TERMINAL` (default `orch`), independently
+of the request-delivery target `VOICE_ORCH_TERMINAL` (which can be `secretary`).
+The alert reader does not update delivery identity/state. The literal `orch`,
+the configured/resolved alert target, and the delivery target remain excluded
+from worker announcements so their dialogs are not announced twice.
+
 `POST /internal/notice` accepts only `{ "text": "...", "priority": "urgent" |
 "normal", "key": "..." }`. Text must be nonempty plain text of at most 300
 characters, without control characters. Keys are 1–96 letters/digits or `_.:-`,
