@@ -14,6 +14,10 @@ test('the voice speaker delegates work, system-state and behavior questions and 
   assert.match(prompt, /Never claim a write, merge, dispatch, deployment, or completion until.*session.commentary.append/);
   assert.match(prompt, /Name Codex, Gemini, or other workers plainly/);
   assert.match(prompt, /Avoid fake-thinking preambles/);
+  assert.match(prompt, /Never invent quotes from people, messages, PR or ticket numbers, branches, or other identifiers/);
+  assert.match(prompt, /Use only what the backend has supplied; delegate instead of filling gaps/);
+  assert.match(prompt, /Never answer a terminal question/);
+  assert.match(prompt, /choose an answer for the user, or approve a permission or trust prompt/);
 });
 
 test('the secretary keeps a one-clause grounded receipt and a separate exact metadata line without restating the plan', () => {
