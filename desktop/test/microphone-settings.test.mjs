@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import { sanitizeMicrophones } from '../src/microphone-devices.mjs';
-import { isTrustedIpc, isTrustedSettingsIpc, SETTINGS_ORIGIN, SETTINGS_URL } from '../src/security.mjs';
+import { isTrustedIpc, isTrustedSettingsIpc, SETTINGS_ORIGIN, SETTINGS_URL } from '../src/security.ts';
 import { registerVoiceAndSettingsIpc } from '../src/trusted-ipc.mjs';
 
 const plain = value => JSON.parse(JSON.stringify(value));
