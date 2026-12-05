@@ -1,25 +1,29 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
-import { _electron as electron } from 'playwright';
+import { _electron as electron, chromium } from 'playwright';
 import { authorizeClientRequest } from '../../voice/src/auth.ts';
 import { CanvasStore, createCanvasHandler, ensureCanvasToken } from '../../voice/src/canvas.mjs';
+import { createWatcherSpoolAdapter } from '../../voice/src/canvas-actions.mjs';
+import { validateCanvasSpoolItem } from '../../orch-telemetry/src/canvas-spool.mjs';
+import { CANVAS_FRAME_CSP, CANVAS_HOST_CSP } from '../src/canvas-security.mjs';
 
 const require = createRequire(import.meta.url);
 const root = mkdtempSync(path.join(tmpdir(), 'console-canvas-e2e-'));
-const stateDir = path.join(root, 'voice-state'), userData = path.join(root, 'electron-state');
-mkdirSync(stateDir, { mode: 0o700 }); mkdirSync(userData, { mode: 0o700 });
+const stateDir = path.join(root, 'voice-state'), userData = path.join(root, 'electron-state'), watcherDir = path.join(root, 'watcher-state');
+mkdirSync(stateDir, { mode: 0o700 }); mkdirSync(userData, { mode: 0o700 }); mkdirSync(watcherDir, { mode: 0o700 });
+const watcherToken = 'e2e-fixture-watcher-hook-token-987654';
+writeFileSync(path.join(watcherDir, 'hook-token'), `${watcherToken}\n`, { mode: 0o600 });
 const store = new CanvasStore({ stateDir });
 const token = ensureCanvasToken(stateDir);
 const streams = new Set();
-let application, server;
-const handler = createCanvasHandler({ store, canvasToken: token, heartbeatMs: 0,
-  authorizeClient: req => authorizeClientRequest(req, { port: 4799, allowTailscale: false }),
-});
+const spoolItems = [];
+let application, server, watcherServer, sandboxServer, browser;
+let handler;
 const until = async (check, description) => {
   const deadline = Date.now() + 10_000;
   while (Date.now() < deadline) {
@@ -36,6 +40,33 @@ const post = async (route, body) => {
   return response.json();
 };
 try {
+  // Authenticated fixture watcher spool server using real validateCanvasSpoolItem
+  watcherServer = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    if (req.url !== '/internal/spool-enqueue' || req.method !== 'POST') {
+      res.writeHead(404); res.end(); return;
+    }
+    if (req.headers.authorization !== `Bearer ${watcherToken}`) {
+      res.writeHead(403); res.end(JSON.stringify({ ok: false })); return;
+    }
+    const item = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    validateCanvasSpoolItem(item);
+    spoolItems.push(item);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, actionId: item.actionId, status: 'queued' }));
+  });
+  await new Promise((resolve, reject) => { watcherServer.once('error', reject); watcherServer.listen(0, '127.0.0.1', resolve); });
+  const watcherPort = watcherServer.address().port;
+
+  handler = createCanvasHandler({
+    store,
+    canvasToken: token,
+    heartbeatMs: 0,
+    actionSink: createWatcherSpoolAdapter({ watcherPort, watcherStateDir: watcherDir, callbackPort: 4799 }),
+    authorizeClient: req => authorizeClientRequest(req, { port: 4799, allowTailscale: false }),
+  });
+
   server = http.createServer((req, res) => {
     const pathname = new URL(req.url, 'http://127.0.0.1:4799').pathname;
     if (pathname === '/api/canvas/events') { streams.add(res); res.once('close', () => streams.delete(res)); }
@@ -188,6 +219,84 @@ try {
   assert.equal(raceResult.ok, false, 'server close cancels in-flight transfer');
   await until(async () => (await application.evaluate(({ BaseWindow }) => BaseWindow.getAllWindows().length === 1 && !globalThis.canvasFixture.manager.getPresentation('race'))), 'server close leaves zero race windows or presentations');
 
+  // PR 4 (Electron): Enabled chess fixture reaches authenticated fixture spool once, with credentials absent from frame
+  const chessGameHtml = `<!doctype html><html><body>
+    <button id="moveBtn" type="button">Move e2e4</button>
+    <button id="move2Btn" type="button">Move d2d4</button>
+    <div id="probe"></div>
+    <div id="statuses"></div>
+    <script>
+      (function () {
+        var statuses = [];
+        window.addEventListener('canvas:action-status', function (ev) {
+          var d = ev.detail || {};
+          statuses.push(d.status + (d.reason ? ':' + d.reason : ''));
+          document.getElementById('statuses').textContent = statuses.join(',');
+        });
+        document.getElementById('moveBtn').addEventListener('click', function () {
+          window.consoleCanvas.emit({
+            v: 1, type: 'chess.move', eventId: '11111111-1111-4111-8111-111111111111',
+            gameId: 'e2e-game', ply: 0, baseDataRevision: 1, from: 'e2', to: 'e4', promotion: null
+          });
+        });
+        document.getElementById('move2Btn').addEventListener('click', function () {
+          window.consoleCanvas.emit({
+            v: 1, type: 'chess.move', eventId: '22222222-2222-4222-8222-222222222222',
+            gameId: 'e2e-game', ply: 0, baseDataRevision: 1, from: 'd2', to: 'd4', promotion: null
+          });
+        });
+        var fetchBlocked = false;
+        var cookieBlocked = false;
+        try { void document.cookie; } catch (_) { cookieBlocked = true; }
+        Promise.resolve().then(function () {
+          return fetch('http://127.0.0.1:4799/internal/canvas').then(function () { fetchBlocked = false; }, function () { fetchBlocked = true; });
+        }).then(function () {
+          document.getElementById('probe').textContent =
+            'host=' + typeof window.consoleCanvasHost +
+            ' voice=' + typeof window.consoleVoiceDesktop +
+            ' proc=' + typeof window.process +
+            ' req=' + typeof window.require +
+            ' cookieBlocked=' + cookieBlocked +
+            ' fetchBlocked=' + fetchBlocked;
+        });
+      })();
+    </script>
+  </body></html>`;
+  const renderedGame = await post('render', {
+    id: 'chess-game',
+    title: 'Chess Game',
+    html: chessGameHtml,
+    data: { gameId: 'e2e-game', ply: 0, turn: 'w', playerSide: 'w' },
+    interactions: { enabled: true, allowedTypes: ['chess.move'], mode: 'single_pending' },
+  });
+  await host.getByRole('tab', { name: 'Chess Game', exact: true }).waitFor({ state: 'attached' });
+  await host.getByRole('tab', { name: 'Chess Game', exact: true }).dispatchEvent('click');
+  const gameFrame = host.frameLocator('iframe[src^="app://canvas-frame/chess-game?"]');
+  await until(async () => ((await gameFrame.locator('#probe').textContent()) || '').includes('fetchBlocked=true'), 'chess frame credential/network probe');
+  assert.equal(
+    await gameFrame.locator('#probe').textContent(),
+    'host=undefined voice=undefined proc=undefined req=undefined cookieBlocked=true fetchBlocked=true',
+    'credentials, preload APIs, cookies, and network are absent from sandboxed frame',
+  );
+  await gameFrame.locator('#moveBtn').dispatchEvent('click');
+  await until(() => spoolItems.length === 1, 'enabled chess move reaches authenticated fixture spool once');
+  assert.equal(spoolItems[0].canvasId, 'chess-game');
+  assert.equal(spoolItems[0].target, 'orch');
+  assert.equal(spoolItems[0].source, 'console-canvas');
+  assert.equal(spoolItems[0].dedupeKey, 'canvas:chess-game:send_to_orch');
+  assert.match(spoolItems[0].message, new RegExp(`"instanceId":"${renderedGame.canvas.instanceId}"`));
+  assert.match(spoolItems[0].message, /"from":"e2","to":"e4"/);
+  await until(async () => ((await gameFrame.locator('#statuses').textContent()) || '').includes('queued'), 'queued status relayed to frame');
+
+  // Second move while first is unresolved is rejected with move_pending and never hits spool
+  await gameFrame.locator('#move2Btn').dispatchEvent('click');
+  await until(async () => ((await gameFrame.locator('#statuses').textContent()) || '').includes('rejected:move_pending'), 'single_pending move_pending rejection');
+  assert.equal(spoolItems.length, 1, 'second move did not reach spool');
+
+  // Authenticated action-status callback relays delivered status through SSE to owner frame
+  await post('action-status', { actionId: spoolItems[0].actionId, canvasId: 'chess-game', status: 'delivered' });
+  await until(async () => ((await gameFrame.locator('#statuses').textContent()) || '').includes('delivered'), 'delivered action-status relayed to frame');
+
   // PR 3: Relaunch against the same server records + saved detached geometry opens zero canvases
   await application.close();
   application = null;
@@ -199,8 +308,93 @@ try {
   assert.equal(await relaunchHost.locator('iframe').count(), 0, 'relaunch opens zero frames despite server records + saved geometry');
   assert.deepEqual(await application.evaluate(() => globalThis.canvasFixture.manager.getOpenCanvases()), []);
   assert.ok(await application.evaluate(() => Boolean(globalThis.canvasFixture.getConfig().canvas.windowGeometry?.['http://127.0.0.1:4799::chess'])), 'saved geometry persists across relaunch without auto-opening');
+  await application.close();
+  application = null;
 
-  console.log('PASS: PR 1 on-demand + PR 2 detach/return/fast-rollback + PR 3 native close/dismiss/race/display-removal/relaunch');
+  // PR 4 (Headless Chromium): sandboxed malicious fixture cannot use network, popup, nested frame, or parent DOM; forged sibling frame rejected
+  let leakHits = 0, popupHits = 0, nestedHits = 0;
+  sandboxServer = http.createServer((req, res) => {
+    const pathname = new URL(req.url, 'http://127.0.0.1').pathname;
+    if (pathname === '/leak') { leakHits++; res.writeHead(200); res.end('leaked'); return; }
+    if (pathname === '/popup') { popupHits++; res.writeHead(200); res.end('popup'); return; }
+    if (pathname === '/nested') { nestedHits++; res.writeHead(200); res.end('nested'); return; }
+    if (pathname === '/host') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html><html><head><title>TrustedHost</title></head><body>
+        <iframe id="mounted" sandbox="allow-scripts" src="/malicious"></iframe>
+        <iframe id="sibling" sandbox="allow-scripts" src="/sibling"></iframe>
+        <script>
+          window.__sandboxResults = { accepted: 0, rejectedSibling: 0, probe: null };
+          window.addEventListener('message', function (ev) {
+            var mountedWin = document.getElementById('mounted').contentWindow;
+            if (ev.source !== mountedWin) {
+              window.__sandboxResults.rejectedSibling += 1;
+              return;
+            }
+            if (ev.data && ev.data.type === 'probe-done') {
+              window.__sandboxResults.probe = ev.data;
+              return;
+            }
+            window.__sandboxResults.accepted += 1;
+          });
+        </script>
+      </body></html>`);
+      return;
+    }
+    if (pathname === '/malicious') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': CANVAS_FRAME_CSP });
+      res.end(`<!doctype html><html><body><script>
+        (async function () {
+          var fetchBlocked = false;
+          try { await fetch('/leak'); } catch (_) { fetchBlocked = true; }
+          var popupBlocked = false;
+          try { var p = window.open('/popup'); popupBlocked = !p; } catch (_) { popupBlocked = true; }
+          var parentDomBlocked = false;
+          try { var t = window.parent.document.title; parentDomBlocked = !t; } catch (_) { parentDomBlocked = true; }
+          var nested = document.createElement('iframe');
+          nested.src = '/nested';
+          document.body.appendChild(nested);
+          setTimeout(function () {
+            window.parent.postMessage({ type: 'probe-done', fetchBlocked: fetchBlocked, popupBlocked: popupBlocked, parentDomBlocked: parentDomBlocked }, '*');
+          }, 150);
+        })();
+      </script></body></html>`);
+      return;
+    }
+    if (pathname === '/sibling') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': CANVAS_FRAME_CSP });
+      res.end(`<!doctype html><html><body><script>
+        window.parent.postMessage({
+          type: 'canvas:interaction',
+          event: { v: 1, type: 'chess.move', eventId: '33333333-3333-4333-8333-333333333333', gameId: 'g', ply: 0, baseDataRevision: 1, from: 'e2', to: 'e4', promotion: null }
+        }, '*');
+      </script></body></html>`);
+      return;
+    }
+    res.writeHead(404); res.end();
+  });
+  await new Promise((resolve, reject) => { sandboxServer.once('error', reject); sandboxServer.listen(0, '127.0.0.1', resolve); });
+  const sandboxPort = sandboxServer.address().port;
+  try {
+    browser = await chromium.launch({ headless: true });
+  } catch {
+    browser = await chromium.launch({ headless: true, channel: 'chrome' });
+  }
+  const page = await browser.newPage();
+  await page.goto(`http://127.0.0.1:${sandboxPort}/host`, { waitUntil: 'load' });
+  await until(() => page.evaluate(() => Boolean(window.__sandboxResults.probe) && window.__sandboxResults.rejectedSibling >= 1), 'headless chromium sandbox probes');
+  const results = await page.evaluate(() => window.__sandboxResults);
+  assert.equal(results.probe.fetchBlocked, true, 'CSP blocks fetch in sandboxed frame');
+  assert.equal(results.probe.popupBlocked, true, 'sandbox blocks window.open popup');
+  assert.equal(results.probe.parentDomBlocked, true, 'opaque origin blocks parent DOM access');
+  assert.equal(leakHits, 0, 'no network request escaped frame');
+  assert.equal(popupHits, 0, 'no popup request escaped frame');
+  assert.equal(nestedHits, 0, 'frame-src none blocked nested iframe');
+  assert.equal(results.accepted, 0, 'forged sibling frame message was not accepted');
+  assert.ok(results.rejectedSibling >= 1, 'forged sibling frame message was rejected');
+  assert.equal(typeof CANVAS_HOST_CSP, 'string');
+
+  console.log('PASS: PR 1-4 Electron (on-demand, detach/return, native lifecycle, chess->spool) + Headless Chromium sandbox/sibling-forgery');
 } catch (error) {
   if (application) {
     console.error('Fixture pages:', application.context().pages().map(page => page.url()));
@@ -208,8 +402,14 @@ try {
   }
   throw error;
 } finally {
+  await browser?.close();
   await application?.close();
-  handler.closeAllStreams(); server?.closeAllConnections();
+  handler?.closeAllStreams();
+  server?.closeAllConnections();
   if (server?.listening) await new Promise(resolve => server.close(resolve));
+  watcherServer?.closeAllConnections();
+  if (watcherServer?.listening) await new Promise(resolve => watcherServer.close(resolve));
+  sandboxServer?.closeAllConnections();
+  if (sandboxServer?.listening) await new Promise(resolve => sandboxServer.close(resolve));
   rmSync(root, { recursive: true, force: true });
 }

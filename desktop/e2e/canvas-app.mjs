@@ -99,12 +99,14 @@ app.whenReady().then(async () => {
   controller.getView().webContents.on('did-fail-load', (_event, code, description) => console.error('Fixture host load failed', code, description));
   controller.getView().webContents.on('console-message', (_event, details) => console.log('Fixture host console', details.message));
   globalThis.canvasFixture = fixture;
+  manager.setActionSubmitter(({ canvasId, body }) => client.submitAction(canvasId, body));
   client = createCanvasClient({ origin, retryBaseMs: 30,
     fetchImpl: (...args) => session.defaultSession.fetch(...args),
     onSnapshot: list => { manager.applySnapshot(list); fixture.snapshots++; },
     getOpenCanvases: () => manager.getOpenCanvases(),
     onRender: (record, evicted) => manager.applyRender(record, evicted),
     onSetData: payload => { manager.applySetData(payload); fixture.dataEvents++; },
+    onActionStatus: payload => manager.applyActionStatus(payload),
     onNavigate: payload => {
       const result = controller.applyNavigate(payload);
       if (result?.error === 'canvas_not_open') {

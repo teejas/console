@@ -4,6 +4,16 @@ export const CANVAS_HOST_URL = 'app://canvas-host/';
 export const CANVAS_FRAME_ORIGIN = 'app://canvas-frame';
 export const CANVAS_FRAME_PREFIX = 'app://canvas-frame/';
 export const CANVAS_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+export const CANVAS_ACTION_ID_RE = /^ca_[a-f0-9-]{8,64}$/;
+export const ALLOWED_CANVAS_INTERACTION_TYPES = Object.freeze(['chess.move']);
+export const ALLOWED_CANVAS_INTERACTION_MODES = Object.freeze(['single_pending']);
+const INTERACTION_TYPE_SET = new Set(ALLOWED_CANVAS_INTERACTION_TYPES);
+const INTERACTION_MODE_SET = new Set(ALLOWED_CANVAS_INTERACTION_MODES);
+const INTERACTION_EVENT_KEYS = new Set(['v', 'type', 'eventId', 'gameId', 'ply', 'baseDataRevision', 'from', 'to', 'promotion']);
+const GAME_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
+const CHESS_SQUARE_RE = /^[a-h][1-8]$/;
+const CHESS_PROMOTIONS = new Set([null, 'q', 'r', 'b', 'n']);
+const ACTION_STATUS_VALUES = new Set(['pending', 'queued', 'delivered', 'superseded', 'expired', 'rejected', 'unavailable']);
 
 export const CANVAS_HOST_CSP = "default-src 'none'; script-src 'self'; style-src 'self'; frame-src app://canvas-frame; connect-src 'none'; img-src 'none'; font-src 'none'; media-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 export const CANVAS_FRAME_CSP = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-src 'none'; object-src 'none'; webrtc 'block'";
@@ -33,6 +43,69 @@ export function isValidCanvasInstanceId(value) {
 
 export function isValidCanvasId(value) {
   return typeof value === 'string' && CANVAS_ID_RE.test(value);
+}
+
+export function validateCanvasInteractionsMeta(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  if (value.enabled !== true || !Array.isArray(value.allowedTypes) || value.allowedTypes.length === 0 || value.allowedTypes.length > 8) return null;
+  const seen = new Set();
+  const allowedTypes = [];
+  for (const type of value.allowedTypes) {
+    if (typeof type !== 'string' || !INTERACTION_TYPE_SET.has(type) || seen.has(type)) return null;
+    seen.add(type);
+    allowedTypes.push(type);
+  }
+  const mode = value.mode === undefined ? 'single_pending' : value.mode;
+  if (typeof mode !== 'string' || !INTERACTION_MODE_SET.has(mode)) return null;
+  return Object.freeze({ enabled: true, allowedTypes: Object.freeze(allowedTypes), mode });
+}
+
+export function validateCanvasInteractionEvent(event) {
+  if (!event || typeof event !== 'object' || Array.isArray(event)) return null;
+  const keys = Object.keys(event);
+  if (keys.length !== INTERACTION_EVENT_KEYS.size || keys.some(key => !INTERACTION_EVENT_KEYS.has(key))) return null;
+  if (event.v !== 1 || typeof event.type !== 'string' || !INTERACTION_TYPE_SET.has(event.type)) return null;
+  if (typeof event.eventId !== 'string' || !isValidCanvasInstanceId(event.eventId.toLowerCase())) return null;
+  if (typeof event.gameId !== 'string' || !GAME_ID_RE.test(event.gameId)) return null;
+  if (!Number.isSafeInteger(event.ply) || event.ply < 0) return null;
+  if (!Number.isSafeInteger(event.baseDataRevision) || event.baseDataRevision < 0) return null;
+  if (typeof event.from !== 'string' || !CHESS_SQUARE_RE.test(event.from)
+      || typeof event.to !== 'string' || !CHESS_SQUARE_RE.test(event.to)
+      || event.from === event.to) return null;
+  if (!CHESS_PROMOTIONS.has(event.promotion)) return null;
+  return Object.freeze({
+    v: 1,
+    type: event.type,
+    eventId: event.eventId.toLowerCase(),
+    gameId: event.gameId,
+    ply: event.ply,
+    baseDataRevision: event.baseDataRevision,
+    from: event.from,
+    to: event.to,
+    promotion: event.promotion,
+  });
+}
+
+export function validateCanvasActionStatus(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  for (const key of Object.keys(value)) {
+    if (!['actionId', 'canvasId', 'eventId', 'status', 'reason'].includes(key)) return null;
+  }
+  if (!isValidCanvasId(value.canvasId)) return null;
+  if (typeof value.status !== 'string' || !ACTION_STATUS_VALUES.has(value.status)) return null;
+  const actionId = value.actionId === undefined || value.actionId === null ? null : value.actionId;
+  if (actionId !== null && (typeof actionId !== 'string' || !CANVAS_ACTION_ID_RE.test(actionId))) return null;
+  const eventId = value.eventId === undefined || value.eventId === null ? null : value.eventId;
+  if (eventId !== null && (typeof eventId !== 'string' || !isValidCanvasInstanceId(eventId.toLowerCase()))) return null;
+  const reason = value.reason === undefined || value.reason === null ? null : value.reason;
+  if (reason !== null && (typeof reason !== 'string' || reason.length > 160 || /[\x00-\x1f\x7f]/.test(reason))) return null;
+  return Object.freeze({
+    canvasId: value.canvasId,
+    status: value.status,
+    ...(actionId === null ? {} : { actionId }),
+    ...(eventId === null ? {} : { eventId: eventId.toLowerCase() }),
+    ...(reason === null ? {} : { reason }),
+  });
 }
 
 export function isCanvasHostUrl(value) {
@@ -212,12 +285,62 @@ export const CANVAS_FRAME_HELPER_SOURCE = `(function(){
       window.dispatchEvent(new CustomEvent('canvas:data', { detail: data }));
     } catch (_) {}
   }
+  var uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+  var gameIdRe = /^[A-Za-z0-9._-]{1,64}$/;
+  var squareRe = /^[a-h][1-8]$/;
+  function cleanTypedEvent(ev) {
+    if (!ev || typeof ev !== 'object' || Array.isArray(ev)) return null;
+    var keys = Object.keys(ev);
+    if (keys.length !== 9) return null;
+    for (var i = 0; i < keys.length; i++) {
+      var k = keys[i];
+      if (k !== 'v' && k !== 'type' && k !== 'eventId' && k !== 'gameId' && k !== 'ply'
+          && k !== 'baseDataRevision' && k !== 'from' && k !== 'to' && k !== 'promotion') return null;
+    }
+    if (ev.v !== 1 || ev.type !== 'chess.move') return null;
+    if (typeof ev.eventId !== 'string' || !uuidRe.test(ev.eventId)) return null;
+    if (typeof ev.gameId !== 'string' || !gameIdRe.test(ev.gameId)) return null;
+    if (!Number.isSafeInteger(ev.ply) || ev.ply < 0) return null;
+    if (!Number.isSafeInteger(ev.baseDataRevision) || ev.baseDataRevision < 0) return null;
+    if (typeof ev.from !== 'string' || !squareRe.test(ev.from)
+        || typeof ev.to !== 'string' || !squareRe.test(ev.to) || ev.from === ev.to) return null;
+    if (ev.promotion !== null && ev.promotion !== 'q' && ev.promotion !== 'r'
+        && ev.promotion !== 'b' && ev.promotion !== 'n') return null;
+    return {
+      v: 1, type: ev.type, eventId: ev.eventId.toLowerCase(), gameId: ev.gameId,
+      ply: ev.ply, baseDataRevision: ev.baseDataRevision,
+      from: ev.from, to: ev.to, promotion: ev.promotion,
+    };
+  }
+  try {
+    Object.defineProperty(window, 'consoleCanvas', {
+      value: Object.freeze({
+        emit: function(typedEvent) {
+          var clean = cleanTypedEvent(typedEvent);
+          if (!clean) return false;
+          window.parent.postMessage({ type: 'canvas:interaction', event: clean }, '*');
+          return true;
+        },
+      }),
+      configurable: false,
+      writable: false,
+      enumerable: true,
+    });
+  } catch (_) {}
   window.addEventListener('message', function(event) {
     if (event.source !== window.parent) return;
     var msg = event.data;
     if (!msg || typeof msg !== 'object') return;
     if (msg.type === 'canvas:ping' && Number.isInteger(msg.seq)) {
       window.parent.postMessage({ type: 'canvas:pong', seq: msg.seq }, '*');
+      return;
+    }
+    if (msg.type === 'canvas:action-status') {
+      if (msg.status && typeof msg.status === 'object' && !Array.isArray(msg.status)) {
+        try {
+          window.dispatchEvent(new CustomEvent('canvas:action-status', { detail: msg.status }));
+        } catch (_) {}
+      }
       return;
     }
     if (msg.type === 'canvas:navigate') {

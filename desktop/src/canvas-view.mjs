@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createParser } from 'eventsource-parser';
 import { computePanelLayout, createCanvasWindowLayout, DEFAULT_PANEL_WIDTH, normalizePanelWidth } from './canvas-layout.mjs';
@@ -11,6 +12,9 @@ import {
   isValidCanvasId,
   isValidCanvasInstanceId,
   parseCanvasFrameUrl,
+  validateCanvasActionStatus,
+  validateCanvasInteractionEvent,
+  validateCanvasInteractionsMeta,
   wrapCanvasFrameHtml,
 } from './canvas-security.mjs';
 
@@ -57,6 +61,7 @@ function normalizeCanvasRecord(raw) {
     dataRevision,
     hasManifest,
     pageCount: hasManifest ? raw.pageCount : 0,
+    interactions: validateCanvasInteractionsMeta(raw.interactions),
     createdAtMs: Number.isFinite(raw.createdAtMs) ? raw.createdAtMs : 0,
     updatedAtMs: Number.isFinite(raw.updatedAtMs) ? raw.updatedAtMs : 0,
     expiresAtMs: Number.isFinite(raw.expiresAtMs) ? raw.expiresAtMs : 0,
@@ -142,6 +147,7 @@ export function createCanvasClient({
   onRender = () => {},
   onSetData = () => {},
   onNavigate = (_navigation) => {},
+  onActionStatus = (_status) => {},
   onClose = () => {},
   onMissing = () => {},
   onError = () => {},
@@ -218,6 +224,8 @@ export function createCanvasClient({
       onSetData(payload);
     } else if (event === 'navigate') {
       onNavigate(payload);
+    } else if (event === 'action-status') {
+      onActionStatus(payload);
     } else if (event === 'close' && isValidCanvasId(payload.id)) {
       onClose(payload.id);
     }
@@ -325,6 +333,45 @@ export function createCanvasClient({
         return res.ok;
       }).catch(() => false);
     },
+    async submitAction(canvasId, body) {
+      if (stopped || !isValidCanvasId(canvasId)) {
+        return { ok: false, status: 'unavailable', canvasId, reason: stopped ? 'client_stopped' : 'invalid_id' };
+      }
+      try {
+        const res = await fetchImpl(`${origin}/api/canvas/${canvasId}/action`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Origin: origin,
+          },
+          body: JSON.stringify(body),
+          redirect: 'error',
+          cache: 'no-store',
+          signal: AbortSignal.timeout(5000),
+        });
+        let parsed = null;
+        try { parsed = await res.json(); } catch {}
+        if (res.ok && parsed?.ok === true) {
+          return {
+            ok: true,
+            status: typeof parsed.status === 'string' ? parsed.status : 'queued',
+            canvasId,
+            ...(typeof parsed.actionId === 'string' ? { actionId: parsed.actionId } : {}),
+            ...(typeof parsed.eventId === 'string' ? { eventId: parsed.eventId } : {}),
+          };
+        }
+        const reason = typeof parsed?.reason === 'string' ? parsed.reason
+          : (res.status === 503 ? 'spool_unavailable' : res.status === 429 ? 'rate_limited' : 'action_rejected');
+        return {
+          ok: false,
+          status: res.status === 503 ? 'unavailable' : 'rejected',
+          canvasId,
+          reason,
+        };
+      } catch {
+        return { ok: false, status: 'unavailable', canvasId, reason: 'network_error' };
+      }
+    },
   });
 }
 
@@ -366,8 +413,10 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
   const ipcListeners = new Map();
   const pageByKey = new Map();
   const detachedNarration = new Map();
+  const inFlightActions = new Set();
   let placementHandlers = null;
   let detachedNavigateHandler = null;
+  let actionSubmitter = null;
   let stateObserver = null;
   let focusSeq = 0;
   let attachedWindowVisible = true;
@@ -505,6 +554,7 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
     setPlacementHandlers(handlers) { placementHandlers = handlers || null; },
     setDetachedNavigateHandler(handler) { detachedNavigateHandler = typeof handler === 'function' ? handler : null; },
+    setActionSubmitter(submitter) { actionSubmitter = typeof submitter === 'function' ? submitter : null; },
     routeDetachedNavigate(payload) {
       return detachedNavigateHandler ? detachedNavigateHandler(payload) : false;
     },
@@ -785,6 +835,57 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
           if (!host) throw new Error('Untrusted canvas frame');
           return host.handlers.snapshot(event);
         });
+        ipcMain.handle('canvas:interaction', async (event, rawEvent) => {
+          const host = trustedHost(event);
+          if (!host) throw new Error('Untrusted canvas frame');
+          const canvasId = host.role === 'detached' ? host.canvasId : host.handlers.getActiveCanvasId?.();
+          if (!isValidCanvasId(canvasId) || !isOwner(host.contents, canvasId) || host.frameBlocked) {
+            return { ok: false, status: 'rejected', reason: 'not_owner' };
+          }
+          const presentation = presentations.get(canvasId);
+          const record = canvases.get(canvasId);
+          if (!presentation || !record || presentation.transfer) {
+            return { ok: false, status: 'rejected', canvasId, reason: 'canvas_busy' };
+          }
+          if (!record.interactions?.enabled) {
+            return { ok: false, status: 'rejected', canvasId, reason: 'interactions_disabled' };
+          }
+          const cleanEvent = validateCanvasInteractionEvent(rawEvent);
+          if (!cleanEvent || !record.interactions.allowedTypes.includes(cleanEvent.type)) {
+            return { ok: false, status: 'rejected', canvasId, reason: 'invalid_interaction' };
+          }
+          if (!record.instanceId) {
+            return { ok: false, status: 'rejected', canvasId, eventId: cleanEvent.eventId, reason: 'missing_instance' };
+          }
+          if (inFlightActions.has(canvasId)) {
+            return { ok: false, status: 'rejected', canvasId, eventId: cleanEvent.eventId, reason: 'move_pending' };
+          }
+          if (!actionSubmitter) {
+            return { ok: false, status: 'unavailable', canvasId, eventId: cleanEvent.eventId, reason: 'spool_unavailable' };
+          }
+          const body = {
+            action: 'send_to_orch',
+            htmlRevision: record.htmlRevision,
+            nonce: randomUUID(),
+            payload: { ...cleanEvent, instanceId: record.instanceId },
+          };
+          inFlightActions.add(canvasId);
+          try {
+            const result = await actionSubmitter({ canvasId, body });
+            return {
+              ok: result?.ok === true,
+              status: typeof result?.status === 'string' ? result.status : (result?.ok === true ? 'queued' : 'unavailable'),
+              canvasId,
+              eventId: cleanEvent.eventId,
+              ...(typeof result?.actionId === 'string' ? { actionId: result.actionId } : {}),
+              ...(typeof result?.reason === 'string' ? { reason: result.reason } : {}),
+            };
+          } catch {
+            return { ok: false, status: 'unavailable', canvasId, eventId: cleanEvent.eventId, reason: 'spool_unavailable' };
+          } finally {
+            inFlightActions.delete(canvasId);
+          }
+        });
         for (const channel of channels) {
           const isPlacement = placementChannels.has(channel);
           const listener = (event, payload) => {
@@ -875,6 +976,12 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
       if (Number.isFinite(payload.expiresAtMs)) record.expiresAtMs = payload.expiresAtMs;
       if (presentations.has(record.id)) notify({ type: 'set-data', record });
     },
+    applyActionStatus(raw) {
+      if (destroyed) return;
+      const status = validateCanvasActionStatus(raw);
+      if (!status || !presentations.has(status.canvasId)) return;
+      notify({ type: 'action-status', status });
+    },
     applyClose(id) {
       if (destroyed || !isValidCanvasId(id)) return;
       const hadTarget = currentTarget !== null;
@@ -910,12 +1017,15 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
       destroyed = true;
       placementHandlers = null;
       detachedNavigateHandler = null;
+      actionSubmitter = null;
       stateObserver = null;
       currentTarget = null;
+      inFlightActions.clear();
       hosts.clear(); listeners.clear(); canvases.clear(); presentations.clear(); localPins.clear();
       pageByKey.clear(); detachedNarration.clear();
       if (ipcListeners.size) {
         ipcMain.removeHandler?.('canvas:snapshot');
+        ipcMain.removeHandler?.('canvas:interaction');
         for (const [channel, listener] of ipcListeners) ipcMain.removeListener(`canvas:${channel}`, listener);
         canvasSession.protocol.unhandle?.('app');
       }
@@ -1341,6 +1451,7 @@ export function createCanvasViewController({
     unregisterHost = manager.registerHost(wc, {
       snapshot: handleSnapshotIpc, collapse: handleCollapseIpc, resize: handleResizeIpc,
       pin: handlePinIpc, close: handleCloseIpc, state: handleStateIpc,
+      getActiveCanvasId: () => (collapsed ? null : activeId),
     }, { role: 'attached' });
     (containerView || parentWindow.contentView)?.addChildView?.(nextView);
     updateLayout();
@@ -1494,6 +1605,12 @@ export function createCanvasViewController({
           if (!manager.isOwner(view?.webContents, record.id)) return;
           sendToHost({ type: 'set-data', id: record.id, instanceId: record.instanceId,
             revision: record.revision, data: record.data, dataRevision: record.dataRevision });
+          return;
+        }
+        if (change.type === 'action-status') {
+          if (manager.isOwner(view?.webContents, change.status.canvasId)) {
+            sendToHost({ type: 'action-status', ...change.status });
+          }
           return;
         }
         publishSnapshot();

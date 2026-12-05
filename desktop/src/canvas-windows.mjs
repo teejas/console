@@ -1044,6 +1044,13 @@ export function createCanvasWindowManager({
       }
       return;
     }
+    if (change.type === 'action-status') {
+      const shell = shells.get(change.status.canvasId);
+      if (shell && shell.committed && !shell.crashedFallback && manager.isOwner(shell.webContents, change.status.canvasId)) {
+        sendHostUpdate(shell.webContents, { type: 'action-status', ...change.status });
+      }
+      return;
+    }
     if (change.type === 'render') {
       if (change.evictedId) {
         abortLocalTransfer(change.evictedId, null, 'cancelled', 'evicted');

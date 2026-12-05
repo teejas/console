@@ -22,6 +22,9 @@ import {
   isAllowedCanvasRequest,
   isTrustedCanvasIpc,
   parseCanvasFrameUrl,
+  validateCanvasActionStatus,
+  validateCanvasInteractionEvent,
+  validateCanvasInteractionsMeta,
   wrapCanvasFrameHtml,
 } from '../src/canvas-security.mjs';
 import {
@@ -464,13 +467,22 @@ test('canvas IPC trust check requires exact canvas webContents, id, mainFrame an
 test('preload-canvas exposes frozen M3a host bridge without actions/patch and strips IPC events', async () => {
   let bridge;
   const sent = [];
+  const invoked = [];
   const ipc = Object.assign(new EventEmitter(), {
     send: (...args) => sent.push(args),
-    invoke: async channel => {
+    invoke: async (channel, arg) => {
+      invoked.push([channel, arg]);
+      if (channel === 'canvas:interaction') {
+        return { ok: true, status: 'queued', canvasId: 'todos', actionId: 'ca_00000000-0000-4000-8000-000000000001', eventId: arg.eventId, extra: 'drop' };
+      }
       assert.equal(channel, 'canvas:snapshot');
       return {
         type: 'snapshot',
-        canvases: [{ id: 'todos', instanceId: null, revision: 3, title: 'Todos', pinned: true, htmlRevision: 1, dataRevision: 2, data: { n: 1 }, html: '<should-be-dropped>' }],
+        canvases: [{
+          id: 'todos', instanceId: null, revision: 3, title: 'Todos', pinned: true, htmlRevision: 1, dataRevision: 2,
+          data: { n: 1 }, html: '<should-be-dropped>',
+          interactions: { enabled: true, allowedTypes: ['chess.move'], mode: 'single_pending' },
+        }],
         activeId: 'todos',
         collapsed: false,
         panelWidth: 531, windowWidth: 1100, fullScreen: false, dragging: false,
@@ -496,7 +508,8 @@ test('preload-canvas exposes frozen M3a host bridge without actions/patch and st
   assert.equal(Object.isFrozen(bridge), true);
   assert.deepEqual(Object.keys(bridge).sort(), [
     'closeCanvas', 'detachCanvas', 'focusCanvas', 'getSnapshot', 'onCanvasUpdate',
-    'reattachCanvas', 'reportState', 'reportTransferReady', 'retryCanvas', 'setCollapsed', 'setPanelWidth', 'togglePin',
+    'reattachCanvas', 'reportState', 'reportTransferReady', 'retryCanvas', 'setCollapsed', 'setPanelWidth',
+    'submitInteraction', 'togglePin',
   ]);
   assert.equal('sendAction' in bridge, false, 'M3a preload must not expose M3b actions');
 
@@ -504,10 +517,36 @@ test('preload-canvas exposes frozen M3a host bridge without actions/patch and st
   assert.equal(snap.canvases.length, 1);
   assert.equal(snap.canvases[0].id, 'todos');
   assert.equal('html' in snap.canvases[0], false, 'raw HTML must not cross IPC');
+  assert.deepEqual(JSON.parse(JSON.stringify(snap.canvases[0].interactions)), { enabled: true, allowedTypes: ['chess.move'], mode: 'single_pending' });
   assert.equal(snap.hostRole, 'attached');
   assert.deepEqual(JSON.parse(JSON.stringify(snap.detached)), []);
   assert.equal(snap.panelWidth, 531);
   assert.equal(snap.fullScreen, false);
+
+  const badReceipt = await bridge.submitInteraction({ v: 1, type: 'shell.exec' });
+  assert.equal(badReceipt.ok, false);
+  assert.equal(badReceipt.reason, 'invalid_interaction');
+  const validMove = {
+    v: 1, type: 'chess.move', eventId: INSTANCE_A, gameId: 'game-1', ply: 0, baseDataRevision: 1, from: 'e2', to: 'e4', promotion: null,
+  };
+  for (const bad of [
+    null, [],
+    { ...validMove, v: 2 },
+    { ...validMove, eventId: 'not-uuid' },
+    { ...validMove, gameId: 'bad space' },
+    { ...validMove, ply: -1 },
+    { ...validMove, baseDataRevision: -1 },
+    { ...validMove, from: 'e2', to: 'e2' },
+    { ...validMove, promotion: 'k' },
+    { ...validMove, extra: 1 },
+  ]) {
+    assert.equal((await bridge.submitInteraction(bad)).reason, 'invalid_interaction');
+  }
+  const goodReceipt = await bridge.submitInteraction(validMove);
+  assert.deepEqual(JSON.parse(JSON.stringify(goodReceipt)), {
+    ok: true, status: 'queued', canvasId: 'todos', actionId: 'ca_00000000-0000-4000-8000-000000000001', eventId: INSTANCE_A,
+  });
+  assert.equal(invoked.filter(([ch]) => ch === 'canvas:interaction').length, 1);
 
   const received = [];
   const stop = bridge.onCanvasUpdate((...args) => received.push(args));
@@ -565,6 +604,19 @@ test('preload-canvas exposes frozen M3a host bridge without actions/patch and st
     { id: 'chess', instanceId: INSTANCE_A, title: 'Chess', pinned: true, moving: false },
   ]);
   assert.equal(received[6][0].selectActive, true);
+  ipc.emit('canvas:update', {}, { type: 'action-status', canvasId: 'todos', actionId: `ca_${INSTANCE_A}`, eventId: INSTANCE_A, status: 'delivered', reason: 'ok' });
+  for (const bad of [
+    { type: 'action-status', canvasId: 'BAD', status: 'delivered' },
+    { type: 'action-status', canvasId: 'todos', status: 'bogus' },
+    { type: 'action-status', canvasId: 'todos', status: 'delivered', actionId: 'bad' },
+    { type: 'action-status', canvasId: 'todos', status: 'delivered', eventId: 'bad' },
+    { type: 'action-status', canvasId: 'todos', status: 'delivered', reason: 'bad\nline' },
+    { type: 'action-status', canvasId: 'todos', status: 'delivered', extra: 1 },
+  ]) ipc.emit('canvas:update', {}, bad);
+  assert.equal(received.length, 8);
+  assert.deepEqual(JSON.parse(JSON.stringify(received[7][0])), {
+    type: 'action-status', canvasId: 'todos', actionId: `ca_${INSTANCE_A}`, eventId: INSTANCE_A, status: 'delivered', reason: 'ok',
+  });
   stop();
   assert.equal(ipc.listenerCount('canvas:update'), 0);
 
@@ -3521,4 +3573,285 @@ test('detached window edge cases cover display fallbacks, navigation ack/timeout
   fx2.sendFrom(fx2.controller.getView().webContents, 'canvas:reattach', { id: 'board' });
   fx2.completeReattach('board');
   assert.equal(fx2.manager.getPresentation('board').placement, 'attached');
+});
+
+test('frame helper exposes frozen window.consoleCanvas.emit and validates typed events and parent-only action-status', () => {
+  const listeners = new Map(), posted = [], dispatched = [];
+  const parent = { postMessage: (msg, target) => posted.push({ msg: JSON.parse(JSON.stringify(msg)), target }) };
+  class CustomEvent { constructor(type, opts) { this.type = type; this.detail = opts.detail; } }
+  const sandboxWindow = {
+    parent,
+    addEventListener: (type, fn) => listeners.set(type, fn),
+    dispatchEvent: ev => dispatched.push(ev),
+  };
+  vm.runInNewContext(CANVAS_FRAME_HELPER_SOURCE, {
+    window: sandboxWindow,
+    document: { querySelectorAll: () => [] },
+    CustomEvent,
+  });
+  assert.equal(Object.isFrozen(sandboxWindow.consoleCanvas), true);
+  assert.equal(sandboxWindow.consoleCanvas.emit({ v: 1, type: 'shell.exec' }), false);
+  assert.equal(sandboxWindow.consoleCanvas.emit({
+    v: 1, type: 'chess.move', eventId: INSTANCE_A, gameId: 'game-1', ply: 0, baseDataRevision: 1, from: 'e2', to: 'e2', promotion: null,
+  }), false);
+  assert.equal(posted.length, 0);
+
+  const valid = {
+    v: 1, type: 'chess.move', eventId: INSTANCE_A, gameId: 'game-1', ply: 0, baseDataRevision: 1, from: 'e2', to: 'e4', promotion: null,
+  };
+  assert.equal(sandboxWindow.consoleCanvas.emit(valid), true);
+  assert.deepEqual(posted, [{ msg: { type: 'canvas:interaction', event: valid }, target: '*' }]);
+
+  const onMessage = listeners.get('message');
+  onMessage({ source: {}, data: { type: 'canvas:action-status', status: { canvasId: 'chess', status: 'delivered' } } });
+  assert.equal(dispatched.length, 0, 'foreign action-status ignored');
+  onMessage({ source: parent, data: { type: 'canvas:action-status', status: { canvasId: 'chess', status: 'delivered' } } });
+  assert.equal(dispatched.length, 1);
+  assert.equal(dispatched[0].type, 'canvas:action-status');
+  assert.deepEqual(JSON.parse(JSON.stringify(dispatched[0].detail)), { canvasId: 'chess', status: 'delivered' });
+
+  // Direct security helper checks
+  assert.equal(validateCanvasInteractionsMeta({ enabled: true, allowedTypes: ['chess.move'], mode: 'single_pending' }).enabled, true);
+  for (const badMeta of [null, [], { enabled: false, allowedTypes: ['chess.move'] }, { enabled: true, allowedTypes: [] },
+    { enabled: true, allowedTypes: ['bad.op'] }, { enabled: true, allowedTypes: ['chess.move', 'chess.move'] },
+    { enabled: true, allowedTypes: ['chess.move'], mode: 'multi' }]) {
+    assert.equal(validateCanvasInteractionsMeta(badMeta), null);
+  }
+  assert.equal(validateCanvasInteractionEvent(valid).from, 'e2');
+  for (const badEv of [null, [], { ...valid, v: 2 }, { ...valid, type: 'bad' }, { ...valid, eventId: 'bad' },
+    { ...valid, gameId: 'bad space' }, { ...valid, ply: -1 }, { ...valid, baseDataRevision: -1 },
+    { ...valid, from: 'z9' }, { ...valid, from: 'e2', to: 'e2' }, { ...valid, promotion: 'k' }, { ...valid, extra: 'no' }]) {
+    assert.equal(validateCanvasInteractionEvent(badEv), null);
+  }
+  assert.equal(validateCanvasActionStatus({ canvasId: 'chess', status: 'queued', actionId: `ca_${INSTANCE_A}`, eventId: INSTANCE_A, reason: 'ok' }).status, 'queued');
+  for (const badSt of [null, [], { canvasId: 'BAD', status: 'queued' }, { canvasId: 'chess', status: 'bogus' },
+    { canvasId: 'chess', status: 'queued', actionId: 'bad' }, { canvasId: 'chess', status: 'queued', eventId: 'bad' },
+    { canvasId: 'chess', status: 'queued', reason: 'a\nb' }, { canvasId: 'chess', status: 'queued', extra: 1 }]) {
+    assert.equal(validateCanvasActionStatus(badSt), null);
+  }
+});
+
+test('typed interaction IPC enforces sender/owner/capability/moving/rate bounds and relays action-status only to owner', async t => {
+  const fx = await windowedFixture();
+  t.after(() => fx.cleanup());
+  const mainWc = fx.controller.getView().webContents;
+
+  // Render one disabled canvas and one enabled chess canvas
+  fx.manager.applyRender(identifiedRecord({ id: 'notes', instanceId: INSTANCE_A, title: 'Notes', revision: 1 }));
+  fx.manager.applyRender(identifiedRecord({
+    id: 'chess',
+    instanceId: INSTANCE_B,
+    title: 'Chess',
+    revision: 2,
+    htmlRevision: 1,
+    dataRevision: 1,
+    data: { gameId: 'game-7', ply: 0, turn: 'w', playerSide: 'w' },
+    interactions: { enabled: true, allowedTypes: ['chess.move'], mode: 'single_pending' },
+  }));
+
+  const move = (overrides = {}) => ({
+    v: 1, type: 'chess.move', eventId: INSTANCE_C, gameId: 'game-7', ply: 0, baseDataRevision: 1, from: 'e2', to: 'e4', promotion: null, ...overrides,
+  });
+
+  // Untrusted sender throws
+  await assert.rejects(
+    fx.ipcMain.invoke('canvas:interaction', { sender: { id: 999 }, senderFrame: null }, move()),
+    /Untrusted/,
+  );
+
+  // Disabled sink reports spool_unavailable
+  const unavail = await fx.ipcMain.invoke('canvas:interaction', { sender: mainWc, senderFrame: mainWc.mainFrame }, move());
+  assert.deepEqual(unavail, { ok: false, status: 'unavailable', canvasId: 'chess', eventId: INSTANCE_C, reason: 'spool_unavailable' });
+
+  // Wire submitter and verify main stamps instanceId, htmlRevision, nonce and enforces single in-flight
+  const submitted = [];
+  let resolveFirst;
+  fx.manager.setActionSubmitter(({ canvasId, body }) => {
+    submitted.push({ canvasId, body });
+    return new Promise(resolve => { resolveFirst = resolve; });
+  });
+  const firstPromise = fx.ipcMain.invoke('canvas:interaction', { sender: mainWc, senderFrame: mainWc.mainFrame }, move());
+  const concurrent = await fx.ipcMain.invoke('canvas:interaction', { sender: mainWc, senderFrame: mainWc.mainFrame }, move({ from: 'd2', to: 'd4' }));
+  assert.equal(concurrent.ok, false);
+  assert.equal(concurrent.reason, 'move_pending');
+  assert.equal(submitted.length, 1);
+  assert.equal(submitted[0].canvasId, 'chess');
+  assert.equal(submitted[0].body.action, 'send_to_orch');
+  assert.equal(submitted[0].body.htmlRevision, 1);
+  assert.equal(submitted[0].body.payload.instanceId, INSTANCE_B);
+  assert.match(submitted[0].body.nonce, /^[0-9a-f-]{36}$/);
+  resolveFirst({ ok: true, status: 'queued', actionId: `ca_${INSTANCE_A}` });
+  const firstReceipt = await firstPromise;
+  assert.equal(firstReceipt.ok, true);
+  assert.equal(firstReceipt.status, 'queued');
+
+  // Switch active tab to disabled Notes -> interaction rejected with interactions_disabled
+  fx.sendFrom(mainWc, 'canvas:state', { id: 'notes', htmlRevision: 1, page: null, navSeq: null, autoNarrate: false });
+  const onNotes = await fx.ipcMain.invoke('canvas:interaction', { sender: mainWc, senderFrame: mainWc.mainFrame }, move());
+  assert.equal(onNotes.ok, false);
+  assert.equal(onNotes.reason, 'interactions_disabled');
+
+  // Detach chess -> main host can no longer submit for chess; detached host can; action-status relays ONLY to detached owner
+  const dp = fx.windows.detach('chess');
+  const chessShell = fx.windows.getShell('chess');
+  // While moving, detached host is not owner yet -> rejected
+  const duringMove = await fx.ipcMain.invoke('canvas:interaction', { sender: chessShell.view.webContents, senderFrame: chessShell.view.webContents.mainFrame }, move());
+  assert.equal(duringMove.ok, false);
+  assert.equal(duringMove.reason, 'not_owner');
+  fx.completeDetach('chess', chessShell);
+  await dp;
+
+  fx.manager.setActionSubmitter(async ({ canvasId }) => ({ ok: true, status: 'queued', actionId: `ca_${INSTANCE_B}`, canvasId }));
+  const fromDetached = await fx.ipcMain.invoke('canvas:interaction', { sender: chessShell.view.webContents, senderFrame: chessShell.view.webContents.mainFrame }, move());
+  assert.equal(fromDetached.ok, true);
+  assert.equal(fromDetached.canvasId, 'chess');
+
+  const mainSentBefore = mainWc.sent.length;
+  fx.manager.applyActionStatus({ canvasId: 'chess', actionId: `ca_${INSTANCE_B}`, eventId: INSTANCE_C, status: 'delivered' });
+  assert.equal(mainWc.sent.length, mainSentBefore, 'non-owner main host receives no action-status for detached chess');
+  assert.deepEqual(chessShell.view.webContents.sent.at(-1)[1], {
+    type: 'action-status', canvasId: 'chess', actionId: `ca_${INSTANCE_B}`, eventId: INSTANCE_C, status: 'delivered',
+  });
+
+  // Closed canvas action-status is dropped and never opens a presentation
+  fx.manager.applyActionStatus({ canvasId: 'closed-one', actionId: `ca_${INSTANCE_A}`, status: 'queued' });
+  assert.equal(fx.manager.getPresentation('closed-one'), null);
+
+  // createCanvasClient parses SSE action-status and posts submitAction with exact Origin
+  const clientCalls = [];
+  const sseStatuses = [];
+  let enqueue;
+  const bodyStream = new ReadableStream({ start(c) { enqueue = txt => c.enqueue(new TextEncoder().encode(txt)); } });
+  const client = createCanvasClient({
+    origin: 'http://127.0.0.1:4799',
+    fetchImpl: async (url, opts) => {
+      clientCalls.push({ url, method: opts.method, origin: opts.headers?.Origin });
+      if (url.endsWith('/action')) {
+        return new Response(JSON.stringify({ ok: true, status: 'queued', actionId: `ca_${INSTANCE_A}`, canvasId: 'chess' }), { status: 200 });
+      }
+      return new Response(bodyStream, { status: 200 });
+    },
+    onActionStatus: status => sseStatuses.push(status),
+  });
+  t.after(() => client.stop());
+  client.start();
+  await new Promise(resolve => setImmediate(resolve));
+  enqueue(`event: action-status\ndata: ${JSON.stringify({ actionId: `ca_${INSTANCE_A}`, canvasId: 'chess', status: 'delivered' })}\n\n`);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(sseStatuses, [{ actionId: `ca_${INSTANCE_A}`, canvasId: 'chess', status: 'delivered' }]);
+  const postRes = await client.submitAction('chess', { action: 'send_to_orch', htmlRevision: 1, nonce: INSTANCE_A, payload: move() });
+  assert.equal(postRes.ok, true);
+  assert.equal(clientCalls.at(-1).url, 'http://127.0.0.1:4799/api/canvas/chess/action');
+  assert.equal(clientCalls.at(-1).origin, 'http://127.0.0.1:4799');
+});
+
+test('canvas-host validates frame interactions, rejects foreign/disabled frames, rate-limits at 5/10s, and relays action-status', async () => {
+  class SimpleEl {
+    constructor(tag = 'div', id = '') {
+      this.tag = tag; this.id = id; this.className = ''; this.hidden = false; this.disabled = false;
+      this.inert = false; this.textContent = ''; this.title = ''; this.src = ''; this.style = {};
+      this.attrs = new Map(); this.children = []; this.listeners = new Map();
+      this.contentWindow = tag === 'iframe' ? { posted: [], postMessage(msg, target) { this.posted.push({ msg: JSON.parse(JSON.stringify(msg)), target }); } } : null;
+    }
+    setAttribute(k, v) { this.attrs.set(k, String(v)); }
+    getAttribute(k) { return this.attrs.get(k) ?? null; }
+    removeAttribute(k) { this.attrs.delete(k); }
+    addEventListener(type, fn) { if (!this.listeners.has(type)) this.listeners.set(type, []); this.listeners.get(type).push(fn); }
+    emit(type, ev = {}) { for (const fn of this.listeners.get(type) || []) fn(ev); }
+    append(...nodes) { this.children.push(...nodes); }
+    replaceChildren(...nodes) { this.children = [...nodes]; }
+  }
+  const byId = new Map([
+    ['panel', new SimpleEl('section', 'panel')],
+    ['collapsedRail', new SimpleEl('div', 'collapsedRail')],
+    ['railCount', new SimpleEl('span', 'railCount')],
+    ['reloadButton', new SimpleEl('button', 'reloadButton')],
+    ['detachButton', new SimpleEl('button', 'detachButton')],
+    ['reattachButton', new SimpleEl('button', 'reattachButton')],
+    ['collapseButton', new SimpleEl('button', 'collapseButton')],
+    ['expandButton', new SimpleEl('button', 'expandButton')],
+    ['tabBar', new SimpleEl('nav', 'tabBar')],
+    ['detachedList', new SimpleEl('div', 'detachedList')],
+    ['crashFallback', new SimpleEl('div', 'crashFallback')],
+    ['stage', new SimpleEl('main', 'stage')],
+    ['resizeHandle', new SimpleEl('div', 'resizeHandle')],
+    ['fullScreenButton', new SimpleEl('button', 'fullScreenButton')],
+    ['fullScreenIcon', new SimpleEl('path', 'fullScreenIcon')],
+  ]);
+  const windowListeners = new Map();
+  let updateCb;
+  let fakeNow = 50_000;
+  const submitted = [];
+  const hostJsPath = fileURLToPath(new URL('../src/canvas-host.js', import.meta.url));
+  vm.runInNewContext(readFileSync(hostJsPath, 'utf8'), {
+    document: { body: new SimpleEl('body'), getElementById: id => byId.get(id) || null, createElement: tag => new SimpleEl(tag) },
+    window: {
+      consoleCanvasHost: {
+        onCanvasUpdate: fn => { updateCb = fn; return () => {}; },
+        getSnapshot: async () => ({
+          type: 'snapshot', hostRole: 'attached',
+          canvases: [{
+            id: 'chess', instanceId: INSTANCE_A, revision: 2, title: 'Chess', pinned: false, htmlRevision: 1, dataRevision: 1, data: { ply: 0 },
+            interactions: { enabled: true, allowedTypes: ['chess.move'], mode: 'single_pending' },
+          }],
+          detached: [], activeId: 'chess', collapsed: false, panelWidth: 531, windowWidth: 1100, fullScreen: false, dragging: false,
+        }),
+        setCollapsed() {}, togglePin() {}, closeCanvas() {}, setPanelWidth() {},
+        submitInteraction: async ev => { submitted.push(ev); return { ok: true, status: 'queued', canvasId: 'chess', eventId: ev.eventId }; },
+      },
+      innerWidth: 531,
+      addEventListener(type, fn) { if (!windowListeners.has(type)) windowListeners.set(type, []); windowListeners.get(type).push(fn); },
+    },
+    Date: { now: () => fakeNow },
+    setInterval: () => 0, clearInterval: () => {}, setTimeout: () => 0, clearTimeout: () => {},
+  }, { filename: hostJsPath });
+  await Promise.resolve();
+  const frame = byId.get('stage').children[0];
+  frame.emit('load');
+  const emitMsg = (source, data) => { for (const fn of windowListeners.get('message') || []) fn({ source, data }); };
+  const validMove = {
+    v: 1, type: 'chess.move', eventId: INSTANCE_B, gameId: 'g1', ply: 0, baseDataRevision: 1, from: 'e2', to: 'e4', promotion: null,
+  };
+
+  // Foreign sibling source and malformed events are rejected
+  emitMsg({ sibling: true }, { type: 'canvas:interaction', event: validMove });
+  for (const bad of [
+    { type: 'canvas:interaction', event: null },
+    { type: 'canvas:interaction', event: { ...validMove, v: 2 } },
+    { type: 'canvas:interaction', event: { ...validMove, eventId: 'bad' } },
+    { type: 'canvas:interaction', event: { ...validMove, gameId: 'bad space' } },
+    { type: 'canvas:interaction', event: { ...validMove, ply: -1 } },
+    { type: 'canvas:interaction', event: { ...validMove, baseDataRevision: -1 } },
+    { type: 'canvas:interaction', event: { ...validMove, from: 'e2', to: 'e2' } },
+    { type: 'canvas:interaction', event: { ...validMove, promotion: 'k' } },
+    { type: 'canvas:interaction', event: validMove, extra: 1 },
+  ]) emitMsg(frame.contentWindow, bad);
+  assert.equal(submitted.length, 0);
+
+  // Concurrent second interaction while first is in flight returns move_pending
+  emitMsg(frame.contentWindow, { type: 'canvas:interaction', event: validMove });
+  emitMsg(frame.contentWindow, { type: 'canvas:interaction', event: validMove });
+  assert.equal(frame.contentWindow.posted.at(-1).msg.status.reason, 'move_pending');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(submitted.length, 1);
+
+  // Remaining burst fills 5-burst rate limit and 6th returns rate_limited
+  for (let i = 0; i < 4; i++) {
+    emitMsg(frame.contentWindow, { type: 'canvas:interaction', event: validMove });
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  assert.equal(submitted.length, 4, 'concurrent in-flight rejected move_pending already consumed 1 token; 4 more fill 5-burst');
+  emitMsg(frame.contentWindow, { type: 'canvas:interaction', event: validMove });
+  assert.equal(frame.contentWindow.posted.at(-1).msg.status.reason, 'rate_limited');
+  // Refill after 10s allows submitting again
+  fakeNow += 10_000;
+  emitMsg(frame.contentWindow, { type: 'canvas:interaction', event: validMove });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(submitted.length, 5);
+
+  // action-status update from main relays to mounted frame
+  updateCb({ type: 'action-status', canvasId: 'chess', actionId: `ca_${INSTANCE_A}`, status: 'delivered' });
+  assert.deepEqual(frame.contentWindow.posted.at(-1).msg, {
+    type: 'canvas:action-status', status: { canvasId: 'chess', actionId: `ca_${INSTANCE_A}`, status: 'delivered' },
+  });
 });

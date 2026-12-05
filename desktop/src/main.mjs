@@ -614,6 +614,9 @@ if (!app.requestSingleInstanceLock()) {
       onRevealAttached: id => canvasController.revealCanvas(id),
       onLog: entry => console.warn(`[canvas] ${entry}`),
     });
+    canvasManager.setActionSubmitter(({ canvasId, body }) => (canvasClient
+      ? canvasClient.submitAction(canvasId, body)
+      : Promise.resolve({ ok: false, status: 'unavailable', canvasId, reason: 'spool_unavailable' })));
     canvasClient = createCanvasClient({
       origin: config.allowedOrigin,
       fetchImpl: (...args) => voiceSession.fetch(...args),
@@ -621,6 +624,7 @@ if (!app.requestSingleInstanceLock()) {
       getOpenCanvases: () => canvasManager.getOpenCanvases(),
       onRender: (canvas, evicted) => canvasManager.applyRender(canvas, evicted),
       onSetData: payload => canvasManager.applySetData(payload),
+      onActionStatus: payload => canvasManager.applyActionStatus(payload),
       onNavigate: payload => {
         const result = canvasController.applyNavigate(payload);
         if (result?.error === 'canvas_not_open') {

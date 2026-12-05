@@ -448,8 +448,43 @@ export class TokenBucket {
   }
 }
 
+export const ALLOWED_INTERACTION_TYPES = Object.freeze(['chess.move']);
+export const ALLOWED_INTERACTION_MODES = Object.freeze(['single_pending']);
+const INTERACTION_TYPE_SET = new Set(ALLOWED_INTERACTION_TYPES);
+const INTERACTION_MODE_SET = new Set(ALLOWED_INTERACTION_MODES);
+
+export function validateCanvasInteractions(input) {
+  if (input === undefined || input === null) return null;
+  if (typeof input !== 'object' || Array.isArray(input)
+      || Object.keys(input).some(key => !['enabled', 'allowedTypes', 'mode'].includes(key))) {
+    throw new CanvasError(400, 'Invalid canvas interactions metadata');
+  }
+  if (typeof input.enabled !== 'boolean') {
+    throw new CanvasError(400, 'Canvas interactions enabled must be a boolean');
+  }
+  if (!input.enabled) return null;
+  if (!Array.isArray(input.allowedTypes) || input.allowedTypes.length === 0 || input.allowedTypes.length > 8) {
+    throw new CanvasError(400, 'Canvas interactions allowedTypes must be a non-empty list');
+  }
+  const seen = new Set();
+  const allowedTypes = [];
+  for (const type of input.allowedTypes) {
+    if (typeof type !== 'string' || !INTERACTION_TYPE_SET.has(type) || seen.has(type)) {
+      throw new CanvasError(400, 'Invalid canvas interaction type');
+    }
+    seen.add(type);
+    allowedTypes.push(type);
+  }
+  const mode = input.mode === undefined ? 'single_pending' : input.mode;
+  if (typeof mode !== 'string' || !INTERACTION_MODE_SET.has(mode)) {
+    throw new CanvasError(400, 'Invalid canvas interaction mode');
+  }
+  return { enabled: true, allowedTypes, mode };
+}
+
 function cloneCanvas(record) {
   const hasManifest = record.manifest !== null && record.manifestHtmlRevision === record.htmlRevision;
+  const hasInteractions = Boolean(record.interactions && record.interactionsHtmlRevision === record.htmlRevision);
   return {
     id: record.id,
     instanceId: record.instanceId,
@@ -462,6 +497,9 @@ function cloneCanvas(record) {
     revision: record.revision,
     hasManifest,
     pageCount: hasManifest ? record.manifest.pages.length : 0,
+    interactions: hasInteractions
+      ? { enabled: true, allowedTypes: [...record.interactions.allowedTypes], mode: record.interactions.mode }
+      : null,
     createdAtMs: record.createdAtMs,
     updatedAtMs: record.updatedAtMs,
     expiresAtMs: record.expiresAtMs,
@@ -573,6 +611,22 @@ export class CanvasStore {
         } else if (item?.manifestHtmlRevision !== undefined && item?.manifestHtmlRevision !== null) {
           changed = true;
         }
+        let interactions = null;
+        let interactionsHtmlRevision = null;
+        if (item?.interactions !== undefined && item?.interactions !== null) {
+          if (item?.interactionsHtmlRevision !== htmlRevision) {
+            changed = true;
+          } else {
+            try {
+              interactions = validateCanvasInteractions(item.interactions);
+              interactionsHtmlRevision = interactions ? htmlRevision : null;
+            } catch {
+              changed = true;
+            }
+          }
+        } else if (item?.interactionsHtmlRevision !== undefined && item?.interactionsHtmlRevision !== null) {
+          changed = true;
+        }
         // Migrate without emitting a render: persisted records must never open desktop UI.
         const instanceId = typeof item.instanceId === 'string'
           && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(item.instanceId)
@@ -581,6 +635,7 @@ export class CanvasStore {
         this.canvases.set(id, {
           id, instanceId, title, html, data, pinned, htmlRevision, dataRevision, revision,
           manifest, manifestHtmlRevision,
+          interactions, interactionsHtmlRevision,
           createdAtMs, updatedAtMs, expiresAtMs,
         });
       } catch {
@@ -853,9 +908,9 @@ export class CanvasStore {
   }
 
   /**
-   * @param {{ id?: any, html?: any, title?: any, pinned?: any, data?: any, manifest?: any }} [input]
+   * @param {{ id?: any, html?: any, title?: any, pinned?: any, data?: any, manifest?: any, interactions?: any }} [input]
    */
-  render({ id, html, title, pinned, data, manifest } = {}) {
+  render({ id, html, title, pinned, data, manifest, interactions } = {}) {
     this.checkRateLimit();
     const validId = validateCanvasId(id);
     const validHtml = validateHtml(html);
@@ -868,6 +923,7 @@ export class CanvasStore {
       ? (existing ? existing.data : null)
       : validateCanvasData(data);
     const validManifest = manifest === undefined ? null : validateManifest(manifest, validHtml);
+    const validInteractions = validateCanvasInteractions(interactions);
 
     this.pruneExpired();
     const ts = this.now();
@@ -906,6 +962,8 @@ export class CanvasStore {
           revision: current.revision + 1,
           manifest: validManifest,
           manifestHtmlRevision: validManifest ? nextHtmlRevision : null,
+          interactions: validInteractions,
+          interactionsHtmlRevision: validInteractions ? nextHtmlRevision : null,
           updatedAtMs: ts,
           expiresAtMs: ts + this.ttlMs,
         }
@@ -921,6 +979,8 @@ export class CanvasStore {
           revision: 1,
           manifest: validManifest,
           manifestHtmlRevision: validManifest ? 1 : null,
+          interactions: validInteractions,
+          interactionsHtmlRevision: validInteractions ? 1 : null,
           createdAtMs: ts,
           updatedAtMs: ts,
           expiresAtMs: ts + this.ttlMs,
@@ -1089,6 +1149,7 @@ export function createCanvasHandler({
 
   function closeAllStreams() {
     unsubscribeStore();
+    actions.dispose();
     stopHeartbeat();
     for (const res of [...streams]) {
       removeStream(res);

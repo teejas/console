@@ -12,6 +12,13 @@
   const PAGE_RATE_LIMIT_WINDOW_MS = 1000;
   const MAX_PAGES = 200;
   const NAVIGATION_TIMEOUT_MS = 2500;
+  const INTERACTION_BURST = 5;
+  const INTERACTION_WINDOW_MS = 10_000;
+  const INTERACTION_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+  const INTERACTION_GAME_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
+  const INTERACTION_SQUARE_RE = /^[a-h][1-8]$/;
+  const INTERACTION_PROMOTIONS = new Set([null, 'q', 'r', 'b', 'n']);
+  const INTERACTION_KEYS = new Set(['v', 'type', 'eventId', 'gameId', 'ply', 'baseDataRevision', 'from', 'to', 'promotion']);
 
   const panelEl = document.getElementById('panel');
   const railEl = document.getElementById('collapsedRail');
@@ -693,11 +700,103 @@
       }
       return;
     }
+    if (update.type === 'action-status') {
+      if (mountedFrame && mountedFrame.id === update.canvasId && mountedFrame.loaded
+          && !mountedFrame.moving && !mountedFrame.preparing) {
+        const { type: _type, ...status } = update;
+        postActionStatusToFrame(mountedFrame.iframe, status);
+      }
+      return;
+    }
     if (update.type === 'recover-frame') {
       if (mountedFrame && mountedFrame.id === update.id) {
         remountFrame({ manual: false });
       }
     }
+  }
+
+  function cleanFrameInteractionEvent(ev) {
+    if (!ev || typeof ev !== 'object' || Array.isArray(ev)) return null;
+    const keys = Object.keys(ev);
+    if (keys.length !== INTERACTION_KEYS.size || keys.some(k => !INTERACTION_KEYS.has(k))) return null;
+    if (ev.v !== 1 || ev.type !== 'chess.move') return null;
+    if (typeof ev.eventId !== 'string' || !INTERACTION_UUID_RE.test(ev.eventId)) return null;
+    if (typeof ev.gameId !== 'string' || !INTERACTION_GAME_ID_RE.test(ev.gameId)) return null;
+    if (!Number.isSafeInteger(ev.ply) || ev.ply < 0) return null;
+    if (!Number.isSafeInteger(ev.baseDataRevision) || ev.baseDataRevision < 0) return null;
+    if (typeof ev.from !== 'string' || !INTERACTION_SQUARE_RE.test(ev.from)
+        || typeof ev.to !== 'string' || !INTERACTION_SQUARE_RE.test(ev.to)
+        || ev.from === ev.to) return null;
+    if (!INTERACTION_PROMOTIONS.has(ev.promotion)) return null;
+    return {
+      v: 1,
+      type: ev.type,
+      eventId: ev.eventId.toLowerCase(),
+      gameId: ev.gameId,
+      ply: ev.ply,
+      baseDataRevision: ev.baseDataRevision,
+      from: ev.from,
+      to: ev.to,
+      promotion: ev.promotion,
+    };
+  }
+
+  function postActionStatusToFrame(iframe, status) {
+    if (!iframe || !iframe.contentWindow) return;
+    iframe.contentWindow.postMessage({ type: 'canvas:action-status', status }, '*');
+  }
+
+  function consumeFrameInteractionBudget(frame) {
+    const ts = Date.now();
+    if (!frame.interactionBucket) {
+      frame.interactionBucket = { tokens: INTERACTION_BURST, lastRefillMs: ts };
+    }
+    const bucket = frame.interactionBucket;
+    const elapsed = Math.max(0, ts - bucket.lastRefillMs);
+    if (elapsed > 0) {
+      bucket.tokens = Math.min(INTERACTION_BURST, bucket.tokens + (elapsed * INTERACTION_BURST) / INTERACTION_WINDOW_MS);
+      bucket.lastRefillMs = ts;
+    }
+    if (bucket.tokens < 1) return false;
+    bucket.tokens -= 1;
+    return true;
+  }
+
+  function handleFrameInteractionMessage(msg) {
+    if (!mountedFrame || collapsed || crashed || mountedFrame.moving || mountedFrame.preparing) return;
+    if (typeof api.submitInteraction !== 'function') return;
+    if (Object.keys(msg).some(key => key !== 'type' && key !== 'event')) return;
+    const active = findCanvas(mountedFrame.id);
+    if (!active || active.id !== selectedId || active.instanceId !== mountedFrame.instanceId
+        || active.htmlRevision !== mountedFrame.htmlRevision) return;
+    if (!active.interactions?.enabled) return;
+    const clean = cleanFrameInteractionEvent(msg.event);
+    if (!clean || !active.interactions.allowedTypes.includes(clean.type)) return;
+    const frame = mountedFrame;
+    if (!consumeFrameInteractionBudget(frame)) {
+      postActionStatusToFrame(frame.iframe, { canvasId: active.id, eventId: clean.eventId, status: 'rejected', reason: 'rate_limited' });
+      return;
+    }
+    if (frame.inFlightInteractions >= 1) {
+      postActionStatusToFrame(frame.iframe, { canvasId: active.id, eventId: clean.eventId, status: 'rejected', reason: 'move_pending' });
+      return;
+    }
+    frame.inFlightInteractions = (frame.inFlightInteractions || 0) + 1;
+    postActionStatusToFrame(frame.iframe, { canvasId: active.id, eventId: clean.eventId, status: 'pending' });
+    void Promise.resolve(api.submitInteraction(clean)).then(receipt => {
+      frame.inFlightInteractions = Math.max(0, (frame.inFlightInteractions || 1) - 1);
+      if (mountedFrame !== frame || !frame.loaded || frame.moving || frame.preparing) return;
+      if (receipt && !receipt.ok) {
+        postActionStatusToFrame(frame.iframe, {
+          canvasId: active.id,
+          eventId: clean.eventId,
+          status: receipt.status || 'rejected',
+          ...(receipt.reason ? { reason: receipt.reason } : {}),
+        });
+      }
+    }, () => {
+      frame.inFlightInteractions = Math.max(0, (frame.inFlightInteractions || 1) - 1);
+    });
   }
 
   window.addEventListener('message', event => {
@@ -711,6 +810,10 @@
     }
     if (msg.type === 'canvas:page') {
       handleFramePageMessage(msg);
+      return;
+    }
+    if (msg.type === 'canvas:interaction') {
+      handleFrameInteractionMessage(msg);
     }
   });
 

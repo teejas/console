@@ -9,6 +9,7 @@ import { DEFAULT_SETTINGS } from './settings-schema.ts';
 import { questionsHash, validQuestions } from './question-session.ts';
 import { execFileSync } from 'node:child_process';
 import { readFileSync, unlinkSync } from 'node:fs';
+import os from 'node:os';
 import http from 'node:http';
 import https from 'node:https';
 import { createSecureContext } from 'node:tls';
@@ -28,6 +29,7 @@ import { VoiceBridge, spokenReply } from './bridge.mjs';
 import { sessionActivity } from './activity.mjs';
 import { DashboardAssets } from './dashboard-assets.ts';
 import { CanvasStore, createCanvasHandler, ensureCanvasToken } from './canvas.mjs';
+import { createWatcherSpoolAdapter } from './canvas-actions.mjs';
 import { writePrivateText } from './private-state.ts';
 import { createTailnetWhois, isTailscaleIpv4 } from './tailnet-whois.ts';
 import { VoiceSettings } from './settings.mjs';
@@ -153,7 +155,7 @@ export function loadTailnetTlsCredentials(config, { now = Date.now } = {}) {
 
 /**
  * @param {{ config: any, apiKey: string, fetchImpl?: typeof fetch, WebSocketImpl?: typeof WebSocket,
- *   transport?: any, bridgeSetTimer?: any, bridgeClearTimer?: any, hcExecFileImpl?: any, deliverySetTimer?: any, deliveryClearTimer?: any, readTargetImpl?: any, socketTransport?: any, hookToken?: string, canvasToken?: string, canvasStore?: CanvasStore,
+ *   transport?: any, bridgeSetTimer?: any, bridgeClearTimer?: any, hcExecFileImpl?: any, deliverySetTimer?: any, deliveryClearTimer?: any, readTargetImpl?: any, socketTransport?: any, hookToken?: string, canvasToken?: string, canvasStore?: CanvasStore, canvasActionSink?: any, canvasSpoolEnv?: any,
  *   todoitExecFileImpl?: any, dashboardAssets?: DashboardAssets, watcherHeartbeatPath?: string, stateDir?: string, now?: () => number,
  *   closeTimeoutMs?: number, closeRetryMs?: number, statusRetentionMs?: number, serverHeartbeatMs?: number, sessionHeartbeatMs?: number, hookIdleSettleMs?: any,
  *   screenStabilityMs?: any, readOrchestratorStatus?: any, readManagedTerminalsImpl?: any, log?: (entry: any) => void,
@@ -161,7 +163,7 @@ export function loadTailnetTlsCredentials(config, { now = Date.now } = {}) {
  *   allowLoopbackTlsForTest?: boolean }} options
  */
 export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketImpl = WebSocket,
-  transport, bridgeSetTimer, bridgeClearTimer, hcExecFileImpl, deliverySetTimer, deliveryClearTimer, readTargetImpl, socketTransport, hookToken, canvasToken, canvasStore, todoitExecFileImpl, dashboardAssets = new DashboardAssets({ file: indexUrl }), watcherHeartbeatPath = process.env.ORCH_WATCH_HEARTBEAT_PATH, stateDir = config.stateDir, now = Date.now, closeTimeoutMs = 10_000,
+  transport, bridgeSetTimer, bridgeClearTimer, hcExecFileImpl, deliverySetTimer, deliveryClearTimer, readTargetImpl, socketTransport, hookToken, canvasToken, canvasStore, canvasActionSink, canvasSpoolEnv = process.env, todoitExecFileImpl, dashboardAssets = new DashboardAssets({ file: indexUrl }), watcherHeartbeatPath = process.env.ORCH_WATCH_HEARTBEAT_PATH, stateDir = config.stateDir, now = Date.now, closeTimeoutMs = 10_000,
   closeRetryMs = 10_000, statusRetentionMs = 30_000, serverHeartbeatMs = 60_000, sessionHeartbeatMs = 60_000, hookIdleSettleMs, screenStabilityMs, readOrchestratorStatus, readManagedTerminalsImpl,
   telemetry = createTelemetry(), log = createJsonlLogger(config, { telemetry }), tailnetWhois, allowLoopbackTlsForTest = false }) {
   if (config.host !== '127.0.0.1') throw new Error('Server must bind to 127.0.0.1');
@@ -1373,10 +1375,27 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     expiryTimer.unref();
   }
   if (canvasEnabled) {
+    let resolvedActionSink = canvasActionSink;
+    if (resolvedActionSink === undefined && canvasSpoolEnv?.VOICE_CANVAS_SPOOL_ENABLED === '1') {
+      const watcherPort = Number(canvasSpoolEnv.ORCH_WATCH_PORT || 4792);
+      const watcherStateDir = canvasSpoolEnv.ORCH_WATCH_STATE_DIR || path.join(os.homedir(), '.local/state/console-orch');
+      if (Number.isInteger(watcherPort) && watcherPort >= 1 && watcherPort <= 65535) {
+        resolvedActionSink = createWatcherSpoolAdapter({
+          watcherPort,
+          watcherStateDir,
+          getCallbackPort: () => {
+            const addr = server.address();
+            return typeof addr === 'object' && addr ? addr.port : null;
+          },
+          fetchImpl,
+        });
+      }
+    }
     canvasHandler = createCanvasHandler({
       store: resolvedCanvasStore,
       canvasToken: resolvedCanvasToken,
       authorizeClient: authorizeRequest,
+      actionSink: resolvedActionSink,
     });
     unsubscribeCanvasState = resolvedCanvasStore.subscribeState(state => {
       const entry = state.activeCanvasId

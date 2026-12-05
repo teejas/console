@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { chmodSync, mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { authorizeClientRequest, authorizeTailnetRequest } from '../src/auth.ts';
 import { createCanvasHandler, CanvasStore, measureJsonDepth } from '../src/canvas.mjs';
-import { ACTION_NONCE_TTL_MS, createCanvasActions, validateCanvasAction } from '../src/canvas-actions.mjs';
+import { ACTION_NONCE_TTL_MS, createCanvasActions, createWatcherSpoolAdapter, validateCanvasAction } from '../src/canvas-actions.mjs';
+import { validateCanvasSpoolItem } from '../../orch-telemetry/src/canvas-spool.mjs';
 import { VoiceInbox } from '../src/inbox.mjs';
 import { InboxDelivery } from '../src/inbox-delivery.mjs';
 import { loadConfig } from '../src/config.mjs';
@@ -297,4 +298,207 @@ test('createAppServer mounts the action route with default unavailable sink, wit
   assert.deepEqual(inbox.entries, []);
   assert.equal(create.mock.callCount(), 0);
   assert.equal(claim.mock.callCount(), 0);
+});
+
+test('typed chess.move schema, capability opt-in, and atomic single_pending lock enforce preconditions and release only on canonical resolution', async t => {
+  const dir = tempDir(t);
+  const store = new CanvasStore({ stateDir: dir });
+  // Default disabled: interactions omitted -> interactions is null and typed interaction payloads are rejected with 403
+  const plain = store.render({ id: 'plain', html: '<p>Plain</p>' }).canvas;
+  assert.equal(plain.interactions, null);
+  assert.throws(() => store.render({ id: 'bad', html: '<p>x</p>', interactions: { enabled: true, allowedTypes: ['shell.exec'] } }), err => err.status === 400);
+  assert.throws(() => store.render({ id: 'bad', html: '<p>x</p>', interactions: { enabled: true, allowedTypes: ['chess.move'], mode: 'multi' } }), err => err.status === 400);
+
+  const chess = store.render({
+    id: 'chess',
+    title: 'Chess',
+    html: '<p>Board</p>',
+    data: { gameId: 'game-7', ply: 0, turn: 'w', playerSide: 'w' },
+    interactions: { enabled: true, allowedTypes: ['chess.move'], mode: 'single_pending' },
+  }).canvas;
+  assert.deepEqual(chess.interactions, { enabled: true, allowedTypes: ['chess.move'], mode: 'single_pending' });
+
+  // Persists across restart bound to htmlRevision
+  const reloaded = new CanvasStore({ stateDir: dir });
+  assert.deepEqual(reloaded.get('chess').interactions, { enabled: true, allowedTypes: ['chess.move'], mode: 'single_pending' });
+
+  const enqueued = [];
+  const emitted = [];
+  const actions = createCanvasActions({
+    store,
+    sink: async item => { enqueued.push(item); return { ok: true }; },
+    emit: ev => emitted.push(ev),
+  });
+  t.after(() => actions.dispose());
+
+  const makeMove = (overrides = {}) => ({
+    v: 1,
+    type: 'chess.move',
+    instanceId: chess.instanceId,
+    eventId: randomUUID(),
+    gameId: 'game-7',
+    ply: 0,
+    baseDataRevision: 1,
+    from: 'e2',
+    to: 'e4',
+    promotion: null,
+    ...overrides,
+  });
+
+  // Non-opted-in canvas rejects typed interaction payload with 403 interactions_disabled
+  await assert.rejects(
+    actions.submit('plain', body({ payload: makeMove({ instanceId: plain.instanceId }) })),
+    err => err.status === 403 && err.reason === 'interactions_disabled',
+  );
+
+  // Malformed typed payloads are rejected
+  for (const bad of [
+    makeMove({ v: 2 }),
+    makeMove({ type: 'other.op' }),
+    makeMove({ from: 'e2', to: 'e2' }),
+    makeMove({ from: 'z9' }),
+    makeMove({ promotion: 'k' }),
+    makeMove({ gameId: 'bad space' }),
+    makeMove({ ply: -1 }),
+    makeMove({ extra: 'prompt injection' }),
+  ]) {
+    await assert.rejects(actions.submit('chess', body({ payload: bad })), err => err.status === 400);
+  }
+  // Precondition mismatches return 409
+  await assert.rejects(actions.submit('chess', body({ payload: makeMove({ instanceId: randomUUID() }) })), err => err.status === 409 && err.reason === 'stale_instance');
+  await assert.rejects(actions.submit('chess', body({ payload: makeMove({ baseDataRevision: 0 }) })), err => err.status === 409 && err.reason === 'stale_data_revision');
+  await assert.rejects(actions.submit('chess', body({ payload: makeMove({ gameId: 'game-9' }) })), err => err.status === 409 && err.reason === 'stale_game');
+  await assert.rejects(actions.submit('chess', body({ payload: makeMove({ ply: 1 }) })), err => err.status === 409 && err.reason === 'stale_ply');
+
+  // First valid move queues once and acquires the single_pending lock
+  const firstMove = makeMove();
+  const accepted = await actions.submit('chess', body({ payload: firstMove }));
+  assert.equal(accepted.status, 'queued');
+  assert.equal(accepted.eventId, firstMove.eventId);
+  assert.equal(enqueued.length, 1);
+
+  // Second non-identical move receives 409 move_pending
+  await assert.rejects(
+    actions.submit('chess', body({ payload: makeMove({ from: 'd2', to: 'd4' }) })),
+    err => err.status === 409 && err.reason === 'move_pending',
+  );
+  // Hook delivery confirmation ('delivered') retains the pending lock until canonical setData resolves it
+  actions.updateStatus({ actionId: accepted.actionId, canvasId: 'chess', status: 'delivered' });
+  await assert.rejects(
+    actions.submit('chess', body({ payload: makeMove({ from: 'd2', to: 'd4' }) })),
+    err => err.status === 409 && err.reason === 'move_pending',
+  );
+
+  // Correlated canonical setData releases the lock for the next ply
+  store.setData({ id: 'chess', data: { gameId: 'game-7', ply: 2, turn: 'w', playerSide: 'w', lastEventId: firstMove.eventId } });
+  const nextMove = makeMove({ ply: 2, baseDataRevision: 2, from: 'd2', to: 'd4' });
+  const second = await actions.submit('chess', body({ payload: nextMove }));
+  assert.equal(second.status, 'queued');
+  assert.equal(enqueued.length, 2);
+
+  // Turn mismatch check when playerSide !== turn
+  store.setData({ id: 'chess', data: { gameId: 'game-7', ply: 3, turn: 'b', playerSide: 'w', lastEventId: nextMove.eventId } });
+  await assert.rejects(
+    actions.submit('chess', body({ payload: makeMove({ ply: 3, baseDataRevision: 3, from: 'c2', to: 'c4' }) })),
+    err => err.status === 409 && err.reason === 'not_your_turn',
+  );
+
+  // HTML replacement without interactions clears capabilities and invalidates locks
+  const replaced = store.render({ id: 'chess', html: '<p>Replaced</p>' }).canvas;
+  assert.equal(replaced.interactions, null);
+});
+
+test('watcher spool adapter builds valid untrusted canvas_action envelopes with private bearer auth and never touches VoiceInbox', async t => {
+  const create = t.mock.method(VoiceInbox.prototype, 'create');
+  const claim = t.mock.method(InboxDelivery.prototype, 'claim');
+  const watcherDir = tempDir(t);
+  const watcherToken = 'watcher-private-hook-token-123456';
+  writeFileSync(path.join(watcherDir, 'hook-token'), `${watcherToken}\n`, { mode: 0o600 });
+
+  const receivedSpoolItems = [];
+  let watcherStatus = 200;
+  const watcherServer = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    if (req.url !== '/internal/spool-enqueue' || req.method !== 'POST') {
+      res.writeHead(404); res.end(); return;
+    }
+    if (req.headers.authorization !== `Bearer ${watcherToken}`) {
+      res.writeHead(403); res.end(JSON.stringify({ ok: false })); return;
+    }
+    const item = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    if (watcherStatus !== 200) {
+      res.writeHead(watcherStatus, watcherStatus === 429 ? { 'Retry-After': '9' } : {});
+      res.end(JSON.stringify({ ok: false }));
+      return;
+    }
+    // Validate against the real orch-telemetry spool validator!
+    validateCanvasSpoolItem(item);
+    receivedSpoolItems.push(item);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, actionId: item.actionId, status: 'queued' }));
+  });
+  watcherServer.listen(0, '127.0.0.1');
+  await once(watcherServer, 'listening');
+  t.after(() => { watcherServer.close(); watcherServer.closeAllConnections(); });
+  const watcherPort = watcherServer.address().port;
+
+  // Wire into real createAppServer with explicit VOICE_CANVAS_SPOOL_ENABLED=1
+  const stateDir = tempDir(t);
+  const config = loadConfig({ PORT: '0', VOICE_MODE: 'client', VOICE_STATE_DIR: stateDir,
+    VOICE_SETTINGS_PATH: path.join(stateDir, 'settings.json') });
+  const store = new CanvasStore({ stateDir });
+  const chess = store.render({
+    id: 'chess',
+    html: '<p>Chess</p>',
+    data: { gameId: 'g1', ply: 0, turn: 'w', playerSide: 'w' },
+    interactions: { enabled: true, allowedTypes: ['chess.move'], mode: 'single_pending' },
+  }).canvas;
+  const server = createAppServer({
+    config,
+    stateDir,
+    canvasStore: store,
+    canvasToken: token,
+    canvasSpoolEnv: { VOICE_CANVAS_SPOOL_ENABLED: '1', ORCH_WATCH_PORT: String(watcherPort), ORCH_WATCH_STATE_DIR: watcherDir },
+    apiKey: 'obviously-fake-api-key',
+    readManagedTerminalsImpl: async () => [],
+    log: () => {},
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(async () => { await server.shutdown(); server.close(); server.closeAllConnections(); });
+  const voicePort = server.address().port;
+  const base = `http://127.0.0.1:${voicePort}`;
+
+  const move = {
+    v: 1, type: 'chess.move', instanceId: chess.instanceId, eventId: randomUUID(),
+    gameId: 'g1', ply: 0, baseDataRevision: 1, from: 'e2', to: 'e4', promotion: null,
+  };
+  const res = await fetch(`${base}/api/canvas/chess/action`, {
+    method: 'POST',
+    headers: { Origin: base, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body({ payload: move })),
+  });
+  assert.equal(res.status, 200);
+  const json = await res.json();
+  assert.equal(json.ok, true);
+  assert.equal(json.status, 'queued');
+  assert.equal(receivedSpoolItems.length, 1);
+  assert.equal(receivedSpoolItems[0].target, 'orch');
+  assert.equal(receivedSpoolItems[0].source, 'console-canvas');
+  assert.equal(receivedSpoolItems[0].dedupeKey, 'canvas:chess:send_to_orch');
+  assert.equal(receivedSpoolItems[0].statusCallbackUrl, `http://127.0.0.1:${voicePort}/internal/canvas/action-status`);
+
+  // Verify zero VoiceInbox writes or typed entries
+  const inbox = await (await fetch(`${base}/api/inbox`)).json();
+  assert.deepEqual(inbox.entries, []);
+  assert.equal(create.mock.callCount(), 0);
+  assert.equal(claim.mock.callCount(), 0);
+
+  // Adapter fails closed on missing token and propagates 429 Retry-After
+  const missingTokenAdapter = createWatcherSpoolAdapter({ watcherPort, watcherStateDir: tempDir(t) });
+  assert.deepEqual(await missingTokenAdapter({ actionId: `ca_${randomUUID()}`, canvasId: 'chess', htmlRevision: 1, payload: move }), { ok: false, status: 503 });
+  watcherStatus = 429;
+  const liveAdapter = createWatcherSpoolAdapter({ watcherPort, watcherStateDir: watcherDir });
+  assert.deepEqual(await liveAdapter({ actionId: `ca_${randomUUID()}`, canvasId: 'chess', htmlRevision: 1, payload: move }), { ok: false, status: 429, retryAfterSec: 9 });
 });

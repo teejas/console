@@ -3,9 +3,97 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 const CANVAS_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 const INSTANCE_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const ACTION_ID_RE = /^ca_[a-f0-9-]{8,64}$/;
+const GAME_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
+const SQUARE_RE = /^[a-h][1-8]$/;
+const INTERACTION_TYPES = new Set(['chess.move']);
+const INTERACTION_MODES = new Set(['single_pending']);
+const INTERACTION_KEYS = new Set(['v', 'type', 'eventId', 'gameId', 'ply', 'baseDataRevision', 'from', 'to', 'promotion']);
+const PROMOTIONS = new Set([null, 'q', 'r', 'b', 'n']);
+const ACTION_STATUSES = new Set(['pending', 'queued', 'delivered', 'superseded', 'expired', 'rejected', 'unavailable']);
 
 function isValidInstanceId(value) {
   return value === null || (typeof value === 'string' && INSTANCE_ID_RE.test(value));
+}
+
+function cleanInteractions(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (raw.enabled !== true || !Array.isArray(raw.allowedTypes) || raw.allowedTypes.length === 0 || raw.allowedTypes.length > 8) return null;
+  const seen = new Set();
+  const allowedTypes = [];
+  for (const type of raw.allowedTypes) {
+    if (typeof type !== 'string' || !INTERACTION_TYPES.has(type) || seen.has(type)) return null;
+    seen.add(type);
+    allowedTypes.push(type);
+  }
+  const mode = raw.mode === undefined ? 'single_pending' : raw.mode;
+  if (typeof mode !== 'string' || !INTERACTION_MODES.has(mode)) return null;
+  return Object.freeze({ enabled: true, allowedTypes: Object.freeze(allowedTypes), mode });
+}
+
+function cleanInteractionEvent(event) {
+  if (!event || typeof event !== 'object' || Array.isArray(event)) return null;
+  const keys = Object.keys(event);
+  if (keys.length !== INTERACTION_KEYS.size || keys.some(key => !INTERACTION_KEYS.has(key))) return null;
+  if (event.v !== 1 || typeof event.type !== 'string' || !INTERACTION_TYPES.has(event.type)) return null;
+  if (typeof event.eventId !== 'string' || !INSTANCE_ID_RE.test(event.eventId.toLowerCase())) return null;
+  if (typeof event.gameId !== 'string' || !GAME_ID_RE.test(event.gameId)) return null;
+  if (!Number.isSafeInteger(event.ply) || event.ply < 0) return null;
+  if (!Number.isSafeInteger(event.baseDataRevision) || event.baseDataRevision < 0) return null;
+  if (typeof event.from !== 'string' || !SQUARE_RE.test(event.from)
+      || typeof event.to !== 'string' || !SQUARE_RE.test(event.to)
+      || event.from === event.to) return null;
+  if (!PROMOTIONS.has(event.promotion)) return null;
+  return Object.freeze({
+    v: 1,
+    type: event.type,
+    eventId: event.eventId.toLowerCase(),
+    gameId: event.gameId,
+    ply: event.ply,
+    baseDataRevision: event.baseDataRevision,
+    from: event.from,
+    to: event.to,
+    promotion: event.promotion,
+  });
+}
+
+function cleanActionStatusFields(payload) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
+  if (typeof payload.canvasId !== 'string' || !CANVAS_ID_RE.test(payload.canvasId)) return null;
+  if (typeof payload.status !== 'string' || !ACTION_STATUSES.has(payload.status)) return null;
+  const actionId = payload.actionId === undefined || payload.actionId === null ? null : payload.actionId;
+  if (actionId !== null && (typeof actionId !== 'string' || !ACTION_ID_RE.test(actionId))) return null;
+  const eventId = payload.eventId === undefined || payload.eventId === null ? null : payload.eventId;
+  if (eventId !== null && (typeof eventId !== 'string' || !INSTANCE_ID_RE.test(eventId.toLowerCase()))) return null;
+  const reason = payload.reason === undefined || payload.reason === null ? null : payload.reason;
+  if (reason !== null && (typeof reason !== 'string' || reason.length > 160 || /[\x00-\x1f\x7f]/.test(reason))) return null;
+  return {
+    canvasId: payload.canvasId,
+    status: payload.status,
+    ...(actionId === null ? {} : { actionId }),
+    ...(eventId === null ? {} : { eventId: eventId.toLowerCase() }),
+    ...(reason === null ? {} : { reason }),
+  };
+}
+
+function cleanInteractionReceipt(payload) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return Object.freeze({ ok: false, status: 'rejected', reason: 'invalid_receipt' });
+  }
+  const ok = payload.ok === true;
+  const status = typeof payload.status === 'string' && ACTION_STATUSES.has(payload.status) ? payload.status : (ok ? 'queued' : 'rejected');
+  const canvasId = typeof payload.canvasId === 'string' && CANVAS_ID_RE.test(payload.canvasId) ? payload.canvasId : null;
+  const actionId = typeof payload.actionId === 'string' && ACTION_ID_RE.test(payload.actionId) ? payload.actionId : null;
+  const eventId = typeof payload.eventId === 'string' && INSTANCE_ID_RE.test(payload.eventId.toLowerCase()) ? payload.eventId.toLowerCase() : null;
+  const reason = typeof payload.reason === 'string' && payload.reason.length <= 160 && !/[\x00-\x1f\x7f]/.test(payload.reason) ? payload.reason : null;
+  return Object.freeze({
+    ok,
+    status,
+    ...(canvasId ? { canvasId } : {}),
+    ...(actionId ? { actionId } : {}),
+    ...(eventId ? { eventId } : {}),
+    ...(reason ? { reason } : {}),
+  });
 }
 
 function cleanIdentity(item) {
@@ -39,6 +127,7 @@ function cleanCanvasMeta(item) {
     data: item.data === undefined ? null : item.data,
     hasManifest: hasManifest && pageCount > 0,
     pageCount,
+    interactions: cleanInteractions(item.interactions),
     updatedAtMs,
     moving: item.moving === true,
     preparing: item.preparing === true,
@@ -163,6 +252,12 @@ function cleanUpdate(payload) {
       transferGeneration: payload.transferGeneration,
     });
   }
+  if (payload.type === 'action-status') {
+    if (Object.keys(payload).some(key => !['type', 'actionId', 'canvasId', 'eventId', 'status', 'reason'].includes(key))) return null;
+    const fields = cleanActionStatusFields(payload);
+    if (!fields) return null;
+    return Object.freeze({ type: 'action-status', ...fields });
+  }
   return null;
 }
 
@@ -219,6 +314,14 @@ contextBridge.exposeInMainWorld('consoleCanvasHost', Object.freeze({
   retryCanvas(id) {
     if (typeof id !== 'string' || !CANVAS_ID_RE.test(id)) return;
     ipcRenderer.send('canvas:retry', { id });
+  },
+  submitInteraction(event) {
+    const clean = cleanInteractionEvent(event);
+    if (!clean) {
+      return Promise.resolve(Object.freeze({ ok: false, status: 'rejected', reason: 'invalid_interaction' }));
+    }
+    return ipcRenderer.invoke('canvas:interaction', clean).then(cleanInteractionReceipt, () =>
+      Object.freeze({ ok: false, status: 'unavailable', reason: 'interaction_failed' }));
   },
   reportTransferReady(payload) {
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return;
