@@ -1,3 +1,10 @@
+/**
+ * Canonical interactive chess canvas example.
+ * Note: this example validator implements standard piece geometry, promotions, and king-in-check
+ * verification; castling and en passant are intentionally omitted from the example validator.
+ * Trusted cancel/reset: orch can clear an unresolved move via CAS set-data with
+ * `{ canceledEventId, canceledActionId }` or a new `gameId`.
+ */
 export const INITIAL_CHESS_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
 
 export const CHESS_INTERACTIONS_CONFIG = Object.freeze({
@@ -458,15 +465,19 @@ export function buildChessCanvasHtml() {
   window.addEventListener('canvas:data', function (event) {
     var next = event.detail;
     if (!next || typeof next !== 'object') return;
-    var prevPly = state.data ? state.data.ply : -1;
+    var prevGameId = state.data ? state.data.gameId : null;
     state.data = next;
     state.dataRevision = Number.isSafeInteger(next.dataRevision) ? next.dataRevision : (state.dataRevision + 1);
     if (next.rejectedEventId && next.rejectedEventId === state.pendingEventId) {
       clearSlowTimer();
       state.pendingEventId = null;
       setStatus('rejected', 'Move rejected');
-    } else if ((state.pendingEventId && (next.lastEventId === state.pendingEventId || next.ply > prevPly))
-        || (next.turn === next.playerSide && state.phase !== 'uncertain' && !state.pendingEventId)) {
+    } else if (state.pendingEventId && ((next.canceledEventId && next.canceledEventId === state.pendingEventId)
+        || (prevGameId && typeof next.gameId === 'string' && next.gameId !== prevGameId))) {
+      clearSlowTimer();
+      state.pendingEventId = null;
+      setStatus('canceled', 'Move canceled; game updated');
+    } else if (state.pendingEventId && next.lastEventId === state.pendingEventId) {
       clearSlowTimer();
       state.pendingEventId = null;
       setStatus('idle', next.turn === next.playerSide ? 'Your move' : 'Waiting for reply…');

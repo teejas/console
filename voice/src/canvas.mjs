@@ -547,13 +547,28 @@ export class CanvasStore {
       updatedAtMs: 0,
     };
     this.initialized = false;
+    this.initListeners = new Set();
     if (initialize) this.initialize();
+  }
+
+  onInitialized(listener) {
+    if (typeof listener !== 'function') return () => {};
+    if (this.initialized) {
+      try { listener(); } catch {}
+      return () => {};
+    }
+    this.initListeners.add(listener);
+    return () => { this.initListeners.delete(listener); };
   }
 
   initialize() {
     if (this.initialized) return;
     this.initialized = true;
     this.loadFromDisk();
+    for (const listener of [...this.initListeners]) {
+      try { listener(); } catch {}
+    }
+    this.initListeners.clear();
   }
 
   loadFromDisk() {

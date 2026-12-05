@@ -737,10 +737,17 @@ test('PR 5 watcher digest mismatch stays uncertain; lost-enqueue resubmits same 
     store: new CanvasStore({ stateDir: dir }),
     stateDir: dir,
     emit: () => {},
-    sink: async item => { seenActionIds.push(item.actionId); return { ok: true }; },
+    sink: async item => {
+      seenActionIds.push(item.actionId);
+      const msg = buildCanvasSpoolMessage(item);
+      watcherLookupResult = { ok: true, found: true, canvasId: 'chess', status: 'queued', digest: computeCanvasMessageDigest('chess', msg) };
+      return { ok: true };
+    },
     lookupStatus: async () => watcherLookupResult,
   });
   t.after(() => reloaded.dispose());
+  // Wait for startup auto-resubmission (B1) to complete; identical retry returns same queued actionId without duplicate enqueue
+  for (let i = 0; i < 50 && seenActionIds.length < 2; i++) await new Promise(r => setTimeout(r, 10));
   const retried = await reloaded.submit('chess', body({ payload: move }));
   assert.equal(retried.status, 'queued');
   assert.equal(retried.actionId, first.actionId, 'resubmit reuses exact same actionId');
@@ -1047,4 +1054,106 @@ test('PR 5 edge cases: reconcilePending, watcher superseded/expired/missing/unkn
   t.after(() => actions3.dispose());
   assert.equal(actions3.listPending('chess2').length, 0, 'startup repairs already-applied receipt from canonical data');
   assert.ok(lookupCount >= 1);
+});
+
+test('PR 5 R2 B1/B3/NB1: pre-enqueue crash and watcher outage auto-resubmit via persisted payload; new gameId cancels (not applied); lost expired callback unlocks', async t => {
+  const dir = tempDir(t);
+  let clock = 200_000;
+  const now = () => clock;
+  const watcherDir = tempDir(t);
+  const watcher = new HcWatcher({
+    store: new TaskStore(watcherDir, { now }),
+    now,
+    router: { reconcile: async () => {} },
+    canvasStateLog: () => {},
+  });
+  let watcherOnline = false;
+  const sink = async item => {
+    if (!watcherOnline) throw Object.assign(new Error('ECONNREFUSED'), { code: 'ECONNREFUSED' });
+    const message = buildCanvasSpoolMessage(item);
+    watcher.enqueue({
+      kind: 'canvas_action',
+      actionId: item.actionId,
+      canvasId: item.canvasId,
+      source: 'console-canvas',
+      target: 'orch',
+      dedupeKey: `canvas:${item.canvasId}:send_to_orch`,
+      message,
+    });
+    return { ok: true };
+  };
+  const lookupStatus = async actionId => {
+    if (!watcherOnline) return { ok: false, status: 503 };
+    return watcher.lookupCanvasAction(actionId);
+  };
+
+  const store = new CanvasStore({ stateDir: dir, now });
+  const chess = store.render({
+    id: 'chess',
+    html: '<p>Board</p>',
+    data: { gameId: 'g-s5b', ply: 0, turn: 'w', playerSide: 'w' },
+    interactions: { enabled: true, allowedTypes: ['chess.move'], mode: 'single_pending' },
+  }).canvas;
+  const makeMove = (overrides = {}) => ({
+    v: 1, type: 'chess.move', instanceId: chess.instanceId, eventId: randomUUID(),
+    gameId: 'g-s5b', ply: 0, baseDataRevision: 1, from: 'e2', to: 'e4', promotion: null,
+    ...overrides,
+  });
+
+  // B1 (S5b): watcher down during submit -> returns 202 uncertain/sink_error -> watcher comes back -> background recovery auto-resubmits same actionId!
+  const events = [];
+  const actions = createCanvasActions({
+    store,
+    sink,
+    lookupStatus,
+    stateDir: dir,
+    now,
+    waitCooldownMs: 5,
+    reconcilePollMs: 20,
+    uncertainRetryMs: 40,
+    emit: e => events.push(e),
+  });
+  t.after(() => actions.dispose());
+
+  const move1 = makeMove();
+  const s5b = await actions.submit('chess', body({ payload: move1 }));
+  assert.equal(s5b.status, 'uncertain');
+  assert.equal(s5b.httpStatus, 202);
+  assert.equal(watcher.saved.spool.length, 0);
+
+  // Bring watcher online -> background timer / wait automatically resubmits the exact same actionId
+  watcherOnline = true;
+  const w1 = await actions.wait({ id: 'chess', timeoutMs: 1000 });
+  assert.equal(w1.ready, true);
+  assert.equal(w1.status, 'queued');
+  assert.equal(w1.actionId, s5b.actionId);
+  assert.equal(watcher.saved.spool.length, 1);
+  assert.ok(events.some(e => e.actionId === s5b.actionId && e.status === 'queued'));
+
+  // B3 (S6): uncorrelated ply advance does NOT falsely mark pending move 'applied'
+  store.setData({ id: 'chess', data: { gameId: 'g-s5b', ply: 2, turn: 'w', playerSide: 'w' } });
+  assert.equal(actions.listPending('chess').length, 1, 'uncorrelated higher ply keeps pending lock rather than falsely marking applied');
+
+  // B3 (S6): new gameId marks old pending move 'canceled' (NEVER 'applied') and releases lock
+  store.setData({ id: 'chess', data: { gameId: 'g-new', ply: 0, turn: 'w', playerSide: 'w' } });
+  assert.equal(actions.listPending('chess').length, 0);
+  assert.equal(events.at(-1).actionId, s5b.actionId);
+  assert.equal(events.at(-1).status, 'canceled');
+  const retryAfterNewGame = await actions.submit('chess', body({ payload: move1 }));
+  assert.equal(retryAfterNewGame.status, 'canceled');
+
+  // Drain old spool item from watcher before testing NB1
+  watcher.claim();
+  watcher.hook({ kind: 'confirm_claim', itemIds: [s5b.actionId] });
+
+  // NB1: lost expired callback reconciles cleanly via watcher expired evidence and releases lock
+  const move2 = makeMove({ gameId: 'g-new', ply: 0, baseDataRevision: 3, from: 'd2', to: 'd4' });
+  const q2 = await actions.submit('chess', body({ payload: move2 }));
+  assert.equal(q2.status, 'queued');
+  clock += ACTION_NONCE_TTL_MS + 1;
+  watcher.expireCanvas(); // Callback intentionally not wired -> lost callback
+  const rec = await actions.reconcilePending('chess');
+  assert.equal(rec[0].status, 'expired');
+  assert.equal(actions.listPending('chess').length, 0, 'expired watcher evidence releases pending lock');
+  assert.equal(events.at(-1).status, 'expired');
 });

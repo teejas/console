@@ -26,7 +26,7 @@ import {
   MAX_SET_DATA_BYTES,
   validateManifest,
 } from '../src/canvas.mjs';
-import { parseCanvasArgs, runCanvasCli, verifyCanvasWaitDeliveryPath } from '../bin/canvas.mjs';
+import { candidateClaudeSettingsPaths, extractCommandEnvVar, parseCanvasArgs, runCanvasCli, verifyCanvasWaitDeliveryPath } from '../bin/canvas.mjs';
 
 function makeTempStateDir(t) {
   const dir = mkdtempSync(path.join(tmpdir(), 'console-canvas-test-'));
@@ -1324,4 +1324,74 @@ test('canvas CLI supports wait with delivery-path checks, CAS set-data flags, an
   assert.throws(() => parseCanvasArgs(['wait', 'chess', '--unknown']));
   assert.throws(() => parseCanvasArgs(['set-data', 'chess', 'd.json', '--unknown']));
   assert.throws(() => parseCanvasArgs(['render', 'chess', '-', '--data', '-']));
+
+  // B2: project-settings layout without ORCH_WATCH_HEARTBEAT_PATH or CLAUDE_SETTINGS_PATH in env
+  const fakeHome = makeTempStateDir(t);
+  const projectRoot = makeTempStateDir(t);
+  const projectSubdir = path.join(projectRoot, 'nested', 'work');
+  const projectClaudeDir = path.join(projectRoot, '.claude');
+  const defaultWatcherDir = path.join(fakeHome, '.local', 'state', 'console-orch');
+  const { mkdirSync } = await import('node:fs');
+  mkdirSync(projectSubdir, { recursive: true });
+  mkdirSync(projectClaudeDir, { recursive: true });
+  mkdirSync(defaultWatcherDir, { recursive: true, mode: 0o700 });
+  writeFileSync(path.join(defaultWatcherDir, 'hook-token'), 'default-watcher-token-123456\n', { mode: 0o600 });
+  const projectHb = path.join(defaultWatcherDir, 'watcher-heartbeat.json');
+  writeFileSync(projectHb, JSON.stringify({ updated_at_ms: Date.now() }), { mode: 0o600 });
+  writeFileSync(path.join(projectClaudeDir, 'settings.json'), JSON.stringify({
+    hooks: {
+      PostToolUse: [{
+        hooks: [{
+          type: 'command',
+          command: 'ORCH_WATCH_HEARTBEAT_PATH=~/.local/state/console-orch/watcher-heartbeat.json sh /opt/console/voice/hooks/inject-voice-inbox.sh',
+        }],
+      }],
+    },
+  }), { mode: 0o600 });
+
+  assert.equal(
+    extractCommandEnvVar('ORCH_WATCH_HEARTBEAT_PATH=~/.local/state/console-orch/watcher-heartbeat.json sh hook.sh', 'ORCH_WATCH_HEARTBEAT_PATH', fakeHome),
+    projectHb,
+  );
+  assert.ok(candidateClaudeSettingsPaths({ env: {}, cwd: projectSubdir, homeDir: fakeHome }).includes(path.join(projectClaudeDir, 'settings.json')));
+
+  // Neither ORCH_WATCH_HEARTBEAT_PATH nor CLAUDE_SETTINGS_PATH is set in env!
+  const deployedVerify = await verifyCanvasWaitDeliveryPath({
+    env: { HC_TERMINAL_ID: 't9', HOME: fakeHome },
+    cwd: projectSubdir,
+    homeDir: fakeHome,
+    execImpl: goodExec,
+    interactiveImpl: async () => 1234,
+  });
+  assert.deepEqual(deployedVerify, { ok: true });
+
+  // Also works via settings.local.json with default watcher-heartbeat.json (no inline env var in hook command)
+  const localProject = makeTempStateDir(t);
+  mkdirSync(path.join(localProject, '.claude'), { recursive: true });
+  writeFileSync(path.join(localProject, '.claude', 'settings.local.json'), JSON.stringify({
+    hooks: { PostToolUse: [{ hooks: [{ type: 'command', command: 'sh /opt/console/voice/hooks/inject-voice-inbox.sh' }] }] },
+  }), { mode: 0o600 });
+  const localVerify = await verifyCanvasWaitDeliveryPath({
+    env: { HC_TERMINAL_ID: 't9', HOME: fakeHome },
+    cwd: localProject,
+    homeDir: fakeHome,
+    execImpl: goodExec,
+    interactiveImpl: async () => 1234,
+  });
+  assert.deepEqual(localVerify, { ok: true });
+
+  // Full CLI wait succeeds with NO injected ORCH_WATCH_HEARTBEAT_PATH / CLAUDE_SETTINGS_PATH
+  let waitOut = '', waitErr = '';
+  const deployedWaitCode = await runCanvasCli({
+    argv: ['wait', 'chess', '--timeout', '0.1', '--instance-id', instanceId, '--game-id', 'g-cli'],
+    env: { PORT: String(port), VOICE_STATE_DIR: stateDir, HC_TERMINAL_ID: 't9', HOME: fakeHome },
+    cwd: projectSubdir,
+    homeDir: fakeHome,
+    stdout: { write: s => { waitOut += s; } },
+    stderr: { write: s => { waitErr += s; } },
+    execImpl: goodExec,
+    interactiveImpl: async () => 1234,
+  });
+  assert.equal(deployedWaitCode, 0, waitErr);
+  assert.equal(JSON.parse(waitOut).status, 'timeout');
 });

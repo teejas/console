@@ -4,6 +4,7 @@ import { CANVAS_ID_RE } from '../../voice/src/canvas.mjs';
 
 export const CANVAS_TTL_MS = 1_800_000;
 export const MAX_CANVAS_TTL_MS = 3_600_000;
+export const CANVAS_EXPIRED_RETENTION_MS = 3_600_000;
 export const MAX_CANVAS_PENDING = 20;
 export const MAX_CANVAS_SEEN = 2000;
 export const CANVAS_SEEN_STATUSES = new Set(['queued', 'delivered', 'superseded', 'expired']);
@@ -131,6 +132,20 @@ export function normalizeSpoolState(saved, { now = Date.now(), log = (_event) =>
   } else {
     delete next.canvasReplayStateInvalid;
     next.canvasSeenIds = next.canvasSeenIds.filter(entry => entry.expiresAtMs > now);
+    if (Array.isArray(next.canvasExpiredIds)) {
+      const seenExpired = new Set();
+      next.canvasExpiredIds = next.canvasExpiredIds.filter(entry =>
+        entry && typeof entry.actionId === 'string' && CANVAS_ACTION_ID_RE.test(entry.actionId)
+        && typeof entry.canvasId === 'string' && CANVAS_ID_RE.test(entry.canvasId)
+        && typeof entry.digest === 'string' && SHA256_HEX_RE.test(entry.digest)
+        && Number.isSafeInteger(entry.expiredAtMs) && entry.expiredAtMs >= 0
+        && Number.isSafeInteger(entry.retainUntilMs) && entry.retainUntilMs > now
+        && !seenExpired.has(entry.actionId) && (seenExpired.add(entry.actionId), true)
+      ).slice(-MAX_CANVAS_SEEN);
+      if (next.canvasExpiredIds.length === 0) delete next.canvasExpiredIds;
+    } else {
+      delete next.canvasExpiredIds;
+    }
   }
   if (dropped) diagnostic('canvas.spool_item_dropped');
   return next;
@@ -140,6 +155,24 @@ export function normalizeSpoolState(saved, { now = Date.now(), log = (_event) =>
 export function pruneCanvasState(draft, now) {
   const expired = draft.spool.filter(item => spoolKind(item) === 'canvas_action' && item.expiresAtMs <= now);
   draft.spool = draft.spool.filter(item => spoolKind(item) !== 'canvas_action' || item.expiresAtMs > now);
-  if (!draft.canvasReplayStateInvalid) draft.canvasSeenIds = draft.canvasSeenIds.filter(entry => entry.expiresAtMs > now);
+  if (!draft.canvasReplayStateInvalid) {
+    draft.canvasSeenIds = draft.canvasSeenIds.filter(entry => entry.expiresAtMs > now);
+    const retainedExpired = Array.isArray(draft.canvasExpiredIds)
+      ? draft.canvasExpiredIds.filter(entry => entry.retainUntilMs > now) : [];
+    for (const item of expired) {
+      const existingIdx = retainedExpired.findIndex(entry => entry.actionId === item.actionId);
+      const record = {
+        actionId: item.actionId,
+        canvasId: item.canvasId,
+        digest: canvasMessageDigest(item.canvasId, item.message),
+        expiredAtMs: now,
+        retainUntilMs: now + CANVAS_EXPIRED_RETENTION_MS,
+      };
+      if (existingIdx >= 0) retainedExpired[existingIdx] = record;
+      else retainedExpired.push(record);
+    }
+    if (retainedExpired.length > 0) draft.canvasExpiredIds = retainedExpired.slice(-MAX_CANVAS_SEEN);
+    else delete draft.canvasExpiredIds;
+  }
   return expired.map(item => ({ item, status: 'expired' }));
 }

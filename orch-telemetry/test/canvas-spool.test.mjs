@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { HcWatcher } from '../src/hc-watcher.mjs';
 import { createWatcherServer } from '../src/http-server.mjs';
 import { TaskStore } from '../src/task-store.mjs';
-import { CANVAS_TTL_MS, MAX_CANVAS_SEEN, canvasMessageDigest, validCallbackUrl } from '../src/canvas-spool.mjs';
+import { CANVAS_EXPIRED_RETENTION_MS, CANVAS_TTL_MS, MAX_CANVAS_SEEN, canvasMessageDigest, validCallbackUrl } from '../src/canvas-spool.mjs';
 import { writePrivateJson } from '../../voice/src/private-state.ts';
 import { queueReceipt, drainReceipts } from '../src/report-queue.mjs';
 
@@ -377,9 +377,17 @@ test('persisted canvas action status evidence survives restart and serves token-
   assert.equal(f.watcher.lookupCanvasAction(second.actionId).status, 'superseded');
   assert.equal(f.watcher.lookupCanvasAction(third.actionId).status, 'queued');
 
-  // Expiry boundary prunes seen evidence and lookup reports found:false
+  // Expiry boundary prunes canvasSeenIds while retaining bounded expired evidence across restart for lost-callback reconciliation
   f.advance(CANVAS_TTL_MS);
   assert.equal(f.watcher.lookupCanvasAction(second.actionId).found, false);
+  const expiredLookup = f.watcher.lookupCanvasAction(third.actionId);
+  assert.equal(expiredLookup.found, true);
+  assert.equal(expiredLookup.status, 'expired');
+  assert.equal(expiredLookup.canvasId, 'chess');
+  assert.equal(expiredLookup.digest, canvasMessageDigest(third.canvasId, third.message));
+  f.restart();
+  assert.equal(f.watcher.lookupCanvasAction(third.actionId).status, 'expired');
+  f.advance(CANVAS_EXPIRED_RETENTION_MS);
   assert.equal(f.watcher.lookupCanvasAction(third.actionId).found, false);
 
   // Malformed status evidence triggers replay quarantine and read lookup fails closed with 503

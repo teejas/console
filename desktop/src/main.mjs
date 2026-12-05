@@ -620,7 +620,7 @@ if (!app.requestSingleInstanceLock()) {
     canvasClient = createCanvasClient({
       origin: config.allowedOrigin,
       fetchImpl: (...args) => voiceSession.fetch(...args),
-      onSnapshot: list => canvasManager.applySnapshot(list),
+      onSnapshot: (list, statuses) => canvasManager.applySnapshot(list, statuses),
       getOpenCanvases: () => canvasManager.getOpenCanvases(),
       onRender: (canvas, evicted) => canvasManager.applyRender(canvas, evicted),
       onSetData: payload => canvasManager.applySetData(payload),

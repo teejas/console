@@ -3896,6 +3896,19 @@ test('PR 5 desktop interaction checks mounted htmlRevision, propagates uncertain
   // Terminal resolved action-status clears cached pendingActionStatus
   fx.manager.applyActionStatus({ canvasId: 'chess', instanceId: INSTANCE_A, eventId: INSTANCE_B, status: 'applied' });
   assert.equal(fx.manager.getActionStatus('chess'), null);
+  // NB2: applySnapshot with authoritative empty actionStatuses clears stale cached 'queued' after missed SSE
+  fx.manager.applyActionStatus({ canvasId: 'chess', instanceId: INSTANCE_A, actionId: `ca_${INSTANCE_A}`, eventId: INSTANCE_B, status: 'queued' });
+  assert.equal(fx.manager.getActionStatus('chess')?.status, 'queued');
+  fx.manager.applySnapshot([identifiedRecord({
+    id: 'chess', instanceId: INSTANCE_A, revision: 4, htmlRevision: 2, dataRevision: 2,
+    title: 'Chess', html: '<p>Chess</p>', pinned: false, data: { gameId: 'g1', ply: 2, lastEventId: INSTANCE_B },
+    interactions: { enabled: true, allowedTypes: ['chess.move'], mode: 'single_pending' },
+  })], []);
+  assert.equal(fx.manager.getActionStatus('chess'), null, 'snapshot without pending status clears stale queued cache');
+  // Correlated set-data also clears cached pendingActionStatus
+  fx.manager.applyActionStatus({ canvasId: 'chess', instanceId: INSTANCE_A, actionId: `ca_${INSTANCE_A}`, eventId: INSTANCE_B, status: 'queued' });
+  fx.manager.applySetData({ id: 'chess', instanceId: INSTANCE_A, dataRevision: 3, revision: 5, data: { gameId: 'g1', ply: 3, lastEventId: INSTANCE_B } });
+  assert.equal(fx.manager.getActionStatus('chess'), null, 'correlated set-data clears cached actionStatus');
   // Preload submitInteraction sanitizes meta and maps invoke rejection to uncertain
   let preloadMeta = null;
   let bridge = null;

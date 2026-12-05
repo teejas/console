@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { fork } from 'node:child_process';
 import http from 'node:http';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -7,9 +8,7 @@ import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { _electron as electron, chromium } from 'playwright';
-import { authorizeClientRequest } from '../../voice/src/auth.ts';
-import { CanvasStore, canvasTokenPath, createCanvasHandler, ensureCanvasToken } from '../../voice/src/canvas.mjs';
-import { createWatcherSpoolAdapter } from '../../voice/src/canvas-actions.mjs';
+import { canvasTokenPath, ensureCanvasToken } from '../../voice/src/canvas.mjs';
 import { watcherHookContext } from '../../voice/src/orch-watch.mjs';
 import { runCanvasCli } from '../../voice/bin/canvas.mjs';
 import {
@@ -28,23 +27,31 @@ import { CANVAS_FRAME_CSP, CANVAS_HOST_CSP } from '../src/canvas-security.mjs';
 const require = createRequire(import.meta.url);
 const root = mkdtempSync(path.join(tmpdir(), 'console-canvas-e2e-'));
 const stateDir = path.join(root, 'voice-state'), userData = path.join(root, 'electron-state'), watcherDir = path.join(root, 'watcher-state');
+const fakeHome = path.join(root, 'fake-home'), projectDir = path.join(root, 'orch-project');
 mkdirSync(stateDir, { mode: 0o700 }); mkdirSync(userData, { mode: 0o700 }); mkdirSync(watcherDir, { mode: 0o700 });
+mkdirSync(fakeHome, { mode: 0o700 }); mkdirSync(path.join(projectDir, '.claude'), { recursive: true, mode: 0o700 });
 const watcherToken = 'e2e-fixture-watcher-hook-token-987654';
 writeFileSync(path.join(watcherDir, 'hook-token'), `${watcherToken}\n`, { mode: 0o600 });
-const heartbeatPath = path.join(watcherDir, 'heartbeat');
-writeFileSync(heartbeatPath, 'ok\n', { mode: 0o600 });
-const settingsPath = path.join(root, 'claude-settings.json');
-writeFileSync(settingsPath, JSON.stringify({
-  hooks: { PostToolUse: [{ hooks: [{ type: 'command', command: 'node voice/hooks/inject-voice-inbox.mjs' }] }] },
+const heartbeatPath = path.join(watcherDir, 'watcher-heartbeat.json');
+writeFileSync(heartbeatPath, JSON.stringify({ updated_at_ms: Date.now() }), { mode: 0o600 });
+// Deployed project-settings layout: PostToolUse hook lives in <project>/.claude/settings.json
+// with ORCH_WATCH_HEARTBEAT_PATH set inline on the hook command (NOT in session env!).
+writeFileSync(path.join(projectDir, '.claude', 'settings.json'), JSON.stringify({
+  hooks: {
+    PostToolUse: [{
+      hooks: [{
+        type: 'command',
+        command: `ORCH_WATCH_HEARTBEAT_PATH=${heartbeatPath} sh /opt/console/voice/hooks/inject-voice-inbox.sh`,
+      }],
+    }],
+  },
 }), { mode: 0o600 });
 
 const token = ensureCanvasToken(stateDir);
-const streams = new Set();
 const spoolItems = [];
-let application, server, watcherServer, sandboxServer, browser;
-let store, handler, watcher, watcherPort;
-let killServerAfterNextEnqueue = false;
-let killedAfterEnqueuePromise = null;
+let application, voiceChild, watcherServer, sandboxServer, browser;
+let watcher, watcherPort;
+let sigkillWaiter = null;
 const until = async (check, description) => {
   const deadline = Date.now() + 10_000;
   while (Date.now() < deadline) {
@@ -60,46 +67,76 @@ const post = async (route, body) => {
   assert.equal(response.status, 200);
   return response.json();
 };
+const getCanvas = async id => {
+  const response = await fetch('http://127.0.0.1:4799/internal/canvas', {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  assert.equal(response.status, 200);
+  const payload = await response.json();
+  return payload.canvases.find(c => c.id === id) ?? null;
+};
 
-async function stopVoiceServer() {
-  handler?.closeAllStreams();
-  handler = null;
-  if (server) {
-    server.closeAllConnections();
-    if (server.listening) await new Promise(resolve => server.close(resolve));
-    server = null;
-  }
+async function stopVoiceServer({ signal = 'SIGTERM' } = {}) {
+  const child = voiceChild;
+  voiceChild = null;
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  await new Promise(resolve => {
+    child.once('exit', resolve);
+    child.kill(signal);
+  });
 }
 
 async function startVoiceServer() {
-  store = new CanvasStore({ stateDir });
-  const baseAdapter = createWatcherSpoolAdapter({ watcherPort, watcherStateDir: watcherDir, callbackPort: 4799 });
-  const actionSink = async item => {
-    const res = await baseAdapter(item);
-    if (res?.ok === true && killServerAfterNextEnqueue) {
-      killServerAfterNextEnqueue = false;
-      // Simulate voice server crash right after watcher persisted the enqueue, BEFORE HTTP response!
-      killedAfterEnqueuePromise = stopVoiceServer();
-      await killedAfterEnqueuePromise;
-      throw new Error('voice_server_killed_midflight');
+  const child = fork(fileURLToPath(new URL('./canvas-voice-fixture.mjs', import.meta.url)), [], {
+    env: {
+      ...process.env,
+      PORT: '4799',
+      VOICE_STATE_DIR: stateDir,
+      ORCH_WATCH_PORT: String(watcherPort),
+      ORCH_WATCH_STATE_DIR: watcherDir,
+    },
+    stdio: ['ignore', 'inherit', 'inherit', 'ipc'],
+  });
+  voiceChild = child;
+  await new Promise((resolve, reject) => {
+    const onMessage = msg => {
+      if (msg?.type === 'listening') {
+        child.off('message', onMessage);
+        child.off('exit', onExit);
+        resolve();
+      }
+    };
+    const onExit = (code, sig) => {
+      child.off('message', onMessage);
+      reject(new Error(`Voice fixture exited early: code=${code} sig=${sig}`));
+    };
+    child.on('message', onMessage);
+    child.once('exit', onExit);
+  });
+  child.on('message', msg => {
+    if (msg?.type === 'ready-for-sigkill' && sigkillWaiter) {
+      const fn = sigkillWaiter;
+      sigkillWaiter = null;
+      fn(msg);
     }
-    return res;
-  };
-  actionSink.lookupStatus = baseAdapter.lookupStatus;
-  handler = createCanvasHandler({
-    store,
-    canvasToken: token,
-    heartbeatMs: 0,
-    waitCooldownMs: 25,
-    actionSink,
-    authorizeClient: req => authorizeClientRequest(req, { port: 4799, allowTailscale: false }),
   });
-  server = http.createServer((req, res) => {
-    const pathname = new URL(req.url, 'http://127.0.0.1:4799').pathname;
-    if (pathname === '/api/canvas/events') { streams.add(res); res.once('close', () => streams.delete(res)); }
-    void handler.handleRequest(req, res, pathname).then(handled => { if (!handled) { res.writeHead(404); res.end(); } });
+}
+
+async function armVoiceFault(mode) {
+  await new Promise((resolve, reject) => {
+    const onMsg = msg => {
+      if (msg?.type === 'fault-armed' && msg.mode === mode) {
+        voiceChild.off('message', onMsg);
+        resolve();
+      }
+    };
+    voiceChild.on('message', onMsg);
+    voiceChild.send({ type: 'set-fault', mode }, err => { if (err) reject(err); });
   });
-  await new Promise((resolve, reject) => { server.once('error', reject); server.listen(4799, '127.0.0.1', resolve); });
+}
+
+function waitForSigkillPoint() {
+  return new Promise(resolve => { sigkillWaiter = resolve; });
 }
 
 try {
@@ -150,7 +187,13 @@ try {
   // Hidden fixture window: dispatch a DOM click through the actual toolbar/preload/IPC path.
   await host.getByRole('button', { name: 'Close Live', exact: true }).dispatchEvent('click');
   await until(async () => (await host.locator('iframe').count()) === 0, 'local dismissal');
-  for (const stream of streams) stream.end();
+  await new Promise((resolve, reject) => {
+    const onMsg = msg => {
+      if (msg?.type === 'streams-dropped') { voiceChild.off('message', onMsg); resolve(); }
+    };
+    voiceChild.on('message', onMsg);
+    voiceChild.send({ type: 'drop-streams' }, err => { if (err) reject(err); });
+  });
   await until(() => application.evaluate(() => globalThis.canvasFixture.snapshots >= 2), 'reconnect snapshot');
   assert.equal(await host.locator('iframe').count(), 0, 'snapshot preserves dismissal');
   await post('set-data', { id: 'live', data: { message: 'Still dismissed' } });
@@ -354,22 +397,30 @@ try {
   if (pr4Claimed.length) watcher.hook({ kind: 'confirm_claim', itemIds: pr4Claimed.map(i => i.actionId) });
   await post('close', { id: 'chess-game' });
 
-  // PR 5: Reliable game loop (attached full loop -> midflight detach -> kill/restart voice server mid-flight)
-  const agentEnv = {
+  // PR 5: Reliable game loop (attached full loop -> midflight detach -> real SIGKILL after enqueue -> real SIGKILL before enqueue)
+  // Notice: agentCliEnv intentionally omits ORCH_WATCH_HEARTBEAT_PATH and CLAUDE_SETTINGS_PATH!
+  // canvas wait discovers <projectDir>/.claude/settings.json from cwd and parses ORCH_WATCH_HEARTBEAT_PATH from the hook command (B2).
+  const agentCliEnv = {
     PORT: '4799',
     VOICE_STATE_DIR: stateDir,
     HC_TERMINAL_ID: 't9',
-    ORCH_WATCH_HEARTBEAT_PATH: heartbeatPath,
+    HOME: fakeHome,
     ORCH_WATCH_STATE_DIR: watcherDir,
     ORCH_WATCH_PORT: String(watcherPort),
-    CLAUDE_SETTINGS_PATH: settingsPath,
+  };
+  // Hook process env simulates Claude Code executing the PostToolUse hook command (which sets ORCH_WATCH_HEARTBEAT_PATH inline)
+  const agentHookEnv = {
+    ...agentCliEnv,
+    ORCH_WATCH_HEARTBEAT_PATH: heartbeatPath,
   };
   const agentExec = async () => ({ stdout: JSON.stringify({ address: 't9', state: 'live', status: { app: 'claude-code' } }) });
   const runAgentCli = async argv => {
     let out = '', err = '';
     const code = await runCanvasCli({
       argv,
-      env: agentEnv,
+      env: agentCliEnv,
+      cwd: projectDir,
+      homeDir: fakeHome,
       stdout: { write: s => { out += s; } },
       stderr: { write: s => { err += s; } },
       execImpl: agentExec,
@@ -401,7 +452,7 @@ try {
   await loopAttachedFrame.locator('button[data-square="e2"]').waitFor({ state: 'visible' });
   await until(async () => ((await loopAttachedFrame.locator('#status').textContent()) || '') === 'Your move', 'initial chess-loop board ready');
 
-  // Scenario A: Attached full loop e2->e4 -> receipt -> wait -> hook claim/confirm -> legal reply CAS set-data -> SSE
+  // Scenario A: Attached full loop e2->e4 -> receipt -> wait (deployed project settings, no injected env vars) -> hook claim/confirm -> legal reply CAS set-data -> SSE
   const t0 = performance.now();
   await loopAttachedFrame.locator('button[data-square="e2"]').dispatchEvent('click');
   await loopAttachedFrame.locator('button[data-square="e4"]').dispatchEvent('click');
@@ -421,7 +472,7 @@ try {
   // Real PostToolUse hook claims & confirms from watcher
   const hook1 = await watcherHookContext({
     input: { hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: { command: 'canvas wait chess-loop --timeout 5' } },
-    env: agentEnv,
+    env: agentHookEnv,
   });
   const parsedMove1 = parseUntrustedMoveFromHook(hook1);
   assert.equal(parsedMove1.actionId, wait1Json.actionId);
@@ -431,7 +482,7 @@ try {
   const tHookMs = Math.round(performance.now() - t0);
 
   // Validate move legality + choose legal reply + commit via CAS set-data (also verify stale CAS fails 409)
-  const currentRecord1 = store.get('chess-loop');
+  const currentRecord1 = await getCanvas('chess-loop');
   const step1 = validateAndApplyChessMove(currentRecord1.data, parsedMove1.payload, { actionId: parsedMove1.actionId });
   assert.equal(step1.ok, true);
   const reply1 = chooseLegalReplyMove(step1.nextData);
@@ -472,12 +523,12 @@ try {
   assert.equal(wait2Json.ready, true);
   const hook2 = await watcherHookContext({
     input: { hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: { command: 'canvas wait chess-loop --timeout 5' } },
-    env: agentEnv,
+    env: agentHookEnv,
   });
   const parsedMove2 = parseUntrustedMoveFromHook(hook2);
   assert.equal(parsedMove2.payload.from, 'd2');
   assert.equal(parsedMove2.payload.to, 'd4');
-  const currentRecord2 = store.get('chess-loop');
+  const currentRecord2 = await getCanvas('chess-loop');
   const step2 = validateAndApplyChessMove(currentRecord2.data, parsedMove2.payload, { actionId: parsedMove2.actionId });
   assert.equal(step2.ok, true);
   const reply2 = chooseLegalReplyMove(step2.nextData);
@@ -488,33 +539,37 @@ try {
   await until(async () => ((await loopDetachedFrame.locator('#moves').textContent()) || '').includes('e2e4 e7e5 d2d4 d7d5'), 'SSE updated detached owner board after midflight detach');
   await until(async () => ((await loopDetachedFrame.locator('#status').textContent()) || '') === 'Your move', 'detached board unlocked after reply');
 
-  // Scenario C: Kill & restart voice server mid-flight between watcher enqueue and HTTP response (g1->f3)
-  const spoolCountBeforeKill = spoolItems.length;
-  killServerAfterNextEnqueue = true;
+  // Scenario C1: Real SIGKILL of voice child process AFTER watcher persisted enqueue, BEFORE HTTP response (g1->f3)
+  const spoolCountBeforeKill1 = spoolItems.length;
+  await armVoiceFault('kill_after_enqueue');
+  const sigkillPoint1 = waitForSigkillPoint();
   await loopDetachedFrame.locator('button[data-square="g1"]').dispatchEvent('click');
   await loopDetachedFrame.locator('button[data-square="f3"]').dispatchEvent('click');
-  await until(() => spoolItems.length === spoolCountBeforeKill + 1 && server === null, 'voice server killed right after watcher persisted enqueue');
-  await until(async () => ((await loopDetachedFrame.locator('#status').textContent()) || '') === 'Checking move status…', 'detached frame shows honest uncertain/pending state after mid-flight server crash');
+  const killInfo1 = await sigkillPoint1;
+  assert.equal(killInfo1.stage, 'after_enqueue');
+  await stopVoiceServer({ signal: 'SIGKILL' });
+  assert.equal(spoolItems.length, spoolCountBeforeKill1 + 1, 'watcher persisted enqueue before SIGKILL');
+  await until(async () => ((await loopDetachedFrame.locator('#status').textContent()) || '') === 'Checking move status…', 'detached frame shows honest uncertain/pending state after after-enqueue SIGKILL');
   assert.equal(await loopDetachedFrame.locator('button[data-square="b1"]').isDisabled(), true, 'board stays locked in uncertain state');
 
-  // Restart voice server on 127.0.0.1:4799 from same stateDir -> SSE reconnects & reconciles receipt with watcher!
+  // Restart fresh voice child process on 127.0.0.1:4799 from same stateDir -> startup & SSE reconnect reconcile receipt with watcher!
   await startVoiceServer();
-  await until(async () => ((await loopDetachedFrame.locator('#status').textContent()) || '') === 'Move queued', 'restarted server reconciles persisted receipt with watcher to Move queued');
-  assert.equal(spoolItems.length, spoolCountBeforeKill + 1, 'exactly one spool item enqueued across server kill/restart');
+  await until(async () => ((await loopDetachedFrame.locator('#status').textContent()) || '') === 'Move queued', 'restarted child server reconciles persisted receipt with watcher to Move queued');
+  assert.equal(spoolItems.length, spoolCountBeforeKill1 + 1, 'exactly one spool item enqueued across after-enqueue SIGKILL/restart');
 
   const wait3 = await runAgentCli(['wait', 'chess-loop', '--timeout', '5', '--instance-id', loopInstanceId, '--game-id', 'pr5-game-1']);
   assert.equal(wait3.code, 0, wait3.err);
   const wait3Json = JSON.parse(wait3.out);
   assert.equal(wait3Json.ready, true);
-  assert.equal(wait3Json.actionId, spoolItems.at(-1).actionId);
+  assert.equal(wait3Json.actionId, killInfo1.actionId);
   const hook3 = await watcherHookContext({
     input: { hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: { command: 'canvas wait chess-loop --timeout 5' } },
-    env: agentEnv,
+    env: agentHookEnv,
   });
   const parsedMove3 = parseUntrustedMoveFromHook(hook3);
   assert.equal(parsedMove3.payload.from, 'g1');
   assert.equal(parsedMove3.payload.to, 'f3');
-  const currentRecord3 = store.get('chess-loop');
+  const currentRecord3 = await getCanvas('chess-loop');
   const step3 = validateAndApplyChessMove(currentRecord3.data, parsedMove3.payload, { actionId: parsedMove3.actionId });
   assert.equal(step3.ok, true);
   const reply3 = chooseLegalReplyMove(step3.nextData);
@@ -522,9 +577,51 @@ try {
   writeFileSync(agentDataFile, JSON.stringify(afterReply3.nextData));
   const cas3 = await runAgentCli(['set-data', 'chess-loop', agentDataFile, '--expected-data-revision', String(currentRecord3.dataRevision), '--instance-id', loopInstanceId]);
   assert.equal(cas3.code, 0, cas3.err);
-  await until(async () => ((await loopDetachedFrame.locator('#moves').textContent()) || '').includes('g1f3'), 'SSE applied exactly one move after mid-flight server kill/restart');
+  await until(async () => ((await loopDetachedFrame.locator('#moves').textContent()) || '').includes('g1f3'), 'SSE applied exactly one move after after-enqueue SIGKILL/restart');
   await until(async () => ((await loopDetachedFrame.locator('#status').textContent()) || '') === 'Your move', 'board ready after crash-recovered move');
-  assert.equal(store.get('chess-loop').data.ply, 6, 'exactly 3 human moves + 3 replies applied');
+
+  // Scenario C2 (B1 / S2): Real SIGKILL of voice child process BEFORE watcher received enqueue (b1->c3)
+  // Proves persisted payload auto-resubmits the exact same actionId on restart so user is NEVER stuck on 'Checking move status…'!
+  const spoolCountBeforeKill2 = spoolItems.length;
+  await armVoiceFault('kill_before_enqueue');
+  const sigkillPoint2 = waitForSigkillPoint();
+  await loopDetachedFrame.locator('button[data-square="b1"]').dispatchEvent('click');
+  await loopDetachedFrame.locator('button[data-square="c3"]').dispatchEvent('click');
+  const killInfo2 = await sigkillPoint2;
+  assert.equal(killInfo2.stage, 'before_enqueue');
+  await stopVoiceServer({ signal: 'SIGKILL' });
+  assert.equal(spoolItems.length, spoolCountBeforeKill2, 'watcher has NOT received move before SIGKILL');
+  await until(async () => ((await loopDetachedFrame.locator('#status').textContent()) || '') === 'Checking move status…', 'detached frame shows honest uncertain state after before-enqueue SIGKILL');
+
+  // Restart fresh voice child process -> startup auto-resubmits persisted receipt with exact same actionId!
+  await startVoiceServer();
+  await until(() => spoolItems.length === spoolCountBeforeKill2 + 1, 'restarted child server auto-resubmitted persisted move to watcher');
+  assert.equal(spoolItems.at(-1).actionId, killInfo2.actionId, 'auto-resubmit preserved exact same actionId');
+  await until(async () => ((await loopDetachedFrame.locator('#status').textContent()) || '') === 'Move queued', 'detached frame healed from Checking move status… to Move queued');
+
+  const wait4 = await runAgentCli(['wait', 'chess-loop', '--timeout', '5', '--instance-id', loopInstanceId, '--game-id', 'pr5-game-1']);
+  assert.equal(wait4.code, 0, wait4.err);
+  const wait4Json = JSON.parse(wait4.out);
+  assert.equal(wait4Json.ready, true);
+  assert.equal(wait4Json.actionId, killInfo2.actionId);
+  const hook4 = await watcherHookContext({
+    input: { hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: { command: 'canvas wait chess-loop --timeout 5' } },
+    env: agentHookEnv,
+  });
+  const parsedMove4 = parseUntrustedMoveFromHook(hook4);
+  assert.equal(parsedMove4.payload.from, 'b1');
+  assert.equal(parsedMove4.payload.to, 'c3');
+  const currentRecord4 = await getCanvas('chess-loop');
+  const step4 = validateAndApplyChessMove(currentRecord4.data, parsedMove4.payload, { actionId: parsedMove4.actionId });
+  assert.equal(step4.ok, true);
+  const reply4 = chooseLegalReplyMove(step4.nextData);
+  const afterReply4 = validateAndApplyChessMove(step4.nextData, { ...reply4, gameId: 'pr5-game-1', ply: step4.nextData.ply });
+  writeFileSync(agentDataFile, JSON.stringify(afterReply4.nextData));
+  const cas4 = await runAgentCli(['set-data', 'chess-loop', agentDataFile, '--expected-data-revision', String(currentRecord4.dataRevision), '--instance-id', loopInstanceId]);
+  assert.equal(cas4.code, 0, cas4.err);
+  await until(async () => ((await loopDetachedFrame.locator('#moves').textContent()) || '').includes('b1c3'), 'SSE applied auto-resubmitted move after before-enqueue SIGKILL/restart');
+  await until(async () => ((await loopDetachedFrame.locator('#status').textContent()) || '') === 'Your move', 'board ready after before-enqueue SIGKILL recovery');
+  assert.equal((await getCanvas('chess-loop')).data.ply, 8, 'exactly 4 human moves + 4 replies applied');
 
   // PR 3: Relaunch against the same server records + saved detached geometry opens zero canvases
   await application.close();

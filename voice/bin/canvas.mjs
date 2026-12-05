@@ -30,6 +30,11 @@ const USAGE = `Usage:
   canvas close <id>
   canvas navigate <id> <page>
   canvas list
+
+Notes:
+  To cancel an unresolved move on an interactive canvas, commit canonical data via
+  set-data --expected-data-revision <N> --instance-id <uuid> with canceledEventId,
+  canceledActionId, rejectedEventId, or a new gameId.
 `;
 
 function parseFlagValue(rest, index, flag) {
@@ -43,22 +48,63 @@ function parseFlagValue(rest, index, flag) {
   return { value, nextIndex: index };
 }
 
-function hasPostToolUseCanvasHook(settings) {
+function expandHomePath(value, homeDir) {
+  if (typeof value !== 'string' || !value) return value;
+  if (value === '~') return homeDir;
+  if (value.startsWith('~/')) return path.join(homeDir, value.slice(2));
+  if (value.startsWith('$HOME/')) return path.join(homeDir, value.slice(6));
+  if (value.startsWith('${HOME}/')) return path.join(homeDir, value.slice(8));
+  return value;
+}
+
+export function extractCommandEnvVar(command, name, homeDir = os.homedir()) {
+  if (typeof command !== 'string' || !command) return null;
+  const re = new RegExp(`(?:^|[\\s;|&])${name}=(?:'([^']*)'|"([^"]*)"|([^\\s;|&]+))`);
+  const match = re.exec(command);
+  if (!match) return null;
+  const raw = match[1] ?? match[2] ?? match[3] ?? '';
+  return raw ? expandHomePath(raw, homeDir) : null;
+}
+
+function findPostToolUseCanvasHookCommand(settings) {
   const entries = settings?.hooks?.PostToolUse;
-  if (!Array.isArray(entries)) return false;
+  if (!Array.isArray(entries)) return null;
   for (const entry of entries) {
     const list = Array.isArray(entry?.hooks) ? entry.hooks : [entry];
     for (const hook of list) {
       if (typeof hook?.command === 'string' && hook.command.includes('inject-voice-inbox')) {
-        return true;
+        return hook.command;
       }
     }
   }
-  return false;
+  return null;
+}
+
+export function candidateClaudeSettingsPaths({ env = process.env, cwd = process.cwd(), homeDir = env.HOME || os.homedir() } = {}) {
+  if (env.CLAUDE_SETTINGS_PATH) return [env.CLAUDE_SETTINGS_PATH];
+  const out = [];
+  const seen = new Set();
+  const add = filePath => {
+    const resolved = path.resolve(filePath);
+    if (!seen.has(resolved)) { seen.add(resolved); out.push(resolved); }
+  };
+  let dir = path.resolve(cwd);
+  for (let depth = 0; depth < 32; depth++) {
+    add(path.join(dir, '.claude', 'settings.local.json'));
+    add(path.join(dir, '.claude', 'settings.json'));
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  add(path.join(homeDir, '.claude', 'settings.local.json'));
+  add(path.join(homeDir, '.claude', 'settings.json'));
+  return out;
 }
 
 export async function verifyCanvasWaitDeliveryPath({
   env = process.env,
+  cwd = process.cwd(),
+  homeDir = env.HOME || os.homedir(),
   now = Date.now,
   execImpl = execFileAsync,
   interactiveImpl = interactiveClaude,
@@ -90,27 +136,46 @@ export async function verifyCanvasWaitDeliveryPath({
   } catch {
     return { ok: false, reason: 'delivery_unavailable', detail: 'coordinator_identity_failed' };
   }
-  if (!env.ORCH_WATCH_HEARTBEAT_PATH || heartbeatStaleImpl(env.ORCH_WATCH_HEARTBEAT_PATH, now())) {
-    return { ok: false, reason: 'delivery_unavailable', detail: 'watcher_heartbeat_missing_or_stale' };
+
+  const settingsPaths = candidateClaudeSettingsPaths({ env, cwd, homeDir });
+  let hookCommand = null;
+  let parsedAnySettings = false;
+  for (const candidate of settingsPaths) {
+    try {
+      const rawSettings = await readFileImpl(candidate, 'utf8');
+      const parsedSettings = JSON.parse(rawSettings);
+      parsedAnySettings = true;
+      const found = findPostToolUseCanvasHookCommand(parsedSettings);
+      if (found) { hookCommand = found; break; }
+    } catch { /* Missing or unreadable layer; check remaining settings layers. */ }
   }
-  const watcherPort = Number(env.ORCH_WATCH_PORT || 4792);
+  if (!hookCommand) {
+    return {
+      ok: false,
+      reason: 'delivery_unavailable',
+      detail: parsedAnySettings ? 'post_tool_use_hook_missing' : 'hook_config_unreadable',
+    };
+  }
+
+  const watcherDir = env.ORCH_WATCH_STATE_DIR
+    || extractCommandEnvVar(hookCommand, 'ORCH_WATCH_STATE_DIR', homeDir)
+    || path.join(homeDir, '.local/state/console-orch');
+  const watcherPort = Number(env.ORCH_WATCH_PORT
+    || extractCommandEnvVar(hookCommand, 'ORCH_WATCH_PORT', homeDir)
+    || 4792);
   if (!Number.isInteger(watcherPort) || watcherPort < 1 || watcherPort > 65535) {
     return { ok: false, reason: 'delivery_unavailable', detail: 'invalid_watcher_port' };
   }
-  const watcherDir = env.ORCH_WATCH_STATE_DIR || path.join(os.homedir(), '.local/state/console-orch');
+  const heartbeatPath = env.ORCH_WATCH_HEARTBEAT_PATH
+    || extractCommandEnvVar(hookCommand, 'ORCH_WATCH_HEARTBEAT_PATH', homeDir)
+    || path.join(watcherDir, 'watcher-heartbeat.json');
+  if (!heartbeatPath || heartbeatStaleImpl(heartbeatPath, now())) {
+    return { ok: false, reason: 'delivery_unavailable', detail: 'watcher_heartbeat_missing_or_stale' };
+  }
   try {
     loadHookTokenImpl(path.join(watcherDir, 'hook-token'));
   } catch {
     return { ok: false, reason: 'delivery_unavailable', detail: 'watcher_token_missing' };
-  }
-  const settingsPath = env.CLAUDE_SETTINGS_PATH || path.join(os.homedir(), '.claude/settings.json');
-  try {
-    const rawSettings = await readFileImpl(settingsPath, 'utf8');
-    if (!hasPostToolUseCanvasHook(JSON.parse(rawSettings))) {
-      return { ok: false, reason: 'delivery_unavailable', detail: 'post_tool_use_hook_missing' };
-    }
-  } catch {
-    return { ok: false, reason: 'delivery_unavailable', detail: 'hook_config_unreadable' };
   }
   return { ok: true };
 }
@@ -298,6 +363,8 @@ export function parseCanvasArgs(argv) {
 export async function runCanvasCli({
   argv = process.argv.slice(2),
   env = process.env,
+  cwd = process.cwd(),
+  homeDir = undefined,
   stdin = process.stdin,
   stdout = process.stdout,
   stderr = process.stderr,
@@ -363,6 +430,8 @@ export async function runCanvasCli({
     } else if (parsed.command === 'wait') {
       const delivery = await verifyDeliveryPathImpl({
         env,
+        cwd,
+        homeDir: homeDir ?? env.HOME ?? os.homedir(),
         now,
         execImpl,
         interactiveImpl,

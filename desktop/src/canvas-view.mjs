@@ -143,7 +143,7 @@ export function createCanvasProtocolHandler({ getHostAssets, getCanvasHtml }) {
 export function createCanvasClient({
   origin,
   fetchImpl = fetch,
-  onSnapshot = () => {},
+  onSnapshot = (_list, _actionStatuses = null) => {},
   getOpenCanvases = null,
   onRender = () => {},
   onSetData = () => {},
@@ -214,7 +214,7 @@ export function createCanvasClient({
     if (event === 'snapshot' && Array.isArray(payload.canvases)) {
       viewId = typeof payload.viewId === 'string' && /^[a-f0-9]{32}$/.test(payload.viewId) ? payload.viewId : null;
       queuedOpenKey = null;
-      onSnapshot(payload.canvases);
+      onSnapshot(payload.canvases, Array.isArray(payload.actionStatuses) ? payload.actionStatuses : null);
       if (typeof getOpenCanvases === 'function') void reportOpenCanvases(getOpenCanvases());
       if (Array.isArray(payload.navigations)) {
         for (const navigation of payload.navigations) onNavigate(navigation);
@@ -952,7 +952,7 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
       })();
       return initPromise;
     },
-    applySnapshot(list) {
+    applySnapshot(list, snapshotActionStatuses = null) {
       if (destroyed || !Array.isArray(list)) return;
       const seen = new Set();
       for (const raw of list) {
@@ -975,6 +975,20 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
         }
       }
       for (const id of canvases.keys()) if (!seen.has(id)) remove(id);
+      if (Array.isArray(snapshotActionStatuses)) {
+        // Reconcile cached pending action statuses against the authoritative snapshot so a missed
+        // terminal SSE event during reconnect can never replay stale 'queued' status on detach.
+        const nextStatuses = new Map();
+        for (const rawStatus of snapshotActionStatuses) {
+          const valid = validateCanvasActionStatus(rawStatus);
+          if (!valid || !presentations.has(valid.canvasId) || RESOLVED_ACTION_STATUSES.has(valid.status)) continue;
+          const record = canvases.get(valid.canvasId);
+          if (valid.instanceId && record?.instanceId && valid.instanceId !== record.instanceId) continue;
+          nextStatuses.set(valid.canvasId, valid);
+        }
+        actionStatuses.clear();
+        for (const [id, st] of nextStatuses.entries()) actionStatuses.set(id, st);
+      }
       notify({ type: 'snapshot' });
       if (currentTarget && !isTargetEligible(currentTarget)) emitArbitratedState();
     },
@@ -1028,6 +1042,14 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
       record.revision = revision;
       if (Number.isFinite(payload.updatedAtMs)) record.updatedAtMs = payload.updatedAtMs;
       if (Number.isFinite(payload.expiresAtMs)) record.expiresAtMs = payload.expiresAtMs;
+      const cachedStatus = actionStatuses.get(record.id);
+      const dataObj = record.data && typeof record.data === 'object' && !Array.isArray(record.data) ? record.data : null;
+      if (cachedStatus && dataObj && (
+        (cachedStatus.eventId && (dataObj.lastEventId === cachedStatus.eventId || dataObj.rejectedEventId === cachedStatus.eventId || dataObj.canceledEventId === cachedStatus.eventId))
+        || (cachedStatus.actionId && (dataObj.appliedActionId === cachedStatus.actionId || dataObj.canceledActionId === cachedStatus.actionId))
+      )) {
+        actionStatuses.delete(record.id);
+      }
       if (presentations.has(record.id)) notify({ type: 'set-data', record });
     },
     applyActionStatus(raw) {

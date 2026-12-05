@@ -82,7 +82,8 @@ export class HcWatcher {
   }
   expireCanvas() {
     if ((this.saved.canvasReplayStateInvalid || !this.saved.canvasSeenIds.some(entry => entry.expiresAtMs <= this.now()))
-        && !this.saved.spool.some(item => spoolKind(item) === 'canvas_action' && item.expiresAtMs <= this.now())) return;
+        && !this.saved.spool.some(item => spoolKind(item) === 'canvas_action' && item.expiresAtMs <= this.now())
+        && !(Array.isArray(this.saved.canvasExpiredIds) && this.saved.canvasExpiredIds.some(entry => entry.retainUntilMs <= this.now()))) return;
     const next = structuredClone(this.saved), events = pruneCanvasState(next, this.now());
     this.commitSaved(next); this.canvasCallbacks(events);
   }
@@ -203,6 +204,10 @@ export class HcWatcher {
     const item = { ...input, createdAtMs: now, expiresAtMs: now + input.ttlMs };
     const digest = canvasMessageDigest(item.canvasId, item.message);
     next.spool.push(item);
+    if (Array.isArray(next.canvasExpiredIds)) {
+      next.canvasExpiredIds = next.canvasExpiredIds.filter(entry => entry.actionId !== item.actionId);
+      if (next.canvasExpiredIds.length === 0) delete next.canvasExpiredIds;
+    }
     next.canvasSeenIds.push({
       actionId: item.actionId,
       canvasId: item.canvasId,
@@ -248,6 +253,21 @@ export class HcWatcher {
         leased: false,
         expiresAtMs: seen.expiresAtMs,
         ...(seen.updatedAtMs !== undefined ? { updatedAtMs: seen.updatedAtMs } : {}),
+      };
+    }
+    const expired = Array.isArray(this.saved.canvasExpiredIds)
+      ? this.saved.canvasExpiredIds.find(entry => entry.actionId === actionId && entry.retainUntilMs > now)
+      : null;
+    if (expired) {
+      return {
+        ok: true,
+        found: true,
+        actionId: expired.actionId,
+        canvasId: expired.canvasId,
+        status: 'expired',
+        digest: expired.digest,
+        leased: false,
+        updatedAtMs: expired.expiredAtMs,
       };
     }
     return { ok: true, found: false, actionId };

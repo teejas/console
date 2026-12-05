@@ -298,6 +298,16 @@ function validateLoadedReceipt(raw) {
   if (!Number.isSafeInteger(raw.expiresAtMs) || raw.expiresAtMs < 1) return null;
   const uncertainReason = typeof raw.uncertainReason === 'string' && raw.uncertainReason.length <= 64
     ? raw.uncertainReason : null;
+  let payload = null;
+  if (raw.payload !== undefined && raw.payload !== null) {
+    if (typeof raw.payload !== 'object' || Array.isArray(raw.payload)) return null;
+    try {
+      const json = JSON.stringify(raw.payload);
+      if (Buffer.byteLength(json, 'utf8') > MAX_ACTION_PAYLOAD_BYTES) return null;
+      if (sha256Hex(json) !== raw.payloadDigest) return null;
+      payload = JSON.parse(json);
+    } catch { return null; }
+  }
   return {
     actionId: raw.actionId,
     nonce: raw.nonce.toLowerCase(),
@@ -308,6 +318,7 @@ function validateLoadedReceipt(raw) {
     gameId: raw.gameId,
     ply: raw.ply,
     baseDataRevision: raw.baseDataRevision,
+    payload,
     payloadDigest: raw.payloadDigest,
     messageDigest: raw.messageDigest,
     phase: raw.phase,
@@ -334,6 +345,7 @@ function serializeReceipt(receipt) {
     gameId: receipt.gameId,
     ply: receipt.ply,
     baseDataRevision: receipt.baseDataRevision,
+    ...(receipt.payload ? { payload: receipt.payload } : {}),
     payloadDigest: receipt.payloadDigest,
     messageDigest: receipt.messageDigest,
     phase: receipt.phase,
@@ -356,9 +368,9 @@ function applyCanvasDataResolution(receipt, data, ts) {
     nextPhase = 'applied';
   } else if (data.canceledActionId === receipt.actionId || data.canceledEventId === receipt.eventId) {
     nextPhase = 'canceled';
-  } else if ((typeof data.gameId === 'string' && data.gameId !== receipt.gameId)
-      || (Number.isSafeInteger(data.ply) && data.ply > receipt.ply)) {
-    nextPhase = 'applied';
+  } else if (typeof data.gameId === 'string' && data.gameId !== receipt.gameId) {
+    // A new game invalidates any unresolved move from the old game; never falsely report it applied.
+    nextPhase = 'canceled';
   }
   if (!nextPhase) return false;
   receipt.phase = nextPhase;
@@ -406,6 +418,7 @@ export function createCanvasActions({
   now = Date.now,
   waitCooldownMs = DEFAULT_WAIT_COOLDOWN_MS,
   reconcilePollMs = 250,
+  uncertainRetryMs = 1000,
   maxReconcileFailures = 3,
 }) {
   const rateLimiter = new TokenBucket({ burst: 5, opsPerWindow: 5, windowMs: 10_000, now });
@@ -414,12 +427,14 @@ export function createCanvasActions({
   const receiptsByEvent = new Map();
   const pendingLocks = new Map();
   const inFlightByEvent = new Map();
+  const inFlightReconcile = new Map();
   const activeWaiters = new Map();
   const lastWaitCompletedMs = new Map();
   const waitListeners = new Set();
   const stateFile = typeof stateDir === 'string' && stateDir ? canvasActionsStatePath(stateDir) : null;
   let loaded = false;
   let disposed = false;
+  let uncertainRetryTimer = null;
 
   const eventKeyFor = (canvasId, instanceId, eventId) => `${canvasId}:${instanceId}:${eventId}`;
   const lockKeyFor = (canvasId, instanceId) => `${canvasId}:${instanceId}`;
@@ -514,13 +529,56 @@ export function createCanvasActions({
     if (changed) persistReceipts();
   }
 
+  function isRecoverableUncertain(receipt) {
+    return Boolean(
+      receipt
+      && receipt.pendingLock === true
+      && receipt.phase === 'uncertain'
+      && ['sink_timeout', 'sink_error', 'restart_inflight'].includes(receipt.uncertainReason)
+      && receipt.payload
+      && now() < receipt.expiresAtMs,
+    );
+  }
+
+  function hasRecoverableUncertain() {
+    for (const receipt of pendingLocks.values()) {
+      if (isRecoverableUncertain(receipt)) return true;
+    }
+    return false;
+  }
+
+  function scheduleUncertainRecovery() {
+    if (disposed || uncertainRetryTimer || !sink || typeof lookupStatus !== 'function') return;
+    if (!hasRecoverableUncertain()) return;
+    uncertainRetryTimer = setTimeout(() => {
+      uncertainRetryTimer = null;
+      if (disposed) return;
+      void reconcilePending().then(() => {
+        if (!disposed && hasRecoverableUncertain()) scheduleUncertainRecovery();
+      }).catch(() => {
+        if (!disposed && hasRecoverableUncertain()) scheduleUncertainRecovery();
+      });
+    }, uncertainRetryMs);
+    uncertainRetryTimer.unref?.();
+  }
+
   function ensureLoaded() {
     if (loaded) return;
     if (store && store.initialized === false) return;
     loaded = true;
     loadFromDisk();
+    if (!disposed && sink && typeof lookupStatus === 'function' && hasRecoverableUncertain()) {
+      void reconcilePending().then(() => {
+        if (!disposed && hasRecoverableUncertain()) scheduleUncertainRecovery();
+      }).catch(() => {
+        if (!disposed && hasRecoverableUncertain()) scheduleUncertainRecovery();
+      });
+    }
   }
 
+  const unsubscribeInit = typeof store?.onInitialized === 'function'
+    ? store.onInitialized(() => ensureLoaded())
+    : () => {};
   ensureLoaded();
 
   function clearReceiptsForCanvas(canvasId, { preserveInstanceId = null } = {}) {
@@ -614,7 +672,8 @@ export function createCanvasActions({
     if (receiptsChanged) persistReceipts();
   }
 
-  async function reconcileReceipt(receipt, { allowResubmit = false, payload = null } = {}) {
+  async function reconcileReceiptInner(receipt, { allowResubmit = true, payload = null } = {}) {
+    if (disposed) return { ok: false, status: receipt.phase, reason: 'disposed' };
     const ts = now();
     const canvas = store?.get?.(receipt.canvasId);
     if (!canvas || (canvas.instanceId && canvas.instanceId.toLowerCase() !== receipt.instanceId)) {
@@ -635,7 +694,9 @@ export function createCanvasActions({
     }
     let res;
     try { res = await lookupStatus(receipt.actionId); } catch { res = { ok: false, status: 503 }; }
+    if (disposed) return { ok: false, status: receipt.phase, reason: 'disposed' };
     if (!res || res.ok !== true) {
+      if (isRecoverableUncertain(receipt)) scheduleUncertainRecovery();
       return { ok: false, status: receipt.phase, reason: 'lookup_unavailable' };
     }
     if (res.found === true) {
@@ -709,9 +770,11 @@ export function createCanvasActions({
       }
       return { ok: true, found: false, status: 'uncertain', reason: 'retention_expired' };
     }
-    const canResubmit = allowResubmit && payload && sink
+    const effectivePayload = payload ?? receipt.payload ?? null;
+    const canResubmit = allowResubmit && effectivePayload && sink
       && receipt.phase === 'uncertain'
-      && ['sink_timeout', 'sink_error', 'restart_inflight'].includes(receipt.uncertainReason);
+      && ['sink_timeout', 'sink_error', 'restart_inflight'].includes(receipt.uncertainReason)
+      && computePayloadDigest(effectivePayload) === receipt.payloadDigest;
     if (canResubmit) {
       let sinkRes;
       try {
@@ -721,15 +784,18 @@ export function createCanvasActions({
           action: 'send_to_orch',
           htmlRevision: receipt.htmlRevision,
           nonce: receipt.nonce,
-          payload,
+          payload: effectivePayload,
         });
       } catch (error) {
+        if (disposed) return { ok: false, status: receipt.phase, reason: 'disposed' };
         receipt.phase = 'uncertain';
         receipt.uncertainReason = error?.name === 'TimeoutError' ? 'sink_timeout' : 'sink_error';
         receipt.updatedAtMs = now();
         persistReceipts();
+        scheduleUncertainRecovery();
         return { ok: true, found: false, status: 'uncertain', reason: receipt.uncertainReason };
       }
+      if (disposed) return { ok: false, status: receipt.phase, reason: 'disposed' };
       if (sinkRes?.ok === true) {
         receipt.phase = 'queued';
         receipt.accepted = true;
@@ -741,8 +807,9 @@ export function createCanvasActions({
         return { ok: true, found: true, status: 'queued', leased: false };
       }
       if (sinkRes?.status === 409 && sinkRes?.error === 'duplicate') {
-        return reconcileReceipt(receipt, { allowResubmit: false });
+        return reconcileReceiptInner(receipt, { allowResubmit: false });
       }
+      scheduleUncertainRecovery();
       return { ok: true, found: false, status: 'uncertain', reason: receipt.uncertainReason };
     }
     if (receipt.phase === 'queued') {
@@ -756,6 +823,18 @@ export function createCanvasActions({
     return { ok: true, found: false, status: receipt.phase, reason: receipt.uncertainReason };
   }
 
+  function reconcileReceipt(receipt, options = {}) {
+    const existing = inFlightReconcile.get(receipt.actionId);
+    if (existing) return existing;
+    const promise = reconcileReceiptInner(receipt, options).finally(() => {
+      if (inFlightReconcile.get(receipt.actionId) === promise) {
+        inFlightReconcile.delete(receipt.actionId);
+      }
+    });
+    inFlightReconcile.set(receipt.actionId, promise);
+    return promise;
+  }
+
   async function reconcilePending(canvasId = null) {
     ensureLoaded();
     prune();
@@ -763,7 +842,7 @@ export function createCanvasActions({
     for (const receipt of [...pendingLocks.values()]) {
       if (canvasId && receipt.canvasId !== canvasId) continue;
       if (inFlightByEvent.has(eventKeyFor(receipt.canvasId, receipt.instanceId, receipt.eventId))) continue;
-      results.push({ actionId: receipt.actionId, ...(await reconcileReceipt(receipt)) });
+      results.push({ actionId: receipt.actionId, ...(await reconcileReceipt(receipt, { allowResubmit: true })) });
     }
     return results;
   }
@@ -895,6 +974,7 @@ export function createCanvasActions({
       gameId: typedEvent.gameId,
       ply: typedEvent.ply,
       baseDataRevision: typedEvent.baseDataRevision,
+      payload: typedEvent,
       payloadDigest,
       messageDigest,
       phase: 'submitting',
@@ -968,6 +1048,7 @@ export function createCanvasActions({
       if (receipt.phase === 'uncertain') {
         emit(formatReceiptEvent(receipt));
         notifyWaiters();
+        scheduleUncertainRecovery();
         return { httpStatus: 202, ...formatReceiptEvent(receipt) };
       }
       return formatReceiptEvent(receipt);
@@ -1150,7 +1231,7 @@ export function createCanvasActions({
         const pending = pendingLocks.get(lockKeyFor(canvasId, instanceId)) ?? null;
         if (pending && pending.actionId !== afterActionId) {
           if (typeof lookupStatus === 'function') {
-            const rec = await reconcileReceipt(pending, { allowResubmit: false });
+            const rec = await reconcileReceipt(pending, { allowResubmit: true });
             if (!rec.ok) {
               reconcileFailures += 1;
               if (reconcileFailures >= maxReconcileFailures) {
@@ -1242,15 +1323,18 @@ export function createCanvasActions({
 
   function dispose() {
     disposed = true;
+    if (uncertainRetryTimer) { clearTimeout(uncertainRetryTimer); uncertainRetryTimer = null; }
     for (const waiter of [...activeWaiters.values()]) waiter.abort();
     activeWaiters.clear();
     waitListeners.clear();
+    unsubscribeInit();
     unsubscribeStore();
     nonces.clear();
     actions.clear();
     receiptsByEvent.clear();
     pendingLocks.clear();
     inFlightByEvent.clear();
+    inFlightReconcile.clear();
   }
 
   return Object.freeze({
