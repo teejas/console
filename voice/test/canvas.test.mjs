@@ -1394,4 +1394,23 @@ test('canvas CLI supports wait with delivery-path checks, CAS set-data flags, an
   });
   assert.equal(deployedWaitCode, 0, waitErr);
   assert.equal(JSON.parse(waitOut).status, 'timeout');
+
+  // N1: CLAUDE_PROJECT_DIR locates project hooks even when cwd has moved outside the project
+  const outsideCwd = makeTempStateDir(t);
+  const outsideFail = await verifyCanvasWaitDeliveryPath({
+    env: { HC_TERMINAL_ID: 't9', HOME: fakeHome },
+    cwd: outsideCwd,
+    homeDir: fakeHome,
+    execImpl: goodExec,
+    interactiveImpl: async () => 1234,
+  });
+  assert.equal(outsideFail.ok, false);
+  const viaProjectDir = await verifyCanvasWaitDeliveryPath({
+    env: { HC_TERMINAL_ID: 't9', HOME: fakeHome, CLAUDE_PROJECT_DIR: projectRoot },
+    cwd: outsideCwd,
+    homeDir: fakeHome,
+    execImpl: goodExec,
+    interactiveImpl: async () => 1234,
+  });
+  assert.deepEqual(viaProjectDir, { ok: true });
 });

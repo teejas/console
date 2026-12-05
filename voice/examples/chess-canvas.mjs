@@ -324,7 +324,7 @@ export function buildChessCanvasHtml() {
   'use strict';
   var GLYPHS = { K:'\\u2654', Q:'\\u2655', R:'\\u2656', B:'\\u2657', N:'\\u2658', P:'\\u2659', k:'\\u265A', q:'\\u265B', r:'\\u265C', b:'\\u265D', n:'\\u265E', p:'\\u265F' };
   var FILES = 'abcdefgh';
-  var state = { data: null, dataRevision: 0, selected: null, pendingEventId: null, phase: 'idle', slowTimer: null };
+  var state = { data: null, dataRevision: 0, selected: null, pendingEventId: null, resolvedEvents: Object.create(null), phase: 'idle', slowTimer: null };
   var boardEl = document.getElementById('board');
   var statusEl = document.getElementById('status');
   var metaEl = document.getElementById('meta');
@@ -468,12 +468,16 @@ export function buildChessCanvasHtml() {
     var prevGameId = state.data ? state.data.gameId : null;
     state.data = next;
     state.dataRevision = Number.isSafeInteger(next.dataRevision) ? next.dataRevision : (state.dataRevision + 1);
+    if (next.rejectedEventId) state.resolvedEvents[next.rejectedEventId] = true;
+    if (next.canceledEventId) state.resolvedEvents[next.canceledEventId] = true;
+    if (next.lastEventId) state.resolvedEvents[next.lastEventId] = true;
     if (next.rejectedEventId && next.rejectedEventId === state.pendingEventId) {
       clearSlowTimer();
       state.pendingEventId = null;
       setStatus('rejected', 'Move rejected');
     } else if (state.pendingEventId && ((next.canceledEventId && next.canceledEventId === state.pendingEventId)
         || (prevGameId && typeof next.gameId === 'string' && next.gameId !== prevGameId))) {
+      state.resolvedEvents[state.pendingEventId] = true;
       clearSlowTimer();
       state.pendingEventId = null;
       setStatus('canceled', 'Move canceled; game updated');
@@ -490,6 +494,10 @@ export function buildChessCanvasHtml() {
   window.addEventListener('canvas:action-status', function (event) {
     var st = event.detail;
     if (!st || typeof st !== 'object') return;
+    if (st.eventId && state.resolvedEvents[st.eventId]
+        && (st.status === 'pending' || st.status === 'queued' || st.status === 'delivered' || st.status === 'uncertain')) {
+      return;
+    }
     if (st.eventId && !state.pendingEventId && (st.status === 'queued' || st.status === 'delivered' || st.status === 'uncertain')) {
       state.pendingEventId = st.eventId;
     }
@@ -497,15 +505,19 @@ export function buildChessCanvasHtml() {
     else if (st.status === 'queued') setStatus('queued', 'Move queued');
     else if (st.status === 'delivered') setStatus('delivered', 'Orch received the move');
     else if (st.status === 'uncertain') setStatus('uncertain', 'Checking move status…');
-    else if (st.status === 'applied') { clearSlowTimer(); state.pendingEventId = null; setStatus('idle', 'Your move'); }
-    else if (st.status === 'rejected' || st.status === 'unavailable') {
+    else if (st.status === 'applied') {
+      if (st.eventId) state.resolvedEvents[st.eventId] = true;
+      clearSlowTimer(); state.pendingEventId = null; setStatus('idle', 'Your move');
+    } else if (st.status === 'rejected' || st.status === 'unavailable') {
+      if (st.eventId) state.resolvedEvents[st.eventId] = true;
       clearSlowTimer();
       state.pendingEventId = null;
       setStatus('rejected', st.reason ? ('Move rejected: ' + st.reason) : 'Move rejected');
     } else if (st.status === 'expired' || st.status === 'superseded' || st.status === 'canceled') {
+      if (st.eventId) state.resolvedEvents[st.eventId] = true;
       clearSlowTimer();
       state.pendingEventId = null;
-      setStatus(st.status, 'Move expired / replaced; reconcile game before next move');
+      setStatus(st.status, st.status === 'canceled' ? 'Move canceled; game updated' : 'Move expired / replaced; reconcile game before next move');
     }
     renderBoard();
   });

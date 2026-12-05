@@ -1157,3 +1157,128 @@ test('PR 5 R2 B1/B3/NB1: pre-enqueue crash and watcher outage auto-resubmit via 
   assert.equal(actions.listPending('chess').length, 0, 'expired watcher evidence releases pending lock');
   assert.equal(events.at(-1).status, 'expired');
 });
+
+test('PR 5 R3 B4/N2: late watcher delivered callback never overwrites canceled/applied/rejected receipts; definite 4xx on resubmit marks rejected and stops retrying', async t => {
+  const dir = tempDir(t);
+  const watcherDir = tempDir(t);
+  const watcher = new HcWatcher({
+    store: new TaskStore(watcherDir),
+    router: { reconcile: async () => {} },
+    canvasStateLog: () => {},
+  });
+  const store = new CanvasStore({ stateDir: dir });
+  const chess = store.render({
+    id: 'chess',
+    html: '<p>Board</p>',
+    data: { gameId: 'g-b4', ply: 0, turn: 'w', playerSide: 'w' },
+    interactions: { enabled: true, allowedTypes: ['chess.move'], mode: 'single_pending' },
+  }).canvas;
+
+  let sinkBehavior = 'watcher';
+  let sinkCalls = 0;
+  const events = [];
+  const actions = createCanvasActions({
+    store,
+    stateDir: dir,
+    uncertainRetryMs: 30,
+    emit: e => events.push(e),
+    sink: async item => {
+      sinkCalls += 1;
+      if (sinkBehavior === 'timeout_then_400') {
+        sinkBehavior = 'reject_400';
+        throw Object.assign(new Error('timeout'), { name: 'TimeoutError' });
+      }
+      if (sinkBehavior === 'reject_400') {
+        return { ok: false, status: 400, error: 'invalid_spool_item' };
+      }
+      const message = buildCanvasSpoolMessage(item);
+      watcher.enqueue({
+        kind: 'canvas_action',
+        actionId: item.actionId,
+        canvasId: item.canvasId,
+        source: 'console-canvas',
+        target: 'orch',
+        dedupeKey: `canvas:${item.canvasId}:send_to_orch`,
+        message,
+      });
+      return { ok: true };
+    },
+    lookupStatus: async actionId => watcher.lookupCanvasAction(actionId),
+  });
+  t.after(() => actions.dispose());
+
+  const makeMove = (overrides = {}) => ({
+    v: 1, type: 'chess.move', instanceId: chess.instanceId, eventId: randomUUID(),
+    gameId: 'g-b4', ply: 0, baseDataRevision: store.get('chess').dataRevision, from: 'e2', to: 'e4', promotion: null,
+    ...overrides,
+  });
+
+  // B4 case 1: trusted cancel followed by watcher claim/confirm + late 'delivered' callback
+  const mCancel = makeMove();
+  const qCancel = await actions.submit('chess', body({ payload: mCancel }));
+  assert.equal(qCancel.status, 'queued');
+  store.setData({ id: 'chess', data: { gameId: 'g-b4', ply: 0, turn: 'w', playerSide: 'w', canceledActionId: qCancel.actionId, canceledEventId: mCancel.eventId } });
+  assert.equal(actions.listPending('chess').length, 0);
+  const eventsAfterCancel = events.length;
+  assert.equal(events.at(-1).status, 'canceled');
+  // Stale move is still in watcher spool and gets claimed/confirmed on next hook turn
+  const claimed1 = watcher.claim();
+  assert.equal(claimed1[0].actionId, qCancel.actionId);
+  watcher.hook({ kind: 'confirm_claim', itemIds: [qCancel.actionId] });
+  const lateCancelCb = actions.updateStatus({ actionId: qCancel.actionId, canvasId: 'chess', status: 'delivered' });
+  assert.equal(lateCancelCb.status, 'canceled', 'late delivered callback must not overwrite canceled receipt');
+  assert.equal(events.length, eventsAfterCancel, 'late delivered callback must not emit SSE event after canceled');
+  assert.equal(actions.listPending('chess').length, 0);
+  assert.equal((await actions.submit('chess', body({ payload: mCancel }))).status, 'canceled');
+
+  // B4 case 2: new gameId cancel followed by late 'delivered' callback
+  const mNewGame = makeMove({ from: 'd2', to: 'd4' });
+  const qNewGame = await actions.submit('chess', body({ payload: mNewGame }));
+  store.setData({ id: 'chess', data: { gameId: 'g-b4-next', ply: 0, turn: 'w', playerSide: 'w' } });
+  const eventsAfterNewGame = events.length;
+  assert.equal(events.at(-1).status, 'canceled');
+  watcher.claim();
+  watcher.hook({ kind: 'confirm_claim', itemIds: [qNewGame.actionId] });
+  assert.equal(actions.updateStatus({ actionId: qNewGame.actionId, canvasId: 'chess', status: 'delivered' }).status, 'canceled');
+  assert.equal(events.length, eventsAfterNewGame, 'no SSE delivered emitted after new-game cancel');
+
+  // B4 case 3: applied receipt followed by late 'delivered' callback
+  const mApply = makeMove({ gameId: 'g-b4-next', from: 'e2', to: 'e4' });
+  const qApply = await actions.submit('chess', body({ payload: mApply }));
+  store.setData({ id: 'chess', data: { gameId: 'g-b4-next', ply: 2, turn: 'w', playerSide: 'w', lastEventId: mApply.eventId } });
+  const eventsAfterApply = events.length;
+  assert.equal(events.at(-1).status, 'applied');
+  watcher.claim();
+  watcher.hook({ kind: 'confirm_claim', itemIds: [qApply.actionId] });
+  assert.equal(actions.updateStatus({ actionId: qApply.actionId, canvasId: 'chess', status: 'delivered' }).status, 'applied');
+  assert.equal(events.length, eventsAfterApply, 'no SSE delivered emitted after applied');
+
+  // B4 case 4: rejected receipt followed by late 'delivered' callback
+  const mReject = makeMove({ gameId: 'g-b4-next', ply: 2, from: 'd2', to: 'd4' });
+  const qReject = await actions.submit('chess', body({ payload: mReject }));
+  store.setData({ id: 'chess', data: { gameId: 'g-b4-next', ply: 2, turn: 'w', playerSide: 'w', rejectedEventId: mReject.eventId } });
+  const eventsAfterReject = events.length;
+  assert.equal(events.at(-1).status, 'rejected');
+  watcher.claim();
+  watcher.hook({ kind: 'confirm_claim', itemIds: [qReject.actionId] });
+  assert.equal(actions.updateStatus({ actionId: qReject.actionId, canvasId: 'chess', status: 'delivered' }).status, 'rejected');
+  assert.equal(events.length, eventsAfterReject, 'no SSE delivered emitted after rejected');
+
+  // N2: resubmit receiving definite 4xx (400 invalid_spool_item) marks receipt 'rejected', unlocks, and stops retrying
+  sinkCalls = 0;
+  sinkBehavior = 'timeout_then_400';
+  const m400 = makeMove({ gameId: 'g-b4-next', ply: 2, from: 'c2', to: 'c4' });
+  const resUncertain = await actions.submit('chess', body({ payload: m400 }));
+  assert.equal(resUncertain.status, 'uncertain');
+  assert.equal(sinkCalls, 1);
+  // Wait for background recovery timer to attempt resubmit and receive 400
+  for (let i = 0; i < 40 && actions.listPending('chess').length > 0; i++) await new Promise(r => setTimeout(r, 15));
+  assert.equal(actions.listPending('chess').length, 0, 'definite 4xx on resubmit releases lock');
+  assert.equal(events.at(-1).status, 'rejected');
+  const callsAfterReject = sinkCalls;
+  assert.equal(callsAfterReject, 2);
+  // Wait > 3x uncertainRetryMs and confirm zero further retry POSTs
+  await new Promise(r => setTimeout(r, 110));
+  assert.equal(sinkCalls, callsAfterReject, 'definite 4xx stops background retry loop');
+  assert.equal((await actions.submit('chess', body({ payload: m400 }))).status, 'rejected');
+});

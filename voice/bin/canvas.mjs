@@ -32,9 +32,11 @@ const USAGE = `Usage:
   canvas list
 
 Notes:
-  To cancel an unresolved move on an interactive canvas, commit canonical data via
-  set-data --expected-data-revision <N> --instance-id <uuid> with canceledEventId,
-  canceledActionId, rejectedEventId, or a new gameId.
+  To cancel or reject an unresolved move on an interactive canvas, commit canonical
+  data via set-data --expected-data-revision <N> --instance-id <uuid> with
+  canceledEventId/canceledActionId (cancels), rejectedEventId (rejects), or a new
+  gameId (cancels). A canceled move still in the watcher spool may still arrive in
+  the next hook context and should be ignored.
 `;
 
 function parseFlagValue(rest, index, flag) {
@@ -88,14 +90,18 @@ export function candidateClaudeSettingsPaths({ env = process.env, cwd = process.
     const resolved = path.resolve(filePath);
     if (!seen.has(resolved)) { seen.add(resolved); out.push(resolved); }
   };
-  let dir = path.resolve(cwd);
-  for (let depth = 0; depth < 32; depth++) {
-    add(path.join(dir, '.claude', 'settings.local.json'));
-    add(path.join(dir, '.claude', 'settings.json'));
-    const parent = path.dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
-  }
+  const walkFrom = startDir => {
+    let dir = path.resolve(startDir);
+    for (let depth = 0; depth < 32; depth++) {
+      add(path.join(dir, '.claude', 'settings.local.json'));
+      add(path.join(dir, '.claude', 'settings.json'));
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  };
+  if (env.CLAUDE_PROJECT_DIR) walkFrom(env.CLAUDE_PROJECT_DIR);
+  walkFrom(cwd);
   add(path.join(homeDir, '.claude', 'settings.local.json'));
   add(path.join(homeDir, '.claude', 'settings.json'));
   return out;

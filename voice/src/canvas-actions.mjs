@@ -31,6 +31,7 @@ const RECEIPT_PHASES = new Set([
 export const FORBIDDEN_MARKER = /\[\s*(?:voice|typed|canvas)[^\]]{0,40}:|authoritative[\W_]*(?:transcript|typed|message|instruction|prompt|command|request|input|user|voice|hook|data|reminder|context|payload|:)|untrusted[\W_]*canvas[\W_]*data/iu;
 const FORBIDDEN_CHARACTER = /[\x00-\x1f\x7f\u0085\u2028\u2029\u2800\p{Cf}\p{Default_Ignorable_Code_Point}]/u;
 const TERMINAL_STATUSES = new Set(['delivered', 'superseded', 'expired']);
+const CANONICAL_FINAL_PHASES = new Set(['applied', 'rejected', 'canceled']);
 
 function sha256Hex(text) {
   return createHash('sha256').update(text, 'utf8').digest('hex');
@@ -267,6 +268,12 @@ function sinkFailure(status, retryAfterSec) {
     ...(mapped === 429 ? { retryAfterSec: Number.isSafeInteger(retryAfterSec) && retryAfterSec > 0
       ? Math.min(retryAfterSec, 3600) : 1 } : {}),
   });
+}
+
+function isDefiniteResubmitRejection(result) {
+  if (!result || typeof result !== 'object') return false;
+  const status = Number(result.status);
+  return Number.isInteger(status) && status >= 400 && status < 500 && status !== 409 && status !== 429;
 }
 
 function isDefinitePreEnqueueRejection(result) {
@@ -674,6 +681,9 @@ export function createCanvasActions({
 
   async function reconcileReceiptInner(receipt, { allowResubmit = true, payload = null } = {}) {
     if (disposed) return { ok: false, status: receipt.phase, reason: 'disposed' };
+    if (CANONICAL_FINAL_PHASES.has(receipt.phase)) {
+      return { ok: true, found: true, status: receipt.phase, leased: false };
+    }
     const ts = now();
     const canvas = store?.get?.(receipt.canvasId);
     if (!canvas || (canvas.instanceId && canvas.instanceId.toLowerCase() !== receipt.instanceId)) {
@@ -808,6 +818,18 @@ export function createCanvasActions({
       }
       if (sinkRes?.status === 409 && sinkRes?.error === 'duplicate') {
         return reconcileReceiptInner(receipt, { allowResubmit: false });
+      }
+      if (isDefiniteResubmitRejection(sinkRes)) {
+        receipt.phase = 'rejected';
+        receipt.accepted = false;
+        receipt.uncertainReason = null;
+        receipt.pendingLock = false;
+        receipt.updatedAtMs = now();
+        pendingLocks.delete(lockKeyFor(receipt.canvasId, receipt.instanceId));
+        persistReceipts();
+        emit({ ...formatReceiptEvent(receipt), reason: 'spool_rejected' });
+        notifyWaiters();
+        return { ok: true, found: false, status: 'rejected', reason: 'spool_rejected' };
       }
       scheduleUncertainRecovery();
       return { ok: true, found: false, status: 'uncertain', reason: receipt.uncertainReason };
@@ -1075,6 +1097,23 @@ export function createCanvasActions({
     prune();
     const record = actions.get(body.actionId);
     if (!record || record.canvasId !== body.canvasId) throw new CanvasError(404, 'Canvas action not found');
+    // Never let a late watcher transport callback overwrite a canonically resolved receipt.
+    if (record.eventId && CANONICAL_FINAL_PHASES.has(record.phase)) {
+      record.terminal ??= {
+        actionId: body.actionId,
+        canvasId: body.canvasId,
+        ...(record.instanceId ? { instanceId: record.instanceId } : {}),
+        eventId: record.eventId,
+        status: body.status,
+      };
+      return {
+        actionId: body.actionId,
+        canvasId: body.canvasId,
+        ...(record.instanceId ? { instanceId: record.instanceId } : {}),
+        eventId: record.eventId,
+        status: record.phase,
+      };
+    }
     if (record.terminal) {
       if (record.terminal.status !== body.status) throw new CanvasError(409, 'Canvas action status already final');
       return { actionId: body.actionId, canvasId: body.canvasId, status: body.status };
