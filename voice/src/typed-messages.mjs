@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { TokenBucket } from './canvas.mjs';
-import { FORBIDDEN_MARKER } from './canvas-actions.mjs';
+import { containsForbiddenMarker } from './canvas-actions.mjs';
 
 export const MAX_TYPED_CHARS = 4000;
 export const TYPED_NONCE_TTL_MS = 10 * 60 * 1000;
@@ -10,9 +10,10 @@ export const TYPED_TRUNCATION_SUFFIX = '\n\n(truncated, full reply in the orch t
 
 const UUID_V4_RE = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
 // Disallow C0/C1 control characters and DEL except tab (\x09) and newline (\x0a),
-// plus Unicode line/paragraph separators and bidi/zero-width format characters.
+// plus Unicode line/paragraph separators, braille blank (U+2800), format characters (\p{Cf}),
+// and all Unicode Default_Ignorable_Code_Point characters (CGJ, variation selectors, Hangul fillers, etc.).
 // Rejecting ESC (\x1b) also blocks bracketed-paste breakout sequences like \x1b[201~.
-const FORBIDDEN_CONTROL_RE = /[\x00-\x08\x0b-\x1f\x7f\u0080-\u009f\u2028\u2029\p{Cf}]/u;
+const FORBIDDEN_CONTROL_RE = /[\x00-\x08\x0b-\x1f\x7f\u0080-\u009f\u2028\u2029\u2800\p{Cf}\p{Default_Ignorable_Code_Point}]/u;
 
 /** @param {string} text */
 export function truncateTypedReply(text) {
@@ -45,10 +46,10 @@ export function validateTypedBody(body) {
     return { ok: false, error: `Text must be 1 to ${MAX_TYPED_CHARS} characters` };
   }
   const nfkc = normalized.normalize('NFKC');
-  if (FORBIDDEN_CONTROL_RE.test(normalized) || FORBIDDEN_CONTROL_RE.test(nfkc)) {
+  if (FORBIDDEN_CONTROL_RE.test(record.text) || FORBIDDEN_CONTROL_RE.test(normalized) || FORBIDDEN_CONTROL_RE.test(nfkc)) {
     return { ok: false, error: 'Text contains disallowed control characters' };
   }
-  if (FORBIDDEN_MARKER.test(nfkc.replace(/\s+/gu, ' '))) {
+  if (containsForbiddenMarker(nfkc)) {
     return { ok: false, error: 'Text contains forbidden hook or authority marker' };
   }
   return { ok: true, text: normalized, clientNonce: record.clientNonce.toLowerCase() };
