@@ -22,7 +22,7 @@ import { HcWatcher } from '../../orch-telemetry/src/hc-watcher.mjs';
 import { createWatcherServer } from '../../orch-telemetry/src/http-server.mjs';
 import { createCanvasStatusNotifier } from '../../orch-telemetry/src/canvas-callback.mjs';
 import { TaskStore } from '../../orch-telemetry/src/task-store.mjs';
-import { CANVAS_FRAME_CSP, CANVAS_HOST_CSP } from '../src/canvas-security.mjs';
+import { CANVAS_FRAME_CSP, CANVAS_HOST_CSP } from '../src/canvas-security.ts';
 
 const require = createRequire(import.meta.url);
 const root = mkdtempSync(path.join(tmpdir(), 'console-canvas-e2e-'));

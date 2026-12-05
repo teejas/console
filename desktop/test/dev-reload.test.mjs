@@ -4,7 +4,7 @@ import { lstatSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { classifyChange, createDevReloader, DEFAULT_DEBOUNCE_MS, isDevReloadEnabled, loadWindowBounds, saveWindowBounds } from '../src/dev-reload.mjs';
+import { classifyChange, createDevReloader, DEFAULT_DEBOUNCE_MS, isDevReloadEnabled, loadWindowBounds, saveWindowBounds } from '../src/dev-reload.ts';
 import { createPttController } from '../src/ptt-controller.mjs';
 
 function watcherFixture({ busy = false, debounceMs = DEFAULT_DEBOUNCE_MS } = {}) {
@@ -18,7 +18,7 @@ function watcherFixture({ busy = false, debounceMs = DEFAULT_DEBOUNCE_MS } = {})
   const reloader = createDevReloader({
     appDir: '/fake/desktop',
     debounceMs,
-    existsImpl: dir => ['/fake/desktop', '/fake/desktop/src', '/fake/desktop/build'].includes(dir),
+    existsImpl: dir => ['/fake/desktop', '/fake/desktop/dist', '/fake/desktop/build'].includes(dir),
     watchImpl: (dir, _opts, listener) => {
       const emitter = Object.assign(new EventEmitter(), {
         closed: false,
@@ -57,38 +57,42 @@ test('dev reload is disabled by default, enabled by config or flag, and always d
 });
 
 test('file classification maps main, preload/UI and helper binary accurately and ignores unrelated files', () => {
-  assert.equal(classifyChange('src/main.mjs'), 'relaunch');
-  assert.equal(classifyChange('src/config.mjs'), 'relaunch');
+  assert.equal(classifyChange('dist/main.mjs'), 'relaunch');
+  assert.equal(classifyChange('dist/config.mjs'), 'relaunch');
   assert.equal(classifyChange('main/index.mjs'), 'relaunch');
   assert.equal(classifyChange('package.json'), 'relaunch');
-  assert.equal(classifyChange('src/preload.cjs'), 'reload');
-  assert.equal(classifyChange('src/settings-preload.cjs'), 'reload');
+  assert.equal(classifyChange('dist/preload.cjs'), 'reload');
+  assert.equal(classifyChange('dist/settings-preload.cjs'), 'reload');
+  assert.equal(classifyChange('dist/preload-canvas.cjs'), 'reload');
   assert.equal(classifyChange('preload/bridge.cjs'), 'reload');
-  assert.equal(classifyChange('src/settings.html'), 'reload');
-  assert.equal(classifyChange('src/settings.css'), 'reload');
-  assert.equal(classifyChange('src/settings.js'), 'reload');
-  assert.equal(classifyChange('src/offline.html'), 'reload');
+  assert.equal(classifyChange('dist/settings.html'), 'reload');
+  assert.equal(classifyChange('dist/settings.css'), 'reload');
+  assert.equal(classifyChange('dist/settings.js'), 'reload');
+  assert.equal(classifyChange('dist/canvas-host.html'), 'reload');
+  assert.equal(classifyChange('dist/canvas-host.css'), 'reload');
+  assert.equal(classifyChange('dist/canvas-host.js'), 'reload');
+  assert.equal(classifyChange('dist/offline.html'), 'reload');
   assert.equal(classifyChange('build/ptt-helper'), 'respawn-helper');
-  for (const ignored of ['README.md', 'test/config.test.mjs', 'build/swift-cache/a.pcm', 'src/.tmp.mjs', '../outside.mjs', 'helper/ptt-helper.swift', '']) {
+  for (const ignored of ['src/main.ts', 'src/main.mjs', 'src/settings.html', 'src/preload.cjs', 'README.md', 'test/config.test.mjs', 'build/swift-cache/a.pcm', 'dist/.tmp.mjs', '../outside.mjs', 'helper/ptt-helper.swift', '']) {
     assert.equal(classifyChange(ignored), null, ignored);
   }
 });
 
 test('tar-extract bursts debounce for 1.5 s and apply the highest-priority action once', async () => {
   const { watchers, timers, actions, fireNext, reloader } = watcherFixture();
-  assert.deepEqual([...watchers.keys()].sort(), ['/fake/desktop', '/fake/desktop/build', '/fake/desktop/src']);
-  watchers.get('/fake/desktop/src').emitChange('preload.cjs');
+  assert.deepEqual([...watchers.keys()].sort(), ['/fake/desktop', '/fake/desktop/build', '/fake/desktop/dist']);
+  watchers.get('/fake/desktop/dist').emitChange('preload.cjs');
   assert.equal(timers.size, 1);
   assert.equal([...timers.values()][0].ms, 1500);
   watchers.get('/fake/desktop/build').emitChange('ptt-helper');
   assert.equal(timers.size, 1, 'subsequent event resets debounce timer');
-  watchers.get('/fake/desktop/src').emitChange('main.mjs');
+  watchers.get('/fake/desktop/dist').emitChange('main.mjs');
   assert.equal(timers.size, 1);
   assert.deepEqual(actions, []);
   fireNext();
   await Promise.resolve();
   assert.deepEqual(actions, ['relaunch']);
-  assert.equal(watchers.get('/fake/desktop/src').closed, true);
+  assert.equal(watchers.get('/fake/desktop/dist').closed, true);
   reloader.stop();
 });
 
@@ -96,7 +100,7 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 
 test('preload and helper changes dispatch reload and respawn-helper without relaunch', async () => {
   const { watchers, actions, fireNext, reloader } = watcherFixture();
-  watchers.get('/fake/desktop/src').emitChange('preload.cjs');
+  watchers.get('/fake/desktop/dist').emitChange('preload.cjs');
   fireNext();
   await tick();
   assert.deepEqual(actions, ['reload']);
@@ -106,7 +110,7 @@ test('preload and helper changes dispatch reload and respawn-helper without rela
   await tick();
   assert.deepEqual(actions, ['reload', 'respawn-helper']);
 
-  watchers.get('/fake/desktop/src').emitChange('settings.css');
+  watchers.get('/fake/desktop/dist').emitChange('settings.css');
   watchers.get('/fake/desktop/build').emitChange('ptt-helper');
   fireNext();
   await tick();
@@ -116,7 +120,7 @@ test('preload and helper changes dispatch reload and respawn-helper without rela
 
 test('updates defer while a call or PTT hold is active, notify user, and flush once idle', async () => {
   const { watchers, actions, deferredEvents, setBusy, fireNext, reloader } = watcherFixture({ busy: true });
-  watchers.get('/fake/desktop/src').emitChange('main.mjs');
+  watchers.get('/fake/desktop/dist').emitChange('main.mjs');
   fireNext();
   assert.deepEqual(actions, []);
   assert.deepEqual(deferredEvents, [true]);

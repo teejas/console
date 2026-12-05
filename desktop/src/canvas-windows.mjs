@@ -5,7 +5,7 @@ import {
   isValidCanvasId,
   isValidCanvasInstanceId,
   parseCanvasFrameUrl,
-} from './canvas-security.mjs';
+} from './canvas-security.ts';
 import { CANVAS_NAVIGATION_TIMEOUT_MS, validateCanvasStatePayload } from './canvas-view.mjs';
 
 export const DEFAULT_DETACHED_WIDTH = 640;

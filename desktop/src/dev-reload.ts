@@ -1,52 +1,62 @@
 import { closeSync, constants, existsSync, fchmodSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, watch, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { dirname, isAbsolute, join } from 'node:path';
+import type {
+  CreateDevReloaderOptions,
+  DevReloadAction,
+  DevReloadEnabledOptions,
+  DevReloader,
+  DevReloadWatcher,
+  RectBounds,
+  TimerHandle,
+} from './types.d.ts';
 
 export const DEFAULT_DEBOUNCE_MS = 1500;
-const WATCH_DIRS = ['src', 'main', 'preload', 'build'];
+const WATCH_DIRS = ['dist', 'main', 'preload', 'build'] as const;
 
-export function isDevReloadEnabled({ config, argv = [], isPackaged = false } = {}) {
+export function isDevReloadEnabled({ config, argv = [], isPackaged = false }: DevReloadEnabledOptions = {}): boolean {
   return isPackaged !== true && (config?.devReload === true || (Array.isArray(argv) && argv.includes('--dev-reload')));
 }
 
-export function classifyChange(relativePath) {
+export function classifyChange(relativePath: unknown): DevReloadAction | null {
   if (typeof relativePath !== 'string' || !relativePath) return null;
   const normalized = relativePath.replace(/\\/g, '/').replace(/^(?:\.\/|\/)+/, '');
   if (!normalized || normalized.split('/').includes('..') || /(?:^|\/)\.[^/]+$/.test(normalized)) return null;
   if (normalized === 'build/ptt-helper') return 'respawn-helper';
-  if (normalized === 'package.json' || /^(?:src|main)\/[^/]+\.mjs$/.test(normalized)) return 'relaunch';
-  if (/^(?:src|preload)\/[^/]+\.(?:cjs|html|css|js)$/.test(normalized)) return 'reload';
+  if (normalized === 'package.json' || /^(?:dist|main)\/[^/]+\.mjs$/.test(normalized)) return 'relaunch';
+  if (/^(?:dist|preload)\/[^/]+\.(?:cjs|html|css|js)$/.test(normalized)) return 'reload';
   return null;
 }
 
-export function parseWindowBounds(value) {
+export function parseWindowBounds(value: unknown): Readonly<RectBounds> | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
-  const { x, y, width, height } = value;
+  const { x, y, width, height } = value as Record<string, unknown>;
+  if (typeof x !== 'number' || typeof y !== 'number' || typeof width !== 'number' || typeof height !== 'number') return null;
   if (![x, y, width, height].every(Number.isInteger)) return null;
   if (width < 400 || width > 8000 || height < 300 || height > 8000) return null;
   if (x < -16000 || x > 16000 || y < -16000 || y > 16000) return null;
   return Object.freeze({ x, y, width, height });
 }
 
-export function loadWindowBounds(filename) {
+export function loadWindowBounds(filename: string): Readonly<RectBounds> | null {
   try {
     return parseWindowBounds(JSON.parse(readFileSync(filename, 'utf8')));
   } catch { return null; }
 }
 
-export function saveWindowBounds(filename, value) {
+export function saveWindowBounds(filename: string, value: unknown): boolean {
   const bounds = parseWindowBounds(value);
   if (!bounds) return false;
   const dir = dirname(filename);
-  let fd;
-  let tempPath;
+  let fd: number | undefined;
+  let tempPath: string | undefined;
   try {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     try {
       const stat = lstatSync(filename);
       if (stat.isSymbolicLink() || !stat.isFile()) return false;
     } catch (error) {
-      if (error?.code !== 'ENOENT') return false;
+      if ((error as NodeJS.ErrnoException | null)?.code !== 'ENOENT') return false;
     }
     tempPath = join(dir, `.bounds.${randomBytes(8).toString('hex')}.tmp`);
     fd = openSync(tempPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
@@ -77,24 +87,24 @@ export function createDevReloader({
   onLog = () => {},
   setTimer = setTimeout,
   clearTimer = clearTimeout,
-}) {
+}: CreateDevReloaderOptions): DevReloader {
   if (!isAbsolute(appDir)) throw new Error('Dev reload requires an absolute app directory.');
-  const watchers = [];
-  const pending = new Set();
-  let timer;
+  const watchers: DevReloadWatcher[] = [];
+  const pending = new Set<DevReloadAction>();
+  let timer: TimerHandle;
   let waitingDebounce = false;
   let deferred = false;
   let stopped = false;
   let executing = false;
 
-  const closeWatchers = () => {
+  const closeWatchers = (): void => {
     while (watchers.length) {
       const watcher = watchers.pop();
-      try { watcher.close?.(); } catch {}
+      try { watcher?.close?.(); } catch {}
     }
   };
 
-  const attemptApply = () => {
+  const attemptApply = (): boolean => {
     if (stopped || executing || waitingDebounce || pending.size === 0) return false;
     if (isBusy()) {
       if (!deferred) {
@@ -111,7 +121,7 @@ export function createDevReloader({
       onDeferred(false);
     }
     executing = true;
-    const finish = () => {
+    const finish = (): void => {
       executing = false;
       if (!stopped && !waitingDebounce && pending.size > 0) attemptApply();
     };
@@ -122,7 +132,7 @@ export function createDevReloader({
       Promise.resolve().then(() => onRelaunch()).catch(() => {});
       return true;
     }
-    const run = async () => {
+    const run = async (): Promise<void> => {
       if (actions.has('respawn-helper')) {
         onLog('respawn-helper');
         await onRespawnHelper();
@@ -136,7 +146,7 @@ export function createDevReloader({
     return true;
   };
 
-  const recordChange = relativePath => {
+  const recordChange = (relativePath: string): DevReloadAction | null => {
     if (stopped) return null;
     const action = classifyChange(relativePath);
     if (!action) return null;
@@ -151,7 +161,7 @@ export function createDevReloader({
     return action;
   };
 
-  const addWatcher = (targetDir, prefix) => {
+  const addWatcher = (targetDir: string, prefix: string): void => {
     if (!existsImpl(targetDir)) return;
     try {
       const watcher = watchImpl(targetDir, { persistent: false }, (_eventType, filename) => {

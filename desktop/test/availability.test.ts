@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createAvailabilityCheck } from '../src/availability.mjs';
+import { createAvailabilityCheck } from '../src/availability.ts';
 
 test('two server failures close the renderer before switching offline, with no overlapping checks', async () => {
-  const actions = [];
-  let finish;
+  const actions: string[] = [];
+  let finish!: (value: boolean) => void;
   const poll = createAvailabilityCheck({ shouldCheck: () => true,
     check: async () => { actions.push('check'); throw new Error('fake offline'); },
-    disconnect: () => { actions.push('disconnect'); return new Promise(resolve => { finish = resolve; }); },
+    disconnect: () => { actions.push('disconnect'); return new Promise<boolean>(resolve => { finish = resolve; }); },
     offline: async () => { actions.push('offline'); } });
   await poll();
   assert.deepEqual(actions, ['check']);

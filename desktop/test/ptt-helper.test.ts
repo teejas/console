@@ -1,22 +1,47 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import type { SpawnOptions } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
-import { helperPath, startHelper } from '../src/ptt-helper.mjs';
+import { helperPath, startHelper } from '../src/ptt-helper.ts';
+import type { PttHelperEvent, PttHelperStatus, PttHelperStderrToken } from '../src/types.d.ts';
+
+interface MockHelperChild extends EventEmitter {
+  stdout: PassThrough;
+  stderr: PassThrough;
+  stdin: PassThrough;
+  killed: Array<NodeJS.Signals | number | undefined>;
+  kill(signal?: NodeJS.Signals | number): void;
+}
 
 function fixture() {
-  const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough(), stdin: new PassThrough(),
-    killed: [], kill(signal) { this.killed.push(signal); } });
-  const statuses = [], events = [], stderr = [], calls = [];
-  let timeout;
-  const stop = startHelper({ filename: '/fake/app/Contents/Helpers/ptt-helper', modifier: 'either', maxHoldMs: 60000,
-    onEvent: event => events.push(event), onStatus: status => statuses.push(status), onStderr: token => stderr.push(token),
+  const child: MockHelperChild = Object.assign(new EventEmitter(), {
+    stdout: new PassThrough(),
+    stderr: new PassThrough(),
+    stdin: new PassThrough(),
+    killed: [] as Array<NodeJS.Signals | number | undefined>,
+    kill(signal?: NodeJS.Signals | number) { this.killed.push(signal); },
+  });
+  const statuses: PttHelperStatus[] = [];
+  const events: PttHelperEvent[] = [];
+  const stderr: PttHelperStderrToken[] = [];
+  const calls: Array<[string, readonly string[], SpawnOptions]> = [];
+  let timeout!: () => void;
+  const stop = startHelper({
+    filename: '/fake/app/Contents/Helpers/ptt-helper',
+    modifier: 'either',
+    maxHoldMs: 60000,
+    onEvent: event => events.push(event),
+    onStatus: status => statuses.push(status),
+    onStderr: token => stderr.push(token),
     spawnImpl: (...args) => { calls.push(args); return child; },
-    setTimer: fn => { timeout = fn; return 1; }, clearTimer: () => {} });
+    setTimer: fn => { timeout = fn; return 1; },
+    clearTimer: () => {},
+  });
   return { child, statuses, events, stderr, calls, stop, timeout };
 }
 
@@ -69,12 +94,17 @@ test('denial, crashes, spawn errors and ready timeout disable PTT with exit code
   const timed = fixture(); timed.timeout();
   assert.deepEqual(timed.statuses, [{ available: false, reason: 'helper_timeout', exitCode: null }]);
   assert.deepEqual(timed.child.killed, ['SIGTERM']); timed.stop();
-  const errors = [];
-  const stop = startHelper({ filename: '/fake/missing', modifier: 'left', maxHoldMs: 1000,
-    onStatus: status => errors.push(status), onEvent() {}, spawnImpl() { throw new Error('fake secret'); } });
+  const errors: PttHelperStatus[] = [];
+  const stop = startHelper({
+    filename: '/fake/missing',
+    modifier: 'left',
+    maxHoldMs: 1000,
+    onStatus: status => errors.push(status),
+    onEvent() {},
+    spawnImpl() { throw new Error('fake secret'); },
+  });
   assert.deepEqual(errors, [{ available: false, reason: 'helper_unavailable', exitCode: null }]); stop();
 });
-
 
 test('loss of helper stdout fails closed and terminates the listener without waiting for process exit', () => {
   for (const event of ['end', 'close', 'error']) {

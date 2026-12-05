@@ -25,13 +25,14 @@ const steps = {
   'test-canvas'() {
     if (VOICE_CANVAS_SUITES.some(suite => existsSync(path.join(root, suite)))) return run('make', ['test-canvas']);
     console.log(`SKIP ${VOICE_CANVAS_SUITES[1]}: file absent; running desktop canvas suite only.`);
+    run('make', ['build-desktop']);
     run(process.execPath, ['--test', 'test/canvas.test.{mjs,ts}']);
   },
   coverage() {
     const reports = path.join(root, 'coverage/desktop');
     rmSync(reports, { recursive: true, force: true });
     mkdirSync(reports, { recursive: true });
-    run('make', ['swift-helper']);
+    run('make', ['build-desktop', 'swift-helper']);
     run(path.join(root, 'node_modules/.bin/c8'), [
       '--all',
       ...['src/**/*.mjs', 'src/**/*.cjs', 'src/**/*.js', 'src/**/*.ts', 'scripts/**/*.mjs', 'scripts/**/*.cjs', 'scripts/**/*.ts', 'forge.config.cjs']

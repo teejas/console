@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { initialState, shortcutWarning, transition, trayState, validReport } from '../src/state.mjs';
-import { createShutdown } from '../src/shutdown.mjs';
+import { initialState, shortcutWarning, transition, trayState, validReport } from '../src/state.ts';
+import { createShutdown } from '../src/shutdown.ts';
+import type { TimerHandle, VoicePhase, VoiceStateEvent } from '../src/types.d.ts';
 
-const report = (phase, muted) => ({ type: 'report', value: { phase, muted, pttActive: false } });
+const report = (phase: VoicePhase, muted: boolean): VoiceStateEvent => ({ type: 'report', value: { phase, muted, pttActive: false } });
+
 test('mute commands follow connection state and tray follows actual reported mic state', () => {
   let state = initialState;
   assert.equal(trayState(state), 'Disconnected');
@@ -48,9 +50,15 @@ test('shortcut registration failure is visible and quit suppresses subsequent mi
 });
 
 test('shutdown waits for acknowledgement, deduplicates repeated quit and clears its timer', async () => {
-  let acknowledge, timeout, cleared, calls = 0;
-  const quit = createShutdown({ disconnect: () => { calls++; return new Promise(resolve => { acknowledge = resolve; }); },
-    setTimer: fn => { timeout = fn; return 7; }, clearTimer: id => { cleared = id; } });
+  let acknowledge!: (value: boolean) => void;
+  let timeout!: () => void;
+  let cleared: TimerHandle;
+  let calls = 0;
+  const quit = createShutdown({
+    disconnect: () => { calls++; return new Promise<boolean>(resolve => { acknowledge = resolve; }); },
+    setTimer: fn => { timeout = fn; return 7; },
+    clearTimer: id => { cleared = id; },
+  });
   const first = quit();
   assert.equal(first, quit());
   await Promise.resolve();
@@ -60,15 +68,14 @@ test('shutdown waits for acknowledgement, deduplicates repeated quit and clears 
 });
 
 test('shutdown timeout, disconnect failure and missing closure never claim confirmation', async () => {
-  let timeout;
-  const quit = createShutdown({ disconnect: () => new Promise(() => {}), setTimer: fn => { timeout = fn; }, clearTimer: () => {} });
+  let timeout!: () => void;
+  const quit = createShutdown({ disconnect: () => new Promise(() => {}), setTimer: fn => { timeout = fn; return undefined; }, clearTimer: () => {} });
   const closing = quit(); timeout();
   assert.equal(await closing, false);
   for (const disconnect of [() => false, () => { throw new Error('fake failure'); }, () => Promise.reject(new Error('fake failure'))]) {
     assert.equal(await createShutdown({ disconnect })(), false);
   }
 });
-
 
 test('PTT and latch display follow actual mic reports and manual intent is narrowly allowlisted', () => {
   const connected = transition(initialState, report('connected', true)).state;

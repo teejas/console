@@ -26,7 +26,7 @@ import {
   validateCanvasInteractionEvent,
   validateCanvasInteractionsMeta,
   wrapCanvasFrameHtml,
-} from '../src/canvas-security.mjs';
+} from '../src/canvas-security.ts';
 import {
   COLLAPSED_WIDTH,
   DETACHED_RAIL_WIDTH,
@@ -51,7 +51,7 @@ import {
   GEOMETRY_SAVE_DEBOUNCE_MS,
   resolveTargetDisplay,
 } from '../src/canvas-windows.mjs';
-import { DEFAULT_PANEL_WIDTH, MIN_PANEL_WIDTH, normalizePanelWidth } from '../src/canvas-layout.mjs';
+import { DEFAULT_PANEL_WIDTH, MIN_PANEL_WIDTH, normalizePanelWidth } from '../src/canvas-layout.ts';
 import { loadConfig, mergeSettings, saveConfig } from '../src/config.mjs';
 
 const INSTANCE_A = '00000000-0000-4000-8000-000000000001';

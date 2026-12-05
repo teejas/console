@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { initialPttState, micState, transitionPtt } from '../src/ptt.mjs';
+import { initialPttState, micState, transitionPtt } from '../src/ptt.ts';
+import type { PttEvent, PttState } from '../src/types.d.ts';
 
 const settings = { holdDelayMs: 180, doubleTapMs: 300, maxHoldMs: 60000 };
-const step = (state, type, now, extra = {}) => transitionPtt(state, { type, now, ...extra }, settings);
+const step = (state: PttState, type: PttEvent['type'], now: number, extra: { muted?: boolean } = {}): PttState =>
+  transitionPtt(state, { type, now, ...extra } as PttEvent, settings);
 
 test('hold activates at its configured threshold and release mutes immediately; repeats do not extend it', () => {
   let state = initialPttState();
@@ -18,16 +20,16 @@ test('hold activates at its configured threshold and release mutes immediately; 
 
 test('two clean taps latch on, release stays live, and another double-tap latches off', () => {
   let state = initialPttState();
-  for (const [type, now] of [['down', 0], ['up', 30], ['down', 150], ['up', 180]]) state = step(state, type, now);
+  for (const [type, now] of [['down', 0], ['up', 30], ['down', 150], ['up', 180]] as const) state = step(state, type, now);
   assert.deepEqual(micState(state), { muted: false, pttActive: false, latched: true });
   state = step(state, 'tick', 1000); assert.equal(state.latched, true);
-  for (const [type, now] of [['down', 2000], ['up', 2030], ['down', 2150], ['up', 2180]]) state = step(state, type, now);
+  for (const [type, now] of [['down', 2000], ['up', 2030], ['down', 2150], ['up', 2180]] as const) state = step(state, type, now);
   assert.equal(micState(state).muted, true); assert.equal(state.latched, false);
 });
 
 test('tap timeout and long holds do not latch; thresholds are configurable', () => {
   let state = initialPttState();
-  for (const [type, now] of [['down', 0], ['up', 30], ['down', 400], ['up', 450]]) state = step(state, type, now);
+  for (const [type, now] of [['down', 0], ['up', 30], ['down', 400], ['up', 450]] as const) state = step(state, type, now);
   assert.equal(state.latched, false);
   state = step(state, 'down', 1000); state = step(state, 'up', 2000);
   assert.equal(state.lastTapAt, null);
@@ -61,15 +63,13 @@ test('maximum hold auto-releases once and cannot unmute again until physical rel
   state = step(state, 'reset', 62000); assert.deepEqual(state, initialPttState());
 });
 
-
 test('two activated holds cannot accidentally latch, even if their releases are close together', () => {
   let state = initialPttState();
-  for (const [type, now] of [['down', 0], ['tick', 180], ['up', 200], ['down', 220], ['tick', 400], ['up', 420]]) state = step(state, type, now);
+  for (const [type, now] of [['down', 0], ['tick', 180], ['up', 200], ['down', 220], ['tick', 400], ['up', 420]] as const) state = step(state, type, now);
   assert.equal(state.latched, false); assert.equal(micState(state).muted, true);
-  for (const [type, now] of [['down', 1000], ['up', 1200], ['down', 1220], ['up', 1420]]) state = step(state, type, now);
+  for (const [type, now] of [['down', 1000], ['up', 1200], ['down', 1220], ['up', 1420]] as const) state = step(state, type, now);
   assert.equal(state.latched, false);
 });
-
 
 test('release enforces maximum hold even when a timer was delayed by sleep or a busy loop', () => {
   let state = step(initialPttState(), 'toggle-latch', 0, { muted: true });

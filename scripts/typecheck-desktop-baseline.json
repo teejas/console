@@ -1,13 +1,7 @@
 {
   "version": 1,
-  "total": 48,
+  "total": 26,
   "diagnostics": [
-    {
-      "file": "desktop/scripts/helper-build.cjs",
-      "rule": "TS2345",
-      "message": "Argument of type 'string' is not assignable to parameter of type 'Platform'.",
-      "count": 1
-    },
     {
       "file": "desktop/src/canvas-host.js",
       "rule": "TS2339",
@@ -15,46 +9,16 @@
       "count": 1
     },
     {
-      "file": "desktop/src/canvas-security.mjs",
-      "rule": "TS2339",
-      "message": "Property 'hasCanvasId' does not exist on type '{}'.",
-      "count": 1
-    },
-    {
       "file": "desktop/src/canvas-view.mjs",
       "rule": "TS2554",
       "message": "Expected 0 arguments, but got 1.",
-      "count": 6
+      "count": 5
     },
     {
       "file": "desktop/src/canvas-view.mjs",
       "rule": "TS2554",
       "message": "Expected 0 arguments, but got 2.",
       "count": 1
-    },
-    {
-      "file": "desktop/src/dev-reload.mjs",
-      "rule": "TS2339",
-      "message": "Property 'config' does not exist on type '{ argv?: undefined[]; isPackaged?: boolean; }'.",
-      "count": 1
-    },
-    {
-      "file": "desktop/src/dev-reload.mjs",
-      "rule": "TS2554",
-      "message": "Expected 0 arguments, but got 1.",
-      "count": 7
-    },
-    {
-      "file": "desktop/src/main.mjs",
-      "rule": "TS2353",
-      "message": "Object literal may only specify known properties, and 'config' does not exist in type '{ argv?: any[]; isPackaged?: boolean; }'.",
-      "count": 1
-    },
-    {
-      "file": "desktop/src/main.mjs",
-      "rule": "TS2367",
-      "message": "This comparison appears to be unintentional because the types '\"idle\"' and '\"connected\"' have no overlap.",
-      "count": 8
     },
     {
       "file": "desktop/src/main.mjs",
@@ -66,12 +30,6 @@
       "file": "desktop/src/main.mjs",
       "rule": "TS2722",
       "message": "Cannot invoke an object which is possibly 'undefined'.",
-      "count": 1
-    },
-    {
-      "file": "desktop/src/ptt-helper.mjs",
-      "rule": "TS2554",
-      "message": "Expected 0 arguments, but got 1.",
       "count": 1
     },
     {
@@ -91,12 +49,6 @@
       "rule": "TS2339",
       "message": "Property 'value' does not exist on type 'HTMLElement'.",
       "count": 12
-    },
-    {
-      "file": "desktop/src/shutdown.mjs",
-      "rule": "TS2367",
-      "message": "This comparison appears to be unintentional because the types 'void' and 'boolean' have no overlap.",
-      "count": 1
     }
   ]
 }

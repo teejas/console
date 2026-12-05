@@ -1,4 +1,6 @@
-export function createAvailabilityCheck({ shouldCheck, check, disconnect, offline }) {
+import type { AvailabilityCheckOptions } from './types.d.ts';
+
+export function createAvailabilityCheck({ shouldCheck, check, disconnect, offline }: AvailabilityCheckOptions): () => Promise<void> {
   let running = false;
   let failures = 0;
   return async () => {

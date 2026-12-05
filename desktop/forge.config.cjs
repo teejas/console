@@ -1,6 +1,6 @@
 const path = require('node:path');
 const fs = require('node:fs/promises');
-const { buildHelper } = require('./scripts/helper-build.cjs');
+const { buildHelper } = require('./scripts/helper-build.ts');
 const { FusesPlugin } = require('@electron-forge/plugin-fuses');
 const { FuseVersion, FuseV1Options } = require('@electron/fuses');
 
@@ -9,7 +9,7 @@ module.exports = {
     asar: true,
     appBundleId: 'com.console.desktop',
     executableName: 'Console Desktop',
-    ignore: [/^\/build(?:\/|$)/, /^\/helper(?:\/|$)/, /^\/test(?:\/|$)/, /^\/scripts(?:\/|$)/, /^\/config\./, /^\/README\.md$/, /^\/Makefile$/],
+    ignore: [/^\/build(?:\/|$)/, /^\/helper(?:\/|$)/, /^\/src(?:\/|$)/, /^\/tsconfig.*\.json$/, /^\/test(?:\/|$)/, /^\/scripts(?:\/|$)/, /^\/config\./, /^\/README\.md$/, /^\/Makefile$/],
     extendInfo: { NSMicrophoneUsageDescription: 'Console Voice uses your microphone for voice conversations.' },
     ...(process.env.CONSOLE_DESKTOP_SIGN_IDENTITY ? {
       osxSign: {
@@ -26,7 +26,11 @@ module.exports = {
     } : {}),
   },
   hooks: {
-    generateAssets: async (_config, platform, arch) => buildHelper(platform, arch),
+    generateAssets: async (_config, platform, arch) => {
+      const { buildDesktop } = await import('./scripts/build.ts');
+      await buildDesktop();
+      return buildHelper(platform, arch);
+    },
     packageAfterCopy: async (_config, buildPath) => {
       const target = path.resolve(buildPath, '..', '..', 'Helpers', 'ptt-helper');
       await fs.mkdir(path.dirname(target), { recursive: true });

@@ -1,4 +1,4 @@
-import { initialPttState, micState, transitionPtt } from './ptt.mjs';
+import { initialPttState, micState, transitionPtt } from './ptt.ts';
 
 export function createPttController({ settings, isConnected, applyMicState, onDisconnectedHold,
   now = () => performance.now(), setTimer = setTimeout, clearTimer = clearTimeout }) {

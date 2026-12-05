@@ -18,7 +18,7 @@ function fixture(t, { desktop = true, packages = true, voiceCanvas = false, make
     writeFileSync(path.join(dir, file), text);
   };
   if (desktop) {
-    write('desktop/Makefile', `.PHONY: test test-canvas\ntest:\n\t${makeTest}\ntest-canvas:\n\t@echo MAKE-TEST-CANVAS\n`);
+    write('desktop/Makefile', `.PHONY: build-desktop test test-canvas\nbuild-desktop:\n\t@true\ntest:\n\t${makeTest}\ntest-canvas:\n\t@echo MAKE-TEST-CANVAS\n`);
     write('desktop/test/canvas.test.mjs', "import { test } from 'node:test';\ntest('desktop canvas', () => {});\n");
     if (packages) mkdirSync(path.join(dir, 'desktop/node_modules'));
   }

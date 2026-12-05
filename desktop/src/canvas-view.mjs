@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createParser } from 'eventsource-parser';
-import { computePanelLayout, createCanvasWindowLayout, DEFAULT_PANEL_WIDTH, normalizePanelWidth } from './canvas-layout.mjs';
+import { computePanelLayout, createCanvasWindowLayout, DEFAULT_PANEL_WIDTH, normalizePanelWidth } from './canvas-layout.ts';
 import {
   CANVAS_FRAME_CSP,
   CANVAS_HOST_CSP,
@@ -17,13 +17,13 @@ import {
   validateCanvasInteractionMeta,
   validateCanvasInteractionsMeta,
   wrapCanvasFrameHtml,
-} from './canvas-security.mjs';
+} from './canvas-security.ts';
 
 export const CANVAS_DRAG_TIMEOUT_MS = 10_000;
 export const CANVAS_NAVIGATION_TIMEOUT_MS = 2500;
 const SCRIM_CSS = 'html::after { content: ""; position: fixed; inset: 0; z-index: 2147483647; background: rgba(0, 0, 0, 0.12); pointer-events: none; }';
 
-export { COLLAPSED_WIDTH, DETACHED_RAIL_WIDTH, MIN_PANEL_WIDTH, MAX_PANEL_WIDTH, computePanelLayout } from './canvas-layout.mjs';
+export { COLLAPSED_WIDTH, DETACHED_RAIL_WIDTH, MIN_PANEL_WIDTH, MAX_PANEL_WIDTH, computePanelLayout } from './canvas-layout.ts';
 
 export function computeCanvasBounds({ width, height, openCount, collapsed }) {
   const { canvasVisible, canvasBounds } = computePanelLayout({ width, height, openCount, collapsed });

@@ -1,3 +1,24 @@
+import type {
+  CanvasActionStatus,
+  CanvasActionStatusValue,
+  CanvasBindRoot,
+  CanvasBindWindow,
+  CanvasGuardSession,
+  CanvasGuardWebContents,
+  CanvasInteractionEvent,
+  CanvasInteractionMeta,
+  CanvasInteractionMode,
+  CanvasInteractionsMeta,
+  CanvasInteractionType,
+  CanvasProxyConfig,
+  CanvasSessionGuardOptions,
+  CanvasViewGuardOptions,
+  ChessPromotion,
+  GuardIpcEvent,
+  GuardWebContentsLike,
+  ParsedCanvasFrameUrl,
+} from './types.d.ts';
+
 export const CANVAS_PARTITION = 'canvas-sandbox';
 export const CANVAS_HOST_ORIGIN = 'app://canvas-host';
 export const CANVAS_HOST_URL = 'app://canvas-host/';
@@ -5,94 +26,97 @@ export const CANVAS_FRAME_ORIGIN = 'app://canvas-frame';
 export const CANVAS_FRAME_PREFIX = 'app://canvas-frame/';
 export const CANVAS_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 export const CANVAS_ACTION_ID_RE = /^ca_[a-f0-9-]{8,64}$/;
-export const ALLOWED_CANVAS_INTERACTION_TYPES = Object.freeze(['chess.move']);
-export const ALLOWED_CANVAS_INTERACTION_MODES = Object.freeze(['single_pending']);
-const INTERACTION_TYPE_SET = new Set(ALLOWED_CANVAS_INTERACTION_TYPES);
-const INTERACTION_MODE_SET = new Set(ALLOWED_CANVAS_INTERACTION_MODES);
-const INTERACTION_EVENT_KEYS = new Set(['v', 'type', 'eventId', 'gameId', 'ply', 'baseDataRevision', 'from', 'to', 'promotion']);
+export const ALLOWED_CANVAS_INTERACTION_TYPES: readonly CanvasInteractionType[] = Object.freeze(['chess.move']);
+export const ALLOWED_CANVAS_INTERACTION_MODES: readonly CanvasInteractionMode[] = Object.freeze(['single_pending']);
+const INTERACTION_TYPE_SET: ReadonlySet<string> = new Set(ALLOWED_CANVAS_INTERACTION_TYPES);
+const INTERACTION_MODE_SET: ReadonlySet<string> = new Set(ALLOWED_CANVAS_INTERACTION_MODES);
+const INTERACTION_EVENT_KEYS: ReadonlySet<string> = new Set(['v', 'type', 'eventId', 'gameId', 'ply', 'baseDataRevision', 'from', 'to', 'promotion']);
 const GAME_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
 const CHESS_SQUARE_RE = /^[a-h][1-8]$/;
-const CHESS_PROMOTIONS = new Set([null, 'q', 'r', 'b', 'n']);
-const ACTION_STATUS_VALUES = new Set(['pending', 'queued', 'delivered', 'uncertain', 'applied', 'superseded', 'expired', 'canceled', 'rejected', 'unavailable']);
+const CHESS_PROMOTIONS: ReadonlySet<unknown> = new Set([null, 'q', 'r', 'b', 'n']);
+const ACTION_STATUS_VALUES: ReadonlySet<string> = new Set(['pending', 'queued', 'delivered', 'uncertain', 'applied', 'superseded', 'expired', 'canceled', 'rejected', 'unavailable']);
 
 export const CANVAS_HOST_CSP = "default-src 'none'; script-src 'self'; style-src 'self'; frame-src app://canvas-frame; connect-src 'none'; img-src 'none'; font-src 'none'; media-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 export const CANVAS_FRAME_CSP = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-src 'none'; object-src 'none'; webrtc 'block'";
 
-export const CANVAS_DEAD_PROXY = Object.freeze({
+export const CANVAS_DEAD_PROXY: CanvasProxyConfig = Object.freeze({
   mode: 'fixed_servers',
   proxyRules: '127.0.0.1:0',
   proxyBypassRules: '<-loopback>',
 });
-export const CANVAS_WEBRTC_POLICY = 'disable_non_proxied_udp';
+export const CANVAS_WEBRTC_POLICY = 'disable_non_proxied_udp' as const;
 
-const CANVAS_HOST_ASSETS = new Set([
+const CANVAS_HOST_ASSETS: ReadonlySet<string> = new Set([
   CANVAS_HOST_URL,
   `${CANVAS_HOST_URL}index.html`,
   `${CANVAS_HOST_URL}canvas-host.css`,
   `${CANVAS_HOST_URL}canvas-host.js`,
 ]);
 
-const FORBIDDEN_BIND_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const FORBIDDEN_BIND_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
 
-export function isValidCanvasInstanceId(value) {
+export function isValidCanvasInstanceId(value: unknown): value is string {
   return typeof value === 'string'
     && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
 }
 
-export function isValidCanvasId(value) {
+export function isValidCanvasId(value: unknown): value is string {
   return typeof value === 'string' && CANVAS_ID_RE.test(value);
 }
 
-export function validateCanvasInteractionsMeta(value) {
+export function validateCanvasInteractionsMeta(value: unknown): CanvasInteractionsMeta | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
-  if (value.enabled !== true || !Array.isArray(value.allowedTypes) || value.allowedTypes.length === 0 || value.allowedTypes.length > 8) return null;
-  const seen = new Set();
-  const allowedTypes = [];
-  for (const type of value.allowedTypes) {
+  const record = value as Record<string, unknown>;
+  if (record.enabled !== true || !Array.isArray(record.allowedTypes) || record.allowedTypes.length === 0 || record.allowedTypes.length > 8) return null;
+  const seen = new Set<string>();
+  const allowedTypes: CanvasInteractionType[] = [];
+  for (const type of record.allowedTypes) {
     if (typeof type !== 'string' || !INTERACTION_TYPE_SET.has(type) || seen.has(type)) return null;
     seen.add(type);
-    allowedTypes.push(type);
+    allowedTypes.push(type as CanvasInteractionType);
   }
-  const mode = value.mode === undefined ? 'single_pending' : value.mode;
+  const mode = record.mode === undefined ? 'single_pending' : record.mode;
   if (typeof mode !== 'string' || !INTERACTION_MODE_SET.has(mode)) return null;
-  return Object.freeze({ enabled: true, allowedTypes: Object.freeze(allowedTypes), mode });
+  return Object.freeze({ enabled: true, allowedTypes: Object.freeze(allowedTypes), mode: mode as CanvasInteractionMode });
 }
 
-export function validateCanvasInteractionEvent(event) {
+export function validateCanvasInteractionEvent(event: unknown): CanvasInteractionEvent | null {
   if (!event || typeof event !== 'object' || Array.isArray(event)) return null;
-  const keys = Object.keys(event);
+  const record = event as Record<string, unknown>;
+  const keys = Object.keys(record);
   if (keys.length !== INTERACTION_EVENT_KEYS.size || keys.some(key => !INTERACTION_EVENT_KEYS.has(key))) return null;
-  if (event.v !== 1 || typeof event.type !== 'string' || !INTERACTION_TYPE_SET.has(event.type)) return null;
-  if (typeof event.eventId !== 'string' || !isValidCanvasInstanceId(event.eventId.toLowerCase())) return null;
-  if (typeof event.gameId !== 'string' || !GAME_ID_RE.test(event.gameId)) return null;
-  if (!Number.isSafeInteger(event.ply) || event.ply < 0) return null;
-  if (!Number.isSafeInteger(event.baseDataRevision) || event.baseDataRevision < 0) return null;
-  if (typeof event.from !== 'string' || !CHESS_SQUARE_RE.test(event.from)
-      || typeof event.to !== 'string' || !CHESS_SQUARE_RE.test(event.to)
-      || event.from === event.to) return null;
-  if (!CHESS_PROMOTIONS.has(event.promotion)) return null;
+  if (record.v !== 1 || typeof record.type !== 'string' || !INTERACTION_TYPE_SET.has(record.type)) return null;
+  if (typeof record.eventId !== 'string' || !isValidCanvasInstanceId(record.eventId.toLowerCase())) return null;
+  if (typeof record.gameId !== 'string' || !GAME_ID_RE.test(record.gameId)) return null;
+  if (typeof record.ply !== 'number' || !Number.isSafeInteger(record.ply) || record.ply < 0) return null;
+  if (typeof record.baseDataRevision !== 'number' || !Number.isSafeInteger(record.baseDataRevision) || record.baseDataRevision < 0) return null;
+  if (typeof record.from !== 'string' || !CHESS_SQUARE_RE.test(record.from)
+      || typeof record.to !== 'string' || !CHESS_SQUARE_RE.test(record.to)
+      || record.from === record.to) return null;
+  if (!CHESS_PROMOTIONS.has(record.promotion)) return null;
   return Object.freeze({
     v: 1,
-    type: event.type,
-    eventId: event.eventId.toLowerCase(),
-    gameId: event.gameId,
-    ply: event.ply,
-    baseDataRevision: event.baseDataRevision,
-    from: event.from,
-    to: event.to,
-    promotion: event.promotion,
+    type: record.type as CanvasInteractionType,
+    eventId: record.eventId.toLowerCase(),
+    gameId: record.gameId,
+    ply: record.ply,
+    baseDataRevision: record.baseDataRevision,
+    from: record.from,
+    to: record.to,
+    promotion: record.promotion as ChessPromotion,
   });
 }
 
-export function validateCanvasInteractionMeta(meta) {
+export function validateCanvasInteractionMeta(meta: unknown): CanvasInteractionMeta | null {
   if (meta === undefined || meta === null) return null;
   if (typeof meta !== 'object' || Array.isArray(meta)) return null;
-  for (const key of Object.keys(meta)) {
+  const record = meta as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
     if (key !== 'htmlRevision' && key !== 'instanceId') return null;
   }
-  const htmlRevision = meta.htmlRevision === undefined ? null : meta.htmlRevision;
-  if (htmlRevision !== null && (!Number.isSafeInteger(htmlRevision) || htmlRevision < 1)) return null;
-  const instanceId = meta.instanceId === undefined || meta.instanceId === null ? null : meta.instanceId;
+  const htmlRevision = record.htmlRevision === undefined ? null : record.htmlRevision;
+  if (htmlRevision !== null && (typeof htmlRevision !== 'number' || !Number.isSafeInteger(htmlRevision) || htmlRevision < 1)) return null;
+  const instanceId = record.instanceId === undefined || record.instanceId === null ? null : record.instanceId;
   if (instanceId !== null && (typeof instanceId !== 'string' || !isValidCanvasInstanceId(instanceId.toLowerCase()))) return null;
   return Object.freeze({
     ...(htmlRevision === null ? {} : { htmlRevision }),
@@ -100,24 +124,25 @@ export function validateCanvasInteractionMeta(meta) {
   });
 }
 
-export function validateCanvasActionStatus(value) {
+export function validateCanvasActionStatus(value: unknown): CanvasActionStatus | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
-  for (const key of Object.keys(value)) {
+  const record = value as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
     if (!['actionId', 'canvasId', 'instanceId', 'eventId', 'status', 'reason'].includes(key)) return null;
   }
-  if (!isValidCanvasId(value.canvasId)) return null;
-  if (typeof value.status !== 'string' || !ACTION_STATUS_VALUES.has(value.status)) return null;
-  const actionId = value.actionId === undefined || value.actionId === null ? null : value.actionId;
+  if (!isValidCanvasId(record.canvasId)) return null;
+  if (typeof record.status !== 'string' || !ACTION_STATUS_VALUES.has(record.status)) return null;
+  const actionId = record.actionId === undefined || record.actionId === null ? null : record.actionId;
   if (actionId !== null && (typeof actionId !== 'string' || !CANVAS_ACTION_ID_RE.test(actionId))) return null;
-  const instanceId = value.instanceId === undefined || value.instanceId === null ? null : value.instanceId;
+  const instanceId = record.instanceId === undefined || record.instanceId === null ? null : record.instanceId;
   if (instanceId !== null && (typeof instanceId !== 'string' || !isValidCanvasInstanceId(instanceId.toLowerCase()))) return null;
-  const eventId = value.eventId === undefined || value.eventId === null ? null : value.eventId;
+  const eventId = record.eventId === undefined || record.eventId === null ? null : record.eventId;
   if (eventId !== null && (typeof eventId !== 'string' || !isValidCanvasInstanceId(eventId.toLowerCase()))) return null;
-  const reason = value.reason === undefined || value.reason === null ? null : value.reason;
+  const reason = record.reason === undefined || record.reason === null ? null : record.reason;
   if (reason !== null && (typeof reason !== 'string' || reason.length > 160 || /[\x00-\x1f\x7f]/.test(reason))) return null;
   return Object.freeze({
-    canvasId: value.canvasId,
-    status: value.status,
+    canvasId: record.canvasId,
+    status: record.status as CanvasActionStatusValue,
     ...(actionId === null ? {} : { actionId }),
     ...(instanceId === null ? {} : { instanceId: instanceId.toLowerCase() }),
     ...(eventId === null ? {} : { eventId: eventId.toLowerCase() }),
@@ -125,20 +150,20 @@ export function validateCanvasActionStatus(value) {
   });
 }
 
-export function isCanvasHostUrl(value) {
+export function isCanvasHostUrl(value: unknown): boolean {
   return typeof value === 'string' && CANVAS_HOST_ASSETS.has(value);
 }
 
-export function parseCanvasFrameUrl(value) {
+export function parseCanvasFrameUrl(value: unknown): ParsedCanvasFrameUrl | null {
   if (typeof value !== 'string') return null;
-  let url;
+  let url: URL;
   try { url = new URL(value); } catch { return null; }
   if (url.protocol !== 'app:' || url.hostname !== 'canvas-frame' || url.port || url.username || url.password || url.hash) {
     return null;
   }
   const match = url.pathname.match(/^\/([a-z0-9][a-z0-9_-]{0,47})$/);
   if (!match) return null;
-  let rev = null;
+  let rev: number | null = null;
   if (url.search) {
     const revMatch = url.search.match(/^\?rev=(\d{1,12})$/);
     if (!revMatch) return null;
@@ -147,11 +172,14 @@ export function parseCanvasFrameUrl(value) {
   return { id: match[1], rev };
 }
 
-export function isAllowedCanvasRequest(value) {
+export function isAllowedCanvasRequest(value: unknown): boolean {
   return isCanvasHostUrl(value) || parseCanvasFrameUrl(value) !== null;
 }
 
-export function isTrustedCanvasIpc(event, canvasContents) {
+export function isTrustedCanvasIpc(
+  event: GuardIpcEvent | null | undefined,
+  canvasContents: GuardWebContentsLike | null | undefined,
+): boolean {
   try {
     return !!canvasContents && !canvasContents.isDestroyed()
       && event?.sender === canvasContents
@@ -163,7 +191,10 @@ export function isTrustedCanvasIpc(event, canvasContents) {
   } catch { return false; }
 }
 
-export function installCanvasSessionGuards(canvasSession, { allowRequest = /** @type {(details: any) => boolean} */ (_details => true) } = {}) {
+export function installCanvasSessionGuards(
+  canvasSession: CanvasGuardSession,
+  { allowRequest = () => true }: CanvasSessionGuardOptions = {},
+): Promise<void> {
   canvasSession.setPermissionCheckHandler(() => false);
   canvasSession.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
   canvasSession.setDisplayMediaRequestHandler((_request, callback) => callback({}));
@@ -177,7 +208,10 @@ export function installCanvasSessionGuards(canvasSession, { allowRequest = /** @
   return Promise.resolve(canvasSession.setProxy(CANVAS_DEAD_PROXY));
 }
 
-export function installCanvasViewGuards(contents, { hasCanvasId } = {}) {
+export function installCanvasViewGuards(
+  contents: CanvasGuardWebContents,
+  { hasCanvasId }: CanvasViewGuardOptions = {},
+): void {
   if (typeof contents.setWebRTCIPHandlingPolicy === 'function') {
     contents.setWebRTCIPHandlingPolicy(CANVAS_WEBRTC_POLICY);
   }
@@ -188,8 +222,8 @@ export function installCanvasViewGuards(contents, { hasCanvasId } = {}) {
   });
   contents.on('will-redirect', event => event.preventDefault());
 
-  const loadedFrames = new WeakSet();
-  const loadedFrameIds = new Set();
+  const loadedFrames = new WeakSet<object>();
+  const loadedFrameIds = new Set<number>();
   contents.on('will-frame-navigate', event => {
     if (event?.isMainFrame === true) {
       if (event.url !== CANVAS_HOST_URL) event.preventDefault();
@@ -210,7 +244,7 @@ export function installCanvasViewGuards(contents, { hasCanvasId } = {}) {
     }
     if (event.frame && typeof event.frame === 'object') {
       const nodeId = event.frame.frameTreeNodeId;
-      if (Number.isInteger(nodeId)) {
+      if (typeof nodeId === 'number' && Number.isInteger(nodeId)) {
         if (loadedFrameIds.has(nodeId)) {
           event.preventDefault();
           return;
@@ -227,27 +261,31 @@ export function installCanvasViewGuards(contents, { hasCanvasId } = {}) {
   });
 }
 
-export function resolveDataPath(data, pathExpr) {
+export function resolveDataPath(data: unknown, pathExpr: unknown): unknown {
   if (typeof pathExpr !== 'string' || !pathExpr.trim()) return undefined;
   const parts = pathExpr.trim().split('.');
-  let current = data;
+  let current: unknown = data;
   for (const part of parts) {
     if (!part || FORBIDDEN_BIND_KEYS.has(part) || current === null || current === undefined || typeof current !== 'object') {
       return undefined;
     }
     if (!Object.prototype.hasOwnProperty.call(current, part)) return undefined;
-    current = current[part];
+    current = (current as Record<string, unknown>)[part];
   }
   return current;
 }
 
-export function formatBoundValue(value) {
+export function formatBoundValue(value: unknown): string {
   if (value === null || value === undefined) return '';
   if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') return String(value);
   try { return JSON.stringify(value); } catch { return ''; }
 }
 
-export function applyCanvasData(root, data, targetWindow = null) {
+export function applyCanvasData(
+  root: CanvasBindRoot | null | undefined,
+  data: unknown,
+  targetWindow: CanvasBindWindow | null = null,
+): number {
   if (!root || typeof root.querySelectorAll !== 'function') return 0;
   const nodes = root.querySelectorAll('[data-bind]');
   let updated = 0;
@@ -388,7 +426,7 @@ export const CANVAS_FRAME_HELPER_SOURCE = `(function(){
   });
 })();`;
 
-export function wrapCanvasFrameHtml(rawHtml) {
+export function wrapCanvasFrameHtml(rawHtml: unknown): string {
   const html = typeof rawHtml === 'string' ? rawHtml : '';
   const tag = `<script>${CANVAS_FRAME_HELPER_SOURCE}</script>`;
   if (/<\/body>/i.test(html)) return html.replace(/<\/body>/i, match => `${tag}${match}`);

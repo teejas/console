@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync, mkdtempSync, mkdirSync, rmSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, mkdtempSync, mkdirSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
@@ -113,7 +113,7 @@ test('macOS window uses one full-size transparent hiddenInset surface with no bi
   assert.doesNotMatch(main, /\bvibrancy:|setVibrancy\s*\(/, 'avoid binary vibrancy step change across slider');
   assert.doesNotMatch(main, /\bsetOpacity\s*\(|\bopacity:/, 'translucency must not fade text and controls');
   assert.match(main, /nativeTheme\.themeSource\s*=\s*'dark'/);
-  const offline = readFileSync(new URL('../src/offline.html', import.meta.url), 'utf8');
+  const offline = readFileSync(new URL('../dist/offline.html', import.meta.url), 'utf8');
   assert.match(offline, /-webkit-app-region:\s*drag/);
   assert.match(offline, /-webkit-app-region:\s*no-drag/);
   assert.doesNotMatch(offline, /rgba\(13,\s*18,\s*25,\s*\.92\)/);
@@ -124,7 +124,7 @@ test('Settings UI has strict local CSP, no inline script/style, Cmd+, entry, and
   assert.match(main, /label:\s*'Settings…',\s*accelerator:\s*'CommandOrControl\+,'/);
   assert.match(main, /label:\s*'Settings…',\s*enabled:\s*!state\.quitting,\s*click:\s*openSettings/);
   assert.match(main, /'Content-Security-Policy':\s*SETTINGS_CSP/);
-  const html = readFileSync(new URL('../src/settings.html', import.meta.url), 'utf8');
+  const html = readFileSync(new URL('../dist/settings.html', import.meta.url), 'utf8');
   assert.doesNotMatch(html, /<style\b|\bstyle=|\bon\w+=/i);
   assert.doesNotMatch(html, /<script(?![^>]*\bsrc="settings\.js")[^>]*>/i);
   assert.match(html, /Residual limitation/i);
@@ -175,4 +175,67 @@ test('main logs PTT helper lifecycle, prefixed stderr tokens, mic state transiti
   assert.match(main, /\[ptt-helper\] \$\{token\}/);
   assert.match(main, /\[ptt\] state \$\{mode\}/);
   assert.match(main, /Connect first to use push-to-talk/);
+});
+
+test('buildDesktop produces complete dist/ output, bundles dependencies, and matches package and Forge config', async t => {
+  const { buildDesktop } = await import('../scripts/build.ts');
+  const tmpDir = mkdtempSync(join(tmpdir(), 'console-desktop-dist-'));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+  await buildDesktop({ outDir: tmpDir });
+
+  const bundledMain = readFileSync(join(tmpDir, 'main.mjs'), 'utf8');
+  const refs = [...new Set([...bundledMain.matchAll(/new URL\(['"]\.\/([^'"]+)['"]/g)].map(match => match[1]))].sort();
+  const expected = [
+    'canvas-host.css',
+    'canvas-host.html',
+    'canvas-host.js',
+    'offline.html',
+    'preload-canvas.cjs',
+    'preload.cjs',
+    'settings-preload.cjs',
+    'settings.css',
+    'settings.html',
+    'settings.js',
+  ];
+  assert.ok(refs.length > 0);
+  assert.deepEqual(refs, expected);
+  const externalImports = [...bundledMain.matchAll(/^import\s+[^\n]*?\s+from\s+['"]([^'"]+)['"]/gm)].map(match => match[1]);
+  assert.ok(externalImports.length > 0);
+  for (const specifier of externalImports) {
+    assert.ok(specifier === 'electron' || specifier.startsWith('node:'), `unexpected external import in dist/main.mjs: ${specifier}`);
+  }
+
+  const distDir = new URL('../dist/', import.meta.url);
+  for (const file of expected) {
+    assert.equal(existsSync(join(tmpDir, file)), true, `missing ${file} in build output`);
+    assert.equal(existsSync(new URL(file, distDir)), true, `missing ${file} in desktop/dist`);
+  }
+  for (const preload of ['preload.cjs', 'preload-canvas.cjs', 'settings-preload.cjs']) {
+    const code = readFileSync(join(tmpDir, preload), 'utf8');
+    assert.doesNotMatch(code, /\b(?:module|exports)\b/, `${preload} must not reference module or exports`);
+  }
+
+  const watchDir = mkdtempSync(join(tmpdir(), 'console-desktop-watch-'));
+  t.after(() => rmSync(watchDir, { recursive: true, force: true }));
+  const watcher = await buildDesktop({ outDir: watchDir, watch: true });
+  try {
+    assert.equal(existsSync(join(watchDir, 'main.mjs')), true);
+    assert.equal(existsSync(join(watchDir, 'offline.html')), true);
+  } finally {
+    await watcher.close();
+  }
+
+  const assetsDir = new URL('../assets/', import.meta.url);
+  for (const icon of ['off', 'muted', 'live', 'latched']) {
+    assert.equal(existsSync(new URL(`mic-${icon}Template.png`, assetsDir)), true, `missing mic-${icon}Template.png`);
+    assert.equal(existsSync(new URL(`mic-${icon}Template@2x.png`, assetsDir)), true, `missing mic-${icon}Template@2x.png`);
+  }
+
+  const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  assert.equal(pkg.main, 'dist/main.mjs');
+
+  const config = require('../forge.config.cjs');
+  assert.ok(config.packagerConfig.ignore.some(pattern => pattern.test('/src/main.ts')));
+  assert.ok(config.packagerConfig.ignore.some(pattern => pattern.test('/tsconfig.json')));
+  assert.ok(!config.packagerConfig.ignore.some(pattern => pattern.test('/dist/main.mjs')));
 });
