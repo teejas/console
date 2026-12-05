@@ -794,7 +794,7 @@ function cleanup(current) {
   if (current.cleaned) return;
   stopEarcons(current);
   current.cleaned = true; finishCaptionTurn(current);
-  microphoneCapture.detach(current);
+  try { microphoneCapture.detach(current); } catch { /* Watcher cleanup must not prevent closing the remaining audio resources. */ }
   $('microphoneNotice').textContent = ''; $('microphoneNotice').hidden = true;
   clearInterval(current.statusTimer);
   current.cancelIce?.();
@@ -850,7 +850,7 @@ async function disconnectCall(current) {
 }
 // Owns capture only; session, data channel and speaker audio stay on the same peer.
 class MicrophoneCapture {
-  constructor({ mediaDevices, getCurrent, isLive, onDevices, onNotice, setTimer = setTimeout, clearTimer = clearTimeout }) {
+  constructor({ mediaDevices, getCurrent, isLive, onDevices, onNotice, setTimer = setTimeout.bind(globalThis), clearTimer = clearTimeout.bind(globalThis) }) {
     Object.assign(this, { mediaDevices, getCurrent, isLive, onDevices, onNotice, setTimer, clearTimer });
     this.selectedId = 'default'; this.devices = []; this.defaultSignature = null;
     this.deviceSource = null; this.deviceListener = null; this.changeTimer = null;
@@ -969,6 +969,7 @@ class MicrophoneCapture {
       catch (error) { if (!this.valid(current)) return null; if (revision !== this.selectionRevision) continue; throw error; }
       if (!this.valid(current) || revision !== this.selectionRevision) { this.stop(opened.stream); if (!this.valid(current)) return null; continue; }
       for (const track of opened.stream.getAudioTracks()) track.enabled = !current.muted;
+      current.micCandidate = opened.stream;
       this.adopt(current, opened);
       // Device inventory is optional metadata, not a prerequisite for capture/SDP.
       void this.refresh().then(() => {
@@ -1057,7 +1058,8 @@ class MicrophoneCapture {
     if (!current) return;
     current.micRevision = (current.micRevision || 0) + 1;
     for (const cancel of current.micWaiters || []) cancel();
-    this.unwatch(current); this.stop(current.micCandidate); current.micCandidate = null;
+    try { this.unwatch(current); }
+    finally { this.stop(current.micCandidate); current.micCandidate = null; }
   }
   dispose() {
     this.disposed = true; this.refreshRevision++;
@@ -1168,7 +1170,11 @@ async function connect() {
       $('notice').textContent = 'Connection failed after session creation. Attempting graceful close…';
       await disconnect();
     } else {
-      cleanup(current); setPhase('idle', 'Connection failed');
+      try { cleanup(current); } catch { /* Always finish the failed connection transition. */ }
+      finally {
+        if (call === current) call = null;
+        setPhase('idle', 'Connection failed');
+      }
       $('notice').textContent = current.brokerFailure || 'Could not connect. Check microphone permission, browser WebRTC support, and the local server. If session creation timed out, upstream closure is unconfirmed.';
     }
   }

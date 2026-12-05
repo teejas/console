@@ -185,14 +185,19 @@ function browserFixture(desktop) {
     classList: { add: name => classes.add(name), contains: name => classes.has(name) },
     style: { setProperty: (name, value) => styles.set(name, value), getPropertyValue: name => styles.get(name) || '' },
   };
+  let timerGlobal;
+  const checkTimerReceiver = receiver => {
+    if (receiver !== undefined && receiver !== timerGlobal) throw new TypeError('Illegal invocation');
+  };
   const context = vm.createContext({
     document: { documentElement, getElementById: get, createElement: () => new Element() },
     window: { consoleVoiceDesktop: desktop, addEventListener: (type, listener) => { listeners[type] = listener; } },
     navigator: {}, fetch: () => new Promise(() => {}), AbortSignal, AbortController,
     performance: { now: () => 0 },
-    setTimeout: (fn, ms) => { timers.set(++nextTimer, { fn, ms }); return nextTimer; },
-    clearTimeout: id => timers.delete(id), setInterval: () => 0, clearInterval: () => {},
+    setTimeout(fn, ms) { checkTimerReceiver(this); timers.set(++nextTimer, { fn, ms }); return nextTimer; },
+    clearTimeout(id) { checkTimerReceiver(this); timers.delete(id); }, setInterval: () => 0, clearInterval: () => {},
   });
+  timerGlobal = vm.runInContext('globalThis', context);
   vm.runInContext(clientScript, context);
   return { context, get, timers, listeners, classes, styles, run: script => vm.runInContext(script, context) };
 }
@@ -343,6 +348,34 @@ test('mocked WebRTC flow unlocks audio in the tap, sends SDP, opens events and s
   assert.ok(browser.run('stopped.includes("remote")'));
   assert.ok(browser.run('flow.includes("context.closed")'));
   assert.equal(browser.get('remoteAudio').srcObject, null);
+});
+
+test('failed adoption stops the acquired microphone and resets Connect even if unwatch throws during cleanup', async () => {
+  const browser = browserFixture(); installWebRtcMocks(browser);
+  browser.run(`microphoneCapture.unwatch = () => { throw new Error('fixture watcher failure'); };`);
+  await browser.run('connect()');
+  assert.equal(browser.run('phase'), 'idle');
+  assert.equal(browser.run('call'), null);
+  assert.equal(browser.get('connect').disabled, false);
+  assert.equal(browser.get('status').textContent, 'Connection failed');
+  assert.equal(browser.run('flow.includes("broker:/api/session")'), false);
+  assert.equal(browser.run('stopped.includes("mic")'), true);
+  assert.equal(browser.run('stopped.includes("unlock")'), true);
+  assert.equal(browser.run('flow.includes("context.closed")'), true);
+});
+
+test('a cleanup exception cannot keep a failed Connect pending or escape its promise', async () => {
+  const browser = browserFixture(); installWebRtcMocks(browser);
+  browser.run(`
+    navigator.mediaDevices.getUserMedia = async () => { throw new Error('fixture denied'); };
+    var normalCleanup = cleanup;
+    cleanup = current => { normalCleanup(current); throw new Error('fixture cleanup failure'); };
+  `);
+  await browser.run('connect()');
+  assert.equal(browser.run('phase'), 'idle');
+  assert.equal(browser.run('call'), null);
+  assert.equal(browser.get('connect').disabled, false);
+  assert.equal(browser.get('status').textContent, 'Connection failed');
 });
 
 test('closing the page while microphone permission is pending stops any late microphone stream', async () => {

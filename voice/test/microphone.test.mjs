@@ -6,9 +6,20 @@ import vm from 'node:vm';
 const html = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
 const start = html.indexOf('class MicrophoneCapture {'), end = html.indexOf('\nconst microphoneCapture =', start);
 assert.ok(start > 0 && end > start);
-const context = vm.createContext({ setTimeout, clearTimeout });
-vm.runInContext(html.slice(start, end) + '\nglobalThis.Capture = MicrophoneCapture;', context);
-const Capture = context.Capture;
+function browserCapture(time) {
+  let timerGlobal;
+  const checkReceiver = receiver => {
+    if (receiver !== undefined && receiver !== timerGlobal) throw new TypeError('Illegal invocation');
+  };
+  const timers = {
+    setTimeout(fn, ms) { checkReceiver(this); return time.setTimer(fn, ms); },
+    clearTimeout(id) { checkReceiver(this); time.clearTimer(id); },
+  };
+  const context = vm.createContext(timers);
+  timerGlobal = vm.runInContext('globalThis', context);
+  vm.runInContext(html.slice(start, end) + '\nglobalThis.Capture = MicrophoneCapture;', context);
+  return { Capture: context.Capture, timers };
+}
 const flush = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
 function deferred() { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; }
 function clock() {
@@ -33,6 +44,7 @@ const stream = track => ({ getAudioTracks: () => [track], getTracks: () => [trac
 const device = (id, label = id) => ({ kind: 'audioinput', deviceId: id, groupId: `group-${id}`, label });
 function fixture({ muted = false } = {}) {
   const time=clock(), calls=[], notices=[], reports=[], replacements=[], created=[];
+  const { Capture, timers } = browserCapture(time);
   const current={ muted, mic: null, micSender: null, micRevision:0, cleaned:false, cancelled:false, pc:{}, dc:{} };
   let active=current;
   class Media extends EventTarget {
@@ -49,13 +61,23 @@ function fixture({ muted = false } = {}) {
   }
   const media=new Media();
   const capture=new Capture({ mediaDevices:()=>media,getCurrent:()=>active,isLive:c=>!c.muted,
-    onDevices:d=>reports.push(d),onNotice:n=>notices.push(n),...time });
+    onDevices:d=>reports.push(d),onNotice:n=>notices.push(n) });
   const sender={ track:null, async replaceTrack(track) { replacements.push(track);if(this.next){const next=this.next;this.next=null;await next(track);}this.track=track; } };
   const start=async()=>{if(!await capture.acquire(current))return;current.micSender=sender;sender.track=current.mic.getAudioTracks()[0];capture.syncHealth(current);};
   const settle=async()=>{await flush();await capture.serial;await flush();};
   const change=async()=>{media.change();time.advance(250);await settle();};
-  return {time,calls,notices,reports,replacements,created,current,media,capture,sender,start,settle,change,disconnect(){current.cancelled=true;capture.detach(current);active=null;}};
+  return {time,timers,calls,notices,reports,replacements,created,current,media,capture,sender,start,settle,change,disconnect(){current.cancelled=true;capture.detach(current);active=null;}};
 }
+
+test('browser timer fakes reject a foreign receiver and capture defaults preserve their global receiver', async () => {
+  const f = fixture();
+  assert.throws(() => f.timers.setTimeout(() => {}, 0), /Illegal invocation/);
+  assert.throws(() => f.timers.clearTimeout(undefined), /Illegal invocation/);
+  await f.start();
+  f.sender.track.mute(); f.time.advance(5000); await f.settle();
+  assert.equal(f.calls.length, 2);
+  f.disconnect();
+});
 
 test('enumeration publishes only audio inputs, suppresses default and duplicate IDs, and never requests capture',async()=>{
   const f=fixture();f.media.list.push(device('usb','Duplicate'),{kind:'videoinput',deviceId:'camera',label:'camera'},device('', 'hidden'));
