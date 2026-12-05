@@ -9,8 +9,9 @@ import { drainReceipts } from './report-queue.mjs';
 import { WatcherLifecycle } from './lifecycle.mjs';
 import { sanitizeHookRecord } from './hook-record.mjs';
 import { safeKey, workerAlert } from './alert-router.mjs';
-import { MAX_CANVAS_PENDING, MAX_CANVAS_SEEN, SpoolError, normalizeSpoolState,
+import { MAX_CANVAS_PENDING, MAX_CANVAS_SEEN, SpoolError, canvasMessageDigest, normalizeSpoolState,
   pruneCanvasState, spoolKind, validateCanvasSpoolItem, validCallbackPort, pinnedCallbackUrl } from './canvas-spool.mjs';
+import { CANVAS_ACTION_ID_RE } from '../../voice/src/canvas-actions.mjs';
 
 export const noopTelemetry = { log() {}, count() {}, span() {} };
 const reportStat = file => { try { const s = statSync(file); return s.isFile() && s.size > 0 ? s.mtimeMs : 0; } catch { return 0; } };
@@ -190,13 +191,66 @@ export class HcWatcher {
     }
     if (previous) {
       next.spool = next.spool.filter(item => item !== previous);
+      const prevSeen = next.canvasSeenIds.find(entry => entry.actionId === previous.actionId);
+      if (prevSeen) {
+        prevSeen.canvasId ??= previous.canvasId;
+        prevSeen.digest ??= canvasMessageDigest(previous.canvasId, previous.message);
+        prevSeen.status = 'superseded';
+        prevSeen.updatedAtMs = now;
+      }
       events.push({ item: previous, status: 'superseded' });
     }
     const item = { ...input, createdAtMs: now, expiresAtMs: now + input.ttlMs };
+    const digest = canvasMessageDigest(item.canvasId, item.message);
     next.spool.push(item);
-    next.canvasSeenIds.push({ actionId: item.actionId, expiresAtMs: item.expiresAtMs });
+    next.canvasSeenIds.push({
+      actionId: item.actionId,
+      canvasId: item.canvasId,
+      status: 'queued',
+      digest,
+      expiresAtMs: item.expiresAtMs,
+      updatedAtMs: now,
+    });
     this.commitSaved(next); this.canvasCallbacks(events);
     return { ok: true, actionId: item.actionId, status: 'queued', ...(previous ? { supersededId: previous.actionId } : {}) };
+  }
+  lookupCanvasAction(actionId) {
+    if (this.saved.canvasReplayStateInvalid) throw new SpoolError(503, 'unavailable');
+    if (typeof actionId !== 'string' || !CANVAS_ACTION_ID_RE.test(actionId)) throw new SpoolError(400, 'invalid_request');
+    const now = this.now();
+    this.expireCanvas();
+    const pending = this.saved.spool.find(item => spoolKind(item) === 'canvas_action' && item.actionId === actionId);
+    const seen = this.saved.canvasSeenIds.find(entry => entry.actionId === actionId);
+    if (pending) {
+      const leased = Boolean(pending.leaseUntilMs && pending.leaseUntilMs > now);
+      return {
+        ok: true,
+        found: true,
+        actionId: pending.actionId,
+        canvasId: pending.canvasId,
+        status: 'queued',
+        digest: seen?.digest ?? canvasMessageDigest(pending.canvasId, pending.message),
+        leased,
+        ...(leased ? { leaseUntilMs: pending.leaseUntilMs } : {}),
+        createdAtMs: pending.createdAtMs,
+        expiresAtMs: pending.expiresAtMs,
+        updatedAtMs: seen?.updatedAtMs ?? pending.createdAtMs,
+      };
+    }
+    if (seen) {
+      return {
+        ok: true,
+        found: true,
+        actionId: seen.actionId,
+        ...(seen.canvasId ? { canvasId: seen.canvasId } : {}),
+        status: seen.status ?? 'unknown',
+        ...(seen.digest ? { digest: seen.digest } : {}),
+        leased: false,
+        expiresAtMs: seen.expiresAtMs,
+        ...(seen.updatedAtMs !== undefined ? { updatedAtMs: seen.updatedAtMs } : {}),
+      };
+    }
+    return { ok: true, found: false, actionId };
   }
   claim() {
     // Lease both kinds durably; Mode A leaves worker reports for its existing sender.
@@ -222,10 +276,20 @@ export class HcWatcher {
         if (this.saved.spool.some(item => spoolKind(item) === 'worker_report' && item.taskId === id
             && item.leaseUntilMs > this.now())) this.ack(id, 'hook_read');
       }
-      const next = structuredClone(this.saved), events = pruneCanvasState(next, this.now());
+      const now = this.now();
+      const next = structuredClone(this.saved), events = pruneCanvasState(next, now);
       const ids = new Set(input.itemIds ?? []);
       next.spool = next.spool.filter(item => {
-        if (spoolKind(item) !== 'canvas_action' || !ids.has(item.actionId) || !(item.leaseUntilMs > this.now())) return true;
+        if (spoolKind(item) !== 'canvas_action' || !ids.has(item.actionId) || !(item.leaseUntilMs > now)) return true;
+        if (!next.canvasReplayStateInvalid && Array.isArray(next.canvasSeenIds)) {
+          const seenEntry = next.canvasSeenIds.find(entry => entry.actionId === item.actionId);
+          if (seenEntry) {
+            seenEntry.canvasId ??= item.canvasId;
+            seenEntry.digest ??= canvasMessageDigest(item.canvasId, item.message);
+            seenEntry.status = 'delivered';
+            seenEntry.updatedAtMs = now;
+          }
+        }
         events.push({ item, status: 'delivered' }); return false;
       });
       this.commitSaved(next); this.canvasCallbacks(events);

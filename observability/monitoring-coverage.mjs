@@ -1141,6 +1141,8 @@ async function settingsCanvasHooksScenario(env) {
       body: JSON.stringify({ action: 'send_to_orch', payload: { ok: true }, htmlRevision: 1, nonce: randomUUID() }) })).status, 200);
     assert.equal((await fetch(`${origin}/internal/canvas/action-status`, { method: 'POST', headers: hAuth,
       body: JSON.stringify({ canvasId: 'mon-c1', actionId: 'act_missing', status: 'delivered' }) })).status, 400);
+    assert.equal((await fetch(`${origin}/internal/canvas/wait`, { method: 'POST', headers: hAuth,
+      body: JSON.stringify({ id: 'mon-c1', timeoutMs: 50 }) })).status, 200);
     await new Promise((resolve, reject) => {
       const req = http.get({ host: '127.0.0.1', port, path: '/api/canvas/events', headers: { Host: 'evil.example' } }, res => {
         res.resume(); res.once('end', () => { assert.equal(res.statusCode, 403); resolve(undefined); });

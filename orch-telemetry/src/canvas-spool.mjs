@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { CANVAS_ACTION_ID_RE, validateCanvasAction } from '../../voice/src/canvas-actions.mjs';
 import { CANVAS_ID_RE } from '../../voice/src/canvas.mjs';
 
@@ -5,7 +6,13 @@ export const CANVAS_TTL_MS = 1_800_000;
 export const MAX_CANVAS_TTL_MS = 3_600_000;
 export const MAX_CANVAS_PENDING = 20;
 export const MAX_CANVAS_SEEN = 2000;
+export const CANVAS_SEEN_STATUSES = new Set(['queued', 'delivered', 'superseded', 'expired']);
+const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
 export const spoolKind = item => item.kind === undefined ? 'worker_report' : item.kind;
+
+export function canvasMessageDigest(canvasId, message) {
+  return createHash('sha256').update(`${canvasId}\n${message}`, 'utf8').digest('hex');
+}
 
 export class SpoolError extends Error {
   constructor(status, code, retryAfterSec = undefined) {
@@ -76,12 +83,18 @@ export function normalizeSpoolState(saved, { now = Date.now(), log = (_event) =>
   if (next.canvasSeenIds === undefined && canvas.length === 0 && !replayInvalid) next.canvasSeenIds = [];
   let indexValid = Array.isArray(next.canvasSeenIds) && next.canvasSeenIds.length <= MAX_CANVAS_SEEN;
   const seen = new Map();
+  const seenEntries = new Map();
   if (indexValid) for (const entry of next.canvasSeenIds) {
     if (!entry || typeof entry.actionId !== 'string' || !CANVAS_ACTION_ID_RE.test(entry.actionId)
-        || !Number.isSafeInteger(entry.expiresAtMs) || entry.expiresAtMs < 1 || seen.has(entry.actionId)) {
+        || !Number.isSafeInteger(entry.expiresAtMs) || entry.expiresAtMs < 1 || seen.has(entry.actionId)
+        || (entry.canvasId !== undefined && (typeof entry.canvasId !== 'string' || !CANVAS_ID_RE.test(entry.canvasId)))
+        || (entry.status !== undefined && !CANVAS_SEEN_STATUSES.has(entry.status))
+        || (entry.digest !== undefined && (typeof entry.digest !== 'string' || !SHA256_HEX_RE.test(entry.digest)))
+        || (entry.updatedAtMs !== undefined && (!Number.isSafeInteger(entry.updatedAtMs) || entry.updatedAtMs < 0))) {
       indexValid = false; break;
     }
     seen.set(entry.actionId, entry.expiresAtMs);
+    seenEntries.set(entry.actionId, entry);
   }
   replayInvalid ||= !indexValid;
   const ids = new Set(), keys = new Set(), retained = [];
@@ -91,8 +104,14 @@ export function normalizeSpoolState(saved, { now = Date.now(), log = (_event) =>
     if (Number.isSafeInteger(item.expiresAtMs) && item.expiresAtMs <= now) continue;
     const { createdAtMs, expiresAtMs, leaseUntilMs, ...input } = item;
     // Missing/mismatched evidence must stay fail-closed even after this item is removed.
-    if (typeof item.actionId === 'string' && CANVAS_ACTION_ID_RE.test(item.actionId)
-        && (!indexValid || seen.get(item.actionId) !== expiresAtMs)) replayInvalid = true;
+    if (typeof item.actionId === 'string' && CANVAS_ACTION_ID_RE.test(item.actionId)) {
+      const seenEntry = seenEntries.get(item.actionId);
+      if (!indexValid || seen.get(item.actionId) !== expiresAtMs
+          || (seenEntry?.status !== undefined && seenEntry.status !== 'queued')
+          || (seenEntry?.canvasId !== undefined && seenEntry.canvasId !== item.canvasId)) {
+        replayInvalid = true;
+      }
+    }
     try {
       validateCanvasSpoolItem(input);
       if (!Number.isSafeInteger(createdAtMs) || createdAtMs < 0 || !Number.isSafeInteger(expiresAtMs)

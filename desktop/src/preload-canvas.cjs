@@ -10,7 +10,7 @@ const INTERACTION_TYPES = new Set(['chess.move']);
 const INTERACTION_MODES = new Set(['single_pending']);
 const INTERACTION_KEYS = new Set(['v', 'type', 'eventId', 'gameId', 'ply', 'baseDataRevision', 'from', 'to', 'promotion']);
 const PROMOTIONS = new Set([null, 'q', 'r', 'b', 'n']);
-const ACTION_STATUSES = new Set(['pending', 'queued', 'delivered', 'superseded', 'expired', 'rejected', 'unavailable']);
+const ACTION_STATUSES = new Set(['pending', 'queued', 'delivered', 'uncertain', 'applied', 'superseded', 'expired', 'canceled', 'rejected', 'unavailable']);
 
 function isValidInstanceId(value) {
   return value === null || (typeof value === 'string' && INSTANCE_ID_RE.test(value));
@@ -57,12 +57,30 @@ function cleanInteractionEvent(event) {
   });
 }
 
+function cleanInteractionMeta(meta) {
+  if (meta === undefined || meta === null) return null;
+  if (typeof meta !== 'object' || Array.isArray(meta)) return null;
+  for (const key of Object.keys(meta)) {
+    if (key !== 'htmlRevision' && key !== 'instanceId') return null;
+  }
+  const htmlRevision = meta.htmlRevision === undefined ? null : meta.htmlRevision;
+  if (htmlRevision !== null && (!Number.isSafeInteger(htmlRevision) || htmlRevision < 1)) return null;
+  const instanceId = meta.instanceId === undefined || meta.instanceId === null ? null : meta.instanceId;
+  if (instanceId !== null && (typeof instanceId !== 'string' || !INSTANCE_ID_RE.test(instanceId.toLowerCase()))) return null;
+  return Object.freeze({
+    ...(htmlRevision === null ? {} : { htmlRevision }),
+    ...(instanceId === null ? {} : { instanceId: instanceId.toLowerCase() }),
+  });
+}
+
 function cleanActionStatusFields(payload) {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
   if (typeof payload.canvasId !== 'string' || !CANVAS_ID_RE.test(payload.canvasId)) return null;
   if (typeof payload.status !== 'string' || !ACTION_STATUSES.has(payload.status)) return null;
   const actionId = payload.actionId === undefined || payload.actionId === null ? null : payload.actionId;
   if (actionId !== null && (typeof actionId !== 'string' || !ACTION_ID_RE.test(actionId))) return null;
+  const instanceId = payload.instanceId === undefined || payload.instanceId === null ? null : payload.instanceId;
+  if (instanceId !== null && (typeof instanceId !== 'string' || !INSTANCE_ID_RE.test(instanceId.toLowerCase()))) return null;
   const eventId = payload.eventId === undefined || payload.eventId === null ? null : payload.eventId;
   if (eventId !== null && (typeof eventId !== 'string' || !INSTANCE_ID_RE.test(eventId.toLowerCase()))) return null;
   const reason = payload.reason === undefined || payload.reason === null ? null : payload.reason;
@@ -71,6 +89,7 @@ function cleanActionStatusFields(payload) {
     canvasId: payload.canvasId,
     status: payload.status,
     ...(actionId === null ? {} : { actionId }),
+    ...(instanceId === null ? {} : { instanceId: instanceId.toLowerCase() }),
     ...(eventId === null ? {} : { eventId: eventId.toLowerCase() }),
     ...(reason === null ? {} : { reason }),
   };
@@ -84,6 +103,7 @@ function cleanInteractionReceipt(payload) {
   const status = typeof payload.status === 'string' && ACTION_STATUSES.has(payload.status) ? payload.status : (ok ? 'queued' : 'rejected');
   const canvasId = typeof payload.canvasId === 'string' && CANVAS_ID_RE.test(payload.canvasId) ? payload.canvasId : null;
   const actionId = typeof payload.actionId === 'string' && ACTION_ID_RE.test(payload.actionId) ? payload.actionId : null;
+  const instanceId = typeof payload.instanceId === 'string' && INSTANCE_ID_RE.test(payload.instanceId.toLowerCase()) ? payload.instanceId.toLowerCase() : null;
   const eventId = typeof payload.eventId === 'string' && INSTANCE_ID_RE.test(payload.eventId.toLowerCase()) ? payload.eventId.toLowerCase() : null;
   const reason = typeof payload.reason === 'string' && payload.reason.length <= 160 && !/[\x00-\x1f\x7f]/.test(payload.reason) ? payload.reason : null;
   return Object.freeze({
@@ -91,6 +111,7 @@ function cleanInteractionReceipt(payload) {
     status,
     ...(canvasId ? { canvasId } : {}),
     ...(actionId ? { actionId } : {}),
+    ...(instanceId ? { instanceId } : {}),
     ...(eventId ? { eventId } : {}),
     ...(reason ? { reason } : {}),
   });
@@ -128,6 +149,7 @@ function cleanCanvasMeta(item) {
     hasManifest: hasManifest && pageCount > 0,
     pageCount,
     interactions: cleanInteractions(item.interactions),
+    pendingActionStatus: item.pendingActionStatus ? cleanActionStatusFields(item.pendingActionStatus) : null,
     updatedAtMs,
     moving: item.moving === true,
     preparing: item.preparing === true,
@@ -253,7 +275,7 @@ function cleanUpdate(payload) {
     });
   }
   if (payload.type === 'action-status') {
-    if (Object.keys(payload).some(key => !['type', 'actionId', 'canvasId', 'eventId', 'status', 'reason'].includes(key))) return null;
+    if (Object.keys(payload).some(key => !['type', 'actionId', 'canvasId', 'instanceId', 'eventId', 'status', 'reason'].includes(key))) return null;
     const fields = cleanActionStatusFields(payload);
     if (!fields) return null;
     return Object.freeze({ type: 'action-status', ...fields });
@@ -315,13 +337,14 @@ contextBridge.exposeInMainWorld('consoleCanvasHost', Object.freeze({
     if (typeof id !== 'string' || !CANVAS_ID_RE.test(id)) return;
     ipcRenderer.send('canvas:retry', { id });
   },
-  submitInteraction(event) {
+  submitInteraction(event, meta = undefined) {
     const clean = cleanInteractionEvent(event);
     if (!clean) {
       return Promise.resolve(Object.freeze({ ok: false, status: 'rejected', reason: 'invalid_interaction' }));
     }
-    return ipcRenderer.invoke('canvas:interaction', clean).then(cleanInteractionReceipt, () =>
-      Object.freeze({ ok: false, status: 'unavailable', reason: 'interaction_failed' }));
+    const cleanMeta = cleanInteractionMeta(meta);
+    return ipcRenderer.invoke('canvas:interaction', clean, cleanMeta).then(cleanInteractionReceipt, () =>
+      Object.freeze({ ok: false, status: 'uncertain', reason: 'interaction_failed' }));
   },
   reportTransferReady(payload) {
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return;

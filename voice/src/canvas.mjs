@@ -1007,13 +1007,28 @@ export class CanvasStore {
     return { canvas: snapshot, evicted };
   }
 
-  setData({ id, data } = {}) {
+  /** @param {{ id?: any, data?: any, expectedDataRevision?: any, instanceId?: any }} [options] */
+  setData({ id, data, expectedDataRevision, instanceId } = {}) {
     this.checkRateLimit();
     const validId = validateCanvasId(id);
     const validData = validateCanvasData(data);
+    if (instanceId !== undefined && (typeof instanceId !== 'string'
+        || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(instanceId))) {
+      throw new CanvasError(400, 'Invalid canvas instanceId');
+    }
+    if (expectedDataRevision !== undefined
+        && (!Number.isSafeInteger(expectedDataRevision) || expectedDataRevision < 0)) {
+      throw new CanvasError(400, 'Invalid expectedDataRevision');
+    }
     this.pruneExpired();
     const current = this.canvases.get(validId);
     if (!current) throw new CanvasError(404, 'Canvas not found');
+    if (instanceId !== undefined && current.instanceId.toLowerCase() !== instanceId.toLowerCase()) {
+      throw new CanvasError(409, 'Stale canvas instance', { reason: 'stale_instance' });
+    }
+    if (expectedDataRevision !== undefined && current.dataRevision !== expectedDataRevision) {
+      throw new CanvasError(409, 'Stale canvas data revision', { reason: 'stale_data_revision' });
+    }
     const ts = this.now();
     current.data = validData;
     current.dataRevision += 1;
@@ -1102,11 +1117,21 @@ export function createCanvasHandler({
   canvasToken,
   authorizeClient,
   actionSink = undefined,
+  actionStatusLookup = undefined,
+  waitCooldownMs = undefined,
   authorizeInternal = authorizeInternalCanvas,
   maxSseClients = 16,
   heartbeatMs = 25_000,
 }) {
-  const actions = createCanvasActions({ store, sink: actionSink, now: store.now, emit: data => store.emit('action-status', data) });
+  const actions = createCanvasActions({
+    store,
+    sink: actionSink,
+    lookupStatus: actionStatusLookup ?? actionSink?.lookupStatus,
+    stateDir: store?.stateDir,
+    now: store.now,
+    emit: data => store.emit('action-status', data),
+    ...(waitCooldownMs === undefined ? {} : { waitCooldownMs }),
+  });
   const streams = new Set();
   const streamViews = new WeakMap();
   function removeStream(res) {
@@ -1177,7 +1202,7 @@ export function createCanvasHandler({
             return true;
           }
           req.resume();
-          sendJson(res, 200, { ok: true, canvases: store.list() });
+          sendJson(res, 200, { ok: true, canvases: store.list(), pendingActions: actions.listPending() });
           return true;
         }
         const routes = {
@@ -1186,6 +1211,7 @@ export function createCanvasHandler({
           '/internal/canvas/close': { maxBytes: MAX_CLOSE_BODY_BYTES, run: body => store.close(body) },
           '/internal/canvas/navigate': { maxBytes: MAX_STATE_BODY_BYTES, run: body => store.navigate(body) },
           '/internal/canvas/action-status': { maxBytes: 1024, run: body => actions.updateStatus(body) },
+          '/internal/canvas/wait': { maxBytes: 2048, run: (body, response) => actions.wait(body, response) },
         };
         if (!Object.hasOwn(routes, pathname)) {
           req.resume();
@@ -1199,7 +1225,8 @@ export function createCanvasHandler({
         }
         const route = routes[pathname];
         const body = await readJsonBody(req, route.maxBytes);
-        const result = route.run(body);
+        const result = await route.run(body, res);
+        if (res.destroyed || res.writableEnded) return true;
         sendJson(res, 200, { ok: true, ...result });
         return true;
       }
@@ -1217,7 +1244,8 @@ export function createCanvasHandler({
         }
         const body = await readJsonBody(req, 8 * 1024);
         const result = await actions.submit(actionMatch[1], body);
-        sendJson(res, 200, { ok: true, ...result });
+        const { httpStatus, ...payload } = result;
+        sendJson(res, httpStatus ?? 200, { ok: true, ...payload });
         return true;
       }
       if (pathname === '/api/canvas/open') {
@@ -1281,7 +1309,13 @@ export function createCanvasHandler({
       };
       res.once('close', cleanup);
       res.once('error', cleanup);
-      writeSse(res, 'snapshot', { canvases: store.list(), navigations: store.getPendingNavigations(), viewId });
+      writeSse(res, 'snapshot', {
+        canvases: store.list(),
+        navigations: store.getPendingNavigations(),
+        viewId,
+        actionStatuses: actions.listStatuses(),
+      });
+      void actions.reconcilePending().catch(() => {});
       return true;
     } catch (error) {
       if (res.destroyed || res.writableEnded) return true;

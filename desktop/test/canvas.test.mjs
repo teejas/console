@@ -3849,9 +3849,114 @@ test('canvas-host validates frame interactions, rejects foreign/disabled frames,
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(submitted.length, 5);
 
-  // action-status update from main relays to mounted frame
-  updateCb({ type: 'action-status', canvasId: 'chess', actionId: `ca_${INSTANCE_A}`, status: 'delivered' });
+  // action-status update from main relays to mounted frame when instanceId matches and drops foreign instanceId
+  updateCb({ type: 'action-status', canvasId: 'chess', instanceId: INSTANCE_B, actionId: `ca_${INSTANCE_A}`, status: 'delivered' });
+  assert.notEqual(frame.contentWindow.posted.at(-1).msg.status?.actionId, `ca_${INSTANCE_A}`, 'foreign instanceId status is dropped');
+  updateCb({ type: 'action-status', canvasId: 'chess', instanceId: INSTANCE_A, actionId: `ca_${INSTANCE_A}`, status: 'delivered' });
   assert.deepEqual(frame.contentWindow.posted.at(-1).msg, {
-    type: 'canvas:action-status', status: { canvasId: 'chess', actionId: `ca_${INSTANCE_A}`, status: 'delivered' },
+    type: 'canvas:action-status', status: { canvasId: 'chess', instanceId: INSTANCE_A, actionId: `ca_${INSTANCE_A}`, status: 'delivered' },
   });
+});
+
+test('PR 5 desktop interaction checks mounted htmlRevision, propagates uncertain network drops, and replays snapshot actionStatuses', async t => {
+  const fx = await windowedFixture();
+  t.after(() => fx.cleanup());
+  const mainWc = fx.controller.getView().webContents;
+  fx.manager.applyRender(identifiedRecord({
+    id: 'chess', instanceId: INSTANCE_A, revision: 3, htmlRevision: 2, dataRevision: 1,
+    title: 'Chess', html: '<p>Chess</p>', pinned: false, data: { gameId: 'g1', ply: 0 },
+    interactions: { enabled: true, allowedTypes: ['chess.move'], mode: 'single_pending' },
+  }));
+  fx.manager.setActionSubmitter(async () => ({ ok: true, status: 'queued', actionId: `ca_${INSTANCE_A}`, canvasId: 'chess' }));
+  const move = {
+    v: 1, type: 'chess.move', eventId: INSTANCE_B, gameId: 'g1', ply: 0, baseDataRevision: 1, from: 'e2', to: 'e4', promotion: null,
+  };
+  // Stale mounted htmlRevision is rejected before hitting submitter
+  const staleRev = await fx.ipcMain.invoke('canvas:interaction', { sender: mainWc, senderFrame: mainWc.mainFrame }, move, { htmlRevision: 1, instanceId: INSTANCE_A });
+  assert.equal(staleRev.ok, false);
+  assert.equal(staleRev.reason, 'stale_revision');
+  // Stale mounted instanceId is rejected
+  const staleInst = await fx.ipcMain.invoke('canvas:interaction', { sender: mainWc, senderFrame: mainWc.mainFrame }, move, { htmlRevision: 2, instanceId: INSTANCE_C });
+  assert.equal(staleInst.ok, false);
+  assert.equal(staleInst.reason, 'stale_instance');
+  // Matching meta succeeds and caches pendingActionStatus for transfer continuity
+  const okRes = await fx.ipcMain.invoke('canvas:interaction', { sender: mainWc, senderFrame: mainWc.mainFrame }, move, { htmlRevision: 2, instanceId: INSTANCE_A });
+  assert.equal(okRes.ok, true);
+  assert.equal(fx.manager.getActionStatus('chess')?.status, 'queued');
+  // Invalid meta shape rejected before hitting submitter
+  const badMeta = await fx.ipcMain.invoke('canvas:interaction', { sender: mainWc, senderFrame: mainWc.mainFrame }, move, { htmlRevision: 0, extra: 1 });
+  assert.equal(badMeta.ok, false);
+  assert.equal(badMeta.reason, 'invalid_interaction');
+  // Submitter throw caches uncertain status and returns uncertain receipt
+  fx.manager.setActionSubmitter(async () => { throw new Error('boom'); });
+  const thrown = await fx.ipcMain.invoke('canvas:interaction', { sender: mainWc, senderFrame: mainWc.mainFrame }, move, { htmlRevision: 2, instanceId: INSTANCE_A });
+  assert.equal(thrown.ok, false);
+  assert.equal(thrown.status, 'uncertain');
+  assert.equal(fx.manager.getActionStatus('chess')?.status, 'uncertain');
+  // Terminal resolved action-status clears cached pendingActionStatus
+  fx.manager.applyActionStatus({ canvasId: 'chess', instanceId: INSTANCE_A, eventId: INSTANCE_B, status: 'applied' });
+  assert.equal(fx.manager.getActionStatus('chess'), null);
+  // Preload submitInteraction sanitizes meta and maps invoke rejection to uncertain
+  let preloadMeta = null;
+  let bridge = null;
+  const preloadPath = fileURLToPath(new URL('../src/preload-canvas.cjs', import.meta.url));
+  vm.runInNewContext(readFileSync(preloadPath, 'utf8'), {
+    require() {
+      return {
+        contextBridge: { exposeInMainWorld(_key, value) { bridge = value; } },
+        ipcRenderer: {
+          on() {},
+          removeListener() {},
+          send() {},
+          async invoke(_ch, ev, meta) {
+            preloadMeta = meta;
+            if (ev.from === 'd2') throw new Error('ipc_down');
+            return { ok: true, status: 'uncertain', canvasId: 'chess', instanceId: INSTANCE_A, eventId: ev.eventId, reason: 'sink_timeout' };
+          },
+        },
+      };
+    },
+  }, { filename: preloadPath });
+  const rOk = await bridge.submitInteraction(move, { htmlRevision: 2, instanceId: INSTANCE_A });
+  assert.equal(rOk.status, 'uncertain');
+  assert.deepEqual(JSON.parse(JSON.stringify(preloadMeta)), { htmlRevision: 2, instanceId: INSTANCE_A });
+  await bridge.submitInteraction(move, { htmlRevision: -1, bad: true });
+  assert.equal(preloadMeta, null);
+  await bridge.submitInteraction(move, { htmlRevision: 0 });
+  assert.equal(preloadMeta, null);
+  await bridge.submitInteraction(move, { instanceId: 'bad-uuid' });
+  assert.equal(preloadMeta, null);
+  const rFail = await bridge.submitInteraction({ ...move, from: 'd2', to: 'd4' }, null);
+  assert.equal(rFail.status, 'uncertain');
+  assert.equal(rFail.reason, 'interaction_failed');
+
+  // createCanvasClient returns uncertain on network drop and replays snapshot actionStatuses
+  const replayed = [];
+  let enqueue;
+  const stream = new ReadableStream({ start(c) { enqueue = txt => c.enqueue(new TextEncoder().encode(txt)); } });
+  const client = createCanvasClient({
+    origin: 'http://127.0.0.1:4799',
+    fetchImpl: async url => {
+      if (url.endsWith('/action')) throw new Error('ECONNRESET');
+      return new Response(stream, { status: 200 });
+    },
+    onActionStatus: st => replayed.push(st),
+    onSnapshot: () => {},
+  });
+  const dropped = await client.submitAction('chess', { action: 'send_to_orch', htmlRevision: 2, nonce: INSTANCE_B, payload: move });
+  assert.equal(dropped.ok, false);
+  assert.equal(dropped.status, 'uncertain');
+  assert.equal(dropped.reason, 'network_error');
+
+  client.start();
+  await new Promise(resolve => setImmediate(resolve));
+  enqueue(`event: snapshot\ndata: ${JSON.stringify({
+    viewId: '1'.repeat(32),
+    canvases: [],
+    actionStatuses: [{ canvasId: 'chess', instanceId: INSTANCE_A, actionId: `ca_${INSTANCE_A}`, eventId: INSTANCE_B, status: 'uncertain', reason: 'restart_inflight' }],
+  })}\n\n`);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(replayed.length, 1);
+  assert.equal(replayed[0].status, 'uncertain');
+  client.stop();
 });

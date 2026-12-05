@@ -26,7 +26,7 @@ import {
   MAX_SET_DATA_BYTES,
   validateManifest,
 } from '../src/canvas.mjs';
-import { parseCanvasArgs, runCanvasCli } from '../bin/canvas.mjs';
+import { parseCanvasArgs, runCanvasCli, verifyCanvasWaitDeliveryPath } from '../bin/canvas.mjs';
 
 function makeTempStateDir(t) {
   const dir = mkdtempSync(path.join(tmpdir(), 'console-canvas-test-'));
@@ -1197,4 +1197,131 @@ test('instance identity persists, migrates legacy records silently, and changes 
   assert.notEqual(expired.instanceId, recreated.instanceId);
   store.render({ id: 'other', html: '' }); // eviction also ends an instance
   assert.notEqual(store.render({ id: 'board', html: '' }).canvas.instanceId, expired.instanceId);
+});
+
+test('canvas CLI supports wait with delivery-path checks, CAS set-data flags, and render --data/--interactions', async t => {
+  const stateDir = makeTempStateDir(t);
+  const token = ensureCanvasToken(stateDir);
+  const watcherDir = makeTempStateDir(t);
+  writeFileSync(path.join(watcherDir, 'hook-token'), 'watcher-cli-token-123456\n', { mode: 0o600 });
+  const hbPath = path.join(watcherDir, 'heartbeat');
+  writeFileSync(hbPath, 'ok\n', { mode: 0o600 });
+  const settingsPath = path.join(watcherDir, 'settings.json');
+  writeFileSync(settingsPath, JSON.stringify({
+    hooks: { PostToolUse: [{ hooks: [{ type: 'command', command: 'node voice/hooks/inject-voice-inbox.mjs' }] }] },
+  }), { mode: 0o600 });
+
+  // Verify verifyCanvasWaitDeliveryPath checks all prerequisites
+  const goodEnv = {
+    HC_TERMINAL_ID: 't9',
+    ORCH_WATCH_HEARTBEAT_PATH: hbPath,
+    ORCH_WATCH_STATE_DIR: watcherDir,
+    ORCH_WATCH_PORT: '4792',
+    CLAUDE_SETTINGS_PATH: settingsPath,
+  };
+  const goodExec = async () => ({ stdout: JSON.stringify({ address: 't9', state: 'live', status: { app: 'claude-code' } }) });
+  assert.deepEqual(await verifyCanvasWaitDeliveryPath({ env: goodEnv, execImpl: goodExec, interactiveImpl: async () => 1234 }), { ok: true });
+  // Subagent rejected
+  assert.equal((await verifyCanvasWaitDeliveryPath({ env: { ...goodEnv, CLAUDE_AGENT_ID: 'sub-1' }, execImpl: goodExec, interactiveImpl: async () => 1234 })).reason, 'delivery_unavailable');
+  // Wrong terminal / non-orch rejected
+  assert.equal((await verifyCanvasWaitDeliveryPath({ env: { ...goodEnv, HC_TERMINAL_ID: 't2' }, execImpl: goodExec, interactiveImpl: async () => 1234 })).reason, 'delivery_unavailable');
+  // Non-interactive Claude rejected
+  assert.equal((await verifyCanvasWaitDeliveryPath({ env: goodEnv, execImpl: goodExec, interactiveImpl: async () => null })).reason, 'delivery_unavailable');
+  // Missing/stale heartbeat rejected
+  assert.equal((await verifyCanvasWaitDeliveryPath({ env: { ...goodEnv, ORCH_WATCH_HEARTBEAT_PATH: '' }, execImpl: goodExec, interactiveImpl: async () => 1234 })).reason, 'delivery_unavailable');
+  assert.equal((await verifyCanvasWaitDeliveryPath({ env: goodEnv, execImpl: goodExec, interactiveImpl: async () => 1234, heartbeatStaleImpl: () => true })).reason, 'delivery_unavailable');
+  // Missing watcher token rejected
+  assert.equal((await verifyCanvasWaitDeliveryPath({ env: { ...goodEnv, ORCH_WATCH_STATE_DIR: makeTempStateDir(t) }, execImpl: goodExec, interactiveImpl: async () => 1234 })).reason, 'delivery_unavailable');
+  // Missing PostToolUse hook config rejected
+  const badSettings = path.join(watcherDir, 'bad-settings.json');
+  writeFileSync(badSettings, JSON.stringify({ hooks: {} }), { mode: 0o600 });
+  assert.equal((await verifyCanvasWaitDeliveryPath({ env: { ...goodEnv, CLAUDE_SETTINGS_PATH: badSettings }, execImpl: goodExec, interactiveImpl: async () => 1234 })).reason, 'delivery_unavailable');
+
+  // Arg parsing validation
+  assert.throws(() => parseCanvasArgs(['wait', 'chess', '--timeout', '26']));
+  assert.throws(() => parseCanvasArgs(['set-data', 'chess', 'd.json', '--expected-data-revision', '-1']));
+  assert.throws(() => parseCanvasArgs(['set-data', 'chess', 'd.json', '--instance-id', 'not-a-uuid']));
+  const parsedWait = parseCanvasArgs(['wait', 'chess', '--timeout', '5', '--game-id', 'g-1']);
+  assert.equal(parsedWait.command, 'wait');
+  assert.equal(parsedWait.timeoutSec, 5);
+  assert.equal(parsedWait.gameId, 'g-1');
+
+  // Live local fixture server for CLI render + CAS set-data + wait
+  const store = new CanvasStore({ stateDir });
+  const handler = createCanvasHandler({
+    store,
+    canvasToken: token,
+    actionSink: async () => ({ ok: true }),
+    waitCooldownMs: 10,
+    heartbeatMs: 0,
+    authorizeClient: () => ({ ok: true }),
+  });
+  const server = http.createServer(async (req, res) => {
+    if (!await handler.handleRequest(req, res, new URL(req.url, 'http://localhost').pathname)) {
+      res.writeHead(404); res.end();
+    }
+  });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  t.after(() => { handler.closeAllStreams(); server.close(); server.closeAllConnections(); });
+  const port = server.address().port;
+
+  const htmlFile = path.join(watcherDir, 'board.html');
+  const dataFile = path.join(watcherDir, 'data.json');
+  const interFile = path.join(watcherDir, 'inter.json');
+  writeFileSync(htmlFile, '<p>Chess</p>');
+  writeFileSync(dataFile, JSON.stringify({ gameId: 'g-cli', ply: 0, turn: 'w', playerSide: 'w' }));
+  writeFileSync(interFile, JSON.stringify({ enabled: true, allowedTypes: ['chess.move'], mode: 'single_pending' }));
+
+  const run = async (argv, extra = {}) => {
+    let out = '', err = '';
+    const code = await runCanvasCli({
+      argv,
+      env: { PORT: String(port), VOICE_STATE_DIR: stateDir, ...goodEnv, ...extra.env },
+      stdout: { write: s => { out += s; } },
+      stderr: { write: s => { err += s; } },
+      execImpl: goodExec,
+      interactiveImpl: async () => 1234,
+      ...extra,
+    });
+    return { code, out, err };
+  };
+
+  // Render with --data and --interactions
+  const rendered = await run(['render', 'chess', htmlFile, '--title', 'Chess', '--data', dataFile, '--interactions', interFile]);
+  assert.equal(rendered.code, 0, rendered.err);
+  const renderedJson = JSON.parse(rendered.out);
+  const instanceId = renderedJson.canvas.instanceId;
+
+  // CAS set-data succeeds with matching revision/instance and fails with 409 on stale revision
+  writeFileSync(dataFile, JSON.stringify({ gameId: 'g-cli', ply: 0, turn: 'w', playerSide: 'w', note: 'ready' }));
+  const casOk = await run(['set-data', 'chess', dataFile, '--expected-data-revision', '1', '--instance-id', instanceId]);
+  assert.equal(casOk.code, 0, casOk.err);
+  const casStale = await run(['set-data', 'chess', dataFile, '--expected-data-revision', '1', '--instance-id', instanceId]);
+  assert.equal(casStale.code, 1);
+  assert.match(casStale.err, /409/);
+
+  // wait fails with delivery_unavailable when hook env missing (never reaches /internal/canvas/wait)
+  const noDelivery = await run(['wait', 'chess', '--timeout', '1'], { env: { ORCH_WATCH_HEARTBEAT_PATH: '' } });
+  assert.equal(noDelivery.code, 1);
+  assert.match(noDelivery.err, /delivery_unavailable/);
+
+  // wait succeeds with timeout when no action queued yet, returning ready:false without payload
+  const waitTimeout = await run(['wait', 'chess', '--timeout=0.1', `--instance-id=${instanceId}`, '--game-id=g-cli', '--session-id=sess-cli', '--after-action-id=ca_00000000-0000-4000-8000-000000000001']);
+  assert.equal(waitTimeout.code, 0, waitTimeout.err);
+  const waitTimeoutJson = JSON.parse(waitTimeout.out);
+  assert.equal(waitTimeoutJson.ready, false);
+  assert.equal(waitTimeoutJson.status, 'timeout');
+
+  // wait rejects missing canvas, disabled interactions, stale instance/game, and bad CLI flags
+  assert.equal((await run(['wait', 'missing-canvas', '--timeout', '1'])).code, 1);
+  assert.equal((await run(['wait', 'chess', '--timeout', '1', '--instance-id', '00000000-0000-4000-8000-000000000099'])).code, 1);
+  assert.equal((await run(['wait', 'chess', '--timeout', '1', '--game-id', 'wrong-game'])).code, 1);
+  store.render({ id: 'plain-cli', html: '<p>Plain</p>' });
+  assert.equal((await run(['wait', 'plain-cli', '--timeout', '1'])).code, 1);
+  assert.throws(() => parseCanvasArgs(['wait', 'chess', '--game-id', 'bad space']));
+  assert.throws(() => parseCanvasArgs(['wait', 'chess', '--after-action-id', 'bad']));
+  assert.throws(() => parseCanvasArgs(['wait', 'chess', '--session-id', 'bad space']));
+  assert.throws(() => parseCanvasArgs(['wait', 'chess', '--unknown']));
+  assert.throws(() => parseCanvasArgs(['set-data', 'chess', 'd.json', '--unknown']));
+  assert.throws(() => parseCanvasArgs(['render', 'chess', '-', '--data', '-']));
 });

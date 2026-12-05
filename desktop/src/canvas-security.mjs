@@ -13,7 +13,7 @@ const INTERACTION_EVENT_KEYS = new Set(['v', 'type', 'eventId', 'gameId', 'ply',
 const GAME_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
 const CHESS_SQUARE_RE = /^[a-h][1-8]$/;
 const CHESS_PROMOTIONS = new Set([null, 'q', 'r', 'b', 'n']);
-const ACTION_STATUS_VALUES = new Set(['pending', 'queued', 'delivered', 'superseded', 'expired', 'rejected', 'unavailable']);
+const ACTION_STATUS_VALUES = new Set(['pending', 'queued', 'delivered', 'uncertain', 'applied', 'superseded', 'expired', 'canceled', 'rejected', 'unavailable']);
 
 export const CANVAS_HOST_CSP = "default-src 'none'; script-src 'self'; style-src 'self'; frame-src app://canvas-frame; connect-src 'none'; img-src 'none'; font-src 'none'; media-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 export const CANVAS_FRAME_CSP = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-src 'none'; object-src 'none'; webrtc 'block'";
@@ -86,15 +86,33 @@ export function validateCanvasInteractionEvent(event) {
   });
 }
 
+export function validateCanvasInteractionMeta(meta) {
+  if (meta === undefined || meta === null) return null;
+  if (typeof meta !== 'object' || Array.isArray(meta)) return null;
+  for (const key of Object.keys(meta)) {
+    if (key !== 'htmlRevision' && key !== 'instanceId') return null;
+  }
+  const htmlRevision = meta.htmlRevision === undefined ? null : meta.htmlRevision;
+  if (htmlRevision !== null && (!Number.isSafeInteger(htmlRevision) || htmlRevision < 1)) return null;
+  const instanceId = meta.instanceId === undefined || meta.instanceId === null ? null : meta.instanceId;
+  if (instanceId !== null && (typeof instanceId !== 'string' || !isValidCanvasInstanceId(instanceId.toLowerCase()))) return null;
+  return Object.freeze({
+    ...(htmlRevision === null ? {} : { htmlRevision }),
+    ...(instanceId === null ? {} : { instanceId: instanceId.toLowerCase() }),
+  });
+}
+
 export function validateCanvasActionStatus(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   for (const key of Object.keys(value)) {
-    if (!['actionId', 'canvasId', 'eventId', 'status', 'reason'].includes(key)) return null;
+    if (!['actionId', 'canvasId', 'instanceId', 'eventId', 'status', 'reason'].includes(key)) return null;
   }
   if (!isValidCanvasId(value.canvasId)) return null;
   if (typeof value.status !== 'string' || !ACTION_STATUS_VALUES.has(value.status)) return null;
   const actionId = value.actionId === undefined || value.actionId === null ? null : value.actionId;
   if (actionId !== null && (typeof actionId !== 'string' || !CANVAS_ACTION_ID_RE.test(actionId))) return null;
+  const instanceId = value.instanceId === undefined || value.instanceId === null ? null : value.instanceId;
+  if (instanceId !== null && (typeof instanceId !== 'string' || !isValidCanvasInstanceId(instanceId.toLowerCase()))) return null;
   const eventId = value.eventId === undefined || value.eventId === null ? null : value.eventId;
   if (eventId !== null && (typeof eventId !== 'string' || !isValidCanvasInstanceId(eventId.toLowerCase()))) return null;
   const reason = value.reason === undefined || value.reason === null ? null : value.reason;
@@ -103,6 +121,7 @@ export function validateCanvasActionStatus(value) {
     canvasId: value.canvasId,
     status: value.status,
     ...(actionId === null ? {} : { actionId }),
+    ...(instanceId === null ? {} : { instanceId: instanceId.toLowerCase() }),
     ...(eventId === null ? {} : { eventId: eventId.toLowerCase() }),
     ...(reason === null ? {} : { reason }),
   });
@@ -253,6 +272,7 @@ export function applyCanvasData(root, data, targetWindow = null) {
 export const CANVAS_FRAME_HELPER_SOURCE = `(function(){
   'use strict';
   var lastNavigationSeq = 0;
+  var currentDataRevision = 0;
   var forbidden = Object.create(null);
   forbidden.__proto__ = true;
   forbidden.constructor = true;
@@ -321,6 +341,9 @@ export const CANVAS_FRAME_HELPER_SOURCE = `(function(){
           window.parent.postMessage({ type: 'canvas:interaction', event: clean }, '*');
           return true;
         },
+        getDataRevision: function() {
+          return currentDataRevision;
+        },
       }),
       configurable: false,
       writable: false,
@@ -355,6 +378,12 @@ export const CANVAS_FRAME_HELPER_SOURCE = `(function(){
         var target = radios[msg.page - 1];
         if (!target.checked) { target.checked = true; target.dispatchEvent(new Event('change', { bubbles: true })); }
         if (target.checked) window.parent.postMessage({ type: 'canvas:page', page: msg.page, total: radios.length, navSeq: msg.navSeq }, '*');
+      }
+      return;
+    }
+    if (msg.type === 'canvas:data-revision') {
+      if (Number.isSafeInteger(msg.dataRevision) && msg.dataRevision >= 0) {
+        currentDataRevision = msg.dataRevision;
       }
       return;
     }

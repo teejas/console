@@ -66,7 +66,7 @@ const STATIC_HTTP_ROUTES = new Set((
   + ' /internal/hook/claim /internal/hook/ack /internal/hook/stop'
   + ' /internal/hook/state /internal/hook/register'
   + ' /internal/canvas /internal/canvas/render /internal/canvas/set-data'
-  + ' /internal/canvas/close /internal/canvas/action-status /internal/canvas/navigate'
+  + ' /internal/canvas/close /internal/canvas/action-status /internal/canvas/navigate /internal/canvas/wait'
 ).split(' '));
 const QUIET_HTTP_ROUTES = new Set([
   'GET /',

@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { HcWatcher } from '../src/hc-watcher.mjs';
 import { createWatcherServer } from '../src/http-server.mjs';
 import { TaskStore } from '../src/task-store.mjs';
-import { CANVAS_TTL_MS, MAX_CANVAS_SEEN, validCallbackUrl } from '../src/canvas-spool.mjs';
+import { CANVAS_TTL_MS, MAX_CANVAS_SEEN, canvasMessageDigest, validCallbackUrl } from '../src/canvas-spool.mjs';
 import { writePrivateJson } from '../../voice/src/private-state.ts';
 import { queueReceipt, drainReceipts } from '../src/report-queue.mjs';
 
@@ -324,4 +324,70 @@ test('concurrent canvas acceptance preserves a refused worker send backoff in th
   const worker = f.watcher.saved.spool.find(entry => entry.taskId === task.id);
   assert.equal(worker.attempts, 1); assert.equal(worker.nextAttemptMs, 15_000);
   f.restart(); f.advance(5000); await f.watcher.retry(); assert.equal(reads, 1);
+});
+
+test('persisted canvas action status evidence survives restart and serves token-authenticated read-only lookup', async t => {
+  const f = fixture(t);
+  const server = createWatcherServer({ watcher: f.watcher, token: 'spool-read-token' });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  t.after(() => { server.close(); server.closeAllConnections(); });
+  const get = (route, headers = { Authorization: 'Bearer spool-read-token' }) =>
+    fetch(`http://127.0.0.1:${server.address().port}${route}`, { headers });
+
+  // Auth & method checks on read endpoint
+  const first = item('chess');
+  assert.equal((await get(`/internal/canvas-action/${first.actionId}`, {})).status, 401);
+  assert.equal((await get(`/internal/canvas-action/${first.actionId}`, { Authorization: 'Bearer wrong' })).status, 401);
+  assert.equal((await get('/internal/spool-enqueue')).status, 405);
+  assert.equal((await get('/internal/canvas-action/not-an-action')).status, 400);
+  assert.deepEqual(await (await get(`/internal/canvas-action/${first.actionId}`)).json(), {
+    ok: true, found: false, actionId: first.actionId,
+  });
+
+  // Enqueued -> queued + digest persisted across restart
+  const expectedDigest = canvasMessageDigest(first.canvasId, first.message);
+  f.watcher.enqueue(first);
+  const queuedLookup = await (await get(`/internal/canvas-action/${first.actionId}`)).json();
+  assert.equal(queuedLookup.found, true);
+  assert.equal(queuedLookup.status, 'queued');
+  assert.equal(queuedLookup.canvasId, 'chess');
+  assert.equal(queuedLookup.digest, expectedDigest);
+  assert.equal(queuedLookup.leased, false);
+
+  // Claim marks leased; confirm_claim persists delivered BEFORE callback and survives restart
+  f.watcher.claim();
+  const leasedLookup = f.watcher.lookupCanvasAction(first.actionId);
+  assert.equal(leasedLookup.status, 'queued');
+  assert.equal(leasedLookup.leased, true);
+  f.watcher.hook({ kind: 'confirm_claim', itemIds: [first.actionId] });
+  f.restart();
+  const deliveredLookup = f.watcher.lookupCanvasAction(first.actionId);
+  assert.equal(deliveredLookup.found, true);
+  assert.equal(deliveredLookup.status, 'delivered');
+  assert.equal(deliveredLookup.digest, expectedDigest);
+  assert.equal(deliveredLookup.leased, false);
+
+  // Superseded status persists across restart
+  const second = item('chess');
+  const third = item('chess');
+  f.watcher.enqueue(second);
+  f.advance(1000);
+  f.watcher.enqueue(third);
+  f.restart();
+  assert.equal(f.watcher.lookupCanvasAction(second.actionId).status, 'superseded');
+  assert.equal(f.watcher.lookupCanvasAction(third.actionId).status, 'queued');
+
+  // Expiry boundary prunes seen evidence and lookup reports found:false
+  f.advance(CANVAS_TTL_MS);
+  assert.equal(f.watcher.lookupCanvasAction(second.actionId).found, false);
+  assert.equal(f.watcher.lookupCanvasAction(third.actionId).found, false);
+
+  // Malformed status evidence triggers replay quarantine and read lookup fails closed with 503
+  writePrivateJson(path.join(f.dir, 'watcher-state.json'), {
+    spool: [],
+    canvasSeenIds: [{ actionId: first.actionId, expiresAtMs: f.now() + 60_000, status: 'bogus' }],
+  });
+  f.restart();
+  assert.equal(f.watcher.saved.canvasReplayStateInvalid, true);
+  assert.throws(() => f.watcher.lookupCanvasAction(first.actionId), err => err.status === 503);
 });

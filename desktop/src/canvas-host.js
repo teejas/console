@@ -210,9 +210,12 @@
     missedPongs = 0;
   }
 
-  function postDataToFrame(iframe, data) {
+  function postDataToFrame(iframe, data, dataRevision = undefined, interactive = false) {
     if (!iframe || !iframe.contentWindow) return;
     // Sandboxed iframes without allow-same-origin have an opaque null origin.
+    if (interactive && Number.isSafeInteger(dataRevision) && dataRevision >= 0) {
+      iframe.contentWindow.postMessage({ type: 'canvas:data-revision', dataRevision }, '*');
+    }
     iframe.contentWindow.postMessage({ type: 'canvas:set-data', data }, '*');
   }
 
@@ -294,7 +297,7 @@
       entry.loaded = true;
       if (canvas.data !== null || canvas.dataRevision > 0) {
         entry.dataRevision = canvas.dataRevision;
-        postDataToFrame(iframe, canvas.data);
+        postDataToFrame(iframe, canvas.data, canvas.dataRevision, Boolean(canvas.interactions?.enabled));
       }
       api.reportTransferReady?.({
         id: entry.id,
@@ -372,7 +375,7 @@
       mountedFrame.preparing = Boolean(active.preparing);
       if (mountedFrame.loaded && mountedFrame.dataRevision !== active.dataRevision) {
         mountedFrame.dataRevision = active.dataRevision;
-        postDataToFrame(mountedFrame.iframe, active.data);
+        postDataToFrame(mountedFrame.iframe, active.data, active.dataRevision, Boolean(active.interactions?.enabled));
       }
       setFrameBlocked(mountedFrame.iframe, { moving: active.moving, preparing: active.preparing });
       if (active.preparing) {
@@ -382,6 +385,7 @@
         stopHeartbeat();
       } else {
         if (mountedFrame.loaded && pingTimer === null) startHeartbeat();
+        if (mountedFrame.loaded) relayPendingActionStatus(mountedFrame, active);
         postPendingNavigation();
       }
       return;
@@ -400,11 +404,12 @@
       mountedFrame = prepared;
       if (prepared.loaded && prepared.dataRevision !== active.dataRevision && (active.data !== null || active.dataRevision > 0)) {
         prepared.dataRevision = active.dataRevision;
-        postDataToFrame(prepared.iframe, active.data);
+        postDataToFrame(prepared.iframe, active.data, active.dataRevision, Boolean(active.interactions?.enabled));
       }
       setFrameBlocked(prepared.iframe, { moving: active.moving, preparing: active.preparing });
       if (prepared.loaded && !active.moving && !active.preparing) {
         startHeartbeat();
+        relayPendingActionStatus(prepared, active);
         postPendingNavigation();
       }
       return;
@@ -426,6 +431,7 @@
       moving: Boolean(active.moving),
       preparing: Boolean(active.preparing),
       reportedTransferGeneration: null,
+      lastActionStatusKey: null,
       iframe,
     };
     mountedFrame = entry;
@@ -435,12 +441,13 @@
       const latest = findCanvas(entry.id);
       if (latest && (latest.data !== null || latest.dataRevision > 0)) {
         entry.dataRevision = latest.dataRevision;
-        postDataToFrame(iframe, latest.data);
+        postDataToFrame(iframe, latest.data, latest.dataRevision, Boolean(latest.interactions?.enabled));
       }
       if (latest?.preparing) {
         maybeReportDetachedReady(entry, latest);
       } else if (!latest?.moving) {
         startHeartbeat();
+        if (latest) relayPendingActionStatus(entry, latest);
         postPendingNavigation();
       }
     });
@@ -696,14 +703,16 @@
       canvases[idx] = { ...current, data: update.data, dataRevision: update.dataRevision, revision: update.revision };
       if (mountedFrame && mountedFrame.id === update.id && mountedFrame.loaded) {
         mountedFrame.dataRevision = update.dataRevision;
-        postDataToFrame(mountedFrame.iframe, update.data);
+        postDataToFrame(mountedFrame.iframe, update.data, update.dataRevision, Boolean(current.interactions?.enabled));
       }
       return;
     }
     if (update.type === 'action-status') {
       if (mountedFrame && mountedFrame.id === update.canvasId && mountedFrame.loaded
-          && !mountedFrame.moving && !mountedFrame.preparing) {
+          && !mountedFrame.moving && !mountedFrame.preparing
+          && (!update.instanceId || mountedFrame.instanceId === update.instanceId)) {
         const { type: _type, ...status } = update;
+        mountedFrame.lastActionStatusKey = actionStatusKey(status);
         postActionStatusToFrame(mountedFrame.iframe, status);
       }
       return;
@@ -741,9 +750,24 @@
     };
   }
 
+  function actionStatusKey(status) {
+    if (!status || typeof status !== 'object') return null;
+    return `${status.canvasId || ''}:${status.instanceId || ''}:${status.actionId || ''}:${status.eventId || ''}:${status.status || ''}:${status.reason || ''}`;
+  }
+
   function postActionStatusToFrame(iframe, status) {
     if (!iframe || !iframe.contentWindow) return;
     iframe.contentWindow.postMessage({ type: 'canvas:action-status', status }, '*');
+  }
+
+  function relayPendingActionStatus(frame, canvas) {
+    const status = canvas?.pendingActionStatus;
+    if (!frame || !frame.loaded || !status) return;
+    if (status.instanceId && frame.instanceId && status.instanceId !== frame.instanceId) return;
+    const key = actionStatusKey(status);
+    if (!key || frame.lastActionStatusKey === key) return;
+    frame.lastActionStatusKey = key;
+    postActionStatusToFrame(frame.iframe, status);
   }
 
   function consumeFrameInteractionBudget(frame) {
@@ -782,17 +806,21 @@
       return;
     }
     frame.inFlightInteractions = (frame.inFlightInteractions || 0) + 1;
-    postActionStatusToFrame(frame.iframe, { canvasId: active.id, eventId: clean.eventId, status: 'pending' });
-    void Promise.resolve(api.submitInteraction(clean)).then(receipt => {
+    postActionStatusToFrame(frame.iframe, { canvasId: active.id, instanceId: active.instanceId, eventId: clean.eventId, status: 'pending' });
+    void Promise.resolve(api.submitInteraction(clean, { htmlRevision: frame.htmlRevision, instanceId: frame.instanceId })).then(receipt => {
       frame.inFlightInteractions = Math.max(0, (frame.inFlightInteractions || 1) - 1);
       if (mountedFrame !== frame || !frame.loaded || frame.moving || frame.preparing) return;
-      if (receipt && !receipt.ok) {
-        postActionStatusToFrame(frame.iframe, {
+      if (receipt && (!receipt.ok || receipt.status === 'uncertain')) {
+        const statusPayload = {
           canvasId: active.id,
+          instanceId: active.instanceId,
           eventId: clean.eventId,
+          ...(receipt.actionId ? { actionId: receipt.actionId } : {}),
           status: receipt.status || 'rejected',
           ...(receipt.reason ? { reason: receipt.reason } : {}),
-        });
+        };
+        frame.lastActionStatusKey = actionStatusKey(statusPayload);
+        postActionStatusToFrame(frame.iframe, statusPayload);
       }
     }, () => {
       frame.inFlightInteractions = Math.max(0, (frame.inFlightInteractions || 1) - 1);

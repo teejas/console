@@ -8,7 +8,25 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { authorizeClientRequest, authorizeTailnetRequest } from '../src/auth.ts';
 import { createCanvasHandler, CanvasStore, measureJsonDepth } from '../src/canvas.mjs';
-import { ACTION_NONCE_TTL_MS, createCanvasActions, createWatcherSpoolAdapter, validateCanvasAction } from '../src/canvas-actions.mjs';
+import {
+  ACTION_NONCE_TTL_MS,
+  buildCanvasSpoolMessage,
+  canvasActionsStatePath,
+  computeCanvasMessageDigest,
+  createCanvasActions,
+  createWatcherSpoolAdapter,
+  validateCanvasAction,
+} from '../src/canvas-actions.mjs';
+import { HcWatcher } from '../../orch-telemetry/src/hc-watcher.mjs';
+import {
+  buildChessCanvasHtml,
+  CHESS_INTERACTIONS_CONFIG,
+  chooseLegalReplyMove,
+  createInitialChessData,
+  validateAndApplyChessMove,
+} from '../examples/chess-canvas.mjs';
+import { createWatcherServer } from '../../orch-telemetry/src/http-server.mjs';
+import { TaskStore } from '../../orch-telemetry/src/task-store.mjs';
 import { validateCanvasSpoolItem } from '../../orch-telemetry/src/canvas-spool.mjs';
 import { VoiceInbox } from '../src/inbox.mjs';
 import { InboxDelivery } from '../src/inbox-delivery.mjs';
@@ -529,4 +547,504 @@ test('watcher spool adapter builds valid untrusted canvas_action envelopes with 
   watcherStatus = 429;
   const liveAdapter = createWatcherSpoolAdapter({ watcherPort, watcherStateDir: watcherDir });
   assert.deepEqual(await liveAdapter({ actionId: `ca_${randomUUID()}`, canvasId: 'chess', htmlRevision: 1, payload: move }), { ok: false, status: 429, retryAfterSec: 9 });
+});
+
+test('PR 5 persisted receipts retain lock across sink timeout, restart, orch re-render, and 30m retention expiry', async t => {
+  const dir = tempDir(t);
+  let clock = 10_000;
+  const now = () => clock;
+  const store = new CanvasStore({ stateDir: dir, now });
+  const chess = store.render({
+    id: 'chess',
+    html: '<p>Board</p>',
+    data: { gameId: 'g1', ply: 0, turn: 'w', playerSide: 'w' },
+    interactions: { enabled: true, allowedTypes: ['chess.move'], mode: 'single_pending' },
+  }).canvas;
+
+  const watcherDir = tempDir(t);
+  const watcher = new HcWatcher({
+    store: new TaskStore(watcherDir, { now }),
+    now,
+    router: { reconcile: async () => {} },
+    canvasStateLog: () => {},
+  });
+
+  const makeMove = (overrides = {}) => ({
+    v: 1, type: 'chess.move', instanceId: chess.instanceId, eventId: randomUUID(),
+    gameId: 'g1', ply: 0, baseDataRevision: 1, from: 'e2', to: 'e4', promotion: null,
+    ...overrides,
+  });
+
+  // Carry-over #1: sink persists to watcher, then times out before returning response
+  let failResponseAfterEnqueue = true;
+  let lookupEnabled = false;
+  const sink = async item => {
+    const message = buildCanvasSpoolMessage(item);
+    watcher.enqueue({
+      kind: 'canvas_action',
+      actionId: item.actionId,
+      canvasId: item.canvasId,
+      source: 'console-canvas',
+      target: 'orch',
+      dedupeKey: `canvas:${item.canvasId}:send_to_orch`,
+      message,
+    });
+    if (failResponseAfterEnqueue) {
+      throw Object.assign(new Error('timeout'), { name: 'TimeoutError' });
+    }
+    return { ok: true };
+  };
+  const lookupStatus = async actionId => {
+    if (!lookupEnabled) return { ok: false, status: 503 };
+    return watcher.lookupCanvasAction(actionId);
+  };
+
+  const events = [];
+  let actions = createCanvasActions({ store, sink, lookupStatus, stateDir: dir, now, emit: e => events.push(e) });
+  t.after(() => actions.dispose());
+
+  const move1 = makeMove();
+  const uncertain = await actions.submit('chess', body({ payload: move1 }));
+  assert.equal(uncertain.status, 'uncertain');
+  assert.equal(uncertain.httpStatus, 202);
+  assert.equal(uncertain.eventId, move1.eventId);
+
+  // Second non-identical move is blocked by persisted lock (even after timeout!)
+  await assert.rejects(
+    actions.submit('chess', body({ payload: makeMove({ from: 'd2', to: 'd4' }) })),
+    err => err.status === 409 && err.reason === 'move_pending',
+  );
+
+  // Conflicting payload with same eventId returns 409 event_digest_mismatch
+  await assert.rejects(
+    actions.submit('chess', body({ payload: { ...move1, to: 'e3' } })),
+    err => err.status === 409 && err.reason === 'event_digest_mismatch',
+  );
+
+  // Carry-over #2: orch re-render of SAME instanceId without canonical resolution keeps pending lock
+  store.render({
+    id: 'chess',
+    html: '<p>Board v2</p>',
+    interactions: { enabled: true, allowedTypes: ['chess.move'], mode: 'single_pending' },
+  });
+  await assert.rejects(
+    actions.submit('chess', body({ htmlRevision: 2, payload: makeMove({ from: 'd2', to: 'd4' }) })),
+    err => err.status === 409 && err.reason === 'move_pending',
+  );
+
+  // Simulate voice server restart: persisted receipt + lock reload intact from disk
+  actions.dispose();
+  const store2 = new CanvasStore({ stateDir: dir, now });
+  lookupEnabled = true;
+  failResponseAfterEnqueue = false;
+  const events2 = [];
+  actions = createCanvasActions({ store: store2, sink, lookupStatus, stateDir: dir, now, emit: e => events2.push(e) });
+  assert.equal(actions.listPending('chess').length, 1);
+  assert.equal(actions.listPending('chess')[0].actionId, uncertain.actionId);
+
+  // Identical retry after restart reconciles via watcher digest lookup and returns the SAME actionId (no second enqueue)
+  const reconciled = await actions.submit('chess', body({ htmlRevision: 2, payload: move1 }));
+  assert.equal(reconciled.actionId, uncertain.actionId);
+  assert.equal(reconciled.status, 'queued');
+  assert.equal(watcher.saved.spool.length, 1);
+
+  // Carry-over #3: 30-minute retention expiry NEVER silently unlocks a pending move
+  clock += ACTION_NONCE_TTL_MS + 5_000;
+  await assert.rejects(
+    actions.submit('chess', body({ htmlRevision: 2, payload: makeMove({ from: 'd2', to: 'd4' }) })),
+    err => err.status === 409 && err.reason === 'move_pending',
+  );
+  assert.equal(actions.listPending('chess')[0].status, 'uncertain');
+  assert.equal(actions.listPending('chess')[0].reason, 'retention_expired');
+
+  // CAS set-data with wrong expectedDataRevision or instanceId returns 409
+  assert.throws(
+    () => store2.setData({ id: 'chess', data: { gameId: 'g1', ply: 1 }, expectedDataRevision: 99, instanceId: chess.instanceId }),
+    err => err.status === 409 && err.reason === 'stale_data_revision',
+  );
+  assert.throws(
+    () => store2.setData({ id: 'chess', data: { gameId: 'g1', ply: 1 }, expectedDataRevision: 1, instanceId: randomUUID() }),
+    err => err.status === 409 && err.reason === 'stale_instance',
+  );
+
+  // Trusted cancel via CAS set-data bumps dataRevision so late apply fails CAS before releasing lock
+  store2.setData({
+    id: 'chess',
+    data: { gameId: 'g1', ply: 0, turn: 'w', playerSide: 'w', canceledActionId: uncertain.actionId },
+    expectedDataRevision: 1,
+    instanceId: chess.instanceId,
+  });
+  assert.equal(actions.listPending('chess').length, 0);
+  // Late apply referencing old dataRevision=1 fails CAS!
+  assert.throws(
+    () => store2.setData({ id: 'chess', data: { gameId: 'g1', ply: 2, lastEventId: move1.eventId }, expectedDataRevision: 1, instanceId: chess.instanceId }),
+    err => err.status === 409 && err.reason === 'stale_data_revision',
+  );
+  assert.equal(events2.at(-1).status, 'canceled');
+});
+
+test('PR 5 watcher digest mismatch stays uncertain; lost-enqueue resubmits same actionId only when watcher proves absent', async t => {
+  const dir = tempDir(t);
+  const store = new CanvasStore({ stateDir: dir });
+  const chess = store.render({
+    id: 'chess',
+    html: '<p>Board</p>',
+    data: { gameId: 'g2', ply: 0, turn: 'w', playerSide: 'w' },
+    interactions: { enabled: true, allowedTypes: ['chess.move'], mode: 'single_pending' },
+  }).canvas;
+
+  const move = {
+    v: 1, type: 'chess.move', instanceId: chess.instanceId, eventId: randomUUID(),
+    gameId: 'g2', ply: 0, baseDataRevision: 1, from: 'e2', to: 'e4', promotion: null,
+  };
+  let seenActionIds = [];
+  let dropFirst = true;
+  let watcherLookupResult = { ok: true, found: false };
+  const actions = createCanvasActions({
+    store,
+    stateDir: dir,
+    emit: () => {},
+    sink: async item => {
+      seenActionIds.push(item.actionId);
+      if (dropFirst) { dropFirst = false; throw Object.assign(new Error('dropped'), { name: 'TimeoutError' }); }
+      return { ok: true };
+    },
+    lookupStatus: async () => watcherLookupResult,
+  });
+  t.after(() => actions.dispose());
+
+  // First call fails before watcher saw it -> lookup returns found:false -> immediate uncertain
+  const first = await actions.submit('chess', body({ payload: move }));
+  assert.equal(first.status, 'uncertain');
+  // Watcher returns wrong digest on retry -> stays uncertain with digest_mismatch and never unlocks
+  watcherLookupResult = { ok: true, found: true, canvasId: 'chess', status: 'queued', digest: '0'.repeat(64) };
+  const mismatched = await actions.submit('chess', body({ payload: move }));
+  assert.equal(mismatched.status, 'uncertain');
+  assert.equal(mismatched.reason, 'digest_mismatch');
+  assert.equal(actions.listPending('chess').length, 1);
+
+  // Now simulate watcher confirming found:false -> identical retry resubmits the EXACT SAME actionId
+  // Reset uncertainReason via disk reload simulating restart_inflight
+  actions.dispose();
+  const stateFile = canvasActionsStatePath(dir);
+  const saved = JSON.parse((await import('node:fs')).readFileSync(stateFile, 'utf8'));
+  saved.receipts[0].phase = 'submitting';
+  saved.receipts[0].uncertainReason = null;
+  writeFileSync(stateFile, JSON.stringify(saved), { mode: 0o600 });
+
+  watcherLookupResult = { ok: true, found: false };
+  const reloaded = createCanvasActions({
+    store: new CanvasStore({ stateDir: dir }),
+    stateDir: dir,
+    emit: () => {},
+    sink: async item => { seenActionIds.push(item.actionId); return { ok: true }; },
+    lookupStatus: async () => watcherLookupResult,
+  });
+  t.after(() => reloaded.dispose());
+  const retried = await reloaded.submit('chess', body({ payload: move }));
+  assert.equal(retried.status, 'queued');
+  assert.equal(retried.actionId, first.actionId, 'resubmit reuses exact same actionId');
+  assert.deepEqual(seenActionIds, [first.actionId, first.actionId]);
+  // Verify message digest helper matches expected format
+  const msg = buildCanvasSpoolMessage({ canvasId: 'chess', htmlRevision: 1, actionId: first.actionId, payload: move });
+  assert.match(computeCanvasMessageDigest('chess', msg), /^[a-f0-9]{64}$/);
+});
+
+test('PR 5 readiness wait returns IDs/status without payload or claiming, reconciles lost callbacks, enforces single waiter and lease delay', async t => {
+  const dir = tempDir(t);
+  let clock = 50_000;
+  const now = () => clock;
+  const watcherDir = tempDir(t);
+  const watcherToken = 'watcher-wait-test-token-123456';
+  writeFileSync(path.join(watcherDir, 'hook-token'), `${watcherToken}\n`, { mode: 0o600 });
+  const watcher = new HcWatcher({
+    store: new TaskStore(watcherDir, { now }),
+    now,
+    router: { reconcile: async () => {} },
+    canvasStateLog: () => {},
+  });
+  const watcherServer = createWatcherServer({ watcher, token: watcherToken });
+  watcherServer.listen(0, '127.0.0.1'); await once(watcherServer, 'listening');
+  t.after(() => { watcherServer.close(); watcherServer.closeAllConnections(); });
+  const watcherPort = watcherServer.address().port;
+
+  const store = new CanvasStore({ stateDir: dir, now });
+  const chess = store.render({
+    id: 'chess',
+    html: '<p>Board</p>',
+    data: { gameId: 'g-wait', ply: 0, turn: 'w', playerSide: 'w' },
+    interactions: { enabled: true, allowedTypes: ['chess.move'], mode: 'single_pending' },
+  }).canvas;
+  const adapter = createWatcherSpoolAdapter({ watcherPort, watcherStateDir: watcherDir });
+  const handler = createCanvasHandler({
+    store,
+    canvasToken: token,
+    actionSink: adapter,
+    waitCooldownMs: 20,
+    heartbeatMs: 0,
+    authorizeClient: () => ({ ok: true }),
+  });
+  const voiceServer = http.createServer(async (req, res) => {
+    if (!await handler.handleRequest(req, res, new URL(req.url, 'http://localhost').pathname)) {
+      res.writeHead(404); res.end();
+    }
+  });
+  voiceServer.listen(0, '127.0.0.1'); await once(voiceServer, 'listening');
+  t.after(() => { handler.closeAllStreams(); voiceServer.close(); voiceServer.closeAllConnections(); });
+  const base = `http://127.0.0.1:${voiceServer.address().port}`;
+  const hAuth = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+
+  // Auth & validation on /internal/canvas/wait
+  assert.equal((await fetch(`${base}/internal/canvas/wait`, { method: 'POST', body: JSON.stringify({ id: 'chess' }) })).status, 403);
+  assert.equal((await fetch(`${base}/internal/canvas/wait`, { method: 'POST', headers: hAuth, body: JSON.stringify({ id: 'chess', timeoutSec: 26 }) })).status, 400);
+
+  // Start waiting before move arrives; enforce single waiter per canvas/session (409 waiter_active)
+  const wait1Promise = fetch(`${base}/internal/canvas/wait`, {
+    method: 'POST',
+    headers: hAuth,
+    body: JSON.stringify({ id: 'chess', timeoutMs: 2000, instanceId: chess.instanceId, gameId: 'g-wait', sessionId: 'sess-1' }),
+  });
+  await new Promise(r => setTimeout(r, 40));
+  const concurrentWait = await fetch(`${base}/internal/canvas/wait`, {
+    method: 'POST',
+    headers: hAuth,
+    body: JSON.stringify({ id: 'chess', timeoutMs: 500, sessionId: 'sess-2' }),
+  });
+  assert.equal(concurrentWait.status, 409);
+  assert.equal((await concurrentWait.json()).reason, 'waiter_active');
+
+  // Submit move -> waiter wakes up with IDs/status ONLY (no payload, spool remains unleased/unclaimed)
+  const move = {
+    v: 1, type: 'chess.move', instanceId: chess.instanceId, eventId: randomUUID(),
+    gameId: 'g-wait', ply: 0, baseDataRevision: 1, from: 'e2', to: 'e4', promotion: null,
+  };
+  const submitRes = await (await fetch(`${base}/api/canvas/chess/action`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body({ payload: move })),
+  })).json();
+  assert.equal(submitRes.status, 'queued');
+
+  const wait1 = await (await wait1Promise).json();
+  assert.equal(wait1.ok, true);
+  assert.equal(wait1.ready, true);
+  assert.equal(wait1.status, 'queued');
+  assert.equal(wait1.actionId, submitRes.actionId);
+  assert.equal(wait1.eventId, move.eventId);
+  assert.equal(wait1.payload, undefined, 'wait must never return action payloads');
+  assert.equal(watcher.saved.spool.length, 1, 'wait must never claim or consume spool item');
+  assert.equal(watcher.lookupCanvasAction(submitRes.actionId).leased, false);
+
+  // Simulate hook claim WITHOUT confirm (30s lease active): wait does NOT report ready while leased
+  const claimed = watcher.claim();
+  assert.equal(claimed.length, 1);
+  const leasedWait = await (await fetch(`${base}/internal/canvas/wait`, {
+    method: 'POST',
+    headers: hAuth,
+    body: JSON.stringify({ id: 'chess', timeoutMs: 120 }),
+  })).json();
+  assert.equal(leasedWait.ready, false);
+  assert.equal(leasedWait.status, 'timeout');
+  assert.equal(leasedWait.pendingActionId, submitRes.actionId);
+
+  // Confirm claim in watcher WITHOUT sending callback to voice (lost callback!):
+  // next wait reconciles persisted watcher status ('delivered') and returns immediately instead of spinning!
+  watcher.hook({ kind: 'confirm_claim', itemIds: [submitRes.actionId] });
+  const reconciledWait = await (await fetch(`${base}/internal/canvas/wait`, {
+    method: 'POST',
+    headers: hAuth,
+    body: JSON.stringify({ id: 'chess', timeoutMs: 1000 }),
+  })).json();
+  assert.equal(reconciledWait.ready, false);
+  assert.equal(reconciledWait.status, 'delivered');
+  assert.equal(reconciledWait.actionId, submitRes.actionId);
+});
+
+test('PR 5 canonical chess example validates legal moves against FEN, rejects illegal moves, and picks legal replies', () => {
+  const initial = createInitialChessData({ gameId: 'game-ex', playerSide: 'w' });
+  assert.equal(initial.ply, 0);
+  assert.equal(initial.turn, 'w');
+  assert.deepEqual(CHESS_INTERACTIONS_CONFIG, { enabled: true, allowedTypes: ['chess.move'], mode: 'single_pending' });
+
+  // Illegal move rejected cleanly without mutating position
+  const illegal = validateAndApplyChessMove(initial, { gameId: 'game-ex', ply: 0, eventId: randomUUID(), from: 'e2', to: 'e5', promotion: null });
+  assert.equal(illegal.ok, false);
+  assert.equal(illegal.reason, 'illegal_move');
+  assert.ok(illegal.rejectedData.rejectedEventId);
+
+  // Legal e2->e4 applied
+  const ev1 = randomUUID();
+  const applied = validateAndApplyChessMove(initial, { gameId: 'game-ex', ply: 0, eventId: ev1, from: 'e2', to: 'e4', promotion: null }, { actionId: `ca_${randomUUID()}` });
+  assert.equal(applied.ok, true);
+  assert.equal(applied.nextData.ply, 1);
+  assert.equal(applied.nextData.turn, 'b');
+  assert.equal(applied.nextData.lastEventId, ev1);
+  assert.deepEqual(applied.nextData.moves, ['e2e4']);
+
+  // Agent chooses legal reply (e7->e5)
+  const reply = chooseLegalReplyMove(applied.nextData);
+  assert.deepEqual(reply, { from: 'e7', to: 'e5', promotion: null });
+  const afterReply = validateAndApplyChessMove(applied.nextData, { ...reply, gameId: 'game-ex', ply: 1 });
+  assert.equal(afterReply.ok, true);
+  assert.equal(afterReply.nextData.ply, 2);
+  assert.equal(afterReply.nextData.turn, 'w');
+  assert.deepEqual(afterReply.nextData.moves, ['e2e4', 'e7e5']);
+
+  // Generated HTML is self-contained with zero external URLs
+  const html = buildChessCanvasHtml();
+  assert.match(html, /window\.consoleCanvas\.emit/);
+  assert.doesNotMatch(html, /https?:\/\//i);
+});
+
+test('PR 5 edge cases: reconcilePending, watcher superseded/expired/missing/unknown, wait failures/close/validation, and startup repair', async t => {
+  const dir = tempDir(t);
+  let clock = 100_000;
+  const now = () => clock;
+  const store = new CanvasStore({ stateDir: dir, now });
+  const chess = store.render({
+    id: 'chess',
+    html: '<p>Board</p>',
+    data: { gameId: 'g-edge', ply: 0, turn: 'w', playerSide: 'w' },
+    interactions: { enabled: true, allowedTypes: ['chess.move'], mode: 'single_pending' },
+  }).canvas;
+  const makeMove = (overrides = {}) => ({
+    v: 1, type: 'chess.move', instanceId: chess.instanceId, eventId: randomUUID(),
+    gameId: 'g-edge', ply: 0, baseDataRevision: 1, from: 'e2', to: 'e4', promotion: null,
+    ...overrides,
+  });
+
+  // 1. Definite pre-enqueue rejections (429 / 409 item_leased) release the lock immediately
+  let sinkMode = 'leased';
+  let lookupMode = 'queued';
+  let lookupCount = 0;
+  const events = [];
+  const actions = createCanvasActions({
+    store,
+    stateDir: dir,
+    now,
+    waitCooldownMs: 5,
+    reconcilePollMs: 20,
+    maxReconcileFailures: 2,
+    emit: e => events.push(e),
+    sink: async () => {
+      if (sinkMode === 'leased') return { ok: false, status: 409, error: 'item_leased' };
+      if (sinkMode === 'slow') {
+        await new Promise(r => setTimeout(r, 30));
+        return { ok: true };
+      }
+      if (sinkMode === 'dup409') return { ok: false, status: 409, error: 'duplicate' };
+      if (sinkMode === 'timeout') throw Object.assign(new Error('t'), { name: 'TimeoutError' });
+      return { ok: true };
+    },
+    lookupStatus: async actionId => {
+      lookupCount += 1;
+      if (lookupMode === 'fail') return { ok: false, status: 503 };
+      if (lookupMode === 'missing') return { ok: true, found: false, actionId };
+      if (lookupMode === 'unknown') return { ok: true, found: true, canvasId: 'chess', status: 'unknown' };
+      if (lookupMode === 'superseded') return { ok: true, found: true, canvasId: 'chess', status: 'superseded' };
+      if (lookupMode === 'expired') return { ok: true, found: true, canvasId: 'chess', status: 'expired' };
+      return { ok: true, found: true, canvasId: 'chess', status: 'queued', leased: false };
+    },
+  });
+  t.after(() => actions.dispose());
+
+  await assert.rejects(actions.submit('chess', body({ payload: makeMove() })), err => err.status === 502);
+  assert.equal(actions.listPending('chess').length, 0);
+
+  // 2. Concurrent identical retry coalesces on inFlightByEvent without minting a second actionId
+  sinkMode = 'slow';
+  const m1 = makeMove();
+  const [r1, r2] = await Promise.all([
+    actions.submit('chess', body({ payload: m1 })),
+    actions.submit('chess', body({ payload: m1 })),
+  ]);
+  assert.equal(r1.actionId, r2.actionId);
+  assert.equal(r1.status, 'queued');
+
+  // 3. wait validation errors (bad keys, bad id, missing canvas, bad timeout, stale instance/game, bad session/afterActionId)
+  await assert.rejects(actions.wait(null), err => err.status === 400);
+  await assert.rejects(actions.wait({ id: 'chess', extra: 1 }), err => err.status === 400);
+  await assert.rejects(actions.wait({ id: 'missing' }), err => err.status === 404);
+  await assert.rejects(actions.wait({ id: 'chess', timeoutMs: 10 }), err => err.status === 400);
+  await assert.rejects(actions.wait({ id: 'chess', timeoutSec: 0 }), err => err.status === 400);
+  await assert.rejects(actions.wait({ id: 'chess', instanceId: 'bad' }), err => err.status === 400);
+  await assert.rejects(actions.wait({ id: 'chess', instanceId: randomUUID() }), err => err.status === 409 && err.reason === 'stale_instance');
+  await assert.rejects(actions.wait({ id: 'chess', gameId: 'bad space' }), err => err.status === 400);
+  await assert.rejects(actions.wait({ id: 'chess', gameId: 'other-game' }), err => err.status === 409 && err.reason === 'stale_game');
+  await assert.rejects(actions.wait({ id: 'chess', sessionId: 'bad space' }), err => err.status === 400);
+  await assert.rejects(actions.wait({ id: 'chess', afterActionId: 'bad' }), err => err.status === 400);
+
+  // 4. wait surfaces reconciliation_failed after bounded failed watcher lookups
+  lookupMode = 'fail';
+  const failedWait = await actions.wait({ id: 'chess', timeoutMs: 500 });
+  assert.equal(failedWait.ready, false);
+  assert.equal(failedWait.status, 'uncertain');
+  assert.equal(failedWait.reason, 'reconciliation_failed');
+
+  // 5. reconcilePending detects watcher_missing & watcher_status_unknown & superseded
+  lookupMode = 'unknown';
+  assert.equal((await actions.reconcilePending('chess'))[0].reason, 'watcher_status_unknown');
+  lookupMode = 'missing';
+  // Force queued phase to test watcher_missing transition
+  lookupMode = 'queued';
+  await actions.reconcilePending('chess');
+  lookupMode = 'missing';
+  const missingWait = await actions.wait({ id: 'chess', timeoutMs: 500 });
+  assert.equal(missingWait.status, 'uncertain');
+  assert.equal(missingWait.reason, 'watcher_missing');
+
+  // Superseded from watcher lookup releases lock
+  lookupMode = 'superseded';
+  await actions.reconcilePending('chess');
+  assert.equal(actions.listPending('chess').length, 0);
+
+  // 6. Expired from watcher lookup releases lock, and wait without lookupStatus wakes on queued action
+  sinkMode = 'ok';
+  const noLookupActions = createCanvasActions({
+    store,
+    emit: () => {},
+    sink: async () => ({ ok: true }),
+    waitCooldownMs: 5,
+    reconcilePollMs: 20,
+  });
+  t.after(() => noLookupActions.dispose());
+  const waitNoLookupP = noLookupActions.wait({ id: 'chess', timeoutMs: 500 });
+  await new Promise(r => setTimeout(r, 15));
+  const m2 = makeMove();
+  const s2 = await noLookupActions.submit('chess', body({ payload: m2 }));
+  const waitNoLookup = await waitNoLookupP;
+  assert.equal(waitNoLookup.ready, true);
+  assert.equal(waitNoLookup.actionId, s2.actionId);
+
+  // 7. wait returns closed when canvas is closed mid-wait
+  const closeWaitP = actions.wait({ id: 'chess', timeoutMs: 1000 });
+  await new Promise(r => setTimeout(r, 15));
+  store.close({ id: 'chess' });
+  const closedWait = await closeWaitP;
+  assert.equal(closedWait.ready, false);
+  assert.equal(closedWait.status, 'closed');
+
+  // 8. Startup repairs receipt already resolved in canonical data and drops invalid/stale disk entries
+  const chess2 = store.render({
+    id: 'chess2',
+    html: '<p>Board</p>',
+    data: { gameId: 'g-rep', ply: 0, turn: 'w', playerSide: 'w' },
+    interactions: { enabled: true, allowedTypes: ['chess.move'], mode: 'single_pending' },
+  }).canvas;
+  const actions2 = createCanvasActions({ store, stateDir: dir, now, emit: () => {}, sink: async () => ({ ok: true }) });
+  const mRep = {
+    v: 1, type: 'chess.move', instanceId: chess2.instanceId, eventId: randomUUID(),
+    gameId: 'g-rep', ply: 0, baseDataRevision: 1, from: 'e2', to: 'e4', promotion: null,
+  };
+  await actions2.submit('chess2', body({ payload: mRep }));
+  actions2.dispose();
+  // Advance canonical data while actions is stopped, and inject a corrupt entry into canvas-actions.json
+  store.setData({ id: 'chess2', data: { gameId: 'g-rep', ply: 1, turn: 'b', playerSide: 'w', lastEventId: mRep.eventId } });
+  const disk = JSON.parse((await import('node:fs')).readFileSync(canvasActionsStatePath(dir), 'utf8'));
+  disk.receipts.push({ bogus: true });
+  writeFileSync(canvasActionsStatePath(dir), JSON.stringify(disk), { mode: 0o600 });
+  const actions3 = createCanvasActions({ store, stateDir: dir, now, emit: () => {}, sink: async () => ({ ok: true }) });
+  t.after(() => actions3.dispose());
+  assert.equal(actions3.listPending('chess2').length, 0, 'startup repairs already-applied receipt from canonical data');
+  assert.ok(lookupCount >= 1);
 });

@@ -277,6 +277,7 @@ export function createCanvasWindowManager({
       moving: owned && Boolean(presentation?.transfer),
       preparing,
       transferGeneration: preparing ? shell.transferGeneration : null,
+      pendingActionStatus: manager.getActionStatus?.(shell.canvasId) ?? null,
     }] : [];
     const nav = shell.pendingNavigation && record && shell.pendingNavigation.htmlRevision === record.htmlRevision
       ? { navigation: { type: 'navigate', ...shell.pendingNavigation } } : {};

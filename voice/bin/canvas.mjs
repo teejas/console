@@ -1,8 +1,11 @@
 #!/usr/bin/env node
+import { execFile } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { voiceEnv, voiceStateDir } from '../src/config.mjs';
+import { promisify } from 'node:util';
+import { loadHookToken, voiceEnv, voiceStateDir } from '../src/config.mjs';
 import {
   CANVAS_ID_RE,
   canvasTokenPath,
@@ -11,14 +14,106 @@ import {
   MAX_RENDER_HTML_BYTES,
   MAX_SET_DATA_BYTES,
 } from '../src/canvas.mjs';
+import { CANVAS_ACTION_ID_RE } from '../src/canvas-actions.mjs';
+import { heartbeatStale } from '../src/orch-watch.mjs';
+import { interactiveClaude } from '../hooks/hook-client.mjs';
+
+const execFileAsync = promisify(execFile);
+const UUID_V4_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const GAME_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
+const SESSION_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 
 const USAGE = `Usage:
-  canvas render <id> <file.html|-> [--title "..."] [--pin] [--manifest <walkthrough.json>]
-  canvas set-data <id> <file.json|->
+  canvas render <id> <file.html|-> [--title "..."] [--pin] [--manifest <walkthrough.json>] [--data <file.json|->] [--interactions <file.json|->]
+  canvas set-data <id> <file.json|-> [--expected-data-revision <N>] [--instance-id <uuid>]
+  canvas wait <id> [--timeout <1-25>] [--instance-id <uuid>] [--game-id <gameId>] [--after-action-id <actionId>] [--session-id <sessionId>]
   canvas close <id>
   canvas navigate <id> <page>
   canvas list
 `;
+
+function parseFlagValue(rest, index, flag) {
+  const arg = rest[index];
+  if (arg === flag) {
+    if (index + 1 >= rest.length || !rest[index + 1]) throw new Error(`${flag} requires a value`);
+    return { value: rest[index + 1], nextIndex: index + 1 };
+  }
+  const value = arg.slice(flag.length + 1);
+  if (!value) throw new Error(`${flag} requires a value`);
+  return { value, nextIndex: index };
+}
+
+function hasPostToolUseCanvasHook(settings) {
+  const entries = settings?.hooks?.PostToolUse;
+  if (!Array.isArray(entries)) return false;
+  for (const entry of entries) {
+    const list = Array.isArray(entry?.hooks) ? entry.hooks : [entry];
+    for (const hook of list) {
+      if (typeof hook?.command === 'string' && hook.command.includes('inject-voice-inbox')) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export async function verifyCanvasWaitDeliveryPath({
+  env = process.env,
+  now = Date.now,
+  execImpl = execFileAsync,
+  interactiveImpl = interactiveClaude,
+  readFileImpl = readFile,
+  loadHookTokenImpl = loadHookToken,
+  heartbeatStaleImpl = heartbeatStale,
+} = {}) {
+  if (env.CLAUDE_AGENT_ID || env.AGENT_ID) {
+    return { ok: false, reason: 'delivery_unavailable', detail: 'subagent_not_eligible' };
+  }
+  if (!env.HC_TERMINAL_ID) {
+    return { ok: false, reason: 'delivery_unavailable', detail: 'missing_terminal_id' };
+  }
+  try {
+    const { stdout } = await execImpl(env.VOICE_HC_BIN || 'hc', ['get', env.VOICE_ORCH_TERMINAL || 'orch', '--json'], {
+      timeout: 700,
+      maxBuffer: 64 * 1024,
+    });
+    const orch = JSON.parse(stdout);
+    if (orch?.address !== env.HC_TERMINAL_ID || orch?.state !== 'live' || orch?.status?.app !== 'claude-code') {
+      return { ok: false, reason: 'delivery_unavailable', detail: 'not_top_level_coordinator' };
+    }
+  } catch {
+    return { ok: false, reason: 'delivery_unavailable', detail: 'coordinator_lookup_failed' };
+  }
+  try {
+    const pid = await interactiveImpl({ execImpl });
+    if (!pid) return { ok: false, reason: 'delivery_unavailable', detail: 'non_interactive_coordinator' };
+  } catch {
+    return { ok: false, reason: 'delivery_unavailable', detail: 'coordinator_identity_failed' };
+  }
+  if (!env.ORCH_WATCH_HEARTBEAT_PATH || heartbeatStaleImpl(env.ORCH_WATCH_HEARTBEAT_PATH, now())) {
+    return { ok: false, reason: 'delivery_unavailable', detail: 'watcher_heartbeat_missing_or_stale' };
+  }
+  const watcherPort = Number(env.ORCH_WATCH_PORT || 4792);
+  if (!Number.isInteger(watcherPort) || watcherPort < 1 || watcherPort > 65535) {
+    return { ok: false, reason: 'delivery_unavailable', detail: 'invalid_watcher_port' };
+  }
+  const watcherDir = env.ORCH_WATCH_STATE_DIR || path.join(os.homedir(), '.local/state/console-orch');
+  try {
+    loadHookTokenImpl(path.join(watcherDir, 'hook-token'));
+  } catch {
+    return { ok: false, reason: 'delivery_unavailable', detail: 'watcher_token_missing' };
+  }
+  const settingsPath = env.CLAUDE_SETTINGS_PATH || path.join(os.homedir(), '.claude/settings.json');
+  try {
+    const rawSettings = await readFileImpl(settingsPath, 'utf8');
+    if (!hasPostToolUseCanvasHook(JSON.parse(rawSettings))) {
+      return { ok: false, reason: 'delivery_unavailable', detail: 'post_tool_use_hook_missing' };
+    }
+  } catch {
+    return { ok: false, reason: 'delivery_unavailable', detail: 'hook_config_unreadable' };
+  }
+  return { ok: true };
+}
 
 async function readStreamBounded(stream, maxBytes) {
   const chunks = [];
@@ -67,16 +162,95 @@ export function parseCanvasArgs(argv) {
     return { command: 'close', id };
   }
   if (command === 'set-data') {
-    if (rest.length !== 2) throw new Error('Usage: canvas set-data <id> <file.json|->');
-    const [id, source] = rest;
+    const positional = [];
+    let expectedDataRevision;
+    let instanceId;
+    for (let i = 0; i < rest.length; i++) {
+      const arg = rest[i];
+      if (arg === '--expected-data-revision' || arg.startsWith('--expected-data-revision=')) {
+        const parsedFlag = parseFlagValue(rest, i, '--expected-data-revision');
+        i = parsedFlag.nextIndex;
+        if (!/^(?:0|[1-9][0-9]*)$/.test(parsedFlag.value)) {
+          throw new Error('--expected-data-revision must be a nonnegative integer');
+        }
+        const rev = Number(parsedFlag.value);
+        if (!Number.isSafeInteger(rev)) throw new Error('--expected-data-revision must be a nonnegative integer');
+        expectedDataRevision = rev;
+      } else if (arg === '--instance-id' || arg.startsWith('--instance-id=')) {
+        const parsedFlag = parseFlagValue(rest, i, '--instance-id');
+        i = parsedFlag.nextIndex;
+        if (!UUID_V4_RE.test(parsedFlag.value)) throw new Error('--instance-id must be a UUID v4');
+        instanceId = parsedFlag.value.toLowerCase();
+      } else if (arg.startsWith('--')) {
+        throw new Error(`Unknown option: ${arg}`);
+      } else {
+        positional.push(arg);
+      }
+    }
+    if (positional.length !== 2) {
+      throw new Error('Usage: canvas set-data <id> <file.json|-> [--expected-data-revision <N>] [--instance-id <uuid>]');
+    }
+    const [id, source] = positional;
     if (!CANVAS_ID_RE.test(id)) throw new Error('Invalid canvas id');
-    return { command: 'set-data', id, source };
+    return { command: 'set-data', id, source, expectedDataRevision, instanceId };
+  }
+  if (command === 'wait') {
+    const positional = [];
+    let timeoutSec = 25;
+    let instanceId;
+    let gameId;
+    let afterActionId;
+    let sessionId;
+    for (let i = 0; i < rest.length; i++) {
+      const arg = rest[i];
+      if (arg === '--timeout' || arg.startsWith('--timeout=')) {
+        const parsedFlag = parseFlagValue(rest, i, '--timeout');
+        i = parsedFlag.nextIndex;
+        const val = Number(parsedFlag.value);
+        if (!Number.isFinite(val) || val <= 0 || val > 25) {
+          throw new Error('--timeout must be a number between 0 and 25');
+        }
+        timeoutSec = val;
+      } else if (arg === '--instance-id' || arg.startsWith('--instance-id=')) {
+        const parsedFlag = parseFlagValue(rest, i, '--instance-id');
+        i = parsedFlag.nextIndex;
+        if (!UUID_V4_RE.test(parsedFlag.value)) throw new Error('--instance-id must be a UUID v4');
+        instanceId = parsedFlag.value.toLowerCase();
+      } else if (arg === '--game-id' || arg.startsWith('--game-id=')) {
+        const parsedFlag = parseFlagValue(rest, i, '--game-id');
+        i = parsedFlag.nextIndex;
+        if (!GAME_ID_RE.test(parsedFlag.value)) throw new Error('--game-id is invalid');
+        gameId = parsedFlag.value;
+      } else if (arg === '--after-action-id' || arg.startsWith('--after-action-id=')) {
+        const parsedFlag = parseFlagValue(rest, i, '--after-action-id');
+        i = parsedFlag.nextIndex;
+        if (!CANVAS_ACTION_ID_RE.test(parsedFlag.value)) throw new Error('--after-action-id is invalid');
+        afterActionId = parsedFlag.value;
+      } else if (arg === '--session-id' || arg.startsWith('--session-id=')) {
+        const parsedFlag = parseFlagValue(rest, i, '--session-id');
+        i = parsedFlag.nextIndex;
+        if (!SESSION_ID_RE.test(parsedFlag.value)) throw new Error('--session-id is invalid');
+        sessionId = parsedFlag.value;
+      } else if (arg.startsWith('--')) {
+        throw new Error(`Unknown option: ${arg}`);
+      } else {
+        positional.push(arg);
+      }
+    }
+    if (positional.length !== 1) {
+      throw new Error('Usage: canvas wait <id> [--timeout <1-25>] [--instance-id <uuid>] [--game-id <gameId>] [--after-action-id <actionId>] [--session-id <sessionId>]');
+    }
+    const [id] = positional;
+    if (!CANVAS_ID_RE.test(id)) throw new Error('Invalid canvas id');
+    return { command: 'wait', id, timeoutSec, instanceId, gameId, afterActionId, sessionId };
   }
   if (command === 'render') {
     const positional = [];
     let title;
     let pinned;
     let manifest;
+    let data;
+    let interactions;
     for (let i = 0; i < rest.length; i++) {
       const arg = rest[i];
       if (arg === '--pin') {
@@ -86,13 +260,18 @@ export function parseCanvasArgs(argv) {
         title = rest[++i];
       } else if (arg.startsWith('--title=')) {
         title = arg.slice('--title='.length);
-      } else if (arg === '--manifest') {
-        if (i + 1 >= rest.length) throw new Error('--manifest requires a value');
-        manifest = rest[++i];
-        if (!manifest) throw new Error('--manifest requires a value');
-      } else if (arg.startsWith('--manifest=')) {
-        manifest = arg.slice('--manifest='.length);
-        if (!manifest) throw new Error('--manifest requires a value');
+      } else if (arg === '--manifest' || arg.startsWith('--manifest=')) {
+        const parsedFlag = parseFlagValue(rest, i, '--manifest');
+        i = parsedFlag.nextIndex;
+        manifest = parsedFlag.value;
+      } else if (arg === '--data' || arg.startsWith('--data=')) {
+        const parsedFlag = parseFlagValue(rest, i, '--data');
+        i = parsedFlag.nextIndex;
+        data = parsedFlag.value;
+      } else if (arg === '--interactions' || arg.startsWith('--interactions=')) {
+        const parsedFlag = parseFlagValue(rest, i, '--interactions');
+        i = parsedFlag.nextIndex;
+        interactions = parsedFlag.value;
       } else if (arg.startsWith('--')) {
         throw new Error(`Unknown option: ${arg}`);
       } else {
@@ -100,14 +279,18 @@ export function parseCanvasArgs(argv) {
       }
     }
     if (positional.length !== 2) {
-      throw new Error('Usage: canvas render <id> <file.html|-> [--title "..."] [--pin] [--manifest <walkthrough.json>]');
+      throw new Error('Usage: canvas render <id> <file.html|-> [--title "..."] [--pin] [--manifest <walkthrough.json>] [--data <file.json|->] [--interactions <file.json|->]');
     }
     const [id, source] = positional;
     if (!CANVAS_ID_RE.test(id)) throw new Error('Invalid canvas id');
     if (source === '-' && manifest === '-') {
       throw new Error('Cannot read both HTML and manifest from stdin (-)');
     }
-    return { command: 'render', id, source, title, pinned, manifest };
+    const stdinCount = [source, manifest, data, interactions].filter(v => v === '-').length;
+    if (stdinCount > 1) {
+      throw new Error('Cannot read multiple inputs from stdin (-)');
+    }
+    return { command: 'render', id, source, title, pinned, manifest, data, interactions };
   }
   throw new Error(`Unknown command: ${command}`);
 }
@@ -120,6 +303,12 @@ export async function runCanvasCli({
   stderr = process.stderr,
   fetchImpl = fetch,
   readFileImpl = readFile,
+  verifyDeliveryPathImpl = verifyCanvasWaitDeliveryPath,
+  execImpl = execFileAsync,
+  interactiveImpl = interactiveClaude,
+  loadHookTokenImpl = loadHookToken,
+  heartbeatStaleImpl = heartbeatStale,
+  now = Date.now,
 } = {}) {
   try {
     env = voiceEnv(env);
@@ -141,6 +330,7 @@ export async function runCanvasCli({
     let url;
     let method = 'POST';
     let body;
+    let requestTimeoutMs = 10_000;
 
     if (parsed.command === 'list') {
       url = `${baseUrl}/internal/canvas`;
@@ -164,7 +354,68 @@ export async function runCanvasCli({
       catch { throw new Error('set-data input must be valid JSON'); }
       url = `${baseUrl}/internal/canvas/set-data`;
       headers['Content-Type'] = 'application/json';
-      body = JSON.stringify({ id: parsed.id, data });
+      body = JSON.stringify({
+        id: parsed.id,
+        data,
+        ...(parsed.expectedDataRevision !== undefined ? { expectedDataRevision: parsed.expectedDataRevision } : {}),
+        ...(parsed.instanceId !== undefined ? { instanceId: parsed.instanceId } : {}),
+      });
+    } else if (parsed.command === 'wait') {
+      const delivery = await verifyDeliveryPathImpl({
+        env,
+        now,
+        execImpl,
+        interactiveImpl,
+        readFileImpl,
+        loadHookTokenImpl,
+        heartbeatStaleImpl,
+      });
+      if (!delivery?.ok) {
+        const detail = delivery?.detail ? ` (${delivery.detail})` : '';
+        stderr.write(`Error: delivery_unavailable${detail}\n`);
+        return 1;
+      }
+      // Verify matching game participation before entering wait (read-only list).
+      const listRes = await fetchImpl(`${baseUrl}/internal/canvas`, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${token}` },
+        redirect: 'error',
+        signal: AbortSignal.timeout(5_000),
+      });
+      let listPayload = null;
+      try { listPayload = await listRes.json(); } catch {}
+      if (!listRes.ok || !Array.isArray(listPayload?.canvases)) {
+        stderr.write(`Error (${listRes.status}): delivery_unavailable\n`);
+        return 1;
+      }
+      const target = listPayload.canvases.find(item => item.id === parsed.id);
+      if (!target) {
+        stderr.write('Error (404): Canvas not found\n');
+        return 1;
+      }
+      if (!target.interactions?.enabled) {
+        stderr.write('Error (403): Canvas interactions are not enabled for this canvas\n');
+        return 1;
+      }
+      if (parsed.instanceId && target.instanceId?.toLowerCase() !== parsed.instanceId) {
+        stderr.write('Error (409): stale_instance\n');
+        return 1;
+      }
+      if (parsed.gameId && typeof target.data?.gameId === 'string' && target.data.gameId !== parsed.gameId) {
+        stderr.write('Error (409): stale_game\n');
+        return 1;
+      }
+      url = `${baseUrl}/internal/canvas/wait`;
+      headers['Content-Type'] = 'application/json';
+      body = JSON.stringify({
+        id: parsed.id,
+        timeoutSec: parsed.timeoutSec,
+        ...(parsed.instanceId !== undefined ? { instanceId: parsed.instanceId } : {}),
+        ...(parsed.gameId !== undefined ? { gameId: parsed.gameId } : {}),
+        ...(parsed.afterActionId !== undefined ? { afterActionId: parsed.afterActionId } : {}),
+        ...(parsed.sessionId !== undefined ? { sessionId: parsed.sessionId } : {}),
+      });
+      requestTimeoutMs = Math.ceil(parsed.timeoutSec * 1000) + 5_000;
     } else if (parsed.command === 'render') {
       const html = await readSource(parsed.source, {
         stdin,
@@ -184,6 +435,26 @@ export async function runCanvasCli({
           throw new Error(`Manifest exceeds ${MAX_MANIFEST_BYTES} byte limit`);
         }
       }
+      let data;
+      if (parsed.data !== undefined) {
+        const rawData = await readSource(parsed.data, {
+          stdin,
+          readFileImpl,
+          maxBytes: MAX_SET_DATA_BYTES,
+        });
+        try { data = JSON.parse(rawData); }
+        catch { throw new Error('data input must be valid JSON'); }
+      }
+      let interactions;
+      if (parsed.interactions !== undefined) {
+        const rawInteractions = await readSource(parsed.interactions, {
+          stdin,
+          readFileImpl,
+          maxBytes: 4 * 1024,
+        });
+        try { interactions = JSON.parse(rawInteractions); }
+        catch { throw new Error('interactions input must be valid JSON'); }
+      }
       url = `${baseUrl}/internal/canvas/render`;
       headers['Content-Type'] = 'application/json';
       body = JSON.stringify({
@@ -192,6 +463,8 @@ export async function runCanvasCli({
         ...(parsed.title !== undefined ? { title: parsed.title } : {}),
         ...(parsed.pinned !== undefined ? { pinned: parsed.pinned } : {}),
         ...(manifest !== undefined ? { manifest } : {}),
+        ...(data !== undefined ? { data } : {}),
+        ...(interactions !== undefined ? { interactions } : {}),
       });
     }
 
@@ -200,7 +473,7 @@ export async function runCanvasCli({
       headers,
       ...(body !== undefined ? { body } : {}),
       redirect: 'error',
-      signal: AbortSignal.timeout(10_000),
+      signal: AbortSignal.timeout(requestTimeoutMs),
     });
 
     const text = await response.text();

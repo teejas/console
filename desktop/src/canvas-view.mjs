@@ -14,6 +14,7 @@ import {
   parseCanvasFrameUrl,
   validateCanvasActionStatus,
   validateCanvasInteractionEvent,
+  validateCanvasInteractionMeta,
   validateCanvasInteractionsMeta,
   wrapCanvasFrameHtml,
 } from './canvas-security.mjs';
@@ -218,6 +219,9 @@ export function createCanvasClient({
       if (Array.isArray(payload.navigations)) {
         for (const navigation of payload.navigations) onNavigate(navigation);
       }
+      if (Array.isArray(payload.actionStatuses)) {
+        for (const status of payload.actionStatuses) onActionStatus(status);
+      }
     } else if (event === 'render' && payload.canvas) {
       onRender(payload.canvas, payload.evicted || null);
     } else if (event === 'set-data' && isValidCanvasId(payload.id)) {
@@ -357,7 +361,9 @@ export function createCanvasClient({
             status: typeof parsed.status === 'string' ? parsed.status : 'queued',
             canvasId,
             ...(typeof parsed.actionId === 'string' ? { actionId: parsed.actionId } : {}),
+            ...(typeof parsed.instanceId === 'string' ? { instanceId: parsed.instanceId } : {}),
             ...(typeof parsed.eventId === 'string' ? { eventId: parsed.eventId } : {}),
+            ...(typeof parsed.reason === 'string' ? { reason: parsed.reason } : {}),
           };
         }
         const reason = typeof parsed?.reason === 'string' ? parsed.reason
@@ -369,7 +375,8 @@ export function createCanvasClient({
           reason,
         };
       } catch {
-        return { ok: false, status: 'unavailable', canvasId, reason: 'network_error' };
+        // Network drop / timeout after sending may have persisted in watcher: surface honest uncertain state.
+        return { ok: false, status: 'uncertain', canvasId, reason: 'network_error' };
       }
     },
   });
@@ -414,6 +421,8 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
   const pageByKey = new Map();
   const detachedNarration = new Map();
   const inFlightActions = new Set();
+  const actionStatuses = new Map();
+  const RESOLVED_ACTION_STATUSES = new Set(['applied', 'rejected', 'canceled', 'superseded', 'expired']);
   let placementHandlers = null;
   let detachedNavigateHandler = null;
   let actionSubmitter = null;
@@ -480,6 +489,7 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
     presentations.delete(id);
     localPins.delete(id);
     detachedNarration.delete(id);
+    actionStatuses.delete(id);
     canvases.delete(id);
   }
   function trustedHost(event) {
@@ -511,7 +521,12 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
     return [...presentations.entries()].filter(([id]) => !contents || isOwner(contents, id))
       .map(([id, presentation]) => {
         const record = canvases.get(id);
-        return { ...record, pinned: localPins.get(id) ?? record.pinned, moving: Boolean(presentation.transfer) };
+        return {
+          ...record,
+          pinned: localPins.get(id) ?? record.pinned,
+          moving: Boolean(presentation.transfer),
+          pendingActionStatus: actionStatuses.get(id) ?? null,
+        };
       })
       .sort((a, b) => Number(b.pinned) - Number(a.pinned));
   }
@@ -547,6 +562,9 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
     getPresentation(id) {
       const item = presentations.get(id);
       return item ? { ...item, transfer: item.transfer ? { ...item.transfer } : null } : null;
+    },
+    getActionStatus(id) {
+      return actionStatuses.get(id) ?? null;
     },
     visibleCanvases,
     detachedCanvases,
@@ -835,7 +853,7 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
           if (!host) throw new Error('Untrusted canvas frame');
           return host.handlers.snapshot(event);
         });
-        ipcMain.handle('canvas:interaction', async (event, rawEvent) => {
+        ipcMain.handle('canvas:interaction', async (event, rawEvent, rawMeta = undefined) => {
           const host = trustedHost(event);
           if (!host) throw new Error('Untrusted canvas frame');
           const canvasId = host.role === 'detached' ? host.canvasId : host.handlers.getActiveCanvasId?.();
@@ -857,6 +875,18 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
           if (!record.instanceId) {
             return { ok: false, status: 'rejected', canvasId, eventId: cleanEvent.eventId, reason: 'missing_instance' };
           }
+          if (rawMeta !== undefined && rawMeta !== null) {
+            const cleanMeta = validateCanvasInteractionMeta(rawMeta);
+            if (!cleanMeta) {
+              return { ok: false, status: 'rejected', canvasId, eventId: cleanEvent.eventId, reason: 'invalid_interaction' };
+            }
+            if (cleanMeta.instanceId !== undefined && cleanMeta.instanceId !== record.instanceId) {
+              return { ok: false, status: 'rejected', canvasId, eventId: cleanEvent.eventId, reason: 'stale_instance' };
+            }
+            if (cleanMeta.htmlRevision !== undefined && cleanMeta.htmlRevision !== record.htmlRevision) {
+              return { ok: false, status: 'rejected', canvasId, eventId: cleanEvent.eventId, reason: 'stale_revision' };
+            }
+          }
           if (inFlightActions.has(canvasId)) {
             return { ok: false, status: 'rejected', canvasId, eventId: cleanEvent.eventId, reason: 'move_pending' };
           }
@@ -872,16 +902,38 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
           inFlightActions.add(canvasId);
           try {
             const result = await actionSubmitter({ canvasId, body });
-            return {
+            const status = typeof result?.status === 'string' ? result.status : (result?.ok === true ? 'queued' : 'unavailable');
+            const receipt = {
               ok: result?.ok === true,
-              status: typeof result?.status === 'string' ? result.status : (result?.ok === true ? 'queued' : 'unavailable'),
+              status,
               canvasId,
+              instanceId: record.instanceId,
               eventId: cleanEvent.eventId,
               ...(typeof result?.actionId === 'string' ? { actionId: result.actionId } : {}),
               ...(typeof result?.reason === 'string' ? { reason: result.reason } : {}),
             };
+            if (status === 'queued' || status === 'delivered' || status === 'uncertain') {
+              const cached = validateCanvasActionStatus({
+                canvasId,
+                instanceId: record.instanceId,
+                eventId: cleanEvent.eventId,
+                status,
+                ...(receipt.actionId ? { actionId: receipt.actionId } : {}),
+                ...(receipt.reason ? { reason: receipt.reason } : {}),
+              });
+              if (cached) actionStatuses.set(canvasId, cached);
+            }
+            return receipt;
           } catch {
-            return { ok: false, status: 'unavailable', canvasId, eventId: cleanEvent.eventId, reason: 'spool_unavailable' };
+            const cached = validateCanvasActionStatus({
+              canvasId,
+              instanceId: record.instanceId,
+              eventId: cleanEvent.eventId,
+              status: 'uncertain',
+              reason: 'network_error',
+            });
+            if (cached) actionStatuses.set(canvasId, cached);
+            return { ok: false, status: 'uncertain', canvasId, instanceId: record.instanceId, eventId: cleanEvent.eventId, reason: 'network_error' };
           } finally {
             inFlightActions.delete(canvasId);
           }
@@ -913,6 +965,7 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
           presentations.delete(record.id);
           localPins.delete(record.id);
           detachedNarration.delete(record.id);
+          actionStatuses.delete(record.id);
         } else if (prev && prev.instanceId === record.instanceId && record.htmlRevision > prev.htmlRevision) {
           const presentation = presentations.get(record.id);
           if (presentation?.transfer) presentation.transfer = null;
@@ -939,6 +992,7 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
         if (prevPresentation?.transfer) abortedTransfer = { ...prevPresentation.transfer };
         localPins.delete(record.id);
         detachedNarration.delete(record.id);
+        actionStatuses.delete(record.id);
         presentations.delete(record.id);
       } else if (prev && prev.instanceId === record.instanceId && record.htmlRevision > prev.htmlRevision) {
         const currentPresentation = presentations.get(record.id);
@@ -980,6 +1034,13 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
       if (destroyed) return;
       const status = validateCanvasActionStatus(raw);
       if (!status || !presentations.has(status.canvasId)) return;
+      const record = canvases.get(status.canvasId);
+      if (status.instanceId && record?.instanceId && status.instanceId !== record.instanceId) return;
+      if (RESOLVED_ACTION_STATUSES.has(status.status)) {
+        actionStatuses.delete(status.canvasId);
+      } else {
+        actionStatuses.set(status.canvasId, status);
+      }
       notify({ type: 'action-status', status });
     },
     applyClose(id) {
@@ -991,12 +1052,13 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
     },
     applyMissing() {
       if (destroyed) return;
-      canvases.clear(); presentations.clear(); localPins.clear(); detachedNarration.clear();
+      canvases.clear(); presentations.clear(); localPins.clear(); detachedNarration.clear(); actionStatuses.clear();
       currentTarget = null;
       notify({ type: 'missing' });
     },
     dismiss(id) {
       if (destroyed || !presentations.delete(id)) return;
+      actionStatuses.delete(id);
       const hadTarget = currentTarget !== null;
       detachedNarration.delete(id);
       notify({ type: 'close', id });

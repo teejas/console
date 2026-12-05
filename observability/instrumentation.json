@@ -1899,6 +1899,22 @@
       }
     },
     {
+      "id": "voice.http.POST /internal/canvas/wait",
+      "component": "voice.http",
+      "kind": "route",
+      "source": "voice/src/canvas.mjs",
+      "status": "covered",
+      "scenario": "voice-settings-canvas-hooks",
+      "signal": {
+        "type": "log",
+        "name": "http.request",
+        "attributes": {
+          "http.route": "/internal/canvas/wait",
+          "http.status_code": 200
+        }
+      }
+    },
+    {
       "id": "voice.canvas.action-status",
       "component": "voice.canvas",
       "kind": "canvas_transition",
