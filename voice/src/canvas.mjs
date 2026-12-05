@@ -103,31 +103,31 @@ export function validateHtml(html) {
   return html;
 }
 
-export function measureJsonDepth(value, currentDepth = 0, depthLimit = MAX_DATA_DEPTH) {
+export function measureJsonDepth(value, currentDepth = 0, depthLimit = MAX_DATA_DEPTH, label = 'Canvas data') {
   if (value === null || typeof value === 'string' || typeof value === 'boolean') return currentDepth;
   if (typeof value === 'number') {
-    if (!Number.isFinite(value)) throw new CanvasError(400, 'Canvas data must be valid JSON');
+    if (!Number.isFinite(value)) throw new CanvasError(400, `${label} must be valid JSON`);
     return currentDepth;
   }
-  if (typeof value !== 'object') throw new CanvasError(400, 'Canvas data must be valid JSON');
+  if (typeof value !== 'object') throw new CanvasError(400, `${label} must be valid JSON`);
   const nextDepth = currentDepth + 1;
   if (nextDepth > depthLimit) {
-    throw new CanvasError(400, `Canvas data exceeds maximum depth of ${depthLimit}`);
+    throw new CanvasError(400, `${label} exceeds maximum depth of ${depthLimit}`);
   }
   let maxDepth = nextDepth;
   if (Array.isArray(value)) {
     for (const item of value) {
-      const childDepth = measureJsonDepth(item, nextDepth, depthLimit);
+      const childDepth = measureJsonDepth(item, nextDepth, depthLimit, label);
       if (childDepth > maxDepth) maxDepth = childDepth;
     }
     return maxDepth;
   }
   const proto = Object.getPrototypeOf(value);
   if (proto !== Object.prototype && proto !== null) {
-    throw new CanvasError(400, 'Canvas data must be plain JSON');
+    throw new CanvasError(400, `${label} must be plain JSON`);
   }
   for (const key of Object.keys(value)) {
-    const childDepth = measureJsonDepth(value[key], nextDepth, depthLimit);
+    const childDepth = measureJsonDepth(value[key], nextDepth, depthLimit, label);
     if (childDepth > maxDepth) maxDepth = childDepth;
   }
   return maxDepth;
@@ -146,36 +146,129 @@ export function validateCanvasData(data) {
   return JSON.parse(serialized);
 }
 
-export function countWalkthroughRadios(html) {
-  if (typeof html !== 'string' || !html) return 0;
-  const cleaned = html
-    .replace(/<!--[\s\S]*?-->/g, '')
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, '')
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, '');
-  let count = 0;
-  const inputRe = /<input\b((?:"[^"]*"|'[^']*'|[^>"'])*)>/gi;
-  const attrRe = /([a-zA-Z_:][-a-zA-Z0-9_:.]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
-  for (const match of cleaned.matchAll(inputRe)) {
-    const attrs = match[1] || '';
-    let typeVal = null;
-    let classVal = null;
-    for (const attr of attrs.matchAll(attrRe)) {
-      const name = attr[1].toLowerCase();
-      const value = attr[2] ?? attr[3] ?? attr[4] ?? '';
+function isTagBoundary(lower, index) {
+  if (index >= lower.length) return false;
+  const ch = lower.charCodeAt(index);
+  return ch <= 32 || ch === 62 || ch === 47;
+}
+
+function findClosingTag(lower, closePrefix, fromIndex) {
+  const openEnd = lower.indexOf('>', fromIndex);
+  if (openEnd === -1) return -1;
+  let pos = openEnd + 1;
+  const prefixLen = closePrefix.length;
+  while (pos < lower.length) {
+    const idx = lower.indexOf(closePrefix, pos);
+    if (idx === -1) return -1;
+    const after = idx + prefixLen;
+    if (after < lower.length) {
+      const ch = lower.charCodeAt(after);
+      if (ch === 62) return after + 1;
+      if (ch <= 32 || ch === 47) {
+        const gt = lower.indexOf('>', after);
+        return gt === -1 ? -1 : gt + 1;
+      }
+    }
+    pos = after;
+  }
+  return -1;
+}
+
+function scanInputTag(html, lower, start) {
+  const len = html.length;
+  let i = start;
+  let typeVal = null;
+  let classVal = null;
+  while (i < len) {
+    while (i < len) {
+      const ch = html.charCodeAt(i);
+      if (ch <= 32 || ch === 47) i += 1;
+      else break;
+    }
+    if (i >= len) return { closed: false, nextIndex: len, typeVal, classVal };
+    if (html.charCodeAt(i) === 62) return { closed: true, nextIndex: i + 1, typeVal, classVal };
+
+    const nameStart = i;
+    while (i < len) {
+      const ch = html.charCodeAt(i);
+      if (ch <= 32 || ch === 61 || ch === 62 || ch === 47 || ch === 34 || ch === 39) break;
+      i += 1;
+    }
+    if (i === nameStart) {
+      i += 1;
+      continue;
+    }
+    const name = lower.slice(nameStart, i);
+
+    while (i < len && html.charCodeAt(i) <= 32) i += 1;
+    if (i < len && html.charCodeAt(i) === 61) {
+      i += 1;
+      while (i < len && html.charCodeAt(i) <= 32) i += 1;
+      let value = '';
+      if (i < len && (html.charCodeAt(i) === 34 || html.charCodeAt(i) === 39)) {
+        const quote = html[i];
+        i += 1;
+        const closeQ = html.indexOf(quote, i);
+        if (closeQ === -1) return { closed: false, nextIndex: len, typeVal, classVal };
+        value = html.slice(i, closeQ);
+        i = closeQ + 1;
+      } else {
+        const valStart = i;
+        while (i < len && html.charCodeAt(i) > 32 && html.charCodeAt(i) !== 62) i += 1;
+        value = html.slice(valStart, i);
+      }
       if (name === 'type' && typeVal === null) typeVal = value;
       else if (name === 'class' && classVal === null) classVal = value;
     }
-    if (typeVal !== null && typeVal.trim().toLowerCase() === 'radio'
-        && classVal !== null && classVal.trim().split(/\s+/).includes('pg-r')) {
-      count += 1;
+  }
+  return { closed: false, nextIndex: len, typeVal, classVal };
+}
+
+export function countWalkthroughRadios(html) {
+  if (typeof html !== 'string' || !html) return 0;
+  const lower = html.toLowerCase();
+  const len = html.length;
+  let count = 0;
+  let i = 0;
+  while (i < len) {
+    const lt = lower.indexOf('<', i);
+    if (lt === -1) break;
+    if (lower.startsWith('<!--', lt)) {
+      const close = lower.indexOf('-->', lt + 4);
+      if (close === -1) break;
+      i = close + 3;
+      continue;
     }
+    if (lower.startsWith('<script', lt) && isTagBoundary(lower, lt + 7)) {
+      const close = findClosingTag(lower, '</script', lt + 7);
+      if (close === -1) break;
+      i = close;
+      continue;
+    }
+    if (lower.startsWith('<style', lt) && isTagBoundary(lower, lt + 6)) {
+      const close = findClosingTag(lower, '</style', lt + 6);
+      if (close === -1) break;
+      i = close;
+      continue;
+    }
+    if (lower.startsWith('<input', lt) && isTagBoundary(lower, lt + 6)) {
+      const parsed = scanInputTag(html, lower, lt + 6);
+      if (!parsed.closed) break;
+      if (parsed.typeVal !== null && parsed.typeVal.trim().toLowerCase() === 'radio'
+          && parsed.classVal !== null && parsed.classVal.trim().split(/\s+/).includes('pg-r')) {
+        count += 1;
+      }
+      i = parsed.nextIndex;
+      continue;
+    }
+    i = lt + 1;
   }
   return count;
 }
 
 export function validateManifest(manifest, html = undefined) {
   if (manifest === undefined) throw new CanvasError(400, 'Canvas manifest is required');
-  measureJsonDepth(manifest, 0);
+  measureJsonDepth(manifest, 0, MAX_DATA_DEPTH, 'Canvas manifest');
   let serialized;
   try { serialized = JSON.stringify(manifest); }
   catch { throw new CanvasError(400, 'Canvas manifest must be serializable JSON'); }

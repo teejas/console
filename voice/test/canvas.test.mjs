@@ -455,6 +455,15 @@ test('validateManifest and countWalkthroughRadios enforce schema, size, and radi
   assert.equal(countWalkthroughRadios(trickyHtml), 3);
   assert.equal(countWalkthroughRadios('<p>no radios</p>'), 0);
 
+  // S1 regression: malformed 256 KiB HTML with unterminated openers must scan linearly (< 100 ms each)
+  for (const unit of ['<input ', '<!--', '<script>', '<style>']) {
+    const hostile = unit.repeat(Math.ceil(MAX_RENDER_HTML_BYTES / unit.length)).slice(0, MAX_RENDER_HTML_BYTES);
+    const start = performance.now();
+    assert.equal(countWalkthroughRadios(hostile), 0);
+    const elapsedMs = performance.now() - start;
+    assert.ok(elapsedMs < 100, `countWalkthroughRadios(${JSON.stringify(unit)}) took ${elapsedMs.toFixed(1)} ms`);
+  }
+
   // Valid manifest with optional title, empty narration, and empty facts
   const valid = validateManifest({
     version: 1,
@@ -759,10 +768,22 @@ test('CLI voice/bin/canvas.mjs supports --manifest on render and rejects bad man
   assert.equal(r4.code, 1);
   assert.match(r4.err, /manifest input must be valid JSON/);
 
-  // Oversized manifest rejected locally by bounded reader
+  // Oversized manifest rejected locally by bounded reader / compacted byte check
   const r5 = await run(['render', 'deck', htmlFile, '--manifest', hugeManifestFile]);
   assert.equal(r5.code, 1);
   assert.match(r5.err, /exceeds .* byte limit/);
+
+  // S2 regression: pretty-printed manifest > 64 KiB raw but <= 64 KiB compact succeeds
+  const prettyManifestFile = path.join(stateDir, 'pretty.json');
+  const prettyPayload = makeManifest(2);
+  prettyPayload.pages[0].narration = 'a'.repeat(58 * 1024);
+  const prettyText = `${' '.repeat(12 * 1024)}${JSON.stringify(prettyPayload, null, 2)}`;
+  assert.ok(Buffer.byteLength(prettyText, 'utf8') > MAX_MANIFEST_BYTES);
+  assert.ok(Buffer.byteLength(JSON.stringify(prettyPayload), 'utf8') <= MAX_MANIFEST_BYTES);
+  writeFileSync(prettyManifestFile, prettyText, 'utf8');
+  const rPretty = await run(['render', 'deck-pretty', htmlFile, '--manifest', prettyManifestFile]);
+  assert.equal(rPretty.code, 0, rPretty.err);
+  assert.equal(JSON.parse(rPretty.out).canvas.hasManifest, true);
 
   // Mismatched page count rejected by server (400)
   const r6 = await run(['render', 'deck', htmlFile, '--manifest', mismatchManifestFile]);

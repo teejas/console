@@ -161,10 +161,13 @@ export async function runCanvasCli({
         const rawManifest = await readSource(parsed.manifest, {
           stdin,
           readFileImpl,
-          maxBytes: MAX_MANIFEST_BYTES,
+          maxBytes: MAX_MANIFEST_BYTES * 2,
         });
         try { manifest = JSON.parse(rawManifest); }
         catch { throw new Error('manifest input must be valid JSON'); }
+        if (Buffer.byteLength(JSON.stringify(manifest), 'utf8') > MAX_MANIFEST_BYTES) {
+          throw new Error(`Manifest exceeds ${MAX_MANIFEST_BYTES} byte limit`);
+        }
       }
       url = `${baseUrl}/internal/canvas/render`;
       headers['Content-Type'] = 'application/json';
