@@ -1,0 +1,10 @@
+{
+  "runtime_arn": "arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/agentcore_exec_poc-AbCdEf1234",
+  "sso_profile": "fixture-invoke",
+  "public_repo": "teejas/agentcore-fixture",
+  "account_id": "123456789012",
+  "expected_sso_user": "fixture-agent",
+  "expected_sso_role": "FixtureInvokeOnly",
+  "blocked_repo_owners": ["vapiai"],
+  "region": "us-east-1"
+}
