@@ -3,15 +3,21 @@
 import { randomUUID } from 'node:crypto';
 import { lstat } from 'node:fs/promises';
 import net from 'node:net';
-import { dirname, isAbsolute } from 'node:path';
+import { dirname, isAbsolute, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-/**
- * @param {string} socketPath
- * @param {string} text
- * @param {{ token?: string, timeoutMs?: number }} [options]
- */
-export async function sendToSession(socketPath, text, { token, timeoutMs = 5000 } = {}) {
+export interface SendToSessionOptions {
+  token?: string;
+  timeoutMs?: number;
+}
+
+export interface SendToSessionResult {
+  status: 'written';
+  acknowledged: false;
+  messageId: string;
+}
+
+export async function sendToSession(socketPath: string, text: string, { token, timeoutMs = 5000 }: SendToSessionOptions = {}): Promise<SendToSessionResult> {
   if (typeof socketPath !== 'string' || !isAbsolute(socketPath) || socketPath.includes('\0')
       || typeof text !== 'string' || !text.trim() || !Number.isFinite(timeoutMs) || timeoutMs <= 0
       || (token !== undefined && (typeof token !== 'string' || !token))) {
@@ -36,16 +42,16 @@ export async function sendToSession(socketPath, text, { token, timeoutMs = 5000 
     throw new Error('unsafe_endpoint');
   }
 
-  return new Promise((resolve, reject) => {
+  return new Promise((resolvePromise, reject) => {
     const socket = net.createConnection({ path: socketPath });
     let finished = false, flushed = false;
-    const finish = error => {
+    const finish = (error?: string): void => {
       if (finished) return;
       finished = true;
       clearTimeout(timer);
       socket.destroy();
       if (error) reject(new Error(error));
-      else resolve({ status: 'written', acknowledged: false, messageId });
+      else resolvePromise({ status: 'written', acknowledged: false, messageId });
     };
     const timer = setTimeout(() => finish('send_timeout'), timeoutMs);
     socket.on('error', () => finish('connection_failed'));
@@ -56,7 +62,7 @@ export async function sendToSession(socketPath, text, { token, timeoutMs = 5000 
   });
 }
 
-async function main(args) {
+async function main(args: string[]): Promise<void> {
   if (args.length === 1 && args[0] === '--help') {
     process.stdout.write('Usage: send-to-session.mjs <socket> <text>\n'
       + 'macOS/Linux spike; target must allow inbound messages.\n'
@@ -71,12 +77,13 @@ async function main(args) {
   process.stdout.write(`${JSON.stringify(await sendToSession(socketPath, text, { token }))}\n`);
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   try { await main(process.argv.slice(2)); }
   catch (error) {
     const codes = new Set(['invalid_arguments', 'message_too_large', 'endpoint_unavailable',
       'unsafe_endpoint', 'send_timeout', 'connection_failed', 'connection_closed_before_write']);
-    process.stderr.write(`send-to-session: ${codes.has(error.message) ? error.message : 'unexpected_failure'}\n`);
+    const message = error instanceof Error ? error.message : '';
+    process.stderr.write(`send-to-session: ${codes.has(message) ? message : 'unexpected_failure'}\n`);
     process.exitCode = 1;
   }
 }

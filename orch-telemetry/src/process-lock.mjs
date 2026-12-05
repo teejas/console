@@ -1,7 +1,7 @@
 import { lstatSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, unlinkSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
-import { ensureStateDirectory, writePrivateJson } from '../../voice/src/private-state.mjs';
+import { ensureStateDirectory, writePrivateJson } from '../../voice/src/private-state.ts';
 
 const pause = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 

@@ -28,11 +28,11 @@ import { VoiceBridge, spokenReply } from './bridge.mjs';
 import { sessionActivity } from './activity.mjs';
 import { DashboardAssets } from './dashboard-assets.mjs';
 import { CanvasStore, createCanvasHandler, ensureCanvasToken } from './canvas.mjs';
-import { writePrivateText } from './private-state.mjs';
-import { createTailnetWhois, isTailscaleIpv4 } from './tailnet-whois.mjs';
+import { writePrivateText } from './private-state.ts';
+import { createTailnetWhois, isTailscaleIpv4 } from './tailnet-whois.ts';
 import { VoiceSettings } from './settings.mjs';
 import { SettingsValidationError } from './settings-schema.mjs';
-import { readTodoitQueue, TodoitError } from './todoit.mjs';
+import { readTodoitQueue, TodoitError } from './todoit.ts';
 import { OrchestratorTransport } from './orchestrator-transport.mjs';
 import { attachSideband, buildSessionPayload, createLiveWebRTCSession, InvalidSessionInput, UpstreamError } from './openai-live.mjs';
 
@@ -156,7 +156,7 @@ export function loadTailnetTlsCredentials(config, { now = Date.now } = {}) {
  *   todoitExecFileImpl?: any, dashboardAssets?: DashboardAssets, watcherHeartbeatPath?: string, stateDir?: string, now?: () => number,
  *   closeTimeoutMs?: number, closeRetryMs?: number, statusRetentionMs?: number, serverHeartbeatMs?: number, sessionHeartbeatMs?: number, hookIdleSettleMs?: any,
  *   screenStabilityMs?: any, readOrchestratorStatus?: any, readManagedTerminalsImpl?: any, log?: (entry: any) => void,
- *   telemetry?: ReturnType<typeof createTelemetry>, tailnetWhois?: import('./tailnet-whois.mjs').TailnetWhois,
+ *   telemetry?: ReturnType<typeof createTelemetry>, tailnetWhois?: import('./tailnet-whois.ts').TailnetWhois,
  *   allowLoopbackTlsForTest?: boolean }} options
  */
 export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketImpl = WebSocket,

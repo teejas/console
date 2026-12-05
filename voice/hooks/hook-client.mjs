@@ -3,7 +3,7 @@ import { promisify } from 'node:util';
 import { existsSync } from 'node:fs';
 import { addAbortSignal } from 'node:stream';
 import path from 'node:path';
-import { ensureStateDirectory } from '../src/private-state.mjs';
+import { ensureStateDirectory } from '../src/private-state.ts';
 import { loadHookToken, voiceEnv, voiceStateDir } from '../src/config.mjs';
 
 const exec = promisify(execFile);

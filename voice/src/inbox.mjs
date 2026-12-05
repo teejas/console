@@ -1,7 +1,7 @@
 import { closeSync, constants, fchmodSync, fstatSync, openSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { loadPrivateFile } from './config.mjs';
-import { ensureStateDirectory, writePrivateText } from './private-state.mjs';
+import { ensureStateDirectory, writePrivateText } from './private-state.ts';
 import { DEFAULT_SETTINGS } from './settings-schema.mjs';
 
 export const RETENTION_MS = 86_400_000;

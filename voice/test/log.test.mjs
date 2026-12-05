@@ -44,7 +44,7 @@ test('logger refuses a symlink and a log path outside its private state dir', t 
 
 test('hc diagnostics redact every collector token shape before writing server.jsonl and stdout', async t => {
   const { OrchestratorTransport, sanitizeHcStderr } = await import('../src/orchestrator-transport.mjs');
-  const { redactSecrets, containsSecret } = await import('../src/secret-redaction.mjs');
+  const { redactSecrets, containsSecret } = await import('../src/secret-redaction.ts');
   const stateDir = mkdtempSync(path.join(os.tmpdir(), 'hc-secret-log-'));
   t.after(() => rmSync(stateDir, { recursive: true, force: true }));
   const output = [], config = loadConfig({ VOICE_STATE_DIR: stateDir });

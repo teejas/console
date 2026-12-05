@@ -6,8 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { loadPrivateFile } from '../src/config.mjs';
-import { ensureStateDirectory, writePrivateText } from '../src/private-state.mjs';
-import { isTailscaleIpv4 } from '../src/tailnet-whois.mjs';
+import { ensureStateDirectory, writePrivateText } from '../src/private-state.ts';
+import { isTailscaleIpv4 } from '../src/tailnet-whois.ts';
 
 /** @typedef {{ dir: string, host: string, ip: string, opensslBin?: string, passphraseFile?: string }} Options */
 const caName = 'Console Voice Local CA';

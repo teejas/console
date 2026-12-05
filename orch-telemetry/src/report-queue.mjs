@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { readdirSync, unlinkSync, renameSync, chmodSync, lstatSync } from 'node:fs';
-import { ensureStateDirectory, writePrivateJson } from '../../voice/src/private-state.mjs';
+import { ensureStateDirectory, writePrivateJson } from '../../voice/src/private-state.ts';
 import { stateDirectory, readPrivateJson } from './task-store.mjs';
 import { MAX_RECEIPT_BYTES, validateReceipt } from './report-schema.mjs';
 

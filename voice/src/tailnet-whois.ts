@@ -1,11 +1,32 @@
 import { execFile } from 'node:child_process';
 import { isIPv4, isIPv6 } from 'node:net';
 
-/** @typedef {{ ok: boolean, via?: string, kind?: 'denied' | 'whois_failed', reason?: string, status?: number }} AuthResult */
-/** @typedef {{ lookup: (address: string, port: number) => Promise<AuthResult>, clearCache: () => void }} TailnetWhois */
+export interface AuthResult {
+  ok: boolean;
+  via?: string;
+  kind?: 'denied' | 'whois_failed';
+  reason?: string;
+  status?: number;
+}
 
-/** @param {unknown} raw @returns {string} */
-export function normalizeIp(raw) {
+export interface TailnetWhois {
+  lookup: (address: string, port: number) => Promise<AuthResult>;
+  clearCache: () => void;
+}
+
+export interface TailnetWhoisOptions {
+  tailscaleBin: string;
+  allowedLogin: string;
+  timeoutMs: number;
+  positiveTtlMs: number;
+  negativeTtlMs?: number;
+  maxCacheEntries?: number;
+  maxConcurrent?: number;
+  now?: () => number;
+  execFileImpl?: typeof execFile;
+}
+
+export function normalizeIp(raw: unknown): string {
   if (typeof raw !== 'string') return '';
   if (raw.toLowerCase().startsWith('::ffff:') && isIPv4(raw.slice(7))) return raw.slice(7);
   if (!isIPv6(raw) || raw.includes('%')) return raw;
@@ -18,49 +39,48 @@ export function normalizeIp(raw) {
   const [left, right] = ip.split('::');
   const head = left ? left.split(':') : [];
   const tail = right ? right.split(':') : [];
-  const groups = right === undefined ? head : [...head, ...Array(8 - head.length - tail.length).fill('0'), ...tail];
+  const groups = right === undefined ? head : [...head, ...Array<string>(8 - head.length - tail.length).fill('0'), ...tail];
   return groups.map(group => group.padStart(4, '0')).join(':');
 }
 
-/** Literal IPv4 only; mapped IPv6 is deliberately not accepted for a bind host. @param {unknown} raw */
-export function isTailscaleIpv4(raw) {
+/** Literal IPv4 only; mapped IPv6 is deliberately not accepted for a bind host. */
+export function isTailscaleIpv4(raw: unknown): boolean {
   if (typeof raw !== 'string' || !isIPv4(raw)) return false;
   const [a, b] = raw.split('.').map(Number);
   return a === 100 && b >= 64 && b <= 127;
 }
 
-/** @param {unknown} raw */
-export function isTailscaleIp(raw) {
+export function isTailscaleIp(raw: unknown): boolean {
   const ip = normalizeIp(raw);
   return isTailscaleIpv4(ip) || (isIPv6(ip) && !ip.includes('%') && ip.startsWith('fd7a:115c:a1e0:'));
 }
 
-/** @param {string} ip @param {number} port */
-export function formatAddrPort(ip, port) {
+export function formatAddrPort(ip: string, port: number): string {
   return isIPv6(ip) ? `[${ip}]:${port}` : `${ip}:${port}`;
 }
 
-/** @param {string} reason @returns {AuthResult} */
-const denied = reason => ({ ok: false, kind: 'denied', reason });
-/** @param {string} reason @returns {AuthResult} */
-const failed = reason => ({ ok: false, kind: 'whois_failed', reason });
+const denied = (reason: string): AuthResult => ({ ok: false, kind: 'denied', reason });
+const failed = (reason: string): AuthResult => ({ ok: false, kind: 'whois_failed', reason });
 
-/**
- * @param {{ tailscaleBin: string, allowedLogin: string, timeoutMs: number, positiveTtlMs: number,
- * negativeTtlMs?: number, maxCacheEntries?: number, maxConcurrent?: number, now?: () => number,
- * execFileImpl?: typeof execFile }} options
- * @returns {TailnetWhois}
- */
+interface WhoisPayload {
+  Node?: {
+    MachineAuthorized?: unknown;
+    Tags?: unknown;
+    Hostinfo?: { ShareeNode?: unknown } | null;
+    Addresses?: unknown;
+  };
+  UserProfile?: {
+    LoginName?: unknown;
+  };
+}
+
 export function createTailnetWhois({ tailscaleBin, allowedLogin, timeoutMs, positiveTtlMs,
-  negativeTtlMs = 10_000, maxCacheEntries = 64, maxConcurrent = 4, now = Date.now, execFileImpl = execFile }) {
-  /** @type {Map<string, { result: AuthResult, expires: number }>} */
-  const cache = new Map();
-  /** @type {Map<string, Promise<AuthResult>>} */
-  const inFlight = new Map();
+  negativeTtlMs = 10_000, maxCacheEntries = 64, maxConcurrent = 4, now = Date.now, execFileImpl = execFile }: TailnetWhoisOptions): TailnetWhois {
+  const cache = new Map<string, { result: AuthResult; expires: number }>();
+  const inFlight = new Map<string, Promise<AuthResult>>();
   let generation = 0;
 
-  /** @param {string} ip @param {number} port @returns {Promise<AuthResult>} */
-  async function query(ip, port) {
+  async function query(ip: string, port: number): Promise<AuthResult> {
     return new Promise(resolve => {
       try {
         execFileImpl(tailscaleBin, ['whois', '--json', '--proto=tcp', formatAddrPort(ip, port)],
@@ -71,9 +91,9 @@ export function createTailnetWhois({ tailscaleBin, allowedLogin, timeoutMs, posi
                 ? 'whois_timeout' : 'whois_exec_error'));
               return;
             }
-            let value;
+            let value: WhoisPayload;
             try {
-              value = JSON.parse(stdout);
+              value = JSON.parse(stdout) as WhoisPayload;
               if (!value?.Node || typeof value.Node !== 'object' || Array.isArray(value.Node)
                   || !value.UserProfile || typeof value.UserProfile !== 'object' || Array.isArray(value.UserProfile)) throw new Error();
             } catch { resolve(failed('whois_parse_error')); return; }
@@ -83,7 +103,7 @@ export function createTailnetWhois({ tailscaleBin, allowedLogin, timeoutMs, posi
             // Malformed tags must not accidentally grant access.
             else if (node.Tags != null && (!Array.isArray(node.Tags) || node.Tags.length > 0)) resolve(denied('whois_tagged_node'));
             else if (node.Hostinfo?.ShareeNode === true) resolve(denied('whois_sharee_node'));
-            else if (!Array.isArray(node.Addresses) || !node.Addresses.some(cidr =>
+            else if (!Array.isArray(node.Addresses) || !node.Addresses.some((cidr: unknown) =>
               typeof cidr === 'string' && normalizeIp(cidr.split('/')[0]) === ip)) resolve(denied('whois_address_mismatch'));
             else if (typeof user.LoginName !== 'string' || !allowedLogin
                 || user.LoginName.trim().toLowerCase() !== allowedLogin) resolve(denied('whois_login_mismatch'));
@@ -94,19 +114,23 @@ export function createTailnetWhois({ tailscaleBin, allowedLogin, timeoutMs, posi
   }
 
   return {
-    async lookup(remoteAddress, remotePort) {
+    async lookup(remoteAddress: string, remotePort: number): Promise<AuthResult> {
       const ip = normalizeIp(remoteAddress);
       if (!isTailscaleIp(ip) || !Number.isInteger(remotePort) || remotePort < 1 || remotePort > 65535) return denied('non_tailscale_peer');
       const cached = cache.get(ip);
       if (cached && cached.expires > now()) return cached.result;
       cache.delete(ip);
-      if (inFlight.has(ip)) return inFlight.get(ip);
+      const existing = inFlight.get(ip);
+      if (existing) return existing;
       if (inFlight.size >= maxConcurrent) return failed('whois_overloaded');
       const startedGeneration = generation;
       const pending = query(ip, remotePort).then(result => {
         if (result.kind !== 'whois_failed' && generation === startedGeneration) {
           cache.set(ip, { result, expires: now() + (result.ok ? positiveTtlMs : negativeTtlMs) });
-          if (cache.size > maxCacheEntries) cache.delete(cache.keys().next().value);
+          if (cache.size > maxCacheEntries) {
+            const oldest = cache.keys().next().value;
+            if (oldest !== undefined) cache.delete(oldest);
+          }
         }
         return result;
       }).finally(() => { inFlight.delete(ip); });

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import os from 'node:os';
 import path from 'node:path';
-import { redactSecrets } from '../src/secret-redaction.mjs';
+import { redactSecrets } from '../src/secret-redaction.ts';
 import { execFile } from 'node:child_process';
 import { promisify, parseArgs } from 'node:util';
 import { open } from 'node:fs/promises';

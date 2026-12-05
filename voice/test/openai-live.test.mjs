@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { loadConfig } from '../src/config.mjs';
 import { attachSideband, buildSessionPayload, createLiveWebRTCSession, InvalidSessionInput, UpstreamError } from '../src/openai-live.mjs';
-import { buildM4aInstructions } from '../src/prompts.mjs';
+import { buildM4aInstructions } from '../src/prompts.ts';
 
 const apiKey = 'obviously-fake-test-key-not-a-credential';
 const config = loadConfig({});

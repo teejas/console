@@ -8,7 +8,7 @@ import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { sendToSession } from '../bin/send-to-session.mjs';
+import { sendToSession } from '../bin/send-to-session.ts';
 const exec = promisify(execFile);
 
 // The probe records hook input locally and always denies SendMessage. No real

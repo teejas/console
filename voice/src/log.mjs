@@ -1,6 +1,6 @@
 import { closeSync, constants, fchmodSync, fstatSync, openSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { ensureStateDirectory } from './private-state.mjs';
+import { ensureStateDirectory } from './private-state.ts';
 
 /**
  * @param {{ stateDir: string, logPath: string }} config

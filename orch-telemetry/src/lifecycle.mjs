@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { readPrivateJson } from './task-store.mjs';
-import { writePrivateJson } from '../../voice/src/private-state.mjs';
+import { writePrivateJson } from '../../voice/src/private-state.ts';
 import { MANAGED_ROLES, harnessOf, stateOf, quietStates } from './screen.mjs';
 import { taskParent } from './telemetry.mjs';
 import { opaqueId, terminalId } from './classifier.mjs';

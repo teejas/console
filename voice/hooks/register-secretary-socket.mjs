@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
-import { closeHookTelemetry } from '../src/hook-telemetry.mjs';
+import { closeHookTelemetry } from '../src/hook-telemetry.ts';
 import { createTelemetry } from '../src/telemetry.mjs';
 import { voiceEnv } from '../src/config.mjs';
 import { hookIdentity, hookPost, isTopLevelHook, readHookInput, withinDeadline } from './hook-client.mjs';

@@ -1,5 +1,5 @@
 import { pcm16Rms } from './floor-gate.mjs';
-import { buildM4aBackendInstructions, buildM4aInstructions, buildM4bInstructions } from './prompts.mjs';
+import { buildM4aBackendInstructions, buildM4aInstructions, buildM4bInstructions } from './prompts.ts';
 
 export class InvalidSessionInput extends Error {}
 

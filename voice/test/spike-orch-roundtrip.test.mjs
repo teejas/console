@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { formatSpikeFailure, runSpike, SpikeError } from '../scripts/spike-orch-roundtrip.mjs';
-import { ensureStateDirectory, PrivateStateError, writePrivateJson } from '../src/private-state.mjs';
+import { ensureStateDirectory, PrivateStateError, writePrivateJson } from '../src/private-state.ts';
 import { VoiceInbox, readInbox } from '../src/inbox.mjs';
 import { OrchestratorTransport } from '../src/orchestrator-transport.mjs';
 

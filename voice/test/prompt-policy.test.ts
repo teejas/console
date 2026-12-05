@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { buildM4bInstructions } from '../src/prompts.mjs';
+import { buildM4bInstructions } from '../src/prompts.ts';
 
 test('the voice speaker delegates work, system-state and behavior questions and speaks only confirmed outcomes', () => {
   const prompt = buildM4bInstructions();

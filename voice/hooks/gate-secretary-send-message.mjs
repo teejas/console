@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { voiceEnv, voiceStateDir } from '../src/config.mjs';
 import { readInbox, effectiveState } from '../src/inbox.mjs';
 import { reserveEscalation, finishEscalation } from '../src/secretary-escalations.mjs';
-import { closeHookTelemetry } from '../src/hook-telemetry.mjs';
+import { closeHookTelemetry } from '../src/hook-telemetry.ts';
 import { createTelemetry } from '../src/telemetry.mjs';
 import { isTopLevelHook, readHookInput } from './hook-client.mjs';
 

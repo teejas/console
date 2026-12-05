@@ -5,8 +5,8 @@ import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { parseEnv } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { ensureStateDirectory, PrivateStateError, writePrivateText } from './private-state.mjs';
-import { isTailscaleIpv4 } from './tailnet-whois.mjs';
+import { ensureStateDirectory, PrivateStateError, writePrivateText } from './private-state.ts';
+import { isTailscaleIpv4 } from './tailnet-whois.ts';
 
 export function voiceEnv(env = process.env) {
   const file = env.VOICE_CONFIG_FILE || (env === process.env ? fileURLToPath(new URL('../.env.local', import.meta.url)) : null);

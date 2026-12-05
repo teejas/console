@@ -40,8 +40,8 @@ export function authorizeClientRequest(req, config) {
 
 /**
  * @param {import('node:http').IncomingMessage} req
- * @param {{ tailscaleHost: string, bindHost: string, port: number, whois: import('./tailnet-whois.mjs').TailnetWhois }} options
- * @returns {Promise<import('./tailnet-whois.mjs').AuthResult>}
+ * @param {{ tailscaleHost: string, bindHost: string, port: number, whois: import('./tailnet-whois.ts').TailnetWhois }} options
+ * @returns {Promise<import('./tailnet-whois.ts').AuthResult>}
  */
 export async function authorizeTailnetRequest(req, { tailscaleHost, bindHost, port, whois }) {
   const deny = reason => ({ ok: false, status: 403, kind: /** @type {const} */ ('denied'), reason });

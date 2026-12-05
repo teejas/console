@@ -278,7 +278,7 @@ test('parallel hooks recover a crashed process lock without allowing duplicate e
   assert.equal(readEscalations(f.dir).records.length, 1); assert.equal(existsSync(lock), false);
 });
 test('orch-tail retains lowercase full git SHAs while redacting adjacent secret-shaped strings', async t => {
-  const { redactSecrets, containsSecret } = await import('../src/secret-redaction.mjs');
+  const { redactSecrets, containsSecret } = await import('../src/secret-redaction.ts');
   const { safeAttributes } = await import('../src/telemetry.mjs');
   const f = fixture(t), sha = '0123456789abcdef'.repeat(2) + '01234567';
   const secret = 'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd';

@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { containsSecret } from './secret-redaction.mjs';
+import { containsSecret } from './secret-redaction.ts';
 
 export const escalationResultSchema = z.object({
   id: z.string().max(128).regex(/^v-[A-Za-z0-9_-]+(?![\s\S])/).refine(value => !containsSecret(value)),

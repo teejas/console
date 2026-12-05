@@ -96,7 +96,7 @@ export async function orchFaultScenario(env) {
         message: `[canvas:fixture] action=send_to_orch rev=1 actionId=${actionId} payload={"selection":"one"}` };
     };
     watcher.enqueue(action(1)); watcher.enqueue(action(2)); await new Promise(resolve => setImmediate(resolve));
-    const { writePrivateJson } = await import('../voice/src/private-state.mjs');
+    const { writePrivateJson } = await import('../voice/src/private-state.ts');
     writePrivateJson(path.join(dir, 'watcher-state.json'), { spool: [], canvasSeenIds: [{ actionId: 'invalid', expiresAtMs: now + 1_800_000 }] });
     new HcWatcher(options);
     const item = { ...action(3), message: 'PRIVATE_INVALID_CANVAS', createdAtMs: now, expiresAtMs: now + 1_800_000 };

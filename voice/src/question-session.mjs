@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { redactSecrets } from './secret-redaction.mjs';
+import { redactSecrets } from './secret-redaction.ts';
 
 export const QUESTION_MAX_WINDOW_MS = 75_000;
 export const questionsHash = questions => createHash('sha256').update(JSON.stringify(questions)).digest('hex');

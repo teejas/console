@@ -1,6 +1,6 @@
 import { statSync, readdirSync, existsSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
-import { writePrivateJson, writePrivateText } from '../../voice/src/private-state.mjs';
+import { writePrivateJson, writePrivateText } from '../../voice/src/private-state.ts';
 import { readPrivateJson } from './task-store.mjs';
 import { MANAGED_ROLES, SCREEN_POLL_MS, STARTUP_WINDOW_MAX_MS, stateOf, harnessOf, quietStates,
   screenHash, startupDialog } from './screen.mjs';

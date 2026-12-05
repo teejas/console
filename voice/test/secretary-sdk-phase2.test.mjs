@@ -7,7 +7,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { startReceiver } from '../../observability/monitoring-coverage.mjs';
 import { VoiceInbox } from '../src/inbox.mjs';
-import { closeHookTelemetry } from '../src/hook-telemetry.mjs';
+import { closeHookTelemetry } from '../src/hook-telemetry.ts';
 
 test('secretary hook CLI flushes its policy log before SDK shutdown and exits fail closed', async t => {
   const sink = await startReceiver(); t.after(() => sink.close());

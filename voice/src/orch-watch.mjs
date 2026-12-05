@@ -2,7 +2,7 @@ import { lstatSync, existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { loadHookToken } from './config.mjs';
-import { writePrivateJson } from './private-state.mjs';
+import { writePrivateJson } from './private-state.ts';
 import { validCanvasClaim } from '../../orch-telemetry/src/canvas-spool.mjs';
 
 export function heartbeatStale(file, now = Date.now()) {

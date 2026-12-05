@@ -1,6 +1,6 @@
 // Best-effort, local OTLP/HTTP JSON via the lean OpenTelemetry JS SDK.
 // Lazy-loaded only when a valid loopback endpoint is configured; fail-open if absent.
-import { containsSecret, redactSecrets, SECRET_TOKEN_PATTERNS } from '../voice/src/secret-redaction.mjs';
+import { containsSecret, redactSecrets, SECRET_TOKEN_PATTERNS } from '../voice/src/secret-redaction.ts';
 import { randomBytes } from 'node:crypto';
 import http from 'node:http';
 import https from 'node:https';

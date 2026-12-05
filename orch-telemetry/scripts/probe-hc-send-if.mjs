@@ -6,7 +6,7 @@ import os from 'node:os';
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { exec, rpcOnce } from '../src/hc-client.mjs';
-import { writePrivateJson } from '../../voice/src/private-state.mjs';
+import { writePrivateJson } from '../../voice/src/private-state.ts';
 import { TaskStore, stateDirectory, readPrivateJson } from '../src/task-store.mjs';
 
 const hcBin = process.env.ORCH_HC_BIN;

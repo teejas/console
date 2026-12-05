@@ -4,7 +4,7 @@ import path from 'node:path';
 import { authorizeInternalHook } from './auth.mjs';
 import { createCanvasActions } from './canvas-actions.mjs';
 import { loadPrivateFile } from './config.mjs';
-import { ensureStateDirectory, PrivateStateError, writePrivateJson, writePrivateText } from './private-state.mjs';
+import { ensureStateDirectory, PrivateStateError, writePrivateJson, writePrivateText } from './private-state.ts';
 
 export const CANVAS_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 export const MAX_RENDER_HTML_BYTES = 256 * 1024;

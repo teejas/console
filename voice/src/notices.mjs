@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { containsSecret } from './secret-redaction.mjs';
+import { containsSecret } from './secret-redaction.ts';
 
 const progressKey = /^prog-(v-[A-Za-z0-9_-]+)-[1-3]$/;
 const PROGRESS_COOLDOWN_MS = 12_000;

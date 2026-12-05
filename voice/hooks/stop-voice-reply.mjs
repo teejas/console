@@ -1,5 +1,5 @@
 import { watcherHookContext, mergeHookContext } from '../src/orch-watch.mjs';
-import { emitHookError } from '../src/hook-telemetry.mjs';
+import { emitHookError } from '../src/hook-telemetry.ts';
 import { pathToFileURL } from 'node:url';
 import { voiceEnv, voiceStateDir } from '../src/config.mjs';
 import { effectiveState, readInbox, sameSession } from '../src/inbox.mjs';

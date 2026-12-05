@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { containsSecret } from './secret-redaction.mjs';
+import { containsSecret } from './secret-redaction.ts';
 
 export function blockedNotice(kind) {
   const prompt = kind === 'question' ? 'a question' : 'a permission prompt';

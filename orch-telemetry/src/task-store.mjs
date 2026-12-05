@@ -3,7 +3,7 @@ import { existsSync, lstatSync, readFileSync, readdirSync, renameSync } from 'no
 import path from 'node:path';
 import os from 'node:os';
 import { acquireProcessLock } from './process-lock.mjs';
-import { ensureStateDirectory, writePrivateJson } from '../../voice/src/private-state.mjs';
+import { ensureStateDirectory, writePrivateJson } from '../../voice/src/private-state.ts';
 
 export const taskIdPattern = /^tsk_[a-f0-9]{8}$/;
 export const stateDirectory = (env = process.env) => env.ORCH_WATCH_STATE_DIR || path.join(os.homedir(), '.local/state/console-orch');

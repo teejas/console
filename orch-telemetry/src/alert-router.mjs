@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { containsSecret } from '../../voice/src/secret-redaction.mjs';
-import { writePrivateJson } from '../../voice/src/private-state.mjs';
+import { containsSecret } from '../../voice/src/secret-redaction.ts';
+import { writePrivateJson } from '../../voice/src/private-state.ts';
 import { readPrivateJson } from './task-store.mjs';
 
 export function safeKey(value) {

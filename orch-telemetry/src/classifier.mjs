@@ -1,4 +1,4 @@
-import { containsSecret } from '../../voice/src/secret-redaction.mjs';
+import { containsSecret } from '../../voice/src/secret-redaction.ts';
 
 export const HOOK_EVENTS = Object.freeze(['PermissionDenied', 'PreCompact', 'PostCompact', 'SubagentStart', 'SubagentStop',
   'PostToolUseFailure', 'SessionStart', 'SessionEnd', 'ProcessStart', 'ProcessExit']);

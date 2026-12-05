@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { pathToFileURL } from 'node:url';
 import path from 'node:path';
-import { writePrivateJson } from '../../voice/src/private-state.mjs';
+import { writePrivateJson } from '../../voice/src/private-state.ts';
 import { readHookInput } from '../../voice/hooks/hook-client.mjs';
 
 export function recordHookProbe(input, file, now = Date.now()) {

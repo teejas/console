@@ -5,22 +5,22 @@ import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { sendToSession } from '../bin/send-to-session.mjs';
+import { sendToSession, type SendToSessionOptions } from '../bin/send-to-session.ts';
 
 const exec = promisify(execFile);
-const script = fileURLToPath(new URL('../bin/send-to-session.mjs', import.meta.url));
-const cli = (args, env = {}) => exec(process.execPath, [script, ...args], {
+const script = fileURLToPath(new URL('../bin/send-to-session.ts', import.meta.url));
+const cli = (args: string[], env: NodeJS.ProcessEnv = {}) => exec(process.execPath, [script, ...args], {
   env: { ...process.env, CLAUDE_CODE_MESSAGING_SOCKET: '', CLAUDE_CODE_MESSAGING_TOKEN: '', ...env },
 });
 
-async function inbox(t, handler) {
+async function inbox(t: TestContext, handler: (socket: net.Socket) => void) {
   const directory = await mkdtemp(join(tmpdir(), 'voice-sock-'));
   await chmod(directory, 0o700);
   const path = join(directory, 'inbox.sock');
-  const clients = new Set();
+  const clients = new Set<net.Socket>();
   const server = net.createServer({ allowHalfOpen: true }, socket => {
     clients.add(socket);
     socket.on('error', () => {});
@@ -66,7 +66,7 @@ test('optional auth is the first line and is never returned as a receipt', async
   });
   const token = 'test-only-value';
   const result = await sendToSession(path, 'hello', { token });
-  const lines = received.trimEnd().split('\n').map(JSON.parse);
+  const lines = received.trimEnd().split('\n').map(line => JSON.parse(line));
   assert.equal(lines.length, 2);
   assert.deepEqual(lines[0], { type: 'auth', token });
   assert.equal(lines[1].message.content, 'hello');
@@ -98,7 +98,8 @@ test('rejects regular files, missing endpoints, invalid arguments, and oversized
   await writeFile(file, '', { mode: 0o600 });
   await assert.rejects(sendToSession(file, 'hello'), /^Error: unsafe_endpoint$/);
   await assert.rejects(sendToSession(join(directory, 'missing'), 'hello'), /^Error: endpoint_unavailable$/);
-  for (const [path, text, options] of [['relative', 'hello'], [file, ' '], [file, 'hello', { timeoutMs: 0 }]]) {
+  const invalidCases: [string, string, SendToSessionOptions?][] = [['relative', 'hello'], [file, ' '], [file, 'hello', { timeoutMs: 0 }]];
+  for (const [path, text, options] of invalidCases) {
     await assert.rejects(sendToSession(path, text, options), /^Error: invalid_arguments$/);
   }
   await assert.rejects(sendToSession(file, '🎙️'.repeat(200_000)), /^Error: message_too_large$/);
@@ -109,10 +110,11 @@ test('CLI reports help and sanitized argument errors without exposing input', as
   assert.match(help.stdout, /^Usage: send-to-session\.mjs <socket> <text>/);
   assert.equal(help.stderr, '');
   for (const args of [[], ['--help', 'private-input'], ['relative', 'private-input']]) {
-    await assert.rejects(cli(args), error => {
-      assert.equal(error.code, 1);
-      assert.equal(error.stdout, '');
-      assert.equal(error.stderr, 'send-to-session: invalid_arguments\n');
+    await assert.rejects(cli(args), (error: unknown) => {
+      const err = error as { code?: unknown; stdout?: unknown; stderr?: unknown };
+      assert.equal(err.code, 1);
+      assert.equal(err.stdout, '');
+      assert.equal(err.stderr, 'send-to-session: invalid_arguments\n');
       return true;
     });
   }
@@ -131,7 +133,7 @@ test('CLI sends environment auth only to the matching target and reports written
       CLAUDE_CODE_MESSAGING_TOKEN: token,
     });
     assert.equal(result.stderr, '');
-    const lines = received.trimEnd().split('\n').map(JSON.parse);
+    const lines = received.trimEnd().split('\n').map(line => JSON.parse(line));
     assert.equal(lines.length, matches ? 2 : 1);
     if (matches) assert.deepEqual(lines.shift(), { type: 'auth', token });
     assert.equal(lines[0].message.content, 'private-input');

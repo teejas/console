@@ -2,7 +2,7 @@ import { timingSafeEqual } from 'node:crypto';
 import http from 'node:http';
 import { pathToFileURL } from 'node:url';
 import { ensureHookToken, voiceStateDir } from '../src/config.mjs';
-import { PrivateStateError } from '../src/private-state.mjs';
+import { PrivateStateError } from '../src/private-state.ts';
 import { VoiceInbox } from '../src/inbox.mjs';
 import { OrchestratorTransport, sanitizeHcStderr } from '../src/orchestrator-transport.mjs';
 

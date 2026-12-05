@@ -9,7 +9,7 @@ import { HcWatcher } from '../src/hc-watcher.mjs';
 import { createWatcherServer } from '../src/http-server.mjs';
 import { TaskStore } from '../src/task-store.mjs';
 import { CANVAS_TTL_MS, MAX_CANVAS_SEEN, validCallbackUrl } from '../src/canvas-spool.mjs';
-import { writePrivateJson } from '../../voice/src/private-state.mjs';
+import { writePrivateJson } from '../../voice/src/private-state.ts';
 import { queueReceipt, drainReceipts } from '../src/report-queue.mjs';
 
 const flush = () => new Promise(resolve => setImmediate(resolve));

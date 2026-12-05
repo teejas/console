@@ -1,22 +1,39 @@
 import path from 'node:path';
 import { loadPrivateFile, voiceStateDir } from './config.mjs';
-import { ensureStateDirectory, writePrivateText } from './private-state.mjs';
+import { ensureStateDirectory, writePrivateText } from './private-state.ts';
 import { createTelemetry } from './telemetry.mjs';
+
+export interface HookTelemetryCloser {
+  flush: (options?: { timeoutMs?: number }) => Promise<unknown>;
+  close: (options?: { timeoutMs?: number }) => Promise<unknown>;
+}
+
+export interface HookTelemetryClient extends HookTelemetryCloser {
+  log: (name: string, attributes?: Record<string, string | number | boolean>) => void;
+  counter?: (name: string, value?: number, attributes?: Record<string, string | number | boolean>) => void;
+}
+
+export interface EmitHookErrorOptions {
+  errorClass: string;
+  identity: { sessionId?: string } | null;
+  requestId?: string | null;
+  env?: NodeJS.ProcessEnv;
+  telemetry?: HookTelemetryClient | null;
+  now?: () => number;
+}
 
 // Ephemeral hooks cannot wait for the SDK's periodic exporter. Keep draining
 // within the command-hook deadline, and never change a tool policy decision.
-/** @param {{ flush: (options?: { timeoutMs?: number }) => Promise<unknown>, close: (options?: { timeoutMs?: number }) => Promise<unknown> }} telemetry */
-export async function closeHookTelemetry(telemetry) {
+export async function closeHookTelemetry(telemetry: HookTelemetryCloser): Promise<void> {
   try { await telemetry.flush({ timeoutMs: 200 }); } catch {}
   try { await telemetry.close({ timeoutMs: 200 }); } catch {}
 }
 
 const HOOK_ERROR_RATE_LIMIT_MS = 60_000;
 const HOOK_ERROR_CLASS_RE = /^[a-z0-9_.-]{1,64}$/;
-const lastHookErrorAt = new Map();
+const lastHookErrorAt = new Map<string, number>();
 
-/** @param {string | null} stateDir @param {string} errorClass */
-function rateLimitFile(stateDir, errorClass) {
+function rateLimitFile(stateDir: string | null, errorClass: string): string | null {
   if (!stateDir || !HOOK_ERROR_CLASS_RE.test(errorClass)) return null;
   try {
     ensureStateDirectory(stateDir, { create: false });
@@ -24,8 +41,7 @@ function rateLimitFile(stateDir, errorClass) {
   } catch { return null; }
 }
 
-/** @param {string | null} file */
-function readPersistedRateLimit(file) {
+function readPersistedRateLimit(file: string | null): number | null {
   if (!file) return null;
   try {
     const ts = Number(loadPrivateFile(file, { exactMode: 0o600, requireOwner: true }).trim());
@@ -38,9 +54,8 @@ function readPersistedRateLimit(file) {
  * Silent no-op when identity is null/missing or rate-limited within 60 s per errorClass.
  * Rate-limit timestamps are persisted in VOICE_STATE_DIR (when present) before loading
  * the OTel SDK so repeated CLI hook failures never pay SDK startup on every tool call.
- * @param {{ errorClass: string, identity: { sessionId?: string } | null, requestId?: string | null, env?: NodeJS.ProcessEnv, telemetry?: any, now?: () => number }} options
  */
-export async function emitHookError({ errorClass, identity, requestId = null, env = process.env, telemetry = null, now = Date.now }) {
+export async function emitHookError({ errorClass, identity, requestId = null, env = process.env, telemetry = null, now = Date.now }: EmitHookErrorOptions): Promise<boolean> {
   if (!identity || typeof errorClass !== 'string' || !HOOK_ERROR_CLASS_RE.test(errorClass)) return false;
   if (!telemetry && !env?.OTEL_EXPORTER_OTLP_ENDPOINT) return false;
   const ts = now();
@@ -55,12 +70,15 @@ export async function emitHookError({ errorClass, identity, requestId = null, en
     return false;
   }
   lastHookErrorAt.set(memKey, ts);
-  if (lastHookErrorAt.size > 64) lastHookErrorAt.delete(lastHookErrorAt.keys().next().value);
+  if (lastHookErrorAt.size > 64) {
+    const oldest = lastHookErrorAt.keys().next().value;
+    if (oldest !== undefined) lastHookErrorAt.delete(oldest);
+  }
   if (file) {
     try { writePrivateText(file, `${ts}\n`); } catch {}
   }
   const ownsTelemetry = !telemetry;
-  const resolved = telemetry ?? (env?.OTEL_EXPORTER_OTLP_ENDPOINT ? createTelemetry({ env }) : null);
+  const resolved: HookTelemetryClient | null = telemetry ?? (env?.OTEL_EXPORTER_OTLP_ENDPOINT ? createTelemetry({ env }) : null);
   if (!resolved) return false;
   try {
     resolved.log('hook.error', {

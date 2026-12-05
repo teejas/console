@@ -1,4 +1,4 @@
-import { redactSecrets } from './secret-redaction.mjs';
+import { redactSecrets } from './secret-redaction.ts';
 import { execFile } from 'node:child_process';
 import { summarizeOrchestratorStatus } from './blocked-alerts.mjs';
 import { DEFAULT_SETTINGS } from './settings-schema.mjs';

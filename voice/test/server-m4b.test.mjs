@@ -13,13 +13,13 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { loadConfig } from '../src/config.mjs';
 import { createAppServer, main } from '../src/server.mjs';
-import { writePrivateJson } from '../src/private-state.mjs';
+import { writePrivateJson } from '../src/private-state.ts';
 import { stopVoiceReply } from '../hooks/stop-voice-reply.mjs';
 import { injectVoiceInbox } from '../hooks/inject-voice-inbox.mjs';
 import { checkInbox } from '../bin/inbox-check.mjs';
 import { readInbox, VoiceInbox } from '../src/inbox.mjs';
 import { createTelemetry, parseTraceparent, SAFE_ATTRIBUTE_KEYS } from '../src/telemetry.mjs';
-import { emitHookError } from '../src/hook-telemetry.mjs';
+import { emitHookError } from '../src/hook-telemetry.ts';
 
 const apiKey = 'obviously-fake-openai-key-not-a-credential';
 const hookToken = 'obviously-fake-server-hook-token';
@@ -1986,7 +1986,7 @@ test('emitHookError silently no-ops when identity is null and persists its 60 s 
 
   // A fresh child process with OTLP configured must hit the persisted disk limit before loading @opentelemetry.
   const childCode = `import { createRequire } from 'node:module';
-    import { emitHookError } from ${JSON.stringify(new URL('../src/hook-telemetry.mjs', import.meta.url).href)};
+    import { emitHookError } from ${JSON.stringify(new URL('../src/hook-telemetry.ts', import.meta.url).href)};
     const emitted = await emitHookError({
       errorClass: 'test_rate_cls',
       identity: { sessionId: 'child-orch' },
