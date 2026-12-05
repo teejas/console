@@ -502,6 +502,12 @@ test('preload-canvas exposes frozen M3a host bridge without actions/patch and st
   for (const dragId of [0, '1', -1, 1.5]) ipc.emit('canvas:update', {}, { type: 'drag-ended', dragId });
   assert.equal(received.length, 3);
   assert.deepEqual(JSON.parse(JSON.stringify(received[2])), [{ type: 'drag-ended', dragId: 1 }]);
+  ipc.emit('canvas:update', {}, { type: 'navigate', id: 'todos', htmlRevision: 1, page: 2, navSeq: 1 });
+  for (const bad of [{ page: '2' }, { page: 201 }, { navSeq: 0 }, { htmlRevision: 0 }, { text: 'drop' }]) {
+    ipc.emit('canvas:update', {}, { type: 'navigate', id: 'todos', htmlRevision: 1, page: 2, navSeq: 1, ...bad });
+  }
+  assert.equal(received.length, 4);
+  assert.deepEqual(JSON.parse(JSON.stringify(received[3])), [{ type: 'navigate', id: 'todos', htmlRevision: 1, page: 2, navSeq: 1 }]);
   stop();
   assert.equal(ipc.listenerCount('canvas:update'), 0);
 
@@ -1237,6 +1243,7 @@ test('canvas client handles 404 endpoints quietly and syncs live HTTP + SSE upda
       sseRes = res;
       res.write(`event: render\ndata: ${JSON.stringify({ canvas: { id: 'todos', title: 'Todos', html: '<b data-bind="n"></b>', data: null, pinned: true, htmlRevision: 1, dataRevision: 0 }, evicted: null })}\n\n`);
       res.write(`event: set-data\ndata: ${JSON.stringify({ id: 'todos', data: { n: 3 }, dataRevision: 1 })}\n\n`);
+      res.write(`event: navigate\ndata: ${JSON.stringify({ id: 'todos', htmlRevision: 1, page: 2, navSeq: 4 })}\n\n`);
       res.write(`event: close\ndata: ${JSON.stringify({ id: 'init' })}\n\n`);
       return;
     }
@@ -1253,6 +1260,7 @@ test('canvas client handles 404 endpoints quietly and syncs live HTTP + SSE upda
       onSnapshot: list => events.push(['snapshot', list.map(c => c.id)]),
       onRender: c => events.push(['render', c.id]),
       onSetData: p => events.push(['set-data', p.id, p.data]),
+      onNavigate: p => events.push(['navigate', p.id, p.page, p.navSeq]),
       onClose: id => {
         events.push(['close', id]);
         client.stop();
@@ -1267,6 +1275,7 @@ test('canvas client handles 404 endpoints quietly and syncs live HTTP + SSE upda
     ['snapshot', ['init']],
     ['render', 'todos'],
     ['set-data', 'todos', { n: 3 }],
+    ['navigate', 'todos', 2, 4],
     ['close', 'init'],
   ]);
 
@@ -1294,7 +1303,7 @@ test('canvas-host debounces integer-only canvas:page, rate-limits at 5/s, drops 
       this.attrs = new Map();
       this.listeners = new Map();
       this.children = [];
-      this.contentWindow = { postMessage() {} };
+      this.contentWindow = { posted: [], postMessage(msg) { this.posted.push(JSON.parse(JSON.stringify(msg))); } };
     }
     setAttribute(k, v) { this.attrs.set(k, String(v)); }
     getAttribute(k) { return this.attrs.get(k) ?? null; }
@@ -1400,17 +1409,17 @@ test('canvas-host debounces integer-only canvas:page, rate-limits at 5/s, drops 
   // Rapid valid flips coalesce via 150 ms trailing debounce
   emitMessage(frameWin, { type: 'canvas:page', page: 2, total: 6, navSeq: null });
   flushTimers(50);
-  emitMessage(frameWin, { type: 'canvas:page', page: 4, total: 6, navSeq: 3 });
+  emitMessage(frameWin, { type: 'canvas:page', page: 4, total: 6, navSeq: null });
   assert.equal(reported.length, 1);
   flushTimers(150);
   assert.equal(reported.length, 2);
-  assert.deepEqual(reported.at(-1), { id: 'wt', htmlRevision: 2, page: 4, navSeq: 3, autoNarrate: false });
+  assert.deepEqual(reported.at(-1), { id: 'wt', htmlRevision: 2, page: 4, navSeq: null, autoNarrate: false });
 
   // Rate limit caps page reports at max 5 per 1 s window
   const baseCount = reported.length;
   for (let i = 0; i < 6; i++) {
     const p = (i % 6) + 1;
-    emitMessage(frameWin, { type: 'canvas:page', page: p, total: 6, navSeq: i + 10 });
+    emitMessage(frameWin, { type: 'canvas:page', page: p, total: 6, navSeq: null });
     flushTimers(150);
   }
   assert.equal(reported.length - baseCount, 4, 'already used 1 slot in this 1s window; 4 more reach 5/s cap');
@@ -1437,6 +1446,47 @@ test('canvas-host debounces integer-only canvas:page, rate-limits at 5/s, drops 
   updateCb({ ...snapshot, collapsed: false });
   assert.equal(reported.at(-1).id, 'wt');
   assert.equal(reported.at(-1).page, 6);
+
+  const secondDeck = { ...snapshot.canvases[0], id: 'second', title: 'Second' };
+  const nextSnapshot = { ...snapshot, canvases: [...snapshot.canvases, secondDeck] };
+  updateCb({ ...nextSnapshot, collapsed: true });
+  updateCb({ type: 'navigate', id: 'second', htmlRevision: 2, page: 3, navSeq: 20 });
+  assert.equal(byId.get('panel').hidden, false, 'navigation uncollapses the target');
+  let frame = byId.get('stage').children[0];
+  assert.match(frame.src, /second\?rev=2$/);
+  assert.equal(frame.contentWindow.posted.length, 0, 'wait for frame load before delivery');
+  emitMessage(frame.contentWindow, { type: 'canvas:page', page: 1, total: 6, navSeq: null });
+  flushTimers(200);
+  assert.equal(reported.at(-1).id, null, 'initial default page is not an acknowledgment');
+  frame.emit('load');
+  assert.deepEqual(frame.contentWindow.posted, [{ type: 'canvas:navigate', page: 3, navSeq: 20 }]);
+  for (const bad of [{ page: '2', navSeq: 21 }, { page: 7, navSeq: 21 }, { htmlRevision: 1, navSeq: 21 }, { navSeq: 19 }]) {
+    updateCb({ type: 'navigate', id: 'second', htmlRevision: 2, page: 3, navSeq: 20, ...bad });
+  }
+  assert.equal(frame.contentWindow.posted.length, 1);
+  emitMessage(frame.contentWindow, { type: 'canvas:page', page: 2, total: 6, navSeq: 20 });
+  emitMessage(frame.contentWindow, { type: 'canvas:page', page: 3, total: 6, navSeq: 19 });
+  flushTimers(200);
+  assert.equal(reported.at(-1).id, null);
+  emitMessage(frame.contentWindow, { type: 'canvas:page', page: 3, total: 6, navSeq: 20 });
+  emitMessage(frame.contentWindow, { type: 'canvas:page', page: 3, total: 6, navSeq: 20 });
+  flushTimers(200);
+  assert.deepEqual(reported.at(-1), { id: 'second', htmlRevision: 2, page: 3, navSeq: 20, autoNarrate: false });
+  const count = reported.length;
+  emitMessage(frame.contentWindow, { type: 'canvas:page', page: 3, total: 6, navSeq: 20 });
+  flushTimers(1000);
+  assert.equal(reported.length, count, 'duplicate acks never produce another report');
+  updateCb({ type: 'navigate', id: 'wt', htmlRevision: 2, page: 2, navSeq: 21 });
+  const obsoleteFrame = byId.get('stage').children[0];
+  updateCb({ type: 'navigate', id: 'second', htmlRevision: 2, page: 5, navSeq: 22 });
+  frame = byId.get('stage').children[0];
+  obsoleteFrame.emit('load');
+  assert.equal(obsoleteFrame.contentWindow.posted.length, 0);
+  frame.emit('load');
+  assert.deepEqual(frame.contentWindow.posted.at(-1), { type: 'canvas:navigate', page: 5, navSeq: 22 });
+  byId.get('reloadButton').emit('click');
+  const recovered = byId.get('stage').children[0]; recovered.emit('load');
+  assert.deepEqual(recovered.contentWindow.posted.at(-1), { type: 'canvas:navigate', page: 5, navSeq: 22 });
 });
 
 test('canvas view controller validates canvas:state IPC, clears on collapse/close, and canvas client posts Origin to /api/canvas/state', async t => {
@@ -1643,4 +1693,58 @@ test('canvases open only on demand: load and reconnect snapshots never open unop
   assert.equal(controller.getView().visible, false);
 
   controller.destroy();
+});
+
+
+test('navigation selects and reopens the target tab while rejecting stale commands and preserving pending host recovery', async t => {
+  const { controller, send } = await layoutFixture(); t.after(() => controller.destroy());
+  for (const id of ['a', 'b']) controller.applyRender({ id, html: '<p>Deck</p>', htmlRevision: 1, hasManifest: true, pageCount: 3 });
+  send('canvas:close', { id: 'a' });
+  send('canvas:collapse', { collapsed: true });
+  controller.applyNavigate({ id: 'a', htmlRevision: 1, page: 3, navSeq: 1 });
+  const first = controller.getSnapshot();
+  assert.equal(first.collapsed, false);
+  assert.equal(first.activeId, 'a');
+  assert.equal(first.canvases.some(c => c.id === 'a'), true);
+  assert.deepEqual(first.navigation, { type: 'navigate', id: 'a', htmlRevision: 1, page: 3, navSeq: 1 });
+  const contents = controller.getView().webContents;
+  const count = contents.sent.length;
+  for (const bad of [{ id: 'missing' }, { htmlRevision: 2 }, { page: 4 }, { page: '2' }, { navSeq: 1 }, { navSeq: 0 }, { text: 'drop' }]) {
+    controller.applyNavigate({ id: 'b', htmlRevision: 1, page: 2, navSeq: 2, ...bad });
+  }
+  assert.equal(contents.sent.length, count);
+  controller.applyNavigate({ id: 'b', htmlRevision: 1, page: 2, navSeq: 2 });
+  assert.equal(controller.getSnapshot().activeId, 'b');
+  send('canvas:state', { id: 'b', htmlRevision: 1, page: 2, navSeq: 2 });
+  assert.equal(controller.getSnapshot().navigation, undefined, 'frame ack clears the recovery command');
+  controller.applyNavigate({ id: 'a', htmlRevision: 1, page: 2, navSeq: 3 });
+  controller.applyRender({ id: 'a', html: '<p>New deck</p>', htmlRevision: 2, hasManifest: true, pageCount: 3 });
+  assert.equal(controller.getSnapshot().navigation, undefined, 'HTML replacement invalidates pending delivery');
+});
+
+test('sandbox helper accepts only integer navigation from its parent and supports existing radio paginator change handlers', () => {
+  const listeners = new Map(), dispatched = [], posted = [];
+  let changes = 0;
+  const radios = Array.from({ length: 3 }, (_, i) => ({ checked: i === 0, dispatchEvent() { changes++; } }));
+  const parent = { postMessage: data => posted.push(JSON.parse(JSON.stringify(data))) };
+  class CustomEvent { constructor(type, options) { this.type = type; this.detail = options.detail; } }
+  class Event { constructor(type) { this.type = type; } }
+  vm.runInNewContext(CANVAS_FRAME_HELPER_SOURCE, {
+    window: { parent, addEventListener: (type, fn) => listeners.set(type, fn), dispatchEvent: event => dispatched.push(event) },
+    document: { querySelectorAll: selector => selector === 'input.pg-r' ? radios : [] }, CustomEvent, Event,
+  });
+  const message = listeners.get('message');
+  const navigation = { type: 'canvas:navigate', page: 2, navSeq: 3 };
+  message({ source: {}, data: navigation });
+  for (const bad of [{ page: '2' }, { page: 201 }, { navSeq: 0 }, { text: 'drop' }]) message({ source: parent, data: { ...navigation, ...bad } });
+  assert.equal(dispatched.length, 0);
+  message({ source: parent, data: navigation });
+  assert.equal(dispatched[0].type, 'canvas:navigate');
+  assert.deepEqual(JSON.parse(JSON.stringify(dispatched[0].detail)), { page: 2, navSeq: 3 });
+  assert.equal(radios[1].checked, true);
+  assert.equal(changes, 1);
+  assert.deepEqual(posted, [{ type: 'canvas:page', page: 2, total: 3, navSeq: 3 }]);
+  message({ source: parent, data: navigation });
+  message({ source: parent, data: { ...navigation, navSeq: 2 } });
+  assert.equal(dispatched.length, 1, 'old/duplicate commands cannot page again');
 });

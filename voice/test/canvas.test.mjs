@@ -878,7 +878,8 @@ test('POST /api/canvas/state enforces Origin, bounds, stale revisions, dedicated
   assert.equal((await postState({ id: 'missing', htmlRevision: 1, page: null })).status, 404);
 
   // Valid walkthrough page update
-  const ok1 = await postState({ id: 'wt', htmlRevision: 1, page: 3, navSeq: 2, autoNarrate: false });
+  const { navigation } = store.navigate({ id: 'wt', page: 3 });
+  const ok1 = await postState({ id: 'wt', htmlRevision: 1, page: 3, navSeq: navigation.navSeq, autoNarrate: false });
   assert.equal(ok1.status, 200);
   const body1 = await ok1.json();
   assert.equal(body1.ignored, false);
@@ -886,7 +887,7 @@ test('POST /api/canvas/state enforces Origin, bounds, stale revisions, dedicated
     activeCanvasId: 'wt',
     htmlRevision: 1,
     page: 3,
-    navSeq: 2,
+    navSeq: navigation.navSeq,
     autoNarrate: false,
     updatedAtMs: clock,
   });
@@ -952,4 +953,112 @@ test('POST /api/canvas/state enforces Origin, bounds, stale revisions, dedicated
   assert.throws(() => store.setData({ id: 'rl', data: { overflow: true } }), err => err.status === 429);
   const stateStillOk = await postState({ id: 'rl', htmlRevision: 1, page: 2 });
   assert.equal(stateStillOk.status, 200);
+});
+
+
+test('canvas navigate CLI and token route deliver bounded sequenced SSE commands with frame acknowledgments', async t => {
+  const stateDir = makeTempStateDir(t);
+  const { store, baseUrl, token, port } = await startTestCanvasServer(t, { stateDir, rateLimit: { burst: 100 } });
+  store.render({ id: 'deck', html: makePaginatedHtml(3), manifest: makeManifest(3) });
+  store.render({ id: 'plain', html: '<p>Plain</p>' });
+  const post = (body, headers = {}) => fetch(`${baseUrl}/internal/canvas/navigate`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}`, ...headers }, body: JSON.stringify(body),
+  });
+  assert.equal((await post({ id: 'deck', page: 2 }, { Authorization: 'Bearer wrong' })).status, 403);
+  assert.equal((await post({ id: 'deck', page: 2 }, { 'X-Forwarded-For': '127.0.0.1' })).status, 403);
+  assert.equal((await fetch(`${baseUrl}/internal/canvas/navigate`, { headers: { Authorization: `Bearer ${token}` } })).status, 405);
+  for (const body of [null, [], {}, { id: 'deck', page: '2' }, { id: 'deck', page: 0 }, { id: 'deck', page: 4 },
+    { id: 'deck', page: 1.5 }, { id: 'deck', page: 201 }, { id: 'deck', page: 2, text: 'untrusted' }, { id: 'plain', page: 1 }]) {
+    assert.equal((await post(body)).status, 400, JSON.stringify(body));
+  }
+  assert.equal((await post({ id: 'missing', page: 1 })).status, 404);
+  assert.equal((await post({ id: 'deck', page: 1, text: 'x'.repeat(3000) })).status, 413);
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const response = await fetch(`${baseUrl}/api/canvas/events`, { signal: controller.signal });
+  const reader = response.body.getReader();
+  let buffer = '';
+  async function event() {
+    while (!buffer.includes('\n\n')) buffer += new TextDecoder().decode((await reader.read()).value);
+    const end = buffer.indexOf('\n\n'), raw = buffer.slice(0, end); buffer = buffer.slice(end + 2);
+    return { type: /^event: (.+)$/m.exec(raw)[1], data: JSON.parse(/^data: (.+)$/m.exec(raw)[1]) };
+  }
+  assert.equal((await event()).type, 'snapshot');
+  let stdout = '', stderr = '';
+  const code = await runCanvasCli({ argv: ['navigate', 'deck', '2'], env: { PORT: String(port), VOICE_STATE_DIR: stateDir },
+    stdout: { write: text => { stdout += text; } }, stderr: { write: text => { stderr += text; } } });
+  assert.equal(code, 0, stderr);
+  const first = JSON.parse(stdout).navigation;
+  assert.deepEqual(first, { id: 'deck', htmlRevision: 1, page: 2, navSeq: 1 });
+  assert.deepEqual(await event(), { type: 'navigate', data: first });
+  assert.equal(store.getUiState().page, null, 'command acceptance does not claim a frame painted');
+  const second = (await (await post({ id: 'deck', page: 3 })).json()).navigation;
+  assert.equal(second.navSeq, 2);
+  assert.deepEqual(await event(), { type: 'navigate', data: second });
+  assert.deepEqual(store.getPendingNavigations(), [second]);
+  const observed = []; store.subscribeState(state => observed.push(state));
+  const state = body => fetch(`${baseUrl}/api/canvas/state`, { method: 'POST', headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...body, autoNarrate: false }) }).then(res => res.json());
+  assert.equal((await state(first)).ignored, true, 'older sequence cannot roll back a newer command');
+  assert.equal((await state({ ...second, page: 1 })).ignored, true, 'sequence and target page must both match');
+  const ack = await state(second);
+  assert.equal(ack.acknowledged, true);
+  assert.equal(ack.state.page, 3);
+  assert.equal((await state(second)).ignored, true, 'repeated delivery ack is idempotent');
+  assert.equal(observed.length, 1);
+  assert.deepEqual(store.getPendingNavigations(), []);
+  await state({ id: 'deck', htmlRevision: 1, page: 1, navSeq: null });
+  await state(second);
+  assert.equal(store.getUiState().page, 1, 'a late duplicate ack cannot undo a manual page change');
+  const next = (await (await post({ id: 'deck', page: 2 })).json()).navigation;
+  await event();
+  const reconnect = await fetch(`${baseUrl}/api/canvas/events`, { signal: controller.signal });
+  const snapshot = await reconnect.body.getReader().read();
+  assert.match(new TextDecoder().decode(snapshot.value), /"navigations":\[\{"id":"deck"/);
+  store.render({ id: 'deck', html: makePaginatedHtml(3), manifest: makeManifest(3) });
+  assert.equal((await state(next)).ignored, true);
+  assert.deepEqual(store.getPendingNavigations(), [], 're-render invalidates pending navigation');
+});
+
+test('navigation sequence survives restart and pending commands clear on close, expiry and rate limits', t => {
+  const stateDir = makeTempStateDir(t);
+  let clock = 1000;
+  const store = new CanvasStore({ stateDir, now: () => clock, rateLimit: { burst: 100 } });
+  store.render({ id: 'deck', html: makePaginatedHtml(2), manifest: makeManifest(2) });
+  assert.equal(store.navigate({ id: 'deck', page: 1 }).navigation.navSeq, 1);
+  const restarted = new CanvasStore({ stateDir, now: () => clock, rateLimit: { burst: 100 } });
+  assert.equal(restarted.navigate({ id: 'deck', page: 2 }).navigation.navSeq, 2);
+  restarted.close({ id: 'deck' });
+  assert.deepEqual(restarted.getPendingNavigations(), []);
+  restarted.render({ id: 'deck', html: makePaginatedHtml(2), manifest: makeManifest(2) });
+  restarted.navigate({ id: 'deck', page: 2 });
+  clock += CANVAS_TTL_MS + 1;
+  assert.deepEqual(restarted.list(), []);
+  assert.deepEqual(restarted.getPendingNavigations(), []);
+  restarted.render({ id: 'deck', html: makePaginatedHtml(2), manifest: makeManifest(2) });
+  restarted.rateLimiter.tokens = 0;
+  assert.throws(() => restarted.navigate({ id: 'deck', page: 1 }), error => error.status === 429);
+});
+
+test('canvas navigate CLI rejects malformed page numbers and extra arguments', () => {
+  assert.deepEqual(parseCanvasArgs(['navigate', 'deck', '3']), { command: 'navigate', id: 'deck', page: 3 });
+  for (const page of ['0', '-1', '2.5', '2e1', '01', ' 2', '201', 'Infinity', '9007199254740992']) {
+    assert.throws(() => parseCanvasArgs(['navigate', 'deck', page]), /Page must be/);
+  }
+  assert.throws(() => parseCanvasArgs(['navigate', 'deck']), /Usage/);
+  assert.throws(() => parseCanvasArgs(['navigate', 'deck', '2', 'extra']), /Usage/);
+  assert.throws(() => parseCanvasArgs(['navigate', '../bad', '2']), /Invalid canvas id/);
+});
+
+
+test('navigation to another tab supersedes older pending delivery even across an SSE reconnect', t => {
+  const store = new CanvasStore({ stateDir: makeTempStateDir(t) });
+  for (const id of ['a', 'b']) store.render({ id, html: makePaginatedHtml(2), manifest: makeManifest(2) });
+  const older = store.navigate({ id: 'a', page: 2 }).navigation;
+  const newer = store.navigate({ id: 'b', page: 1 }).navigation;
+  assert.deepEqual(store.getPendingNavigations(), [newer]);
+  assert.equal(store.updateState(older).ignored, true);
+  assert.equal(store.updateState(newer).acknowledged, true);
+  assert.deepEqual(store.getPendingNavigations(), [], 'reconnect cannot replay a superseded tab command');
+  assert.equal(store.getUiState().activeCanvasId, 'b');
 });

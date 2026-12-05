@@ -495,6 +495,8 @@ export class CanvasStore {
     this.canvases = new Map();
     this.listeners = new Set();
     this.stateListeners = new Set();
+    this.navigationSeq = 0;
+    this.navigations = new Map();
     this.uiState = {
       activeCanvasId: null,
       htmlRevision: null,
@@ -527,6 +529,7 @@ export class CanvasStore {
     let parsed;
     try { parsed = JSON.parse(raw); }
     catch { return; }
+    this.navigationSeq = Number.isSafeInteger(parsed?.navigationSeq) && parsed.navigationSeq >= 0 ? parsed.navigationSeq : 0;
     const entries = Array.isArray(parsed?.canvases) ? parsed.canvases : [];
     const ts = this.now();
     let changed = false;
@@ -582,6 +585,7 @@ export class CanvasStore {
   persist() {
     writePrivateJson(this.stateFile, {
       version: 1,
+      navigationSeq: this.navigationSeq,
       canvases: [...this.canvases.values()],
     });
   }
@@ -660,6 +664,12 @@ export class CanvasStore {
       if (!hasManifest) throw new CanvasError(400, 'Canvas has no walkthrough manifest for page state');
       if (valid.page > record.manifest.pages.length) throw new CanvasError(400, 'Canvas page out of range');
     }
+    const navigation = valid.navSeq === null ? null : this.navigations.get(valid.id);
+    if (valid.navSeq !== null && (!navigation || navigation.htmlRevision !== valid.htmlRevision
+        || navigation.navSeq !== valid.navSeq || navigation.page !== valid.page || navigation.acknowledged)) {
+      return { ignored: true, state: this.getUiState() };
+    }
+    if (navigation) navigation.acknowledged = true;
     this.uiState = {
       activeCanvasId: valid.id,
       htmlRevision: valid.htmlRevision,
@@ -669,7 +679,42 @@ export class CanvasStore {
       updatedAtMs: ts,
     };
     this.notifyState();
-    return { ignored: false, state: this.getUiState() };
+    return { ignored: false, ...(navigation ? { acknowledged: true } : {}), state: this.getUiState() };
+  }
+
+  // Pending delivery survives an SSE reconnect; only frame page reports confirm it.
+  getPendingNavigations() {
+    return [...this.navigations.values()].filter(item => !item.acknowledged)
+      .sort((a, b) => a.navSeq - b.navSeq)
+      .map(({ id, htmlRevision, page, navSeq }) => ({ id, htmlRevision, page, navSeq }));
+  }
+
+  /** @param {{ id?: any, page?: any }} [body] */
+  navigate(body = {}) {
+    this.checkRateLimit();
+    if (!body || typeof body !== 'object' || Array.isArray(body)
+        || Object.keys(body).some(key => key !== 'id' && key !== 'page')) {
+      throw new CanvasError(400, 'Invalid canvas navigation');
+    }
+    const id = validateCanvasId(body.id);
+    const page = body.page;
+    if (!Number.isSafeInteger(page) || page < 1 || page > MAX_MANIFEST_PAGES) {
+      throw new CanvasError(400, 'Canvas page out of range');
+    }
+    this.pruneExpired();
+    const record = this.canvases.get(id);
+    if (!record) throw new CanvasError(404, 'Canvas not found');
+    if (!record.manifest || record.manifestHtmlRevision !== record.htmlRevision) {
+      throw new CanvasError(400, 'Canvas has no walkthrough manifest');
+    }
+    if (page > record.manifest.pages.length) throw new CanvasError(400, 'Canvas page out of range');
+    if (this.navigationSeq === Number.MAX_SAFE_INTEGER) throw new CanvasError(409, 'Canvas navigation sequence exhausted');
+    const navigation = { id, htmlRevision: record.htmlRevision, page, navSeq: ++this.navigationSeq };
+    this.persist();
+    this.navigations.clear(); // One visible canvas: a newer target supersedes pending delivery to any other tab.
+    this.navigations.set(id, { ...navigation, acknowledged: false });
+    this.emit('navigate', navigation);
+    return { navigation };
   }
 
   pruneExpired() {
@@ -679,7 +724,7 @@ export class CanvasStore {
       if (record.expiresAtMs <= ts) expired.push(id);
     }
     if (expired.length === 0) return expired;
-    for (const id of expired) this.canvases.delete(id);
+    for (const id of expired) { this.canvases.delete(id); this.navigations.delete(id); }
     this.persist();
     if (this.uiState.activeCanvasId && expired.includes(this.uiState.activeCanvasId)) {
       this.clearUiState(ts);
@@ -767,6 +812,7 @@ export class CanvasStore {
         throw new CanvasError(409, 'Maximum pinned canvases reached');
       }
       this.canvases.delete(victim.id);
+      this.navigations.delete(victim.id);
       evicted = victim.id;
     }
 
@@ -803,6 +849,7 @@ export class CanvasStore {
           expiresAtMs: ts + this.ttlMs,
         };
 
+    this.navigations.delete(validId);
     this.canvases.set(validId, record);
     this.persist();
     if (evicted && this.uiState.activeCanvasId === evicted) {
@@ -852,6 +899,7 @@ export class CanvasStore {
     this.checkRateLimit();
     const validId = validateCanvasId(id);
     this.pruneExpired();
+    this.navigations.delete(validId);
     if (!this.canvases.delete(validId)) {
       throw new CanvasError(404, 'Canvas not found');
     }
@@ -989,6 +1037,7 @@ export function createCanvasHandler({
           '/internal/canvas/render': { maxBytes: MAX_RENDER_BODY_BYTES, run: body => store.render(body) },
           '/internal/canvas/set-data': { maxBytes: MAX_SET_DATA_BODY_BYTES, run: body => store.setData(body) },
           '/internal/canvas/close': { maxBytes: MAX_CLOSE_BODY_BYTES, run: body => store.close(body) },
+          '/internal/canvas/navigate': { maxBytes: MAX_STATE_BODY_BYTES, run: body => store.navigate(body) },
           '/internal/canvas/action-status': { maxBytes: 1024, run: body => actions.updateStatus(body) },
         };
         if (!Object.hasOwn(routes, pathname)) {
@@ -1073,7 +1122,7 @@ export function createCanvasHandler({
       };
       res.once('close', cleanup);
       res.once('error', cleanup);
-      writeSse(res, 'snapshot', { canvases: store.list() });
+      writeSse(res, 'snapshot', { canvases: store.list(), navigations: store.getPendingNavigations() });
       return true;
     } catch (error) {
       if (res.destroyed || res.writableEnded) return true;

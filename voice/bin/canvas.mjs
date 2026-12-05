@@ -16,6 +16,7 @@ const USAGE = `Usage:
   canvas render <id> <file.html|-> [--title "..."] [--pin] [--manifest <walkthrough.json>]
   canvas set-data <id> <file.json|->
   canvas close <id>
+  canvas navigate <id> <page>
   canvas list
 `;
 
@@ -48,6 +49,16 @@ export function parseCanvasArgs(argv) {
   if (command === 'list') {
     if (rest.length > 0) throw new Error('list takes no arguments');
     return { command: 'list' };
+  }
+  if (command === 'navigate') {
+    if (rest.length !== 2) throw new Error('Usage: canvas navigate <id> <page>');
+    const [id, rawPage] = rest;
+    if (!CANVAS_ID_RE.test(id)) throw new Error('Invalid canvas id');
+    const page = Number(rawPage);
+    if (!/^[1-9][0-9]*$/.test(rawPage) || !Number.isSafeInteger(page) || page > 200) {
+      throw new Error('Page must be an integer from 1 to 200');
+    }
+    return { command: 'navigate', id, page };
   }
   if (command === 'close') {
     if (rest.length !== 1) throw new Error('Usage: canvas close <id>');
@@ -138,6 +149,10 @@ export async function runCanvasCli({
       url = `${baseUrl}/internal/canvas/close`;
       headers['Content-Type'] = 'application/json';
       body = JSON.stringify({ id: parsed.id });
+    } else if (parsed.command === 'navigate') {
+      url = `${baseUrl}/internal/canvas/navigate`;
+      headers['Content-Type'] = 'application/json';
+      body = JSON.stringify({ id: parsed.id, page: parsed.page });
     } else if (parsed.command === 'set-data') {
       const rawJson = await readSource(parsed.source, {
         stdin,

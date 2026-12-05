@@ -538,6 +538,7 @@ if (!app.requestSingleInstanceLock()) {
       onSnapshot: list => canvasController.applySnapshot(list),
       onRender: (canvas, evicted) => canvasController.applyRender(canvas, evicted),
       onSetData: payload => canvasController.applySetData(payload),
+      onNavigate: payload => canvasController.applyNavigate(payload),
       onClose: id => canvasController.applyClose(id),
       onMissing: () => canvasController.applyMissing(),
     });

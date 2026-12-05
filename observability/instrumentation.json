@@ -84,6 +84,14 @@
       }
     },
     {
+      "id": "voice.http.POST /internal/canvas/navigate",
+      "component": "voice.http",
+      "kind": "route",
+      "source": "voice/src/canvas.mjs",
+      "status": "pending",
+      "reason": "HTTP route has no OTLP span or log; telemetry producer wiring is pending."
+    },
+    {
       "id": "voice.http.POST /internal/canvas/close",
       "component": "voice.http",
       "kind": "route",
@@ -1056,6 +1064,14 @@
         "type": "log",
         "name": "canvas.close"
       }
+    },
+    {
+      "id": "voice.canvas.navigate",
+      "component": "voice.canvas",
+      "kind": "canvas_transition",
+      "source": "voice/src/canvas.mjs",
+      "status": "pending",
+      "reason": "Canvas changes emit local SSE events without an OTLP span or log."
     },
     {
       "id": "voice.canvas.render",

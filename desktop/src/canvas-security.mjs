@@ -174,6 +174,7 @@ export function applyCanvasData(root, data, targetWindow = null) {
 
 export const CANVAS_FRAME_HELPER_SOURCE = `(function(){
   'use strict';
+  var lastNavigationSeq = 0;
   var forbidden = Object.create(null);
   forbidden.__proto__ = true;
   forbidden.constructor = true;
@@ -212,6 +213,21 @@ export const CANVAS_FRAME_HELPER_SOURCE = `(function(){
     if (!msg || typeof msg !== 'object') return;
     if (msg.type === 'canvas:ping' && Number.isInteger(msg.seq)) {
       window.parent.postMessage({ type: 'canvas:pong', seq: msg.seq }, '*');
+      return;
+    }
+    if (msg.type === 'canvas:navigate') {
+      if (Object.keys(msg).some(function(key) { return key !== 'type' && key !== 'page' && key !== 'navSeq'; })) return;
+      if (!Number.isSafeInteger(msg.page) || msg.page < 1 || msg.page > 200
+          || !Number.isSafeInteger(msg.navSeq) || msg.navSeq <= lastNavigationSeq) return;
+      lastNavigationSeq = msg.navSeq;
+      window.dispatchEvent(new CustomEvent('canvas:navigate', { detail: { page: msg.page, navSeq: msg.navSeq } }));
+      // Older radio paginators already wire change to go(); keep them usable without a rebuild.
+      var radios = document.querySelectorAll('input.pg-r');
+      if (radios.length && radios.length <= 200 && msg.page <= radios.length) {
+        var target = radios[msg.page - 1];
+        if (!target.checked) { target.checked = true; target.dispatchEvent(new Event('change', { bubbles: true })); }
+        if (target.checked) window.parent.postMessage({ type: 'canvas:page', page: msg.page, total: radios.length, navSeq: msg.navSeq }, '*');
+      }
       return;
     }
     if (msg.type !== 'canvas:set-data') return;

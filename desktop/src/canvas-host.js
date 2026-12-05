@@ -43,6 +43,8 @@
   let pendingPageReport = null;
   let pageReportTimestamps = [];
   let lastReportedStateKey = null;
+  let pendingNavigation = null;
+  let lastNavigationSeq = 0;
 
   function clearPendingPageReport() {
     if (pageDebounceTimer !== null) {
@@ -67,6 +69,7 @@
       sendStateReport({ id: null, htmlRevision: null, page: null, navSeq: null, autoNarrate: false });
       return;
     }
+    if (pendingNavigation && pendingNavigation.id === active.id && pendingNavigation.htmlRevision === active.htmlRevision) return;
     const knownPage = active.hasManifest ? (pageByKey.get(recoveryKey(active)) ?? null) : null;
     sendStateReport({
       id: active.id,
@@ -114,6 +117,10 @@
     const active = findCanvas(mountedFrame.id);
     if (!active || active.id !== selectedId || active.htmlRevision !== mountedFrame.htmlRevision) return;
     if (!active.hasManifest || page > active.pageCount) return;
+    if (pendingNavigation) {
+      if (navSeq !== pendingNavigation.navSeq || page !== pendingNavigation.page) return;
+      pendingNavigation = null;
+    } else if (navSeq !== null) return; // Duplicate/unsolicited delivery acks never become user page changes.
     pageByKey.set(recoveryKey(active), page);
     pendingPageReport = {
       id: active.id,
@@ -124,6 +131,14 @@
     };
     if (pageDebounceTimer !== null) clearTimeout(pageDebounceTimer);
     pageDebounceTimer = setTimeout(flushPendingPageReport, PAGE_DEBOUNCE_MS);
+  }
+
+  function postPendingNavigation() {
+    const navigation = pendingNavigation;
+    if (!navigation || navigation.sent || !mountedFrame?.loaded || mountedFrame.id !== navigation.id
+        || mountedFrame.htmlRevision !== navigation.htmlRevision) return;
+    navigation.sent = true;
+    mountedFrame.iframe.contentWindow.postMessage({ type: 'canvas:navigate', page: navigation.page, navSeq: navigation.navSeq }, '*');
   }
 
   function findCanvas(id) {
@@ -150,6 +165,7 @@
   }
 
   function remountFrame({ manual = false } = {}) {
+    if (pendingNavigation) pendingNavigation.sent = false;
     const active = findCanvas(selectedId);
     if (!active || collapsed) return;
     const key = recoveryKey(active);
@@ -210,6 +226,7 @@
         postDataToFrame(mountedFrame.iframe, active.data);
       }
       if (mountedFrame.loaded && pingTimer === null) startHeartbeat();
+      postPendingNavigation();
       return;
     }
     stopHeartbeat();
@@ -238,6 +255,7 @@
         postDataToFrame(iframe, latest.data);
       }
       startHeartbeat();
+      postPendingNavigation();
     });
     stageEl.replaceChildren(iframe);
   }
@@ -330,10 +348,25 @@
       applyLayout(update);
       return;
     }
+    if (update.type === 'navigate') {
+      const target = findCanvas(update.id);
+      if (!target?.hasManifest || target.htmlRevision !== update.htmlRevision
+          || !Number.isSafeInteger(update.page) || update.page < 1 || update.page > target.pageCount
+          || !Number.isSafeInteger(update.navSeq) || update.navSeq <= lastNavigationSeq) return;
+      lastNavigationSeq = update.navSeq;
+      clearPendingPageReport();
+      pendingNavigation = { ...update, sent: false };
+      selectedId = target.id;
+      collapsed = false;
+      render();
+      return;
+    }
     if (update.type === 'snapshot') {
       applyLayout(update);
       canvases = [...update.canvases];
       collapsed = update.collapsed;
+      if (pendingNavigation && (collapsed || !canvases.some(item => item.id === pendingNavigation.id
+          && item.htmlRevision === pendingNavigation.htmlRevision))) pendingNavigation = null;
       if (collapsed || canvases.length === 0) stopDrag();
       // Preserve the user's selected tab unless it is unset or was closed/evicted.
       if (!selectedId || !findCanvas(selectedId)) {
@@ -342,6 +375,7 @@
           : (canvases.length > 0 ? canvases[0].id : null);
       }
       render();
+      if (update.navigation) applyUpdate(update.navigation);
       return;
     }
     if (update.type === 'set-data') {

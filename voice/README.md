@@ -758,3 +758,31 @@ and a real tool result from `allow` plus `updatedInput: {questions, answers}`;
 see the [Claude Code hooks reference](https://code.claude.com/docs/en/hooks#tools-that-require-user-interaction).
 All committed regression tests use mocked voice/upstream/orchestrator services.
 Live microphone playback timing still needs an operator-approved activation check.
+
+### Canvas page navigation
+
+Render a paginated canvas with a validated walkthrough manifest, then use the
+existing owner-only canvas token and loopback CLI:
+
+```sh
+node bin/canvas.mjs navigate <id> <page>
+```
+
+`POST /internal/canvas/navigate` accepts only `{ "id": "deck", "page": 2 }`.
+Pages are integers from 1 through the current manifest page count (at most 200);
+missing canvases, plain canvases and out-of-range pages are rejected. Navigation
+uses the existing canvas write rate limit and canvas-token authentication.
+
+The command returns `{ id, htmlRevision, page, navSeq }` in `navigation` and sends
+that metadata over the existing canvas SSE stream. The desktop selects and
+uncollapses the target tab, then forwards the command after its frame loads.
+The frame helper dispatches `canvas:navigate` for updated shells and supports
+older `input.pg-r` paginators through their existing `change` handler. The frame
+CSP remains unchanged. The web voice dashboard currently has no canvas renderer.
+
+Acceptance means the command was queued for delivery. A matching `canvas:page`
+report confirms the displayed page; stale HTML revisions, superseded commands
+and duplicate acknowledgments cannot change server state or trigger another
+navigation. Only the newest pending command is replayed on SSE reconnect, and
+the sequence counter persists across server restarts. Re-render, expiry and close
+invalidate pending delivery. Navigation adds no model call or speech authority.

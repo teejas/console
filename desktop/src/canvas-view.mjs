@@ -135,6 +135,7 @@ export function createCanvasClient({
   onSnapshot = () => {},
   onRender = () => {},
   onSetData = () => {},
+  onNavigate = (_navigation) => {},
   onClose = () => {},
   onMissing = () => {},
   onError = () => {},
@@ -166,10 +167,15 @@ export function createCanvasClient({
     if (!payload || typeof payload !== 'object') return;
     if (event === 'snapshot' && Array.isArray(payload.canvases)) {
       onSnapshot(payload.canvases);
+      if (Array.isArray(payload.navigations)) {
+        for (const navigation of payload.navigations) onNavigate(navigation);
+      }
     } else if (event === 'render' && payload.canvas) {
       onRender(payload.canvas, payload.evicted || null);
     } else if (event === 'set-data' && isValidCanvasId(payload.id)) {
       onSetData(payload);
+    } else if (event === 'navigate') {
+      onNavigate(payload);
     } else if (event === 'close' && isValidCanvasId(payload.id)) {
       onClose(payload.id);
     }
@@ -349,6 +355,8 @@ export function createCanvasViewController({
   let stateSyncGeneration = 0;
   let stateRetryTimer;
   let stateRetryCount = 0;
+  let lastNavigationSeq = 0;
+  let pendingNavigation = null;
 
   function clearStateRetry() {
     clearTimer(stateRetryTimer);
@@ -447,7 +455,10 @@ export function createCanvasViewController({
     if (!list.some(item => item.id === activeId)) {
       activeId = list.length > 0 ? list[0].id : null;
     }
-    return { type: 'snapshot', canvases: list, activeId, collapsed, ...layoutPayload() };
+    if (pendingNavigation && !list.some(item => item.id === pendingNavigation.id
+        && item.htmlRevision === pendingNavigation.htmlRevision)) pendingNavigation = null;
+    return { type: 'snapshot', canvases: list, activeId, collapsed, ...layoutPayload(),
+      ...(pendingNavigation ? { navigation: { type: 'navigate', ...pendingNavigation } } : {}) };
   }
 
   function getContentDimensions() {
@@ -774,6 +785,8 @@ export function createCanvasViewController({
     const navSeq = payload.navSeq === undefined ? null : payload.navSeq;
     if (navSeq !== null && (!Number.isSafeInteger(navSeq) || navSeq < 0)) return;
     activeId = record.id;
+    if (pendingNavigation?.id === record.id && pendingNavigation.htmlRevision === record.htmlRevision
+        && pendingNavigation.page === page && pendingNavigation.navSeq === navSeq) pendingNavigation = null;
     emitState({ id: record.id, htmlRevision: record.htmlRevision, page, navSeq, autoNarrate });
   };
 
@@ -853,6 +866,22 @@ export function createCanvasViewController({
         collapsed = false;
       }
       publishSnapshot();
+    },
+    applyNavigate(payload) {
+      if (destroyed || !payload || typeof payload !== 'object' || Array.isArray(payload)) return;
+      if (Object.keys(payload).some(key => !['id', 'htmlRevision', 'page', 'navSeq'].includes(key))) return;
+      if (!isValidCanvasId(payload.id) || !Number.isSafeInteger(payload.htmlRevision)) return;
+      const record = canvases.get(payload.id);
+      if (!record?.hasManifest || record.htmlRevision !== payload.htmlRevision
+          || !Number.isSafeInteger(payload.page) || payload.page < 1 || payload.page > record.pageCount
+          || !Number.isSafeInteger(payload.navSeq) || payload.navSeq <= lastNavigationSeq) return;
+      lastNavigationSeq = payload.navSeq;
+      pendingNavigation = { id: record.id, htmlRevision: record.htmlRevision, page: payload.page, navSeq: payload.navSeq };
+      dismissedRevisions.delete(record.id);
+      activeId = record.id;
+      collapsed = false;
+      publishSnapshot();
+      sendToHost({ type: 'navigate', id: record.id, htmlRevision: record.htmlRevision, page: payload.page, navSeq: payload.navSeq });
     },
     applySetData(payload) {
       if (destroyed || !isValidCanvasId(payload?.id)) return;

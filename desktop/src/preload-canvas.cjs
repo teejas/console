@@ -45,11 +45,13 @@ function cleanSnapshot(payload) {
   }
   const activeId = typeof payload.activeId === 'string' && CANVAS_ID_RE.test(payload.activeId)
     ? payload.activeId : null;
+  const navigation = payload.navigation?.type === 'navigate' ? cleanUpdate(payload.navigation) : null;
   return Object.freeze({
     type: 'snapshot',
     canvases: Object.freeze(canvases),
     activeId,
     collapsed: payload.collapsed,
+    ...(navigation?.type === 'navigate' ? { navigation } : {}),
     ...cleanLayout(payload),
   });
 }
@@ -64,6 +66,15 @@ function cleanUpdate(payload) {
   if (payload.type === 'drag-ended') {
     return Number.isSafeInteger(payload.dragId) && payload.dragId > 0
       ? Object.freeze({ type: 'drag-ended', dragId: payload.dragId }) : null;
+  }
+  if (payload.type === 'navigate') {
+    if (Object.keys(payload).some(key => !['type', 'id', 'htmlRevision', 'page', 'navSeq'].includes(key))) return null;
+    if (typeof payload.id !== 'string' || !CANVAS_ID_RE.test(payload.id)
+        || !Number.isSafeInteger(payload.htmlRevision) || payload.htmlRevision < 1
+        || !Number.isSafeInteger(payload.page) || payload.page < 1 || payload.page > 200
+        || !Number.isSafeInteger(payload.navSeq) || payload.navSeq < 1) return null;
+    return Object.freeze({ type: 'navigate', id: payload.id, htmlRevision: payload.htmlRevision,
+      page: payload.page, navSeq: payload.navSeq });
   }
   if (payload.type === 'set-data') {
     if (typeof payload.id !== 'string' || !CANVAS_ID_RE.test(payload.id)) return null;
