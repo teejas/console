@@ -31,7 +31,7 @@ typecheck:
 	$(NODE) scripts/typecheck.mjs
 coverage: coverage-voice coverage-python coverage-desktop
 coverage-voice:
-	./node_modules/.bin/c8 --all --include 'voice/src/**/*.mjs' --include 'voice/hooks/**/*.mjs' --include 'voice/scripts/**/*.mjs' --include 'voice/bin/**/*.mjs' --reporter=text --reporter=json-summary --reports-dir coverage/voice $(NODE) --test voice/test/*.test.mjs
+	./node_modules/.bin/c8 --all --include 'voice/src/**/*.mjs' --include 'voice/hooks/**/*.mjs' --include 'voice/scripts/**/*.mjs' --include 'voice/bin/**/*.mjs' --include 'observability/telemetry-core.mjs' --include 'observability/safe-attributes.mjs' --reporter=text --reporter=json-summary --reports-dir coverage/voice $(NODE) --test voice/test/*.test.mjs
 	$(NODE) scripts/check-coverage.mjs voice
 coverage-python:
 	$(PYTHON) -m pytest executors/tests --cov --cov-report=term-missing --cov-report=json:coverage/python.json

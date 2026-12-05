@@ -29,6 +29,37 @@ processors:
   transform/sanitize_surfaces:
     error_mode: propagate
     log_statements:
+      - context: log
+        conditions:
+          - resource.attributes["service.name"] == "claude-code"
+          - scope.name == "com.anthropic.claude_code"
+        statements:
+          - set(log.attributes["tool_name_safe"], "other") where log.attributes["tool_name"] != nil
+          - set(log.attributes["tool_name_safe"], log.attributes["tool_name"]) where IsString(log.attributes["tool_name"]) and IsMatch(log.attributes["tool_name"], "^(Read|Edit|Write|NotebookEdit|Bash|Glob|Grep|Agent|Task|Skill|WebFetch|WebSearch|AskUserQuestion|TodoWrite|Monitor|mcp_tool)$")
+          - set(log.attributes["tool_name_safe"], "mcp_other") where IsString(log.attributes["tool_name"]) and IsMatch(log.attributes["tool_name"], "^mcp__")
+          - set(log.attributes["tool_name_safe"], "other") where log.attributes["tool_name_safe"] != nil and not IsString(log.attributes["tool_name_safe"])
+          - set(log.attributes["tool_name_safe"], "other") where IsString(log.attributes["tool_name_safe"]) and not IsMatch(log.attributes["tool_name_safe"], "^(Read|Edit|Write|NotebookEdit|Bash|Glob|Grep|Agent|Task|Skill|WebFetch|WebSearch|AskUserQuestion|TodoWrite|Monitor|mcp_tool|mcp_other|other)$")
+          - delete_key(log.attributes, "tool_name")
+          - set(log.attributes["claude.decision_source"], log.attributes["source"]) where log.attributes["source"] != nil
+          - delete_key(log.attributes, "source")
+          - set(log.attributes["claude.decision"], log.attributes["decision"]) where log.attributes["decision"] != nil
+          - delete_key(log.attributes, "decision")
+          - set(log.attributes["claude.compact_trigger"], log.attributes["trigger"]) where log.attributes["trigger"] != nil
+          - delete_key(log.attributes, "trigger")
+          - set(log.attributes["claude.effort"], log.attributes["effort"]) where log.attributes["effort"] != nil
+          - delete_key(log.attributes, "effort")
+          - set(log.attributes["claude.speed"], log.attributes["speed"]) where log.attributes["speed"] != nil
+          - delete_key(log.attributes, "speed")
+          - set(log.attributes["claude.stop_reason"], log.attributes["stop_reason"]) where log.attributes["stop_reason"] != nil
+          - delete_key(log.attributes, "stop_reason")
+          - set(log.attributes["claude.success"], log.attributes["success"]) where log.attributes["success"] != nil
+          - delete_key(log.attributes, "success")
+          - set(log.attributes["claude.attempt"], log.attributes["attempt"]) where log.attributes["attempt"] != nil
+          - delete_key(log.attributes, "attempt")
+          - set(log.attributes["claude.start_type"], log.attributes["start_type"]) where log.attributes["start_type"] != nil
+          - delete_key(log.attributes, "start_type")
+          - set(log.attributes["http.status_code"], log.attributes["status_code"]) where log.attributes["status_code"] != nil
+          - delete_key(log.attributes, "status_code")
       - context: scope
         statements:
           - set(scope.attributes, nil)
@@ -37,7 +68,7 @@ processors:
       - context: log
         statements:
           # Only explicitly tagged voice transcript strings retain a body.
-          - 'set(log.body, "") where scope.name != "console.voice" or log.attributes["event.name"] != "voice.transcript" or not IsString(log.body) or not IsString(log.attributes["voice.session_id"]) or (log.attributes["voice.turn.role"] != "user" and log.attributes["voice.turn.role"] != "assistant")'
+          - 'set(log.body, "") where resource.attributes["service.name"] != "console-voice" or scope.name != "console.voice" or log.attributes["event.name"] != "voice.transcript" or not IsString(log.body) or not IsString(log.attributes["voice.session_id"]) or (log.attributes["voice.turn.role"] != "user" and log.attributes["voice.turn.role"] != "assistant")'
           # Same secret regex set as blocked_values; JWT first, then a second
           # base64 pass for adjacent tokens sharing a boundary delimiter.
           - 'replace_pattern(log.body, "eyJ[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+", "[redacted]")'
@@ -54,6 +85,68 @@ processors:
           - 'set(log.event_name, "redacted.event") where log.event_name != "" and (not IsMatch(log.event_name, "^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$") or (IsMatch(log.event_name, "(?i:bearer\\s+|sk-[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9]{8,}|github_pat_[a-z0-9_]{8,}|xox[abprs]-[a-z0-9-]{8,})|(?:AKIA|ASIA)[A-Z0-9]{16}|eyJ[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+|(?:^|[^A-Za-z0-9/+])(?:[A-Za-z0-9/+]{40}|[A-Za-z0-9/+]{39}=|[A-Za-z0-9/+]{38}==)(?:$|[^A-Za-z0-9/+=])") and not IsMatch(log.event_name, "^[0-9a-f]{40}$")))'
           - 'set(log.severity_text, "") where log.severity_text != "" and not IsMatch(log.severity_text, "^(?i:TRACE|DEBUG|INFO|WARN|WARNING|ERROR|FATAL)[0-9]?$")'
     trace_statements:
+      - context: span
+        conditions:
+          - resource.attributes["service.name"] == "claude-code"
+          - scope.name == "com.anthropic.claude_code"
+        statements:
+          - set(span.attributes["tool_name_safe"], "other") where span.attributes["tool_name"] != nil
+          - set(span.attributes["tool_name_safe"], span.attributes["tool_name"]) where IsString(span.attributes["tool_name"]) and IsMatch(span.attributes["tool_name"], "^(Read|Edit|Write|NotebookEdit|Bash|Glob|Grep|Agent|Task|Skill|WebFetch|WebSearch|AskUserQuestion|TodoWrite|Monitor|mcp_tool)$")
+          - set(span.attributes["tool_name_safe"], "mcp_other") where IsString(span.attributes["tool_name"]) and IsMatch(span.attributes["tool_name"], "^mcp__")
+          - set(span.attributes["tool_name_safe"], "other") where span.attributes["tool_name_safe"] != nil and not IsString(span.attributes["tool_name_safe"])
+          - set(span.attributes["tool_name_safe"], "other") where IsString(span.attributes["tool_name_safe"]) and not IsMatch(span.attributes["tool_name_safe"], "^(Read|Edit|Write|NotebookEdit|Bash|Glob|Grep|Agent|Task|Skill|WebFetch|WebSearch|AskUserQuestion|TodoWrite|Monitor|mcp_tool|mcp_other|other)$")
+          - delete_key(span.attributes, "tool_name")
+          - set(span.attributes["claude.decision_source"], span.attributes["source"]) where span.attributes["source"] != nil
+          - delete_key(span.attributes, "source")
+          - set(span.attributes["claude.decision"], span.attributes["decision"]) where span.attributes["decision"] != nil
+          - delete_key(span.attributes, "decision")
+          - set(span.attributes["claude.compact_trigger"], span.attributes["trigger"]) where span.attributes["trigger"] != nil
+          - delete_key(span.attributes, "trigger")
+          - set(span.attributes["claude.effort"], span.attributes["effort"]) where span.attributes["effort"] != nil
+          - delete_key(span.attributes, "effort")
+          - set(span.attributes["claude.speed"], span.attributes["speed"]) where span.attributes["speed"] != nil
+          - delete_key(span.attributes, "speed")
+          - set(span.attributes["claude.stop_reason"], span.attributes["stop_reason"]) where span.attributes["stop_reason"] != nil
+          - delete_key(span.attributes, "stop_reason")
+          - set(span.attributes["claude.success"], span.attributes["success"]) where span.attributes["success"] != nil
+          - delete_key(span.attributes, "success")
+          - set(span.attributes["claude.attempt"], span.attributes["attempt"]) where span.attributes["attempt"] != nil
+          - delete_key(span.attributes, "attempt")
+          - set(span.attributes["claude.start_type"], span.attributes["start_type"]) where span.attributes["start_type"] != nil
+          - delete_key(span.attributes, "start_type")
+          - set(span.attributes["http.status_code"], span.attributes["status_code"]) where span.attributes["status_code"] != nil
+          - delete_key(span.attributes, "status_code")
+      - context: spanevent
+        conditions:
+          - resource.attributes["service.name"] == "claude-code"
+          - scope.name == "com.anthropic.claude_code"
+        statements:
+          - set(spanevent.attributes["tool_name_safe"], "other") where spanevent.attributes["tool_name"] != nil
+          - set(spanevent.attributes["tool_name_safe"], spanevent.attributes["tool_name"]) where IsString(spanevent.attributes["tool_name"]) and IsMatch(spanevent.attributes["tool_name"], "^(Read|Edit|Write|NotebookEdit|Bash|Glob|Grep|Agent|Task|Skill|WebFetch|WebSearch|AskUserQuestion|TodoWrite|Monitor|mcp_tool)$")
+          - set(spanevent.attributes["tool_name_safe"], "mcp_other") where IsString(spanevent.attributes["tool_name"]) and IsMatch(spanevent.attributes["tool_name"], "^mcp__")
+          - set(spanevent.attributes["tool_name_safe"], "other") where spanevent.attributes["tool_name_safe"] != nil and not IsString(spanevent.attributes["tool_name_safe"])
+          - set(spanevent.attributes["tool_name_safe"], "other") where IsString(spanevent.attributes["tool_name_safe"]) and not IsMatch(spanevent.attributes["tool_name_safe"], "^(Read|Edit|Write|NotebookEdit|Bash|Glob|Grep|Agent|Task|Skill|WebFetch|WebSearch|AskUserQuestion|TodoWrite|Monitor|mcp_tool|mcp_other|other)$")
+          - delete_key(spanevent.attributes, "tool_name")
+          - set(spanevent.attributes["claude.decision_source"], spanevent.attributes["source"]) where spanevent.attributes["source"] != nil
+          - delete_key(spanevent.attributes, "source")
+          - set(spanevent.attributes["claude.decision"], spanevent.attributes["decision"]) where spanevent.attributes["decision"] != nil
+          - delete_key(spanevent.attributes, "decision")
+          - set(spanevent.attributes["claude.compact_trigger"], spanevent.attributes["trigger"]) where spanevent.attributes["trigger"] != nil
+          - delete_key(spanevent.attributes, "trigger")
+          - set(spanevent.attributes["claude.effort"], spanevent.attributes["effort"]) where spanevent.attributes["effort"] != nil
+          - delete_key(spanevent.attributes, "effort")
+          - set(spanevent.attributes["claude.speed"], spanevent.attributes["speed"]) where spanevent.attributes["speed"] != nil
+          - delete_key(spanevent.attributes, "speed")
+          - set(spanevent.attributes["claude.stop_reason"], spanevent.attributes["stop_reason"]) where spanevent.attributes["stop_reason"] != nil
+          - delete_key(spanevent.attributes, "stop_reason")
+          - set(spanevent.attributes["claude.success"], spanevent.attributes["success"]) where spanevent.attributes["success"] != nil
+          - delete_key(spanevent.attributes, "success")
+          - set(spanevent.attributes["claude.attempt"], spanevent.attributes["attempt"]) where spanevent.attributes["attempt"] != nil
+          - delete_key(spanevent.attributes, "attempt")
+          - set(spanevent.attributes["claude.start_type"], spanevent.attributes["start_type"]) where spanevent.attributes["start_type"] != nil
+          - delete_key(spanevent.attributes, "start_type")
+          - set(spanevent.attributes["http.status_code"], spanevent.attributes["status_code"]) where spanevent.attributes["status_code"] != nil
+          - delete_key(spanevent.attributes, "status_code")
       - context: scope
         statements:
           - set(scope.attributes, nil)
@@ -69,6 +162,59 @@ processors:
         statements:
           - 'set(spanevent.name, "redacted.event") where not IsMatch(spanevent.name, "^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$") or (IsMatch(spanevent.name, "(?i:bearer\\s+|sk-[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9]{8,}|github_pat_[a-z0-9_]{8,}|xox[abprs]-[a-z0-9-]{8,})|(?:AKIA|ASIA)[A-Z0-9]{16}|eyJ[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+|(?:^|[^A-Za-z0-9/+])(?:[A-Za-z0-9/+]{40}|[A-Za-z0-9/+]{39}=|[A-Za-z0-9/+]{38}==)(?:$|[^A-Za-z0-9/+=])") and not IsMatch(spanevent.name, "^[0-9a-f]{40}$"))'
     metric_statements:
+      - context: datapoint
+        conditions:
+          - resource.attributes["service.name"] == "claude-code"
+          - scope.name == "com.anthropic.claude_code"
+        statements:
+          - set(datapoint.attributes["tool_name_safe"], "other") where datapoint.attributes["tool_name"] != nil
+          - set(datapoint.attributes["tool_name_safe"], datapoint.attributes["tool_name"]) where IsString(datapoint.attributes["tool_name"]) and IsMatch(datapoint.attributes["tool_name"], "^(Read|Edit|Write|NotebookEdit|Bash|Glob|Grep|Agent|Task|Skill|WebFetch|WebSearch|AskUserQuestion|TodoWrite|Monitor|mcp_tool)$")
+          - set(datapoint.attributes["tool_name_safe"], "mcp_other") where IsString(datapoint.attributes["tool_name"]) and IsMatch(datapoint.attributes["tool_name"], "^mcp__")
+          - set(datapoint.attributes["tool_name_safe"], "other") where datapoint.attributes["tool_name_safe"] != nil and not IsString(datapoint.attributes["tool_name_safe"])
+          - set(datapoint.attributes["tool_name_safe"], "other") where IsString(datapoint.attributes["tool_name_safe"]) and not IsMatch(datapoint.attributes["tool_name_safe"], "^(Read|Edit|Write|NotebookEdit|Bash|Glob|Grep|Agent|Task|Skill|WebFetch|WebSearch|AskUserQuestion|TodoWrite|Monitor|mcp_tool|mcp_other|other)$")
+          - delete_key(datapoint.attributes, "tool_name")
+          - set(datapoint.attributes["claude.decision_source"], datapoint.attributes["source"]) where datapoint.attributes["source"] != nil
+          - delete_key(datapoint.attributes, "source")
+          - set(datapoint.attributes["claude.decision"], datapoint.attributes["decision"]) where datapoint.attributes["decision"] != nil
+          - delete_key(datapoint.attributes, "decision")
+          - set(datapoint.attributes["claude.compact_trigger"], datapoint.attributes["trigger"]) where datapoint.attributes["trigger"] != nil
+          - delete_key(datapoint.attributes, "trigger")
+          - set(datapoint.attributes["claude.effort"], datapoint.attributes["effort"]) where datapoint.attributes["effort"] != nil
+          - delete_key(datapoint.attributes, "effort")
+          - set(datapoint.attributes["claude.speed"], datapoint.attributes["speed"]) where datapoint.attributes["speed"] != nil
+          - delete_key(datapoint.attributes, "speed")
+          - set(datapoint.attributes["claude.stop_reason"], datapoint.attributes["stop_reason"]) where datapoint.attributes["stop_reason"] != nil
+          - delete_key(datapoint.attributes, "stop_reason")
+          - set(datapoint.attributes["claude.success"], datapoint.attributes["success"]) where datapoint.attributes["success"] != nil
+          - delete_key(datapoint.attributes, "success")
+          - set(datapoint.attributes["claude.attempt"], datapoint.attributes["attempt"]) where datapoint.attributes["attempt"] != nil
+          - delete_key(datapoint.attributes, "attempt")
+          - set(datapoint.attributes["claude.start_type"], datapoint.attributes["start_type"]) where datapoint.attributes["start_type"] != nil
+          - delete_key(datapoint.attributes, "start_type")
+          - set(datapoint.attributes["http.status_code"], datapoint.attributes["status_code"]) where datapoint.attributes["status_code"] != nil
+          - delete_key(datapoint.attributes, "status_code")
+          - set(datapoint.attributes["claude.metric_type"], datapoint.attributes["type"]) where datapoint.attributes["type"] != nil
+          - delete_key(datapoint.attributes, "type")
+      - context: resource
+        statements:
+          - delete_key(resource.attributes, "task.id")
+          - delete_key(resource.attributes, "parent_task.id")
+          - delete_key(resource.attributes, "prompt.id")
+          - delete_key(resource.attributes, "tool_use_id")
+          - delete_key(resource.attributes, "session.id")
+          - delete_key(resource.attributes, "branch.hash")
+          - delete_key(resource.attributes, "hc.terminal")
+          - delete_key(resource.attributes, "worker.session_id")
+      - context: datapoint
+        statements:
+          - delete_key(datapoint.attributes, "task.id")
+          - delete_key(datapoint.attributes, "parent_task.id")
+          - delete_key(datapoint.attributes, "prompt.id")
+          - delete_key(datapoint.attributes, "tool_use_id")
+          - delete_key(datapoint.attributes, "session.id")
+          - delete_key(datapoint.attributes, "branch.hash")
+          - delete_key(datapoint.attributes, "hc.terminal")
+          - delete_key(datapoint.attributes, "worker.session_id")
       - context: scope
         statements:
           - set(scope.attributes, nil)
@@ -85,7 +231,7 @@ processors:
   redaction:
     allow_all_keys: false
     summary: silent
-    # Keep in sync with voice/src/telemetry.mjs. Never add content keys.
+    # Exact union from safe-attributes.mjs. Never add content keys.
     allowed_keys:
       - service.name
       - service.version
@@ -139,6 +285,57 @@ processors:
       - orch_handback_ms
       - orch_work_ms
       - secretary_return_ms
+      - console.role
+      - hc.terminal
+      - task.id
+      - parent_task.id
+      - task.role
+      - task.outcome
+      - task.ack_source
+      - worker.harness
+      - worker.session_id
+      - worker.turn_index
+      - worker.review_round
+      - branch.hash
+      - orch.dialog_kind
+      - orch.state
+      - orch.classifier_rule
+      - orch.compact_trigger
+      - orch.alert_kind
+      - task.work_ms
+      - task.blocked_ms
+      - task.handoff_wait_ms
+      - session.id
+      - prompt.id
+      - event.sequence
+      - cache_creation_tokens
+      - cost_usd_micros
+      - ttft_ms
+      - first_content_ms
+      - interaction.duration_ms
+      - query_source
+      - query_source_safe
+      - classifier_verdict
+      - permission_mode
+      - tool_source
+      - tool_use_id
+      - pre_tokens
+      - post_tokens
+      - agent_id
+      - parent_agent_id
+      - agent_type
+      - is_async
+      - total_tool_uses
+      - claude.metric_type
+      - claude.decision
+      - claude.decision_source
+      - claude.compact_trigger
+      - claude.effort
+      - claude.speed
+      - claude.stop_reason
+      - claude.success
+      - claude.attempt
+      - claude.start_type
     # Preserve complete git SHAs while retaining the broader AWS-secret filter.
     allowed_values:
       - '^[0-9a-f]{40}$'

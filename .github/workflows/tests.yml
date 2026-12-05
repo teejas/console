@@ -41,6 +41,7 @@ jobs:
       - run: make "test-${COMPONENT}"
         env:
           COMPONENT: ${{ matrix.component }}
+          REQUIRE_COLLECTOR_FIXTURE: ${{ matrix.component == 'observability' && '1' || '' }}
           PYTHON: python
   desktop:
     name: Test ${{ matrix.target }}

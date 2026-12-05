@@ -231,7 +231,7 @@ docker compose -f compose.yaml down -v
   - **All signals (scope):** drop `scope.attributes` (`set(scope.attributes, nil)`);
     normalize non-identifier or secret-shaped `scope.name` to `"redacted.scope"`
     and clear non-identifier or secret-shaped `scope.version`.
-  - **Logs:** keep string bodies only from scope `console.voice` with
+  - **Logs:** keep string bodies only from service `console-voice` and scope `console.voice` with
     `event.name=voice.transcript`, with
     string `voice.session_id` and a `voice.turn.role` of `user` or `assistant`.
     Redact the same secret regex set as `blocked_values`, then cap at 8,192 UTF-8
@@ -363,7 +363,8 @@ local harnesses still target their **own loopback collector**.
 
 ## Voice emitter and executor API
 
-`voice/src/telemetry.mjs` wraps the lean OpenTelemetry JS SDK (8 exact-pinned
+`voice/src/telemetry.mjs` fixes the voice service/profile over the shared
+`observability/telemetry-core.mjs`, which wraps the lean OpenTelemetry JS SDK (8 exact-pinned
 `@opentelemetry/*` packages in `voice/package.json` + `voice/package-lock.json`,
 no auto-instrumentation or `sdk-node`). The SDK is lazy-loaded via
 `createRequire` only when `OTEL_EXPORTER_OTLP_ENDPOINT` is a valid loopback
@@ -395,7 +396,8 @@ summary (`telemetry.dropped`, at most once per 60 s per `error_class`).
 
 Log bodies are blank except for the explicit `voice.transcript` event described
 below. Names must be static identifiers, and attributes must be allowlisted scalar
-metadata (`SAFE_ATTRIBUTE_KEYS`, kept in parity with `otelcol.yaml`): free text,
+metadata (`VOICE_SAFE_ATTRIBUTE_KEYS`, also exported as `SAFE_ATTRIBUTE_KEYS`; the
+collector accepts the exact union of scoped profiles): free text,
 prompts, transcripts, replies, nested objects, and credentials stay out of attributes.
 Ambient `OTEL_RESOURCE_ATTRIBUTES` are not exported.
 
@@ -523,7 +525,8 @@ is the spoken transcript, including ordinary assistant speech and question answe
 rather than unspoken orchestrator reply text. Upstream speech can arrive in deltas,
 so one utterance may span multiple records; filter by session and role to read it.
 The source private JSONL logger still receives metadata only. The collector also
-requires instrumentation scope `console.voice`; other scopes cannot retain bodies
+requires service `console-voice` and instrumentation scope `console.voice`;
+other producers cannot retain bodies
 by setting the transcript tag and metadata alone.
 
 **Split-secret limit:** redaction runs separately on each accepted delta. A secret
@@ -636,3 +639,96 @@ job producers, session heartbeats and agent configuration remain separate work.
 - Pinned native [dashboard import example](https://github.com/openobserve/openobserve/blob/v1.2.0/tests/test-data/dashboard1-import.json),
   [scheduled alert import example](https://github.com/openobserve/openobserve/blob/v1.2.0/tests/test-data/AlertMultiScheduled.json),
   [OTLP log field mapping](https://github.com/openobserve/openobserve/blob/v1.2.0/src/core/src/logs/otlp.rs).
+
+
+## Orchestrator producer profiles and native Claude Code
+
+`safe-attributes.mjs` separates the unchanged 52-key voice profile from the new
+37-key watcher profile and 31-key Claude Code profile. The 17 common keys include
+`failure.count` and `orch.session_id` in both voice and watcher profiles. Collector
+redaction allows exactly their deduplicated union (103 keys). It still rejects
+bare `type`, `source`, `outcome`, `decision`, `trigger`, and `tool_name`, as well as
+content, host identity, paths, user email, and repository identity keys.
+
+The voice entrypoint forcibly uses its voice profile, service, and scope even if
+a caller supplies different options. Only the canonical `VOICE_SAFE_ATTRIBUTE_KEYS` profile with service `console-voice`
+can emit redacted, bounded `voice.transcript` bodies; choosing `scopeName` does not
+grant that exception. The core defaults to common metadata only; selecting both
+voice names without an explicit voice profile still keeps the body blank.
+Custom, watcher, and native producers keep blank bodies.
+The shared SDK accepts only keys in the voice/watcher producer profiles; native
+Claude-specific keys are collector-only. Other producers can import the shared core:
+
+```js
+import { createTelemetry } from './observability/telemetry-core.mjs';
+import { ORCH_SAFE_ATTRIBUTE_KEYS } from './observability/safe-attributes.mjs';
+const telemetry = createTelemetry({
+  serviceName: 'console-orch-watcher', scopeName: 'console.orch',
+  allowedKeys: ORCH_SAFE_ATTRIBUTE_KEYS,
+});
+```
+
+The core refuses keys outside the SDK producer profiles. Watcher enums, opaque task
+and branch IDs, and duration fields have additional value checks. Task, parent,
+worker-session, native-session, prompt, tool-use, branch, and terminal identifiers
+stay on logs/spans and are stripped from metric datapoints and metric resources.
+The watcher itself remains on its no-op emitter until the separate PR 3 wiring.
+The core deliberately resolves SDK packages via `voice/package.json` and imports
+voice's secret redactor; deploy/move these files together if voice is relocated.
+
+Collector normalization is gated on native `service.name=claude-code` or scope
+`com.anthropic.claude_code`. It maps built-in tool names to `tool_name_safe`,
+collapses custom `mcp__*` names to `mcp_other`, and uses `other` for unsupported
+names/types. This fixed list is intentionally conservative; extend it only from
+a reviewed real native capture. The fixture is synthetic: native alias values
+and user-defined `agent_type` names still require an activation-time privacy probe.
+Generic native attributes become `claude.*`, metric `type` becomes
+`claude.metric_type`, and `status_code` becomes `http.status_code`. All original
+body/link/status/scope/exemplar redaction stays in place, with error propagation
+and `allow_all_keys: false` unchanged. See the pinned
+[transform processor contract](https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/v0.166.0/processor/transformprocessor/README.md).
+
+`make -C observability validate` includes a synthetic Claude Code 2.1.336 fixture
+through the digest-pinned 0.166.0 collector. It validates the actual base and
+merged tailnet configs, then reads/writes temporary OTLP JSON files in a read-only
+container with networking disabled and no published ports. No production service,
+state or credentials are used. Docker absence is reported as a local skip;
+`REQUIRE_COLLECTOR_FIXTURE=1` makes it required, and the observability CI job sets
+that flag. Temporary `.collector-fixture-*` directories are removed after tests.
+
+### Private launcher example (documentation only)
+
+After separate activation approval, set native telemetry in the private launcher
+rather than project settings. Keep real host paths, tokens, and launcher files
+outside this repository. Claude Code documents the content and cardinality flags
+in its [monitoring reference](https://code.claude.com/docs/en/monitoring-usage).
+
+```sh
+export CLAUDE_CODE_ENABLE_TELEMETRY=1
+export CLAUDE_CODE_ENHANCED_TELEMETRY_BETA=1
+export OTEL_METRICS_EXPORTER=otlp
+export OTEL_LOGS_EXPORTER=otlp
+export OTEL_TRACES_EXPORTER=otlp
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
+export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
+export OTEL_METRIC_EXPORT_INTERVAL=15000
+export OTEL_LOGS_EXPORT_INTERVAL=5000
+export OTEL_TRACES_EXPORT_INTERVAL=5000
+export OTEL_RESOURCE_ATTRIBUTES="console.role=orchestrator,hc.terminal=${HC_TERMINAL_ID:-orch}"
+export OTEL_METRICS_INCLUDE_SESSION_ID=false
+export OTEL_METRICS_INCLUDE_RESOURCE_ATTRIBUTES=false
+export OTEL_METRICS_INCLUDE_ACCOUNT_UUID=false
+export OTEL_METRICS_INCLUDE_REPOSITORY=false
+export OTEL_LOG_USER_PROMPTS=0
+export OTEL_LOG_ASSISTANT_RESPONSES=0
+export OTEL_LOG_TOOL_DETAILS=0
+export OTEL_LOG_TOOL_CONTENT=0
+export OTEL_LOG_RAW_API_BODIES=0
+export OTEL_RESOURCE_INCLUDE_HOST=0
+```
+
+The collector is a second privacy boundary; source flags remain required.
+Activation still requires pinned validation, synthetic wire probes, and explicit
+approval before collector recreation or orchestrator restart. Rollback unsets
+`CLAUDE_CODE_ENABLE_TELEMETRY` in the private launcher. This PR does not edit that
+launcher, settings, hook configuration, or a running collector.

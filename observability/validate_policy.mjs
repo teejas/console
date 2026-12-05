@@ -5,7 +5,8 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { parse } from 'yaml';
 import { SECRET_TOKEN_PATTERNS, SECRET_ALLOWED_VALUES } from '../voice/src/secret-redaction.mjs';
-import { SAFE_ATTRIBUTE_KEYS, TRANSCRIPT_BODY_MAX_BYTES } from '../voice/src/telemetry.mjs';
+import { TRANSCRIPT_BODY_MAX_BYTES } from '../voice/src/telemetry.mjs';
+import { COLLECTOR_ALLOWED_KEYS, COMMON_SAFE_ATTRIBUTE_KEYS, VOICE_SAFE_ATTRIBUTE_KEYS, ORCH_SAFE_ATTRIBUTE_KEYS, CLAUDE_SAFE_ATTRIBUTE_KEYS, METRIC_IDENTIFIER_KEYS } from './safe-attributes.mjs';
 
 const dir = path.dirname(fileURLToPath(import.meta.url));
 
@@ -109,7 +110,7 @@ test('collector pipelines, container endpoints, queue bounds, allowlist parity, 
   assert.equal(base.extensions.file_storage.max_size, 67108864);
   assert.equal(base.processors.redaction.allow_all_keys, false);
   assert.equal(base.processors.redaction.summary, 'silent');
-  assert.deepEqual(base.processors.redaction.allowed_keys, [...SAFE_ATTRIBUTE_KEYS]);
+  assert.deepEqual(base.processors.redaction.allowed_keys, [...COLLECTOR_ALLOWED_KEYS]);
   assert.equal(base.processors['transform/sanitize_surfaces'].error_mode, 'propagate');
   assert.equal(base.processors.batch, undefined);
 
@@ -247,8 +248,8 @@ test('transform/sanitize_surfaces covers scope attributes, log bodies, span link
 
 
 test('only voice transcript strings keep bodies, with all secret rules before an 8 KiB UTF-8-safe cap', () => {
-  const statements = base.processors['transform/sanitize_surfaces'].log_statements.find(g => g.context === 'log').statements;
-  const blank = 'set(log.body, "") where scope.name != "console.voice" or log.attributes["event.name"] != "voice.transcript" or not IsString(log.body) or not IsString(log.attributes["voice.session_id"]) or (log.attributes["voice.turn.role"] != "user" and log.attributes["voice.turn.role"] != "assistant")';
+  const statements = base.processors['transform/sanitize_surfaces'].log_statements.find(g => g.context === 'log' && g.statements.some(s => s.includes('log.body'))).statements;
+  const blank = 'set(log.body, "") where resource.attributes["service.name"] != "console-voice" or scope.name != "console.voice" or log.attributes["event.name"] != "voice.transcript" or not IsString(log.body) or not IsString(log.attributes["voice.session_id"]) or (log.attributes["voice.turn.role"] != "user" and log.attributes["voice.turn.role"] != "assistant")';
   const cap = `set(log.body, Substring(log.body, 0, ${TRANSCRIPT_BODY_MAX_BYTES}, true)) where Len(log.body) > ${TRANSCRIPT_BODY_MAX_BYTES}`;
   const bodyStatements = statements.filter(s => s.includes('log.body'));
   assert.equal(bodyStatements[0], blank);
@@ -264,8 +265,8 @@ test('only voice transcript strings keep bodies, with all secret rules before an
   // Offline model of these exact guarded OTTL statements; regexes are loaded
   // from YAML, and Substring's pinned implementation slices bytes safely.
   /** @param {any} body @param {Record<string, any>} [attributes] @param {any} [scope] */
-  function apply(body, attributes = attrs, scope = 'console.voice') {
-    if (scope !== 'console.voice' || attributes['event.name'] !== 'voice.transcript' || typeof body !== 'string'
+  function apply(body, attributes = attrs, scope = 'console.voice', service = 'console-voice') {
+    if (service !== 'console-voice' || scope !== 'console.voice' || attributes['event.name'] !== 'voice.transcript' || typeof body !== 'string'
         || typeof attributes['voice.session_id'] !== 'string' || !['user', 'assistant'].includes(attributes['voice.turn.role'])) body = '';
     for (const { source, replacement } of replacements) {
       const regex = compileRe2(source);
@@ -280,6 +281,7 @@ test('only voice transcript strings keep bodies, with all secret rules before an
   }
   const plain = 'Synthetic words: the blue square is ready. 界';
   assert.equal(apply(plain), plain);
+  assert.equal(apply(plain, attrs, 'console.voice', 'claude-code'), '');
   for (const scope of ['foreign.scope', 'com.anthropic.claude_code', '', null]) assert.equal(apply(plain, attrs, scope), '');
   assert.equal(apply(plain, { ...attrs, 'voice.turn.role': 'assistant' }), plain);
   for (const attributes of [{}, { ...attrs, 'event.name': 'session.close' }, { ...attrs, 'voice.turn.role': 'tool' },
@@ -299,4 +301,35 @@ test('only voice transcript strings keep bodies, with all secret rules before an
   assert.equal(apply('界'.repeat(4000)), '界'.repeat(2730));
   assert.equal(apply(' '.repeat(8191) + '界'), ' '.repeat(8191));
   assert.equal(apply(' '.repeat(8180) + tokens[1]), ' '.repeat(8180) + '[redacted]');
+});
+
+test('scoped profiles preserve the shared core without allowing bare generic or content keys', () => {
+  assert.equal(COMMON_SAFE_ATTRIBUTE_KEYS.length, 17);
+  assert.equal(ORCH_SAFE_ATTRIBUTE_KEYS.length, 37);
+  assert.equal(CLAUDE_SAFE_ATTRIBUTE_KEYS.length, 31);
+  for (const key of COMMON_SAFE_ATTRIBUTE_KEYS) {
+    assert.ok(VOICE_SAFE_ATTRIBUTE_KEYS.includes(key)); assert.ok(ORCH_SAFE_ATTRIBUTE_KEYS.includes(key));
+  }
+  for (const key of ['type', 'source', 'outcome', 'decision', 'trigger', 'tool_name', 'prompt', 'tool_input', 'user.email', 'host.name', 'workspace.host_paths']) {
+    assert.ok(!COLLECTOR_ALLOWED_KEYS.includes(key), key);
+  }
+  assert.deepEqual(COLLECTOR_ALLOWED_KEYS, [...new Set([...VOICE_SAFE_ATTRIBUTE_KEYS, ...ORCH_SAFE_ATTRIBUTE_KEYS, ...CLAUDE_SAFE_ATTRIBUTE_KEYS])]);
+  const transform = base.processors['transform/sanitize_surfaces'];
+  for (const [signal, context] of [['log', 'log'], ['trace', 'span'], ['trace', 'spanevent'], ['metric', 'datapoint']]) {
+    const group = transform[`${signal}_statements`].find(group => group.context === context && group.conditions);
+    assert.deepEqual(group.conditions, ['resource.attributes["service.name"] == "claude-code"', 'scope.name == "com.anthropic.claude_code"']);
+    const attrs = `${context}.attributes`;
+    for (const [raw, safe] of Object.entries({ source:'claude.decision_source', decision:'claude.decision', trigger:'claude.compact_trigger',
+      effort:'claude.effort', speed:'claude.speed', stop_reason:'claude.stop_reason', success:'claude.success', attempt:'claude.attempt',
+      start_type:'claude.start_type', status_code:'http.status_code', ...(signal === 'metric' ? { type:'claude.metric_type' } : {}) })) {
+      assert.ok(group.statements.includes(`set(${attrs}["${safe}"], ${attrs}["${raw}"]) where ${attrs}["${raw}"] != nil`));
+      assert.ok(group.statements.includes(`delete_key(${attrs}, "${raw}")`));
+    }
+    assert.ok(group.statements.includes(`delete_key(${attrs}, "tool_name")`));
+    for (const statement of group.statements) extractIsMatchPatterns(statement).forEach(compileRe2);
+  }
+  for (const context of ['resource', 'datapoint']) {
+    const groups = transform.metric_statements.filter(group => group.context === context);
+    for (const key of METRIC_IDENTIFIER_KEYS) assert.ok(groups.some(group => group.statements.includes(`delete_key(${context}.attributes, "${key}")`)));
+  }
 });
