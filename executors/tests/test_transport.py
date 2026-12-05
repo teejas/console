@@ -15,6 +15,7 @@ from helpers import BASE, HEAD, FakeGit, SETTINGS, completed, task
 
 LAPTOP_HOME = '/Users/laptop-owner'
 MAIN_CHECKOUT = f'{LAPTOP_HOME}/personal/console/main'
+OPENCODE_IDLE = '┃ Ask anything…\nBuild agent\nctrl+p commands\n'.encode()
 
 
 def claude_trusted(path=MAIN_CHECKOUT, accepted=True):
@@ -1608,7 +1609,7 @@ class PrimingTests(HcTransportFixture, unittest.TestCase):
         transport, fake = self.transport(target, settings=settings)
         clock = FakeClock(); transport.monotonic = clock; transport.wall_clock = clock
         transport.sleep = clock.sleep; transport.auto_prime = False
-        fake.screen = (b'Build agent\nctrl+p commands\n' if harness == 'opencode' else b'Ready\n') if screen is None else screen
+        fake.screen = (OPENCODE_IDLE if harness == 'opencode' else b'Ready\n') if screen is None else screen
         options = {'harness': harness, 'model': {'claude': 'claude-sonnet-5-5', 'codex': 'gpt-5.4', 'opencode': 'provider/model-1'}[harness]}
         if harness == 'opencode': options['agent'] = 'managed'
         return transport, fake, clock, task(**options)
@@ -1637,7 +1638,6 @@ class PrimingTests(HcTransportFixture, unittest.TestCase):
         from types import SimpleNamespace
         value = SimpleNamespace(harness='opencode', model='provider/model-1', agent=None)
         self.error('AGENT_REQUIRED', interactive_harness_argv, value, '/srv/agent')
-        self.assertEqual(interactive_harness_argv(value, '/srv/agent', default_opencode_agent='managed')[2], 'managed')
 
     def test_two_phase_start_and_explicit_no_prime_write_the_brief_before_delivery(self):
         for harness in ('claude', 'codex'):
@@ -1665,7 +1665,7 @@ class PrimingTests(HcTransportFixture, unittest.TestCase):
             self.assertEqual(state['state'], 'blocked'); self.assertFalse(state['primed'])
             self.assertEqual(transport.blocked_prompt(handle)['kind'], 'trust')
             self.assertFalse(any(argv[1] in ('send', 'keys') for argv, _ in fake.calls))
-            fake.screen = b'ctrl+p commands\n' if harness == 'opencode' else b'Ready\n'
+            fake.screen = OPENCODE_IDLE if harness == 'opencode' else b'Ready\n'
             self.assertEqual(transport.prime(handle), RunState.RUNNING)
             self.assertTrue(transport.store.read(spec.run_id)['primed'])
             before = len(fake.calls)
@@ -1681,7 +1681,7 @@ class PrimingTests(HcTransportFixture, unittest.TestCase):
             self.assertEqual(transport.blocked_prompt(handle)['kind'], kind)
             self.assertFalse(transport.store.read(handle.run_id)['primed'])
             self.assertFalse(any(argv[1] in ('send', 'keys') for argv, _ in fake.calls))
-        prose = b'The plan discusses reject and allow once, and the Question tool.\nctrl+p commands\n'
+        prose = b'The plan discusses reject and allow once, and the Question tool.\n' + OPENCODE_IDLE
         self.assertIsNone(detect_opencode_dialog(prose.decode()))
         transport, fake, clock, spec = self.prepare('opencode', screen=prose)
         handle = transport.start(spec, auto_prime=True)
@@ -1725,7 +1725,7 @@ class PrimingTests(HcTransportFixture, unittest.TestCase):
         self.error('ALREADY_PRIMED', transport.prime, handle)
 
     def test_unknown_dialog_blank_or_busy_non_osc_screens_time_out_without_sending(self):
-        for screen in (b'Unrecognized stable confirmation\nContinue?\n', b'', 'ctrl+p commands\n⬝⬝ esc interrupt\n'.encode()):
+        for screen in (b'Unrecognized setup panel\nChoose a setup action\n', b'', 'ctrl+p commands\n⬝⬝ esc interrupt\n'.encode()):
             transport, fake, clock, spec = self.prepare('opencode', screen=screen)
             handle = transport.start(spec, auto_prime=True, prime_timeout_s=3)
             state = transport.store.read(handle.run_id)
@@ -1735,7 +1735,7 @@ class PrimingTests(HcTransportFixture, unittest.TestCase):
 
     def test_non_osc_readiness_restarts_after_a_busy_poll(self):
         transport, fake, clock, spec = self.prepare('opencode')
-        screens = iter((b'esc interrupt\n', b'ctrl+p commands\n', b'ctrl+p commands\n'))
+        screens = iter((b'esc interrupt\n', OPENCODE_IDLE, OPENCODE_IDLE))
         def sleep(seconds):
             clock.sleep(seconds); fake.screen = next(screens)
         transport.sleep = sleep
@@ -1856,8 +1856,10 @@ class PrimingTests(HcTransportFixture, unittest.TestCase):
         fake.files[LAPTOP_HOME + '/.config/opencode/opencode.json'] = b'{"agent":{"managed":{}}}'
         handle = transport.start(spec)
         self.assertEqual(transport.store.read(handle.run_id)['send_disabled_reason'], 'opencode_permissions_unverified')
-        before = len(fake.calls); self.error('SEND_DISABLED', transport.send, handle, 'next')
+        before = len(fake.calls); self.error('NOT_PRIMED', transport.send, handle, 'next')
         self.assertEqual(len(fake.calls), before)
+        transport.prime(handle)
+        self.error('SEND_DISABLED', transport.send, handle, 'next')
 
     def test_incomplete_permissions_missing_agent_and_invalid_timeouts_are_refused_safely(self):
         transport, fake, _, spec = self.prepare('opencode'); fake.opencode_agents = {}
@@ -1890,3 +1892,72 @@ class PrimingTests(HcTransportFixture, unittest.TestCase):
         self.assertIn('uncommitted changes', state['routing_detail'])
         self.assertIn('DIRTY_WORKTREE', output.output[0]); self.assertNotIn('/srv/controller', output.output[0])
         with self.assertRaises(ExecutorError): task(labels={'cwd': '/srv/misleading'})
+
+    def test_footer_visible_over_unknown_dialog_never_primes(self):
+        unknown = b'Unrecognized setup panel\nChoose a setup action\nctrl+p commands\n'
+        self.assertIsNone(detect_opencode_dialog(unknown.decode()))
+        self.assertFalse(opencode_ready(unknown.decode()))
+        transport, fake, _, spec = self.prepare('opencode', screen=unknown)
+        handle = transport.start(spec, auto_prime=True, prime_timeout_s=2)
+        state = transport.store.read(handle.run_id)
+        self.assertFalse(state['primed']); self.assertEqual(state['prime_error'], 'PRIME_TIMEOUT')
+        self.assertFalse(any(argv[1] in ('send', 'keys') for argv, _ in fake.calls))
+
+    def test_unknown_box_and_reworded_permission_refuse_even_with_the_composer_and_footer(self):
+        overlays = [
+            '╭──── New setup panel ────╮\n│ Choose a setup action   │\n╰─────────────────────────╯\n'.encode(),
+            b'Operation needs authorization\nenter confirm / esc reject\n',
+            b'Permission required\nAllow once   Allow always\n',
+            b'Permission required\nAllow once\nAllow always\nReject\n',
+        ]
+        for overlay in overlays:
+            screen = overlay + OPENCODE_IDLE
+            self.assertFalse(opencode_ready(screen.decode()))
+            transport, fake, _, spec = self.prepare('opencode', screen=screen)
+            handle = transport.start(spec, auto_prime=True)
+            state = transport.store.read(handle.run_id)
+            self.assertEqual(state['state'], 'blocked'); self.assertFalse(state['primed'])
+            self.assertFalse(any(argv[1] in ('send', 'keys') for argv, _ in fake.calls))
+
+    def test_unprimed_send_refuses_every_harness_before_reading_or_typing(self):
+        for harness in ('claude', 'codex', 'opencode'):
+            transport, fake, _, spec = self.prepare(harness)
+            handle = transport.start(spec, auto_prime=False)
+            before = len(fake.calls)
+            self.error('NOT_PRIMED', transport.send, handle, 'steer before the brief')
+            self.assertEqual(len(fake.calls), before)
+            self.assertFalse(transport.store.read(handle.run_id)['primed'])
+
+    def test_cancel_during_auto_prime_returns_the_launched_handle(self):
+        from executors.contract import RunHandle
+        transport, fake, clock, spec = self.prepare('opencode')
+        def cancel_while_waiting(seconds):
+            clock.sleep(seconds)
+            transport.cancel(RunHandle(spec.run_id))
+        transport.sleep = cancel_while_waiting
+        handle = transport.start(spec, auto_prime=True)
+        self.assertEqual((handle.run_id, handle.terminal), (spec.run_id, 't42'))
+        state = transport.store.read(handle.run_id)
+        self.assertTrue(state['cancel_requested']); self.assertFalse(state['primed'])
+        self.assertEqual(state['prime_error'], 'CANCEL_REQUESTED')
+        self.assertEqual(transport.status(handle), RunState.CANCELLED)
+        self.assertFalse(any(argv[1] in ('send', 'keys') for argv, _ in fake.calls))
+        path = transport.store.root / handle.run_id / '.prime.lock'
+        transport.cleanup(handle, dismiss_failed=True)
+        self.assertFalse(path.exists())
+        self.error('RUN_NOT_RUNNING', transport.prime, handle)
+        self.assertFalse(path.exists())
+
+    def test_cleanup_removes_released_prime_lock_and_refuses_an_active_prime(self):
+        transport, fake, _, spec = self.prepare(); handle = transport.start(spec, auto_prime=True)
+        path = transport.store.root / handle.run_id / '.prime.lock'
+        transport.store.update(handle.run_id, 'succeeded', collected=True)
+        with path.open('r+') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            before = len(fake.calls)
+            self.error('PRIME_IN_PROGRESS', transport.cleanup, handle)
+            self.assertEqual(len(fake.calls), before)
+        transport.cleanup(handle)
+        self.assertFalse(path.exists()); self.assertTrue(transport.store.read(handle.run_id)['cleaned'])
+        transport.cleanup(handle)
+        self.assertFalse(path.exists())

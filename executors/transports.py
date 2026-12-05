@@ -118,6 +118,13 @@ def detect_screen_prompt(screen: str) -> str | None:
 OPENCODE_DIALOG_RE = re.compile(r'(?im)^[ \t│┃║╭╮╰╯┌┐└┘─━⚠△◆◇]*Permission required[ \t│┃║─━]*$')
 OPENCODE_QUESTION_RE = re.compile(r'(?im)^[ \t│┃║╭╮╰╯┌┐└┘─━]*Questions?(?:\s+\(?\d+/\d+\)?)?[ \t│┃║─━]*$')
 OPENCODE_READY_FOOTER_RE = re.compile(r'ctrl\+p\s+commands', re.IGNORECASE)
+OPENCODE_IDLE_PROMPT_RE = re.compile(r'(?im)^[ \t│┃║>❯›]*Ask anything(?:\.{3}|…)(?:[ \t].*)?$')
+OPENCODE_OVERLAY_RE = re.compile(
+    r'(?:\b(?:enter|esc)\s+(?:to\s+)?(?:confirm|accept|allow|approve|reject|cancel|select|submit|continue)\b'
+    r'|^[ \t│┃║]*(?:continue|proceed|allow|approve|confirm)[^\n]*\?[ \t│┃║]*$'
+    r'|^[ \t]*[╭┌┏][─━][^\n]*[╮┐┓][ \t]*$)',
+    re.IGNORECASE | re.MULTILINE,
+)
 OPENCODE_BUSY_FOOTER_RE = re.compile(r'esc\s+interrupt|[⬝⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]', re.IGNORECASE)
 
 
@@ -125,17 +132,22 @@ def detect_opencode_dialog(screen: str) -> str | None:
     screen = clean_report(screen)
     if TRUST_PROMPT_RE.search(screen):
         return 'trust'
-    if OPENCODE_DIALOG_RE.search(screen) and all(re.search(r'\b' + text + r'\b', screen, re.IGNORECASE)
-                                               for text in ('Allow once', 'Allow always', 'Reject')):
+    if OPENCODE_DIALOG_RE.search(screen):
         return 'permission'
     if OPENCODE_QUESTION_RE.search(screen):
         return 'question'
+    if OPENCODE_OVERLAY_RE.search(screen) or DIALOG_PROMPT_RE.search(screen):
+        return 'dialog'
     return None
 
 
 def opencode_ready(screen: str) -> bool:
-    footer = '\n'.join(clean_report(screen).splitlines()[-4:])
-    return bool(OPENCODE_READY_FOOTER_RE.search(footer) and not OPENCODE_BUSY_FOOTER_RE.search(footer))
+    lines = clean_report(screen).splitlines()
+    footer = '\n'.join(lines[-4:])
+    composer = '\n'.join(lines[-8:])
+    # A footer can remain visible behind a modal. Require an empty composer too.
+    return bool(OPENCODE_READY_FOOTER_RE.search(footer) and OPENCODE_IDLE_PROMPT_RE.search(composer)
+                and not OPENCODE_BUSY_FOOTER_RE.search(composer) and detect_opencode_dialog(screen) is None)
 
 
 def opencode_body(screen: str) -> str:
@@ -205,7 +217,6 @@ def first_message(task: TaskSpec, run_dir: str, orch_address: str) -> str:
 
 
 def interactive_harness_argv(task: TaskSpec, home: str, *, binary: str | None = None,
-                             default_opencode_agent: str | None = None,
                              claude_additional_dirs: list[str] | None = None) -> list[str]:
     if task.harness not in ('claude', 'codex', 'opencode'):
         raise ExecutorError('HARNESS_NOT_SUPPORTED')
@@ -218,7 +229,7 @@ def interactive_harness_argv(task: TaskSpec, home: str, *, binary: str | None = 
         return [bin_path, '--model', task.model, '--settings', json.dumps(settings, separators=(',', ':'))]
     if task.harness == 'codex':
         return [bin_path, '--no-daemon', '-m', task.model, '-c', 'features.computer_use=false', '-c', 'features.browser_use=false']
-    agent = task.agent or default_opencode_agent
+    agent = task.agent
     if not agent:
         raise ExecutorError('AGENT_REQUIRED')
     return [bin_path, '--agent', agent, '-m', task.model]
@@ -512,8 +523,7 @@ class HcTransport(InteractiveTransport):
                 disabled, reason = self.opencode_permissions(task, worktree)
                 self.store.update(task.run_id, send_disabled=disabled, send_disabled_reason=reason)
             harness_cmd = interactive_harness_argv(task, self.resolve_home(), binary=binary,
-                claude_additional_dirs=self.settings.get('claude_additional_dirs', []),
-                default_opencode_agent=self.settings.get('harness_defaults', {}).get('opencode', {}).get('agent'))
+                claude_additional_dirs=self.settings.get('claude_additional_dirs', []))
             telemetry_env = local_telemetry_environment(self.environ)
             if valid_traceparent(task.traceparent):
                 telemetry_env['TRACEPARENT'] = task.traceparent
@@ -553,7 +563,12 @@ class HcTransport(InteractiveTransport):
             self.store.update(task.run_id, 'outcome_unknown')
         handle = self.store.handle(task.run_id, settings=self.settings)
         if should_prime and self.store.read(task.run_id)['state'] == 'running':
-            self.prime(handle, timeout_s=timeout_s)
+            try:
+                self.prime(handle, timeout_s=timeout_s)
+            except ExecutorError as error:
+                if error.code != 'CANCEL_REQUESTED':
+                    raise
+                self.store.update(task.run_id, prime_error='CANCEL_REQUESTED')
         return self.store.handle(task.run_id, settings=self.settings)
 
     def opencode_permissions(self, task, cwd):
@@ -612,6 +627,9 @@ class HcTransport(InteractiveTransport):
         # Legacy runs received their positional brief before this field existed.
         if state.get('primed', True):
             raise ExecutorError('ALREADY_PRIMED')
+        if state['state'] in TERMINAL or state.get('cleaned'):
+            raise ExecutorError('RUN_NOT_RUNNING')
+        self.address(state['terminal'])
         timeout_s = prime_timeout(timeout_s)
         lock_path = self.store.root / handle.run_id / '.prime.lock'
         with lock_path.open('a') as lock:
@@ -802,6 +820,8 @@ class HcTransport(InteractiveTransport):
         self.require_run_target(state)
         if state['state'] == 'blocked':
             raise ExecutorError('RUN_BLOCKED')
+        if not state.get('primed', True):
+            raise ExecutorError('NOT_PRIMED')
         if state.get('send_disabled'):
             raise ExecutorError('SEND_DISABLED', state.get('send_disabled_reason') or '')
         if state['task']['harness'] not in ('claude', 'codex', 'opencode'):
@@ -1098,6 +1118,24 @@ class HcTransport(InteractiveTransport):
         return result
 
     def cleanup(self, handle, *, dismiss_failed=False):
+        self.store.read(handle.run_id)  # Validate the UUID before building a local path.
+        lock_path = self.store.root / handle.run_id / '.prime.lock'
+        try:
+            lock = lock_path.open('r+')
+        except FileNotFoundError:
+            return self._cleanup_run(handle, dismiss_failed=dismiss_failed)
+        with lock:
+            try:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ExecutorError('PRIME_IN_PROGRESS') from None
+            try:
+                self._cleanup_run(handle, dismiss_failed=dismiss_failed)
+                lock_path.unlink(missing_ok=True)
+            finally:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+    def _cleanup_run(self, handle, *, dismiss_failed=False):
         state = self.store.read(handle.run_id)
         self.require_run_target(state)
         no_terminal_unknown = state['state'] == 'outcome_unknown' and not state.get('terminal')
