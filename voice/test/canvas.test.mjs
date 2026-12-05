@@ -821,7 +821,7 @@ test('CLI voice/bin/canvas.mjs supports --manifest on render and rejects bad man
   assert.throws(() => parseCanvasArgs(['render', 'deck', '-', '--manifest', '-']), /Cannot read both HTML and manifest from stdin/);
 });
 
-test('POST /api/canvas/state enforces Origin, bounds, stale revisions, shared rate limit, and lifecycle updates', async t => {
+test('POST /api/canvas/state enforces Origin, bounds, stale revisions, dedicated rate limit, and lifecycle updates', async t => {
   const stateDir = makeTempStateDir(t);
   let clock = 1_700_000_000_000;
   const { baseUrl, store } = await startTestCanvasServer(t, {
@@ -928,9 +928,9 @@ test('POST /api/canvas/state enforces Origin, bounds, stale revisions, shared ra
   store.pruneExpired();
   assert.equal(store.getUiState().activeCanvasId, null);
 
-  // Shared CanvasStore.rateLimiter enforces 429 + Retry-After on /api/canvas/state
+  // S1 regression: /api/canvas/state uses its own TokenBucket independent of agent render/set-data/close
   clock += 60_000;
-  store.render({ id: 'rl', html: makePaginatedHtml(2), manifest: makeManifest(2) }); // uses 1 of 20 burst
+  store.render({ id: 'rl', html: makePaginatedHtml(2), manifest: makeManifest(2) });
   let limited = null;
   for (let i = 0; i < 25; i++) {
     const res = await postState({ id: 'rl', htmlRevision: 1, page: (i % 2) + 1 });
@@ -940,6 +940,16 @@ test('POST /api/canvas/state enforces Origin, bounds, stale revisions, shared ra
     }
     assert.equal(res.status, 200);
   }
-  assert.ok(limited, 'POST /api/canvas/state must enforce CanvasStore.rateLimiter');
+  assert.ok(limited, 'POST /api/canvas/state must enforce its own stateRateLimiter');
   assert.ok(Number(limited.headers.get('retry-after')) >= 1);
+  // Agent writes (render / set-data) must NOT be starved by an exhausted state bucket
+  assert.equal(store.setData({ id: 'rl', data: { ok: true } }).canvas.dataRevision, 1);
+  assert.equal(store.render({ id: 'rl-agent', html: '<p>agent ok</p>' }).canvas.id, 'rl-agent');
+
+  // Conversely, exhausting the agent write bucket must NOT starve POST /api/canvas/state
+  clock += 60_000;
+  for (let i = 0; i < 20; i++) store.setData({ id: 'rl', data: { i } });
+  assert.throws(() => store.setData({ id: 'rl', data: { overflow: true } }), err => err.status === 429);
+  const stateStillOk = await postState({ id: 'rl', htmlRevision: 1, page: 2 });
+  assert.equal(stateStillOk.status, 200);
 });

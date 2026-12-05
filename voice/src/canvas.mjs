@@ -19,6 +19,8 @@ export const CANVAS_TTL_MS = 24 * 60 * 60 * 1000;
 export const RATE_LIMIT_WINDOW_MS = 10_000;
 export const RATE_LIMIT_OPS_PER_WINDOW = 10;
 export const RATE_LIMIT_BURST = 20;
+export const STATE_RATE_LIMIT_OPS_PER_WINDOW = 50;
+export const STATE_RATE_LIMIT_BURST = 20;
 export const MAX_TITLE_LENGTH = 120;
 
 const MAX_RENDER_BODY_BYTES = 448 * 1024;
@@ -471,6 +473,7 @@ export class CanvasStore {
     ttlMs = CANVAS_TTL_MS,
     maxCanvases = MAX_OPEN_CANVASES,
     rateLimit = {},
+    stateRateLimit = {},
     initialize = true,
   }) {
     if (!stateDir) throw new Error('CanvasStore requires stateDir');
@@ -480,6 +483,13 @@ export class CanvasStore {
     this.ttlMs = ttlMs;
     this.maxCanvases = maxCanvases;
     this.rateLimiter = new TokenBucket({ ...rateLimit, now });
+    this.stateRateLimiter = new TokenBucket({
+      burst: STATE_RATE_LIMIT_BURST,
+      opsPerWindow: STATE_RATE_LIMIT_OPS_PER_WINDOW,
+      windowMs: RATE_LIMIT_WINDOW_MS,
+      ...stateRateLimit,
+      now,
+    });
     this.canvases = new Map();
     this.listeners = new Set();
     this.stateListeners = new Set();
@@ -621,7 +631,7 @@ export class CanvasStore {
    * @param {{ id?: any, htmlRevision?: any, page?: any, navSeq?: any, autoNarrate?: any }} [body]
    */
   updateState(body = {}) {
-    this.checkRateLimit();
+    this.checkStateRateLimit();
     const valid = validateCanvasState(body);
     this.pruneExpired();
     const ts = this.now();
@@ -679,6 +689,13 @@ export class CanvasStore {
     const result = this.rateLimiter.consume();
     if (!result.ok) {
       throw new CanvasError(429, 'Canvas write rate limit exceeded', { retryAfterSec: result.retryAfterSec });
+    }
+  }
+
+  checkStateRateLimit() {
+    const result = this.stateRateLimiter.consume();
+    if (!result.ok) {
+      throw new CanvasError(429, 'Canvas state rate limit exceeded', { retryAfterSec: result.retryAfterSec });
     }
   }
 

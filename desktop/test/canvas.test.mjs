@@ -1494,8 +1494,9 @@ test('canvas view controller validates canvas:state IPC, clears on collapse/clos
   controller.applyMissing();
   assert.deepEqual(states.at(-1), { id: null, htmlRevision: null, page: null, navSeq: null, autoNarrate: false });
 
-  // createCanvasClient.reportState posts JSON with explicit Origin header
+  // createCanvasClient.reportState posts JSON with explicit Origin header and returns false on 429/error
   let receivedReq = null;
+  let nextStatus = 200;
   const server = http.createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
@@ -1505,8 +1506,8 @@ test('canvas view controller validates canvas:state IPC, clears on collapse/clos
       origin: req.headers.origin,
       body: JSON.parse(Buffer.concat(chunks).toString('utf8')),
     };
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, ignored: false }));
+    res.writeHead(nextStatus, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: nextStatus === 200, ignored: false }));
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => server.close());
@@ -1521,4 +1522,77 @@ test('canvas view controller validates canvas:state IPC, clears on collapse/clos
     origin,
     body: { id: 'wt', htmlRevision: 2, page: 3, navSeq: 1, autoNarrate: false },
   });
+  nextStatus = 429;
+  assert.equal(await client.reportState({ id: 'wt', htmlRevision: 2, page: 3, navSeq: 1, autoNarrate: false }), false);
+});
+
+test('canvas view controller retries failed state reports (429/timeout) and re-syncs state on SSE reconnect snapshot', async () => {
+  const attempts = [];
+  const outcomes = [
+    () => Promise.resolve(false), // 429 on first attempt
+    () => Promise.reject(new Error('timeout')), // timeout on first retry
+    () => Promise.resolve(true), // succeeds on second retry
+    () => Promise.resolve(true), // reconnect re-sync
+    () => Promise.resolve(true), // clear on empty reconnect
+  ];
+  const timers = new Map();
+  let nextTimerId = 0;
+  const { controller, send } = await layoutFixture({
+    onStateChange: state => {
+      attempts.push(JSON.parse(JSON.stringify(state)));
+      return (outcomes.shift() ?? (() => Promise.resolve(true)))();
+    },
+    stateRetryBaseMs: 100,
+    stateRetryMaxMs: 1000,
+    setTimer: (fn, ms) => { const id = ++nextTimerId; timers.set(id, { fn, ms }); return id; },
+    clearTimer: id => { timers.delete(id); },
+  });
+  const canvasRecord = {
+    id: 'wt', title: 'Walkthrough', html: '<p>wt</p>', data: null, pinned: false,
+    htmlRevision: 2, dataRevision: 0, hasManifest: true, pageCount: 4,
+  };
+  controller.applyRender(canvasRecord);
+
+  // First attempt fails (429) -> schedules retry at 100 ms, does NOT dedup away
+  send('canvas:state', { id: 'wt', htmlRevision: 2, page: 3, navSeq: 1, autoNarrate: false });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(attempts.length, 1);
+  assert.equal(timers.size, 1);
+  const [retry1Id, retry1] = [...timers.entries()][0];
+  assert.equal(retry1.ms, 100);
+
+  // First retry times out (rejected promise) -> schedules second retry at 200 ms
+  timers.delete(retry1Id);
+  retry1.fn();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(attempts.length, 2);
+  assert.equal(timers.size, 1);
+  const [retry2Id, retry2] = [...timers.entries()][0];
+  assert.equal(retry2.ms, 200);
+
+  // Second retry succeeds -> synced, no more retries, duplicate state is deduped
+  timers.delete(retry2Id);
+  retry2.fn();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(attempts.length, 3);
+  assert.equal(timers.size, 0);
+  send('canvas:state', { id: 'wt', htmlRevision: 2, page: 3, navSeq: 1, autoNarrate: false });
+  assert.equal(attempts.length, 3, 'synced state must be deduplicated');
+
+  // Simulated server restart / SSE reconnect (applySnapshot) re-sends current state even though page did not change
+  controller.applySnapshot([canvasRecord]);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(attempts.length, 4);
+  assert.deepEqual(attempts[3], { id: 'wt', htmlRevision: 2, page: 3, navSeq: 1, autoNarrate: false });
+
+  // Server restart with empty canvas list clears state
+  controller.applySnapshot([]);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(attempts.length, 5);
+  assert.deepEqual(attempts[4], { id: null, htmlRevision: null, page: null, navSeq: null, autoNarrate: false });
 });

@@ -303,7 +303,10 @@ export function createCanvasViewController({
   panelWidth: initialPanelWidth = DEFAULT_PANEL_WIDTH,
   fullScreen: initialFullScreen = false,
   onPanelWidthChange = (_width, _fullScreen) => {},
-  onStateChange = _state => {},
+  onStateChange = /** @type {(state: any) => any} */ (_state => {}),
+  stateRetryBaseMs = 1000,
+  stateRetryMaxMs = 15_000,
+  maxStateRetries = 5,
   preloadPath,
   ipcMain,
   loadHostAssets = loadCanvasHostAssets,
@@ -339,13 +342,75 @@ export function createCanvasViewController({
   let subframeTimer;
   let recentCrashCount = 0;
   let lastCrashAtMs = 0;
-  let lastEmittedStateKey = null;
+  let currentState = null;
+  let syncedStateKey = null;
+  let inFlightStateKey = null;
+  let stateSyncGeneration = 0;
+  let stateRetryTimer;
+  let stateRetryCount = 0;
 
-  function emitState(next) {
+  function clearStateRetry() {
+    clearTimer(stateRetryTimer);
+    stateRetryTimer = undefined;
+  }
+
+  function isCurrentStateStillValid() {
+    if (!currentState) return false;
+    if (currentState.id === null) return collapsed || visibleCanvases().length === 0;
+    if (collapsed) return false;
+    const record = canvases.get(currentState.id);
+    if (!record || record.htmlRevision !== currentState.htmlRevision) return false;
+    const dismissedRev = dismissedRevisions.get(record.id);
+    if (dismissedRev !== undefined && dismissedRev >= record.htmlRevision) return false;
+    if (currentState.page !== null && (!record.hasManifest || currentState.page > record.pageCount)) return false;
+    return true;
+  }
+
+  function scheduleStateRetry(generation) {
+    if (destroyed || stateRetryCount >= maxStateRetries) return;
+    const delayMs = Math.min(stateRetryMaxMs, stateRetryBaseMs * (2 ** stateRetryCount));
+    stateRetryCount += 1;
+    clearStateRetry();
+    stateRetryTimer = setTimer(() => {
+      stateRetryTimer = undefined;
+      if (destroyed || generation !== stateSyncGeneration || !isCurrentStateStillValid()) return;
+      emitState(currentState, { force: true, isRetry: true });
+    }, delayMs);
+    stateRetryTimer?.unref?.();
+  }
+
+  function emitState(next, { force = false, isRetry = false } = {}) {
+    currentState = next;
     const key = JSON.stringify(next);
-    if (key === lastEmittedStateKey) return;
-    lastEmittedStateKey = key;
-    try { onStateChange(next); } catch {}
+    if (!force && (key === syncedStateKey || key === inFlightStateKey)) return;
+    clearStateRetry();
+    if (!isRetry) stateRetryCount = 0;
+    const generation = ++stateSyncGeneration;
+    inFlightStateKey = key;
+    const finish = ok => {
+      if (destroyed || generation !== stateSyncGeneration) return;
+      inFlightStateKey = null;
+      if (ok === false) {
+        syncedStateKey = null;
+        scheduleStateRetry(generation);
+      } else {
+        syncedStateKey = key;
+        stateRetryCount = 0;
+      }
+    };
+    try {
+      const result = onStateChange(next);
+      if (result && typeof result.then === 'function') {
+        void result.then(
+          ok => finish(ok !== false),
+          () => finish(false),
+        );
+      } else {
+        finish(result !== false);
+      }
+    } catch {
+      finish(false);
+    }
   }
 
   function clearStateIfEmpty() {
@@ -753,6 +818,15 @@ export function createCanvasViewController({
         if (!seen.has(id)) localPins.delete(id);
       }
       publishSnapshot();
+      syncedStateKey = null;
+      clearStateRetry();
+      stateRetryCount = 0;
+      if (isCurrentStateStillValid()) {
+        emitState(currentState, { force: true });
+      } else if (currentState) {
+        currentState = null;
+        clearStateIfEmpty();
+      }
     },
     applyRender(raw, evictedId = null) {
       if (destroyed) return;
@@ -831,6 +905,8 @@ export function createCanvasViewController({
       updateLayout({ closing: true });
       clearTimer(recoveryTimer);
       recoveryTimer = undefined;
+      clearStateRetry();
+      stateSyncGeneration += 1;
       stopSubframeMonitor();
       if (initialized) {
         ipcMain.removeHandler?.('canvas:snapshot');
