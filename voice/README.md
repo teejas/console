@@ -14,6 +14,7 @@ hours (10,800,000 ms); an explicit environment override still takes precedence.
 The dashboard displays the server's configured cap after health loads. Upstream
 may close earlier. Server-initiated closure stops local microphone input and
 shows Disconnected in the desktop; reconnecting always requires Connect.
+A forgotten session can now cost about $9 rather than $1.50 at the default $0.05/min rate; muted sessions still bill until disconnected, so set `VOICE_MAX_SESSION_MS` lower to cap spend.
 
 The [GPT-Live session guide](https://developers.openai.com/api/docs/guides/live-conversations)
 describes upstream expiration without publishing a numeric WebRTC maximum. The

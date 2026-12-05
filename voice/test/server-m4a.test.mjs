@@ -833,7 +833,7 @@ test('session input mode accepts only safe enums before creating an upstream ses
 });
 
 
-for (const reason of ['session_limit', 'expired', 'shutdown']) test(`desktop disconnects on server close without reconnecting (${reason})`, async () => {
+for (const reason of ['session_limit', 'expired', 'server_shutdown']) test(`desktop disconnects on server close without reconnecting (${reason})`, async () => {
   const states = [];
   let command;
   const browser = browserFixture({ onCommand(callback) { command = callback; }, reportState(value) { states.push(value); },
