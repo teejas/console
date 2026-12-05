@@ -65,6 +65,7 @@ export function enumerateCanvasRoutes(src) {
     throw new Error('Canvas state routing changed; update the monitoring enumerator');
   }
   writes.add('/api/canvas/state');
+  writes.add('/api/canvas/open');
   for (const match of src.matchAll(/'(\/(?:internal|api)\/canvas(?:\/[a-z-]+)*)'/g)) {
     const route = match[1];
     const method = writes.has(route) ? 'POST' : 'GET';

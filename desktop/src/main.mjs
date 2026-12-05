@@ -526,6 +526,7 @@ if (!app.requestSingleInstanceLock()) {
         saveQueue = job.catch(() => console.warn('[canvas] Could not save panel width.'));
       },
       onStateChange: state => (canvasClient ? canvasClient.reportState(state) : true),
+      onOpenChange: canvases => { if (canvasClient) void canvasClient.reportOpenCanvases(canvases); },
       preloadPath: fileURLToPath(new URL('./preload-canvas.cjs', import.meta.url)),
       ipcMain,
       getAppMetrics: () => app.getAppMetrics(),
@@ -536,6 +537,7 @@ if (!app.requestSingleInstanceLock()) {
       origin: config.allowedOrigin,
       fetchImpl: (...args) => voiceSession.fetch(...args),
       onSnapshot: list => canvasController.applySnapshot(list),
+      getOpenCanvases: () => canvasController.getOpenCanvases(),
       onRender: (canvas, evicted) => canvasController.applyRender(canvas, evicted),
       onSetData: payload => canvasController.applySetData(payload),
       onNavigate: payload => canvasController.applyNavigate(payload),

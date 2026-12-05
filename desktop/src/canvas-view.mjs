@@ -134,6 +134,7 @@ export function createCanvasClient({
   origin,
   fetchImpl = fetch,
   onSnapshot = () => {},
+  getOpenCanvases = null,
   onRender = () => {},
   onSetData = () => {},
   onNavigate = (_navigation) => {},
@@ -151,6 +152,37 @@ export function createCanvasClient({
   let controller = null;
   let retryTimer;
   let retryDelayMs = retryBaseMs;
+  let viewId = null;
+  let queuedOpenKey = null;
+  let openReports = Promise.resolve(true);
+
+  function reportOpenCanvases(canvases) {
+    const lease = viewId;
+    if (stopped || !lease || !controller) return Promise.resolve(false);
+    const body = JSON.stringify({ viewId: lease, canvases });
+    if (body === queuedOpenKey) return openReports;
+    queuedOpenKey = body;
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]);
+    // Serialize inventory changes so a late open report cannot undo a newer close.
+    openReports = openReports.then(async () => {
+      if (stopped || viewId !== lease) return false;
+      try {
+        const response = await fetchImpl(`${origin}/api/canvas/open`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json', Origin: origin },
+          body, redirect: 'error', cache: 'no-store', signal,
+        });
+        void response.body?.cancel?.().catch(() => {});
+        if (response.ok) return true;
+      } catch {}
+      if (!stopped && viewId === lease) {
+        // Reconnect refreshes the connection-bound inventory after a transient failure.
+        controller?.abort();
+        scheduleRetry(retryBaseMs);
+      }
+      return false;
+    });
+    return openReports;
+  }
 
   function scheduleRetry(delayMs) {
     if (stopped) return;
@@ -167,7 +199,10 @@ export function createCanvasClient({
     try { payload = JSON.parse(data); } catch { return; }
     if (!payload || typeof payload !== 'object') return;
     if (event === 'snapshot' && Array.isArray(payload.canvases)) {
+      viewId = typeof payload.viewId === 'string' && /^[a-f0-9]{32}$/.test(payload.viewId) ? payload.viewId : null;
+      queuedOpenKey = null;
       onSnapshot(payload.canvases);
+      if (typeof getOpenCanvases === 'function') void reportOpenCanvases(getOpenCanvases());
       if (Array.isArray(payload.navigations)) {
         for (const navigation of payload.navigations) onNavigate(navigation);
       }
@@ -265,6 +300,8 @@ export function createCanvasClient({
         scheduleRetry(delay);
       }
     } finally {
+      viewId = null;
+      queuedOpenKey = null;
       running = false;
     }
   }
@@ -281,6 +318,7 @@ export function createCanvasClient({
       controller?.abort();
       controller = null;
     },
+    reportOpenCanvases,
     reportState(state) {
       if (stopped) return Promise.resolve(false);
       return fetchImpl(`${origin}/api/canvas/state`, {
@@ -311,6 +349,7 @@ export function createCanvasViewController({
   fullScreen: initialFullScreen = false,
   onPanelWidthChange = (_width, _fullScreen) => {},
   onStateChange = /** @type {(state: any) => any} */ (_state => {}),
+  onOpenChange = /** @type {(canvases: any[]) => any} */ (_canvases => {}),
   stateRetryBaseMs = 1000,
   stateRetryMaxMs = 15_000,
   maxStateRetries = 5,
@@ -630,6 +669,7 @@ export function createCanvasViewController({
   function publishSnapshot() {
     updateLayout();
     sendToHost(snapshotPayload());
+    onOpenChange(visibleCanvases().map(({ id, htmlRevision }) => ({ id, htmlRevision })));
   }
 
   function detachView() {
@@ -897,7 +937,6 @@ export function createCanvasViewController({
       navigationDeadlineMs = now() + CANVAS_NAVIGATION_TIMEOUT_MS;
       navigationTimer = setTimer(clearPendingNavigation, CANVAS_NAVIGATION_TIMEOUT_MS);
       navigationTimer?.unref?.();
-      dismissedRevisions.delete(record.id);
       activeId = record.id;
       collapsed = false;
       publishSnapshot();
@@ -955,6 +994,7 @@ export function createCanvasViewController({
     getView() { return view; },
     getVoiceView() { return voiceView; },
     getSnapshot() { return snapshotPayload(); },
+    getOpenCanvases() { return visibleCanvases().map(({ id, htmlRevision }) => ({ id, htmlRevision })); },
     destroy() {
       if (destroyed) return;
       destroyed = true;

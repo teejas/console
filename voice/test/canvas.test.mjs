@@ -61,6 +61,13 @@ async function startTestCanvasServer(t, { stateDir, now = Date.now, rateLimit } 
   return { server, port, baseUrl: `http://127.0.0.1:${port}`, token, store, handler };
 }
 
+// Model a connected desktop's trusted open inventory for store-level navigation fixtures.
+function openFixtureCanvases(store, ids) {
+  const viewId = store.registerView();
+  store.updateOpenCanvases({ viewId, canvases: ids.map(id => ({ id, htmlRevision: store.get(id).htmlRevision })) });
+  return viewId;
+}
+
 test('canvas-token is created with 0600 mode and rejects insecure permissions or symlinks', t => {
   const stateDir = makeTempStateDir(t);
   const token = ensureCanvasToken(stateDir);
@@ -878,6 +885,7 @@ test('POST /api/canvas/state enforces Origin, bounds, stale revisions, dedicated
   assert.equal((await postState({ id: 'missing', htmlRevision: 1, page: null })).status, 404);
 
   // Valid walkthrough page update
+  openFixtureCanvases(store, ['wt']);
   const { navigation } = store.navigate({ id: 'wt', page: 3 });
   const ok1 = await postState({ id: 'wt', htmlRevision: 1, page: 3, navSeq: navigation.navSeq, autoNarrate: false });
   assert.equal(ok1.status, 200);
@@ -961,6 +969,7 @@ test('canvas navigate CLI and token route deliver bounded sequenced SSE commands
   const { store, baseUrl, token, port } = await startTestCanvasServer(t, { stateDir, rateLimit: { burst: 100 } });
   store.render({ id: 'deck', html: makePaginatedHtml(3), manifest: makeManifest(3) });
   store.render({ id: 'plain', html: '<p>Plain</p>' });
+  openFixtureCanvases(store, ['deck']);
   const post = (body, headers = {}) => fetch(`${baseUrl}/internal/canvas/navigate`, {
     method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}`, ...headers }, body: JSON.stringify(body),
   });
@@ -1025,12 +1034,16 @@ test('navigation sequence survives restart and pending commands clear on close, 
   let clock = 1000;
   const store = new CanvasStore({ stateDir, now: () => clock, rateLimit: { burst: 100 } });
   store.render({ id: 'deck', html: makePaginatedHtml(2), manifest: makeManifest(2) });
+  openFixtureCanvases(store, ['deck']);
   assert.equal(store.navigate({ id: 'deck', page: 1 }).navigation.navSeq, 1);
   const restarted = new CanvasStore({ stateDir, now: () => clock, rateLimit: { burst: 100 } });
+  assert.throws(() => restarted.navigate({ id: 'deck', page: 2 }), /Re-render/);
+  openFixtureCanvases(restarted, ['deck']);
   assert.equal(restarted.navigate({ id: 'deck', page: 2 }).navigation.navSeq, 2);
   restarted.close({ id: 'deck' });
   assert.deepEqual(restarted.getPendingNavigations(), []);
   restarted.render({ id: 'deck', html: makePaginatedHtml(2), manifest: makeManifest(2) });
+  openFixtureCanvases(restarted, ['deck']);
   restarted.navigate({ id: 'deck', page: 2 });
   clock += CANVAS_TTL_MS + 1;
   assert.deepEqual(restarted.list(), []);
@@ -1054,6 +1067,7 @@ test('canvas navigate CLI rejects malformed page numbers and extra arguments', (
 test('navigation to another tab supersedes older pending delivery even across an SSE reconnect', t => {
   const store = new CanvasStore({ stateDir: makeTempStateDir(t) });
   for (const id of ['a', 'b']) store.render({ id, html: makePaginatedHtml(2), manifest: makeManifest(2) });
+  openFixtureCanvases(store, ['a', 'b']);
   const older = store.navigate({ id: 'a', page: 2 }).navigation;
   const newer = store.navigate({ id: 'b', page: 1 }).navigation;
   assert.deepEqual(store.getPendingNavigations(), [newer]);
@@ -1068,6 +1082,7 @@ test('manual page/tab reports and a short delivery TTL retire abandoned commands
   let clock = 1000;
   const { store, baseUrl } = await startTestCanvasServer(t, { stateDir: makeTempStateDir(t), now: () => clock });
   for (const id of ['a', 'b']) store.render({ id, html: makePaginatedHtml(3), manifest: makeManifest(3) });
+  openFixtureCanvases(store, ['a', 'b']);
   const ackCoalescedAway = store.navigate({ id: 'a', page: 3 }).navigation;
   store.updateState({ id: 'a', htmlRevision: 1, page: 2, navSeq: null });
   assert.deepEqual(store.getPendingNavigations(), [], 'manual flip after an ack was coalesced retires the command');
@@ -1088,4 +1103,60 @@ test('manual page/tab reports and a short delivery TTL retire abandoned commands
   const chunk = await response.body.getReader().read();
   assert.match(new TextDecoder().decode(chunk.value), /"navigations":\[\]/, 'new desktop must not receive expired navigation');
   assert.equal(store.updateState(expired).ignored, true, 'expired ack cannot change page state');
+});
+
+
+test('server and CLI reject never-opened or user-closed canvases until live re-render and connected view confirmation', async t => {
+  const stateDir = makeTempStateDir(t);
+  const { store, baseUrl, port, token } = await startTestCanvasServer(t, { stateDir, rateLimit: { burst: 100 } });
+  for (const id of ['a', 'b']) store.render({ id, html: makePaginatedHtml(3), manifest: makeManifest(3) });
+  const navigate = id => fetch(`${baseUrl}/internal/canvas/navigate`, { method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }, body: JSON.stringify({ id, page: 2 }) });
+  async function rejected(id) {
+    const response = await navigate(id);
+    assert.equal(response.status, id === 'missing' ? 404 : 409);
+    assert.match((await response.json()).error, /Re-render/);
+    let out = '', err = '';
+    const code = await runCanvasCli({ argv: ['navigate', id, '2'], env: { PORT: String(port), VOICE_STATE_DIR: stateDir },
+      stdout: { write: text => { out += text; } }, stderr: { write: text => { err += text; } } });
+    assert.equal(code, 1); assert.equal(out, ''); assert.match(err, /Re-render/);
+  }
+  await rejected('a'); await rejected('missing');
+  const abort = new AbortController(); t.after(() => abort.abort());
+  const events = await fetch(`${baseUrl}/api/canvas/events`, { signal: abort.signal });
+  const chunk = await events.body.getReader().read();
+  const snapshot = JSON.parse(/^data: (.+)$/m.exec(new TextDecoder().decode(chunk.value))[1]);
+  const viewId = snapshot.viewId;
+  assert.match(viewId, /^[a-f0-9]{32}$/);
+  await rejected('a'); // A stored snapshot alone never opens its records.
+  const report = (canvases, headers = {}, extra = {}) => fetch(`${baseUrl}/api/canvas/open`, { method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: baseUrl, ...headers }, body: JSON.stringify({ viewId, canvases, ...extra }) });
+  const opened = [{ id: 'a', htmlRevision: 1 }];
+  assert.equal((await report(opened, { Origin: 'https://wrong.example' })).status, 403);
+  assert.equal((await fetch(`${baseUrl}/api/canvas/open`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ viewId, canvases: opened }) })).status, 403);
+  assert.equal((await fetch(`${baseUrl}/api/canvas/open`)).status, 405);
+  for (const canvases of [null, [null], [{ id: 'a', htmlRevision: '1' }], [{ id: 'a', htmlRevision: 1, html: '<p>drop</p>' }],
+    [opened[0], opened[0]], Array(9).fill(opened[0])]) assert.equal((await report(canvases)).status, 400);
+  assert.equal((await report(opened, {}, { extra: 'drop' })).status, 400);
+  assert.equal((await report(opened, {}, { viewId: 'f'.repeat(32) })).status, 409);
+  assert.equal((await report(opened)).status, 200);
+  assert.equal((await navigate('a')).status, 200);
+  await rejected('b');
+  assert.equal((await report([])).status, 200); // UI close is a connected inventory change, not a server delete.
+  await rejected('a');
+  assert.equal(store.get('a').id, 'a', 'rejection keeps the stored canvas; navigation never reopens it');
+  assert.deepEqual(store.getPendingNavigations(), []);
+  store.render({ id: 'a', html: makePaginatedHtml(3), manifest: makeManifest(3) });
+  // Stale revision claims cannot reopen a new render.
+  assert.equal((await report(opened)).status, 200);
+  await rejected('a');
+  store.stateRateLimiter.tokens = 20; // Start the final lifecycle checks with a fresh state-report burst.
+  assert.equal((await report([{ id: 'a', htmlRevision: 2 }])).status, 200);
+  assert.equal((await navigate('a')).status, 200);
+  abort.abort();
+  for (let i = 0; i < 50 && store.views.has(viewId); i++) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.equal(store.views.has(viewId), false, 'SSE disconnect revokes the open inventory');
+  await rejected('a');
+  assert.equal((await report([{ id: 'a', htmlRevision: 2 }])).status, 409, 'disconnected view IDs cannot re-register');
 });

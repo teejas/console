@@ -771,11 +771,23 @@ node bin/canvas.mjs navigate <id> <page>
 `POST /internal/canvas/navigate` accepts only `{ "id": "deck", "page": 2 }`.
 Pages are integers from 1 through the current manifest page count (at most 200);
 missing canvases, plain canvases and out-of-range pages are rejected. Navigation
-uses the existing canvas write rate limit and canvas-token authentication.
+also requires that revision to be open in a connected desktop. Stored or pinned
+canvases, user-closed tabs and canvases that were never opened are rejected with
+an error telling the caller to re-render them; the CLI exits non-zero. A live
+render while the desktop is connected opens a tab on demand. Wait for that tab
+to open before navigating. Navigation uses the existing canvas write rate limit
+and canvas-token authentication.
 
 The command returns `{ id, htmlRevision, page, navSeq }` in `navigation` and sends
 that metadata over the existing canvas SSE stream. The desktop selects and
-uncollapses the target tab, then forwards the command after its frame loads.
+uncollapses an already-open target tab, then forwards the command after its frame
+loads. Navigation never opens a closed or never-opened tab. Main reports only
+its open canvas IDs and HTML revisions to `POST /api/canvas/open`, under the same
+client authorization, Origin gate and state-report rate limit as page state.
+Reports are serialized and scoped to the ID assigned by the current SSE
+connection. Disconnect revokes that inventory; reconnect refreshes only tabs
+already open in that desktop. Open metadata is not persisted or supplied by the
+untrusted frame, and stored snapshots never open tabs.
 The frame helper dispatches `canvas:navigate` for updated shells and supports
 older `input.pg-r` paginators through their existing `change` handler. The frame
 CSP remains unchanged. The web voice dashboard currently has no canvas renderer.

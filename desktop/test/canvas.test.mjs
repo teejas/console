@@ -1749,17 +1749,28 @@ test('canvases open only on demand: load and reconnect snapshots never open unop
 });
 
 
-test('navigation selects and reopens the target tab while rejecting stale commands and preserving pending host recovery', async t => {
+test('navigation selects an open tab and rejects closed or never-opened tabs until live re-render', async t => {
   const { controller, send } = await layoutFixture(); t.after(() => controller.destroy());
   for (const id of ['a', 'b']) controller.applyRender({ id, html: '<p>Deck</p>', htmlRevision: 1, hasManifest: true, pageCount: 3 });
   send('canvas:close', { id: 'a' });
   send('canvas:collapse', { collapsed: true });
   controller.applyNavigate({ id: 'a', htmlRevision: 1, page: 3, navSeq: 1 });
+  assert.equal(controller.getSnapshot().collapsed, true, 'navigation never reopens a user-closed tab');
+  assert.equal(controller.getSnapshot().canvases.some(c => c.id === 'a'), false);
+  assert.equal(controller.getSnapshot().navigation, undefined);
+  controller.applySnapshot([{ id: 'a', html: '<p>Stored</p>', htmlRevision: 1, hasManifest: true, pageCount: 3 },
+    { id: 'b', html: '<p>Open</p>', htmlRevision: 1, hasManifest: true, pageCount: 3 },
+    { id: 'never', html: '<p>Never opened</p>', htmlRevision: 1, hasManifest: true, pageCount: 3 }]);
+  controller.applyNavigate({ id: 'never', htmlRevision: 1, page: 2, navSeq: 1 });
+  assert.deepEqual(controller.getOpenCanvases(), [{ id: 'b', htmlRevision: 1 }]);
+  controller.applyRender({ id: 'a', html: '<p>Live render</p>', htmlRevision: 2, hasManifest: true, pageCount: 3 });
+  send('canvas:collapse', { collapsed: true });
+  controller.applyNavigate({ id: 'a', htmlRevision: 2, page: 3, navSeq: 1 });
   const first = controller.getSnapshot();
   assert.equal(first.collapsed, false);
   assert.equal(first.activeId, 'a');
   assert.equal(first.canvases.some(c => c.id === 'a'), true);
-  assert.deepEqual(first.navigation, { type: 'navigate', id: 'a', htmlRevision: 1, page: 3, navSeq: 1 });
+  assert.deepEqual(first.navigation, { type: 'navigate', id: 'a', htmlRevision: 2, page: 3, navSeq: 1 });
   const contents = controller.getView().webContents;
   const count = contents.sent.length;
   for (const bad of [{ id: 'missing' }, { htmlRevision: 2 }, { page: 4 }, { page: '2' }, { navSeq: 1 }, { navSeq: 0 }, { text: 'drop' }]) {
@@ -1770,8 +1781,8 @@ test('navigation selects and reopens the target tab while rejecting stale comman
   assert.equal(controller.getSnapshot().activeId, 'b');
   send('canvas:state', { id: 'b', htmlRevision: 1, page: 2, navSeq: 2 });
   assert.equal(controller.getSnapshot().navigation, undefined, 'frame ack clears the recovery command');
-  controller.applyNavigate({ id: 'a', htmlRevision: 1, page: 2, navSeq: 3 });
-  controller.applyRender({ id: 'a', html: '<p>New deck</p>', htmlRevision: 2, hasManifest: true, pageCount: 3 });
+  controller.applyNavigate({ id: 'a', htmlRevision: 2, page: 2, navSeq: 3 });
+  controller.applyRender({ id: 'a', html: '<p>New deck</p>', htmlRevision: 3, hasManifest: true, pageCount: 3 });
   assert.equal(controller.getSnapshot().navigation, undefined, 'HTML replacement invalidates pending delivery');
 });
 
@@ -1833,4 +1844,55 @@ test('abandoned navigation leaves no replay command after manual tab state, coll
   assert.equal(states.length, beforeCollapse + 1, 'a repeated collapsed state still retires a newer pending command');
   assert.equal(states.at(-1).id, null);
   assert.equal(controller.getSnapshot().navigation, undefined);
+});
+
+test('desktop open inventories are serialized, bound to SSE, and refreshed after report failure without reopening closed tabs', async t => {
+  const reports = [], streams = new Set();
+  let firstResponse = null, failNext = false, streamCount = 0;
+  const record = id => ({ id, title: id, html: '<p>Synthetic canvas</p>', htmlRevision: 1, dataRevision: 0, hasManifest: true, pageCount: 3 });
+  let origin;
+  const server = http.createServer((req, res) => { void (async () => {
+    if (req.url === '/api/canvas') { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ canvases: [record('a'), record('b')] })); return; }
+    if (req.url === '/api/canvas/events') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' }); res.flushHeaders(); streams.add(res);
+      res.once('close', () => streams.delete(res));
+      res.write(`event: snapshot\ndata: ${JSON.stringify({ viewId: (++streamCount).toString(16).padStart(32, '0'), canvases: [record('a'), record('b')] })}\n\n`); return;
+    }
+    if (req.url === '/api/canvas/open') {
+      let raw = ''; for await (const chunk of req) raw += chunk;
+      assert.equal(req.headers.origin, origin);
+      const payload = JSON.parse(raw); reports.push(payload);
+      assert.deepEqual(Object.keys(payload).sort(), ['canvases', 'viewId']);
+      for (const canvas of payload.canvases) assert.deepEqual(Object.keys(canvas).sort(), ['htmlRevision', 'id']);
+      if (reports.length === 1) { firstResponse = res; return; }
+      res.writeHead(failNext ? 429 : 200); failNext = false; res.end('{}'); return;
+    }
+    res.writeHead(404); res.end();
+  })().catch(error => { if (!res.destroyed) { res.writeHead(500); res.end(); } throw error; }); });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  origin = `http://127.0.0.1:${server.address().port}`;
+  let client = null;
+  const { controller, send } = await layoutFixture({ onOpenChange: canvases => { if (client) void client.reportOpenCanvases(canvases); } });
+  t.after(() => { client?.stop(); controller.destroy(); firstResponse?.end('{}'); for (const res of streams) res.end(); server.close(); server.closeAllConnections(); });
+  client = createCanvasClient({ origin, retryBaseMs: 10, retryMaxMs: 20,
+    getOpenCanvases: () => controller.getOpenCanvases(), onSnapshot: list => controller.applySnapshot(list),
+    onRender: canvas => controller.applyRender(canvas) });
+  const until = async check => {
+    for (let i = 0; i < 400; i++) { if (check()) return; await new Promise(resolve => setTimeout(resolve, 5)); }
+    assert.fail('Timed out waiting for the mock open-inventory lifecycle');
+  };
+  client.start(); await until(() => firstResponse !== null);
+  assert.deepEqual(reports[0].canvases, [], 'stored snapshots never prove an open canvas');
+  [...streams][0].write(`event: render\ndata: ${JSON.stringify({ canvas: record('a') })}\n\n`);
+  await until(() => controller.getOpenCanvases().some(c => c.id === 'a'));
+  send('canvas:close', { id: 'a' });
+  assert.equal(reports.length, 1, 'new inventory requests wait for earlier ones to complete');
+  firstResponse.writeHead(200); firstResponse.end('{}'); firstResponse = null;
+  await until(() => reports.length >= 3);
+  assert.deepEqual(reports.slice(0, 3).map(report => report.canvases.map(c => c.id)), [[], ['a'], []]);
+  failNext = true;
+  [...streams][0].write(`event: render\ndata: ${JSON.stringify({ canvas: record('b') })}\n\n`);
+  await until(() => reports.some(report => report.viewId === '2'.padStart(32, '0') && report.canvases.some(c => c.id === 'b')));
+  assert.deepEqual(controller.getOpenCanvases().map(c => c.id), ['b'], 'reconnect cannot resurrect the user-closed a');
+  client.stop(); await until(() => streams.size === 0);
 });

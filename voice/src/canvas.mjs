@@ -496,6 +496,7 @@ export class CanvasStore {
     this.canvases = new Map();
     this.listeners = new Set();
     this.stateListeners = new Set();
+    this.views = new Map();
     this.navigationSeq = 0;
     this.navigations = new Map();
     this.uiState = {
@@ -686,6 +687,59 @@ export class CanvasStore {
     return { ignored: false, ...(navigation ? { acknowledged: true } : {}), state: this.getUiState() };
   }
 
+  registerView() {
+    const viewId = randomBytes(16).toString('hex');
+    this.views.set(viewId, new Map());
+    return viewId;
+  }
+
+  unregisterView(viewId) {
+    this.views.delete(viewId);
+    this.retireClosedNavigations();
+  }
+
+  clearOpenCanvas(id) {
+    for (const open of this.views.values()) open.delete(id);
+  }
+
+  isCanvasOpen(id, htmlRevision) {
+    return [...this.views.values()].some(open => open.has(id) && open.get(id) === htmlRevision);
+  }
+
+  retireClosedNavigations() {
+    for (const [id, navigation] of this.navigations) {
+      if (!this.isCanvasOpen(id, navigation.htmlRevision)) this.navigations.delete(id);
+    }
+  }
+
+  /** @param {{ viewId?: any, canvases?: any }} [body] */
+  updateOpenCanvases(body = {}) {
+    this.checkStateRateLimit();
+    if (!body || typeof body !== 'object' || Array.isArray(body)
+        || Object.keys(body).some(key => key !== 'viewId' && key !== 'canvases')
+        || typeof body.viewId !== 'string' || !/^[a-f0-9]{32}$/.test(body.viewId)
+        || !Array.isArray(body.canvases) || body.canvases.length > MAX_OPEN_CANVASES) {
+      throw new CanvasError(400, 'Invalid open canvas report');
+    }
+    if (!this.views.has(body.viewId)) throw new CanvasError(409, 'Canvas view is disconnected');
+    const open = new Map(), seen = new Set();
+    for (const item of body.canvases) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)
+          || Object.keys(item).some(key => key !== 'id' && key !== 'htmlRevision')
+          || !Number.isSafeInteger(item.htmlRevision) || item.htmlRevision < 1) {
+        throw new CanvasError(400, 'Invalid open canvas metadata');
+      }
+      const id = validateCanvasId(item.id);
+      if (seen.has(id)) throw new CanvasError(400, 'Duplicate open canvas');
+      seen.add(id);
+      const record = this.canvases.get(id);
+      if (record && record.htmlRevision === item.htmlRevision) open.set(id, item.htmlRevision);
+    }
+    this.views.set(body.viewId, open);
+    this.retireClosedNavigations();
+    return { accepted: true };
+  }
+
   pruneNavigations() {
     const ts = this.now();
     for (const [id, navigation] of this.navigations) {
@@ -715,11 +769,14 @@ export class CanvasStore {
     }
     this.pruneExpired();
     const record = this.canvases.get(id);
-    if (!record) throw new CanvasError(404, 'Canvas not found');
+    if (!record) throw new CanvasError(404, 'Canvas not found. Re-render it in a connected desktop before navigating.');
     if (!record.manifest || record.manifestHtmlRevision !== record.htmlRevision) {
       throw new CanvasError(400, 'Canvas has no walkthrough manifest');
     }
     if (page > record.manifest.pages.length) throw new CanvasError(400, 'Canvas page out of range');
+    if (!this.isCanvasOpen(id, record.htmlRevision)) {
+      throw new CanvasError(409, 'Canvas is not open. Re-render it in a connected desktop before navigating.', { reason: 'not_open' });
+    }
     if (this.navigationSeq === Number.MAX_SAFE_INTEGER) throw new CanvasError(409, 'Canvas navigation sequence exhausted');
     const navigation = { id, htmlRevision: record.htmlRevision, page, navSeq: ++this.navigationSeq };
     this.persist();
@@ -736,7 +793,7 @@ export class CanvasStore {
       if (record.expiresAtMs <= ts) expired.push(id);
     }
     if (expired.length === 0) return expired;
-    for (const id of expired) { this.canvases.delete(id); this.navigations.delete(id); }
+    for (const id of expired) { this.canvases.delete(id); this.navigations.delete(id); this.clearOpenCanvas(id); }
     this.persist();
     if (this.uiState.activeCanvasId && expired.includes(this.uiState.activeCanvasId)) {
       this.clearUiState(ts);
@@ -824,6 +881,7 @@ export class CanvasStore {
         throw new CanvasError(409, 'Maximum pinned canvases reached');
       }
       this.canvases.delete(victim.id);
+      this.clearOpenCanvas(victim.id);
       this.navigations.delete(victim.id);
       evicted = victim.id;
     }
@@ -862,6 +920,7 @@ export class CanvasStore {
         };
 
     this.navigations.delete(validId);
+    this.clearOpenCanvas(validId);
     this.canvases.set(validId, record);
     this.persist();
     if (evicted && this.uiState.activeCanvasId === evicted) {
@@ -912,6 +971,7 @@ export class CanvasStore {
     const validId = validateCanvasId(id);
     this.pruneExpired();
     this.navigations.delete(validId);
+    this.clearOpenCanvas(validId);
     if (!this.canvases.delete(validId)) {
       throw new CanvasError(404, 'Canvas not found');
     }
@@ -980,6 +1040,12 @@ export function createCanvasHandler({
 }) {
   const actions = createCanvasActions({ store, sink: actionSink, now: store.now, emit: data => store.emit('action-status', data) });
   const streams = new Set();
+  const streamViews = new WeakMap();
+  function removeStream(res) {
+    streams.delete(res);
+    store.unregisterView(streamViews.get(res));
+    streamViews.delete(res);
+  }
   let heartbeatTimer = null;
 
   function ensureHeartbeat() {
@@ -987,10 +1053,10 @@ export function createCanvasHandler({
     heartbeatTimer = setInterval(() => {
       for (const res of [...streams]) {
         if (res.destroyed || res.writableEnded) {
-          streams.delete(res);
+          removeStream(res);
           continue;
         }
-        try { res.write(': ping\n\n'); } catch { streams.delete(res); }
+        try { res.write(': ping\n\n'); } catch { removeStream(res); }
       }
       if (streams.size === 0) stopHeartbeat();
     }, heartbeatMs);
@@ -1006,10 +1072,10 @@ export function createCanvasHandler({
   const unsubscribeStore = store.subscribe(({ event, data }) => {
     for (const res of [...streams]) {
       if (res.destroyed || res.writableEnded) {
-        streams.delete(res);
+        removeStream(res);
         continue;
       }
-      try { writeSse(res, event, data); } catch { streams.delete(res); }
+      try { writeSse(res, event, data); } catch { removeStream(res); }
     }
   });
 
@@ -1017,7 +1083,7 @@ export function createCanvasHandler({
     unsubscribeStore();
     stopHeartbeat();
     for (const res of [...streams]) {
-      streams.delete(res);
+      removeStream(res);
       try { if (!res.destroyed && !res.writableEnded) res.end(); } catch {}
     }
   }
@@ -1085,6 +1151,16 @@ export function createCanvasHandler({
         sendJson(res, 200, { ok: true, ...result });
         return true;
       }
+      if (pathname === '/api/canvas/open') {
+        if (req.method !== 'POST') {
+          req.resume();
+          sendJson(res, 405, { error: 'Method not allowed' }, { Allow: 'POST' });
+          return true;
+        }
+        const body = await readJsonBody(req, MAX_STATE_BODY_BYTES);
+        sendJson(res, 200, { ok: true, ...store.updateOpenCanvases(body) });
+        return true;
+      }
       if (pathname === '/api/canvas/state') {
         if (req.method !== 'POST') {
           req.resume();
@@ -1126,15 +1202,17 @@ export function createCanvasHandler({
         'X-Accel-Buffering': 'no',
       });
       res.flushHeaders?.();
+      const viewId = store.registerView();
+      streamViews.set(res, viewId);
       streams.add(res);
       ensureHeartbeat();
       const cleanup = () => {
-        streams.delete(res);
+        removeStream(res);
         if (streams.size === 0) stopHeartbeat();
       };
       res.once('close', cleanup);
       res.once('error', cleanup);
-      writeSse(res, 'snapshot', { canvases: store.list(), navigations: store.getPendingNavigations() });
+      writeSse(res, 'snapshot', { canvases: store.list(), navigations: store.getPendingNavigations(), viewId });
       return true;
     } catch (error) {
       if (res.destroyed || res.writableEnded) return true;
