@@ -43,7 +43,7 @@ const resource = service => ({ attributes: attributes({ 'service.name': service,
   'user.email': 'private@example.invalid', 'workspace.host_paths': '/tmp/PRIVATE_RESOURCE_PATH', 'vcs.revision': 'PRIVATE_REVISION' }) });
 const scope = name => ({ name, version: '2.1.336', attributes: attributes({ private_scope: 'PRIVATE_SCOPE' }) });
 const log = attrs => ({ timeUnixNano: '1700000000000000000', severityNumber: 9, severityText: 'INFO',
-  body: { stringValue: 'PRIVATE_LOG_BODY' }, attributes: attributes(attrs) });
+  body: { stringValue: 'Ordinary collector log.' }, attributes: attributes(attrs) });
 
 function fixturePayloads() {
   const voiceMetadata = { 'event.name': 'voice.transcript', 'voice.session_id': 'transcript_fixture', 'voice.turn.role': 'user' };
@@ -55,6 +55,13 @@ function fixturePayloads() {
       { resource: resource('claude-code'), scopeLogs: [{ scope: scope('console.voice'), logRecords: [log({ ...native, ...voiceMetadata })] }] },
       { resource: resource('example-service'), scopeLogs: [{ scope: scope('com.anthropic.claude_code'), logRecords: [log(native)] }] },
       { resource: resource('console-voice'), scopeLogs: [{ scope: scope('console.voice'), logRecords: [log({ ...native, tool_name_safe: 'Bash' }), { ...log(voiceMetadata), body: { stringValue: 'Synthetic safe voice words.' } }] }] },
+      { resource: resource('body-fixture'), scopeLogs: [{ scope: scope('example.logger'), logRecords: [
+        { ...log({ 'event.name': 'body.fixture' }), body: { stringValue: 'Plain collector message.' } },
+        { ...log({ 'event.name': 'body.fixture' }), body: { stringValue: 'Before sk-fakeSecret12345678 after' } },
+        { ...log({ 'event.name': 'body.fixture' }), body: { intValue: '42' } },
+        { ...log({ 'event.name': 'body.fixture' }), body: { stringValue: '界'.repeat(4000) } },
+        { ...log({ 'event.name': 'body.fixture' }), body: { stringValue: ' '.repeat(8180) + 'sk-fakeSecret12345678' } },
+      ] }] },
     ] },
     traces: { resourceSpans: [{ resource: resource('claude-code'), scopeSpans: [{ scope: scope('com.anthropic.claude_code'), spans: [{
       traceId: 'a'.repeat(32), spanId: 'b'.repeat(16), name: 'claude_code.tool', kind: 1,
@@ -120,7 +127,7 @@ test('pinned collector validates base/overlay and sanitizes native OTLP fixtures
   const nativeRows = logs.filter(group => fromAttributes(group.resource.attributes)['service.name'] === 'claude-code')
     .flatMap(group => group.scopeLogs.flatMap(scope => scope.logRecords));
   assert.equal(nativeRows.length, 7);
-  assert.ok(nativeRows.every(row => !row.body?.stringValue), 'Native transcript tags and spoofed scope must not retain bodies');
+  assert.ok(nativeRows.every(row => row.body.stringValue === 'Ordinary collector log.'), 'All native string bodies survive independently of scope or transcript tags');
   assert.deepEqual(nativeRows.map(row => fromAttributes(row.attributes).tool_name_safe), ['mcp_other', 'Read', 'other', 'other', 'other', 'mcp_other', 'mcp_other']);
   const expected = { 'claude.decision': 'allow', 'claude.decision_source': 'user', 'claude.compact_trigger': 'auto',
     'claude.effort': 'high', 'claude.speed': 'standard', 'claude.stop_reason': 'end_turn', 'claude.success': true,
@@ -132,6 +139,11 @@ test('pinned collector validates base/overlay and sanitizes native OTLP fixtures
   assert.equal(fromAttributes(voice.attributes).tool_name_safe, 'Bash');
   const voiceTranscript = logs.find(group => fromAttributes(group.resource.attributes)['service.name'] === 'console-voice').scopeLogs[0].logRecords[1];
   assert.equal(voiceTranscript.body.stringValue, 'Synthetic safe voice words.');
+  const bodyRows = logs.find(group => fromAttributes(group.resource.attributes)['service.name'] === 'body-fixture').scopeLogs[0].logRecords;
+  assert.deepEqual(bodyRows.map(row => row.body.stringValue), ['Plain collector message.', 'Before [redacted] after', '',
+    '界'.repeat(2730), ' '.repeat(8180) + '[redacted]']);
+  assert.ok(bodyRows.every(row => Buffer.byteLength(row.body.stringValue) <= 8192));
+  assert.ok(!wire.includes('sk-fakeSecret12345678'));
   const scopeFallback = logs.find(group => fromAttributes(group.resource.attributes)['service.name'] === 'example-service').scopeLogs[0].logRecords[0];
   assert.equal(fromAttributes(scopeFallback.attributes)['claude.decision'], 'allow');
   const metrics = allAttributes(output.metrics);

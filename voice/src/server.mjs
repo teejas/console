@@ -162,7 +162,7 @@ export function loadTailnetTlsCredentials(config, { now = Date.now } = {}) {
 export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketImpl = WebSocket,
   transport, bridgeSetTimer, bridgeClearTimer, hcExecFileImpl, deliverySetTimer, deliveryClearTimer, readTargetImpl, socketTransport, hookToken, canvasToken, canvasStore, todoitExecFileImpl, dashboardAssets = new DashboardAssets({ file: indexUrl }), watcherHeartbeatPath = process.env.ORCH_WATCH_HEARTBEAT_PATH, stateDir = config.stateDir, now = Date.now, closeTimeoutMs = 10_000,
   closeRetryMs = 10_000, statusRetentionMs = 30_000, serverHeartbeatMs = 60_000, hookIdleSettleMs, screenStabilityMs, readOrchestratorStatus, readManagedTerminalsImpl,
-  log = createJsonlLogger(config), telemetry = createTelemetry(), tailnetWhois, allowLoopbackTlsForTest = false }) {
+  telemetry = createTelemetry(), log = createJsonlLogger(config, { telemetry }), tailnetWhois, allowLoopbackTlsForTest = false }) {
   if (config.host !== '127.0.0.1') throw new Error('Server must bind to 127.0.0.1');
   if (config.tailnetTls?.enabled && !isTailscaleIpv4(config.tailnetTls.bindHost)
       && !(allowLoopbackTlsForTest && config.tailnetTls.bindHost === '127.0.0.1')) {
@@ -1134,9 +1134,12 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
 }
 
 /** @param {{ config?: any, apiKey?: string, log?: (entry: any) => void, createServer?: typeof createAppServer, exit?: ((code?: number) => void) | null, telemetry?: ReturnType<typeof createTelemetry> | null }} [options] */
-export function main({ config = loadConfig(), apiKey = loadApiKey(config.keyPath), log = createJsonlLogger(config), createServer = createAppServer, exit = null, telemetry = null } = {}) {
+export function main({ config = loadConfig(), apiKey = loadApiKey(config.keyPath), log, createServer = createAppServer, exit = null, telemetry = null } = {}) {
   const dropEvent = 'telemetry.dropped';
-  const resolvedTelemetry = telemetry ?? createTelemetry({
+  /** @type {ReturnType<typeof createTelemetry> | undefined} */
+  let resolvedTelemetry;
+  log ??= createJsonlLogger(config, { telemetry: { log: (name, attrs, context) => resolvedTelemetry?.log(name, attrs, context) } });
+  resolvedTelemetry = telemetry ?? createTelemetry({
     onDrop: drop => log({ ts: new Date().toISOString(), event: dropEvent, ...drop }),
   });
   const server = createServer({ config, apiKey, log, telemetry: resolvedTelemetry });

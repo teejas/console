@@ -2,7 +2,11 @@ import { closeSync, constants, fchmodSync, fstatSync, openSync, writeFileSync } 
 import path from 'node:path';
 import { ensureStateDirectory } from './private-state.mjs';
 
-export function createJsonlLogger(config, { output = process.stdout } = {}) {
+/**
+ * @param {{ stateDir: string, logPath: string }} config
+ * @param {{ output?: { write(text: string): unknown }, telemetry?: { log(name: string, attrs?: Record<string, any>, context?: { body?: string, traceparent?: string }): unknown } | null }} [options]
+ */
+export function createJsonlLogger(config, { output = process.stdout, telemetry = null } = {}) {
   const directory = path.resolve(config.stateDir), file = path.resolve(config.logPath);
   if (path.dirname(file) !== directory) throw new Error('Voice log must be in the state directory');
   ensureStateDirectory(directory);
@@ -20,5 +24,13 @@ export function createJsonlLogger(config, { output = process.stdout } = {}) {
   return entry => {
     const line = `${JSON.stringify(entry)}\n`;
     append(line); output.write(line);
+    // Separate JSONL copies from named lifecycle events to preserve event counts.
+    // Exporter drop diagnostics must not feed back into the exporter itself.
+    if (entry?.event !== 'telemetry.dropped') {
+      try {
+        telemetry?.log('server.log', entry, { body: typeof entry?.message === 'string' ? entry.message : line.slice(0, -1),
+          traceparent: entry?.traceparent });
+      } catch { /* OTLP must not interrupt local logging or server operation. */ }
+    }
   };
 }

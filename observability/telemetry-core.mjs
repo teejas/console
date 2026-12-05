@@ -451,7 +451,7 @@ function buildTelemetry({
           || typeof attrs?.['voice.session_id'] !== 'string' || !attributes['voice.session_id']
           || !attributes['voice.turn.role'])) return false;
       logger.emit({
-        body: transcript ? transcriptBody(context.body) : '',
+        body: transcript ? transcriptBody(context.body) : (typeof context?.body === 'string' ? context.body : ''),
         attributes,
         context: logCtx,
       });

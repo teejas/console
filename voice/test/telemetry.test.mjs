@@ -534,7 +534,7 @@ test('accepted user and assistant transcripts use the existing OTLP path with bo
   assert.ok(!JSON.stringify(localLogs).includes('blue square'));
 });
 
-test('transcript bodies redact before capping bytes; other bodies and invalid transcript metadata remain empty', async t => {
+test('transcripts redact before capping bytes; other strings export and invalid transcript metadata is rejected', async t => {
   const records = [];
   const endpoint = await sink(t, (req, res) => readJsonBody(req, payload => {
     if (req.url === '/v1/logs') for (const r of payload.resourceLogs ?? []) for (const s of r.scopeLogs ?? []) records.push(...s.logRecords);
@@ -552,18 +552,21 @@ test('transcript bodies redact before capping bytes; other bodies and invalid tr
   assert.equal(telemetry.log('voice.transcript', attrs, { body: ' '.repeat(8191) + '界' }), true);
   assert.equal(telemetry.log('voice.transcript', attrs, { body: ' '.repeat(8180) + tokens[1] }), true);
   assert.equal(telemetry.log('session.close', {}, { body: secretBody }), true);
+  for (const body of [null, 42, {}]) assert.equal(telemetry.log('session.close', {}, { body }), true);
   assert.equal(telemetry.log('voice.transcript', null, { body: 'Synthetic.' }), false);
   for (const patch of [{ 'voice.session_id': '' }, { 'voice.session_id': true }, { 'voice.session_id': 'invalid session' },
     { 'voice.turn.role': 'tool' }, { 'voice.turn.role': false }]) assert.equal(telemetry.log('voice.transcript', { ...attrs, ...patch }, { body: 'Synthetic.' }), false);
   for (const body of [null, 42, {}, '', '   ']) assert.equal(telemetry.log('voice.transcript', attrs, { body }), false);
   await telemetry.flush();
-  assert.equal(records.length, 5);
+  assert.equal(records.length, 8);
   const bodies = records.map(r => r.body.stringValue);
   for (const token of tokens) assert.ok(!bodies[0].includes(token));
   assert.ok(!bodies[0].includes('eyJmYWtl') && !bodies[0].includes('c2lnbmF0dXJl'));
   assert.match(bodies[0], /Synthetic before/); assert.match(bodies[0], /synthetic after/);
   assert.equal(bodies[1], '界'.repeat(2730)); assert.equal(bodies[2], ' '.repeat(8191));
-  assert.equal(bodies[3], ' '.repeat(8180) + '[redacted]'); assert.equal(bodies[4], '');
+  assert.equal(bodies[3], ' '.repeat(8180) + '[redacted]');
+  // Ordinary SDK bodies pass through; the collector redacts and caps every body.
+  assert.equal(bodies[4], secretBody); assert.deepEqual(bodies.slice(5), ['', '', '']);
   assert.ok(bodies.every(body => Buffer.byteLength(body) <= TRANSCRIPT_BODY_MAX_BYTES));
   assert.ok(!JSON.stringify(records).includes('must-never-be-an-attribute'));
 });

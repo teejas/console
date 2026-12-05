@@ -1909,6 +1909,18 @@
         "type": "log",
         "name": "watcher.stale"
       }
+    },
+    {
+      "id": "voice.log.jsonl",
+      "component": "voice.logging",
+      "kind": "log",
+      "source": "voice/src/log.mjs",
+      "status": "covered",
+      "scenario": "voice-jsonl-log",
+      "signal": {
+        "type": "log",
+        "name": "server.log"
+      }
     }
   ]
 }

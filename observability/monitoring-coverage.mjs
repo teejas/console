@@ -2,6 +2,7 @@
 // observability/instrumentation.json, and prove every `covered` entry emits through an
 // in-memory OTLP/HTTP receiver. Offline: loopback only, no collector or live service.
 import net from 'node:net';
+import { createJsonlLogger } from '../voice/src/log.mjs';
 import { ORCH_SIGNALS } from '../orch-telemetry/src/telemetry.mjs';
 import { orchLifecycleScenario, orchFaultScenario, watcherStaleScenario } from './orch-scenarios.mjs';
 import { chmodSync } from 'node:fs';
@@ -230,6 +231,7 @@ export function enumerateAll({ executor = enumerateExecutor(), sources = {} } = 
     return list;
   };
   for (const point of enumerateOrchTelemetry(sources)) add(point.id, point.component, point.kind, point.source);
+  if (src('voice/src/log.mjs').includes("log('server.log'")) add('voice.log.jsonl', 'voice.logging', 'log', 'voice/src/log.mjs');
   if (src('voice/src/orch-watch.mjs').includes("log('watcher.stale'")) add('voice.watcher.stale', 'voice.watcher', 'log', 'voice/src/orch-watch.mjs');
   for (const r of group(enumerateVoiceRoutes(src('voice/src/server.mjs'), src('voice/src/canvas.mjs')), 'voice HTTP routes')) {
     add(`voice.http.${r.method} ${r.route}`, 'voice.http', 'route',
@@ -832,6 +834,12 @@ async function serverCrashScenario(env) {
 // Each scenario drives real code with the given environment.
 /** @type {Record<string, (env: NodeJS.ProcessEnv) => void | (() => void | Promise<void>) | Promise<void | (() => void | Promise<void>)>>} */
 export const scenarios = {
+  'voice-jsonl-log': async env => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'monitoring-jsonl-')), telemetry = createTelemetry({ env });
+    const logger = createJsonlLogger({ stateDir: dir, logPath: path.join(dir, 'server.jsonl') }, { telemetry, output: { write() {} } });
+    logger({ event: 'server.ready', message: 'Synthetic server message.' }); await telemetry.flush();
+    return async () => { await telemetry.close(); rmSync(dir, { recursive: true, force: true }); };
+  },
   'orch-lifecycle': async env => (await orchLifecycleScenario(env)).cleanup,
   'orch-faults': env => orchFaultScenario(env),
   'watcher-stale': env => watcherStaleScenario(env),

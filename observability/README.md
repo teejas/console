@@ -506,15 +506,14 @@ sensitive values (including `xoxb-...`, 40-char AWS-secret shapes, `sk-...`, and
 free text) on every covered surface — scope attributes/names, log body/event_name,
 span name/status/links/events, metric name/description/metadata/exemplars, and
 allowlisted/disallowed attributes — and confirm credentials never survive into
-OpenObserve. Safe text should survive only in tagged voice transcript bodies.
+OpenObserve. Safe text should survive in every string log body.
 After live wiring, check a fake request by correlation ID in Logs, follow its
-trace in Traces, and verify that secret/content attributes and non-transcript
-log bodies never survive; transcript bodies must retain safe speech text with
-secrets redacted and the byte cap enforced. Then export the configured dashboards/alerts from the UI as a
+trace in Traces, and verify that secret/content attributes never survive; log
+bodies must retain ordinary text with secrets redacted and the byte cap enforced. Then export the configured dashboards/alerts from the UI as a
 deployment-specific backup. Imports and alerts have not been activated by this
 milestone.
 
-## Local transcript log bodies
+## Local log bodies
 
 Accepted `session.input_transcript.delta` and `session.output_transcript.delta`
 events now emit `voice.transcript` through the existing voice telemetry logger.
@@ -524,10 +523,16 @@ future-dated, duplicate, empty, and post-close events are not exported. The sour
 is the spoken transcript, including ordinary assistant speech and question answers,
 rather than unspoken orchestrator reply text. Upstream speech can arrive in deltas,
 so one utterance may span multiple records; filter by session and role to read it.
-The source private JSONL logger still receives metadata only. The collector also
-requires service `console-voice` and instrumentation scope `console.voice`;
-other producers cannot retain bodies
-by setting the transcript tag and metadata alone.
+Transcript text is never written to the private JSONL log.
+String bodies from every producer are retained independently of service, scope,
+event name, or transcript metadata. Non-string bodies are blanked.
+
+The server's JSONL logger reuses the existing SDK and exports each entry as
+`server.log`: `message` when it is a string, otherwise the serialized JSON entry.
+This separate event keeps existing named lifecycle event counts unchanged, and
+attributes still pass through the same voice allowlist. File/stdout output stays
+unchanged if OTLP fails. SDK drop diagnostics remain local to avoid feeding
+export failures back into the exporter.
 
 **Split-secret limit:** redaction runs separately on each accepted delta. A secret
 whose pattern spans adjacent records can escape both producer and collector
@@ -536,15 +541,17 @@ not buffer or join turns: the current log path has no reliable turn-completion
 signal. Do not treat regex redaction as a guarantee that transcript bodies contain
 no secrets.
 
-The producer redacts secrets before enqueuing the OTLP log and truncates to at most
-8,192 UTF-8 bytes. The collector repeats body redaction independently using the
+The voice transcript producer redacts secrets before enqueuing the OTLP log and
+truncates to at most 8,192 UTF-8 bytes. Ordinary SDK string bodies pass through to
+the local collector. The collector redacts every string body independently using the
 same regex set as `blocked_values`: Bearer tokens, `sk-`, GitHub tokens, Slack tokens,
 AWS access-key IDs and 40-character base64-shaped secrets, and JWTs. JWTs are scrubbed
 before their components can match a base64-secret rule, and a second base64 pass
 catches adjacent secrets that share a delimiter. Redaction runs before truncation,
 including when a secret crosses the byte limit. Collector `Substring(..., true)`
 keeps the cap UTF-8 safe in the pinned [0.166.0 implementation](https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/v0.166.0/pkg/ottl/ottlfuncs/func_substring.go).
-Every non-transcript or malformed transcript body is blanked. The attribute
+The voice wrapper still rejects malformed transcript metadata. The collector
+accepts ordinary strings without requiring that metadata, and its attribute
 allowlist still excludes free text.
 
 Storage is local: the producer permits only a loopback OTLP endpoint; the collector
@@ -643,26 +650,23 @@ job producers, session heartbeats and agent configuration remain separate work.
 
 ## Orchestrator producer profiles and native Claude Code
 
-`safe-attributes.mjs` separates the unchanged 52-key voice profile from the new
+`safe-attributes.mjs` defines the 69-key voice profile,
 38-key watcher profile and 31-key Claude Code profile. The watcher additionally permits opaque `tool_use_id` for denied-tool joins;
 it was already in the collector union and remains forbidden on metrics.
-The 17 common keys include
+The 20 common keys include
 `failure.count` and `orch.session_id` in both voice and watcher profiles. Collector
-redaction allows exactly their deduplicated union (103 keys). It still rejects
+redaction allows exactly their deduplicated union (117 keys). It still rejects
 bare `type`, `source`, `outcome`, `decision`, `trigger`, and `tool_name`, as well as
 content, host identity, paths, user email, and repository identity keys.
 
 The voice entrypoint imports the exported `createVoiceTelemetryForWrapper`
 factory, which clamps voice options and carries a module-private symbol. The
-symbol is never exported or accepted as a generic caller option. Direct core
-calls cannot claim transcript bodies even with canonical keys and voice names.
-Explicitly importing the voice API remains the accepted producer boundary.
+symbol is never exported or accepted as a generic caller option. It identifies
+the voice transcript path's metadata validation and producer-side redaction/cap.
 The voice entrypoint forcibly uses its voice profile, service, and scope even if
-a caller supplies different options. Only the private voice-wrapper capability with canonical `VOICE_SAFE_ATTRIBUTE_KEYS`
-and service `console-voice` can emit redacted, bounded `voice.transcript` bodies; choosing `scopeName` does not
-grant that exception. The core defaults to common metadata only; selecting both
-voice names without an explicit voice profile still keeps the body blank.
-Custom, watcher, and native producers keep blank bodies.
+a caller supplies different options. The core defaults to the common metadata
+allowlist. All producers may export string bodies; collector secret redaction and
+the 8 KiB cap apply to every body independently of the attribute profile.
 The shared SDK accepts only keys in the voice/watcher producer profiles; native
 Claude-specific keys are collector-only. Other producers can import the shared core:
 

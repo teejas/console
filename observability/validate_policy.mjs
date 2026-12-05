@@ -195,7 +195,7 @@ test('transform/sanitize_surfaces covers scope attributes, log bodies, span link
   for (const group of [logs, traces, metrics]) {
     assert.ok(group.scope.includes('set(scope.attributes, nil)'));
   }
-  assert.ok(logs.log.some(s => s.startsWith('set(log.body, "") where ')));
+  assert.ok(logs.log.includes('set(log.body, "") where not IsString(log.body)'));
   assert.ok(!logs.log.includes('set(log.body, "")'));
   assert.ok(traces.span.includes('set(span.links, nil)'));
   assert.ok(traces.span.includes('set(span.status.message, "")'));
@@ -247,9 +247,9 @@ test('transform/sanitize_surfaces covers scope attributes, log bodies, span link
 });
 
 
-test('only voice transcript strings keep bodies, with all secret rules before an 8 KiB UTF-8-safe cap', () => {
+test('all string log bodies survive with secret redaction before an 8 KiB UTF-8-safe cap', () => {
   const statements = base.processors['transform/sanitize_surfaces'].log_statements.find(g => g.context === 'log' && g.statements.some(s => s.includes('log.body'))).statements;
-  const blank = 'set(log.body, "") where resource.attributes["service.name"] != "console-voice" or scope.name != "console.voice" or log.attributes["event.name"] != "voice.transcript" or not IsString(log.body) or not IsString(log.attributes["voice.session_id"]) or (log.attributes["voice.turn.role"] != "user" and log.attributes["voice.turn.role"] != "assistant")';
+  const blank = 'set(log.body, "") where not IsString(log.body)';
   const cap = `set(log.body, Substring(log.body, 0, ${TRANSCRIPT_BODY_MAX_BYTES}, true)) where Len(log.body) > ${TRANSCRIPT_BODY_MAX_BYTES}`;
   const bodyStatements = statements.filter(s => s.includes('log.body'));
   assert.equal(bodyStatements[0], blank);
@@ -261,13 +261,11 @@ test('only voice transcript strings keep bodies, with all secret rules before an
   });
   assert.deepEqual(replacements, [7, 0, 1, 2, 3, 4, 5, 6, 6].map(i => ({ source: SECRET_TOKEN_PATTERNS[i], replacement: i === 6 ? ' [redacted] ' : '[redacted]' })));
   assert.equal(TRANSCRIPT_BODY_MAX_BYTES, 8192);
-  const attrs = { 'event.name': 'voice.transcript', 'voice.session_id': 'live_fixture', 'voice.turn.role': 'user' };
   // Offline model of these exact guarded OTTL statements; regexes are loaded
   // from YAML, and Substring's pinned implementation slices bytes safely.
-  /** @param {any} body @param {Record<string, any>} [attributes] @param {any} [scope] */
-  function apply(body, attributes = attrs, scope = 'console.voice', service = 'console-voice') {
-    if (service !== 'console-voice' || scope !== 'console.voice' || attributes['event.name'] !== 'voice.transcript' || typeof body !== 'string'
-        || typeof attributes['voice.session_id'] !== 'string' || !['user', 'assistant'].includes(attributes['voice.turn.role'])) body = '';
+  /** @param {any} body */
+  function apply(body) {
+    if (typeof body !== 'string') body = '';
     for (const { source, replacement } of replacements) {
       const regex = compileRe2(source);
       assert.ok(regex instanceof RegExp);
@@ -281,11 +279,6 @@ test('only voice transcript strings keep bodies, with all secret rules before an
   }
   const plain = 'Synthetic words: the blue square is ready. 界';
   assert.equal(apply(plain), plain);
-  assert.equal(apply(plain, attrs, 'console.voice', 'claude-code'), '');
-  for (const scope of ['foreign.scope', 'com.anthropic.claude_code', '', null]) assert.equal(apply(plain, attrs, scope), '');
-  assert.equal(apply(plain, { ...attrs, 'voice.turn.role': 'assistant' }), plain);
-  for (const attributes of [{}, { ...attrs, 'event.name': 'session.close' }, { ...attrs, 'voice.turn.role': 'tool' },
-    { ...attrs, 'voice.session_id': null }]) assert.equal(apply(plain, attributes), '');
   for (const value of [null, { nested: plain }, [plain], 42]) assert.equal(apply(value), '');
   const tokens = ['Bearer fake-token', 'sk-fakeSecret12345678', 'ghr_FAKESECRET123456',
     'github_pat_FAKESECRET123456', 'xoxs-1234567890-FAKESECRET', 'AKIA' + 'A'.repeat(16),

@@ -67,8 +67,8 @@ processors:
           - 'set(scope.version, "") where scope.version != "" and (not IsMatch(scope.version, "^[a-zA-Z0-9_.-]{1,64}$") or (IsMatch(scope.version, "(?i:bearer\\s+|sk-[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9]{8,}|github_pat_[a-z0-9_]{8,}|xox[abprs]-[a-z0-9-]{8,})|(?:AKIA|ASIA)[A-Z0-9]{16}|eyJ[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+|(?:^|[^A-Za-z0-9/+])(?:[A-Za-z0-9/+]{40}|[A-Za-z0-9/+]{39}=|[A-Za-z0-9/+]{38}==)(?:$|[^A-Za-z0-9/+=])") and not IsMatch(scope.version, "^[0-9a-f]{40}$")))'
       - context: log
         statements:
-          # Only explicitly tagged voice transcript strings retain a body.
-          - 'set(log.body, "") where resource.attributes["service.name"] != "console-voice" or scope.name != "console.voice" or log.attributes["event.name"] != "voice.transcript" or not IsString(log.body) or not IsString(log.attributes["voice.session_id"]) or (log.attributes["voice.turn.role"] != "user" and log.attributes["voice.turn.role"] != "assistant")'
+          # Keep string bodies from every producer; redact secrets and cap below.
+          - 'set(log.body, "") where not IsString(log.body)'
           # Same secret regex set as blocked_values; JWT first, then a second
           # base64 pass for adjacent tokens sharing a boundary delimiter.
           - 'replace_pattern(log.body, "eyJ[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+", "[redacted]")'

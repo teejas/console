@@ -103,9 +103,9 @@ test('shared core refuses arbitrary content allowlists and invalid service profi
 });
 
 
-test('transcript bodies require the canonical voice profile rather than a caller-selected voice scope', async t => {
+test('all producer profiles export string bodies without widening attribute profiles', async t => {
   const sink = await receiver(t), env = { OTEL_EXPORTER_OTLP_ENDPOINT: sink.endpoint };
-  const metadata = { 'voice.session_id': 'profile_fixture', 'voice.turn.role': 'user' };
+  const metadata = { 'voice.session_id': 'profile_fixture', 'voice.turn.role': 'user', prompt: 'PRIVATE_ATTRIBUTE' };
   const profiles = [VOICE_SAFE_ATTRIBUTE_KEYS, ORCH_SAFE_ATTRIBUTE_KEYS, [...VOICE_SAFE_ATTRIBUTE_KEYS], [...new Set([...VOICE_SAFE_ATTRIBUTE_KEYS, ...ORCH_SAFE_ATTRIBUTE_KEYS])]];
   for (const allowedKeys of profiles) {
     const telemetry = createTelemetry({ env, serviceName: 'console-voice', scopeName: 'console.voice', allowedKeys });
@@ -123,8 +123,9 @@ test('transcript bodies require the canonical voice profile rather than a caller
   const records = sink.received.filter(item => item.url === '/v1/logs').flatMap(item => item.body.resourceLogs)
     .flatMap(group => group.scopeLogs).flatMap(group => group.logRecords);
   assert.equal(records.length, 8);
-  assert.deepEqual(records.map(record => record.body.stringValue), ['', '', '', '', '', '', '', 'Synthetic approved voice words.']);
-  assert.ok(!JSON.stringify(sink.received).includes('PRIVATE_'));
+  assert.deepEqual(records.map(record => record.body.stringValue), [...Array(4).fill('PRIVATE_NONVOICE_BODY'),
+    'PRIVATE_NATIVE_BODY', 'PRIVATE_DEFAULT_PROFILE_BODY', 'PRIVATE_FORGED_CAPABILITY', 'Synthetic approved voice words.']);
+  assert.ok(!JSON.stringify(sink.received).includes('PRIVATE_ATTRIBUTE'));
 });
 
 test('new voice allowlist attributes enforce enums, booleans, integer bounds, and target privacy', () => {
