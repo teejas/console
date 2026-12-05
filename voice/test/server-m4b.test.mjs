@@ -88,6 +88,19 @@ async function mockSideband(bus, { autoStart = true, autoClose = true } = {}) {
     close: () => new Promise(resolve => { for (const socket of sockets) socket.destroy(); server.close(resolve); }) };
 }
 
+// Child CLI servers must not discover the coordinator or its live workers.
+function mockHcForCli(stateDir) {
+  const file = path.join(stateDir, 'mock-hc');
+  writeFileSync(file, `#!/bin/sh
+case "$1" in
+  get) printf '%s' '{"address":"fake-orch","state":"live","status":{"app":"claude-code","state":"idle"}}' ;;
+  ls) printf '%s' '{"terminals":[]}' ;;
+  *) exit 97 ;;
+esac
+`, { mode: 0o700 });
+  return file;
+}
+
 async function fixture(t, options = {}) {
   const stateDir = mkdtempSync(path.join(os.tmpdir(), 'voice-server-m4b-'));
   writeFileSync(path.join(stateDir, 'hook-token'), hookToken, { mode: 0o600 });
@@ -290,7 +303,8 @@ for (const signal of ['SIGINT', 'SIGTERM']) test(`CLI ${signal} closes the activ
       transport: { type: 'webrtc', sdp: 'v=0-fake-answer' } }), { status: 201 });\n`, { mode: 0o600 });
   const child = spawn(process.execPath, ['--import', bootstrap, new URL('../src/server.mjs', import.meta.url).pathname], {
     env: { ...process.env, HOST: '127.0.0.1', PORT: '0', VOICE_MODE: 'client', OPENAI_KEY_FILE: keyPath,
-      VOICE_STATE_DIR: f.stateDir, VOICE_TEST_WS_ORIGIN: f.upstream.origin }, stdio: ['ignore', 'pipe', 'pipe'],
+      VOICE_STATE_DIR: f.stateDir, VOICE_TEST_WS_ORIGIN: f.upstream.origin,
+      VOICE_HC_BIN: mockHcForCli(f.stateDir), ORCH_WATCH_HEARTBEAT_PATH: '' }, stdio: ['ignore', 'pipe', 'pipe'],
   });
   t.after(() => { if (child.exitCode === null && !child.signalCode) child.kill('SIGKILL'); });
   let output = '', buffered = '', port;
@@ -1098,6 +1112,8 @@ async function spawnServerForSigterm(t, otlpEndpoint) {
       VOICE_MODE: 'client',
       OPENAI_KEY_FILE: keyPath,
       VOICE_STATE_DIR: stateDir,
+      VOICE_HC_BIN: mockHcForCli(stateDir),
+      ORCH_WATCH_HEARTBEAT_PATH: '',
       VOICE_SETTINGS_PATH: path.join(stateDir, 'settings.json'),
       OTEL_EXPORTER_OTLP_ENDPOINT: otlpEndpoint,
     },
