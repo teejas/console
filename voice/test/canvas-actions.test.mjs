@@ -406,6 +406,34 @@ test('typed chess.move schema, capability opt-in, and atomic single_pending lock
   // HTML replacement without interactions clears capabilities and invalidates locks
   const replaced = store.render({ id: 'chess', html: '<p>Replaced</p>' }).canvas;
   assert.equal(replaced.interactions, null);
+
+  // Regression (B1): single_pending lock is per canvas instance, so varying frame-supplied gameIds cannot bypass it when data omits gameId
+  for (const initialData of [{ turn: 'w', playerSide: 'w' }, null]) {
+    const noGameIdCanvas = store.render({
+      id: 'chess-no-gid',
+      html: '<p>Board</p>',
+      data: initialData,
+      interactions: { enabled: true, allowedTypes: ['chess.move'], mode: 'single_pending' },
+    }).canvas;
+    const beforeCount = enqueued.length;
+    const baseRev = noGameIdCanvas.dataRevision;
+    const moveA = {
+      v: 1, type: 'chess.move', instanceId: noGameIdCanvas.instanceId, eventId: randomUUID(),
+      gameId: 'gA', ply: 0, baseDataRevision: baseRev, from: 'e2', to: 'e4', promotion: null,
+    };
+    const moveB = {
+      v: 1, type: 'chess.move', instanceId: noGameIdCanvas.instanceId, eventId: randomUUID(),
+      gameId: 'gB', ply: 0, baseDataRevision: baseRev, from: 'd2', to: 'd4', promotion: null,
+    };
+    const firstRes = await actions.submit('chess-no-gid', body({ htmlRevision: noGameIdCanvas.htmlRevision, payload: moveA }));
+    assert.equal(firstRes.status, 'queued');
+    await assert.rejects(
+      actions.submit('chess-no-gid', body({ htmlRevision: noGameIdCanvas.htmlRevision, payload: moveB })),
+      err => err.status === 409 && err.reason === 'move_pending',
+    );
+    assert.equal(enqueued.length, beforeCount + 1, 'second move with fabricated gameId must not reach spool');
+    store.close({ id: 'chess-no-gid' });
+  }
 });
 
 test('watcher spool adapter builds valid untrusted canvas_action envelopes with private bearer auth and never touches VoiceInbox', async t => {

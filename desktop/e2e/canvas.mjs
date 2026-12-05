@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -311,31 +311,63 @@ try {
   await application.close();
   application = null;
 
-  // PR 4 (Headless Chromium): sandboxed malicious fixture cannot use network, popup, nested frame, or parent DOM; forged sibling frame rejected
+  // PR 4 (Headless Chromium): sandboxed malicious fixture cannot use network, popup, nested frame, or parent DOM;
+  // forged sibling frame is rejected by the real desktop/src/canvas-host.js
+  const realHostHtml = readFileSync(new URL('../src/canvas-host.html', import.meta.url), 'utf8');
+  const realHostCss = readFileSync(new URL('../src/canvas-host.css', import.meta.url), 'utf8');
+  const realHostJs = readFileSync(new URL('../src/canvas-host.js', import.meta.url), 'utf8');
   let leakHits = 0, popupHits = 0, nestedHits = 0;
   sandboxServer = http.createServer((req, res) => {
     const pathname = new URL(req.url, 'http://127.0.0.1').pathname;
     if (pathname === '/leak') { leakHits++; res.writeHead(200); res.end('leaked'); return; }
     if (pathname === '/popup') { popupHits++; res.writeHead(200); res.end('popup'); return; }
     if (pathname === '/nested') { nestedHits++; res.writeHead(200); res.end('nested'); return; }
+    if (pathname === '/canvas-host.css') { res.writeHead(200, { 'Content-Type': 'text/css; charset=utf-8' }); res.end(realHostCss); return; }
+    if (pathname === '/canvas-host.js') { res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8' }); res.end(realHostJs); return; }
+    if (pathname === '/real-host') {
+      const bridgeScript = `<script>
+        window.__realHostSubmitted = [];
+        window.__siblingMessagesSeen = 0;
+        window.addEventListener('message', function (ev) {
+          if (ev.data && ev.data.type === 'canvas:interaction') window.__siblingMessagesSeen += 1;
+        });
+        window.consoleCanvasHost = {
+          onCanvasUpdate: function () { return function () {}; },
+          getSnapshot: function () {
+            return Promise.resolve({
+              type: 'snapshot', hostRole: 'attached',
+              canvases: [{
+                id: 'chess', instanceId: '00000000-0000-4000-8000-000000000001', revision: 2, title: 'Chess',
+                pinned: false, htmlRevision: 1, dataRevision: 1, data: { gameId: 'g', ply: 0 },
+                interactions: { enabled: true, allowedTypes: ['chess.move'], mode: 'single_pending' },
+              }],
+              detached: [], activeId: 'chess', collapsed: false,
+              panelWidth: 531, windowWidth: 1100, fullScreen: false, dragging: false,
+            });
+          },
+          setCollapsed: function () {}, togglePin: function () {}, closeCanvas: function () {},
+          setPanelWidth: function () {}, reportState: function () {},
+          submitInteraction: function (ev) {
+            window.__realHostSubmitted.push(ev);
+            return Promise.resolve({ ok: true, status: 'queued' });
+          },
+        };
+      </script>`;
+      const injected = realHostHtml.replace('<script src="canvas-host.js" defer></script>', `${bridgeScript}<script src="/canvas-host.js" defer></script>`);
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(injected);
+      return;
+    }
     if (pathname === '/host') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(`<!doctype html><html><head><title>TrustedHost</title></head><body>
         <iframe id="mounted" sandbox="allow-scripts" src="/malicious"></iframe>
-        <iframe id="sibling" sandbox="allow-scripts" src="/sibling"></iframe>
         <script>
-          window.__sandboxResults = { accepted: 0, rejectedSibling: 0, probe: null };
+          window.__sandboxResults = { probe: null };
           window.addEventListener('message', function (ev) {
-            var mountedWin = document.getElementById('mounted').contentWindow;
-            if (ev.source !== mountedWin) {
-              window.__sandboxResults.rejectedSibling += 1;
-              return;
-            }
-            if (ev.data && ev.data.type === 'probe-done') {
+            if (ev.source === document.getElementById('mounted').contentWindow && ev.data && ev.data.type === 'probe-done') {
               window.__sandboxResults.probe = ev.data;
-              return;
             }
-            window.__sandboxResults.accepted += 1;
           });
         </script>
       </body></html>`);
@@ -382,7 +414,7 @@ try {
   }
   const page = await browser.newPage();
   await page.goto(`http://127.0.0.1:${sandboxPort}/host`, { waitUntil: 'load' });
-  await until(() => page.evaluate(() => Boolean(window.__sandboxResults.probe) && window.__sandboxResults.rejectedSibling >= 1), 'headless chromium sandbox probes');
+  await until(() => page.evaluate(() => Boolean(window.__sandboxResults.probe)), 'headless chromium sandbox probes');
   const results = await page.evaluate(() => window.__sandboxResults);
   assert.equal(results.probe.fetchBlocked, true, 'CSP blocks fetch in sandboxed frame');
   assert.equal(results.probe.popupBlocked, true, 'sandbox blocks window.open popup');
@@ -390,8 +422,20 @@ try {
   assert.equal(leakHits, 0, 'no network request escaped frame');
   assert.equal(popupHits, 0, 'no popup request escaped frame');
   assert.equal(nestedHits, 0, 'frame-src none blocked nested iframe');
-  assert.equal(results.accepted, 0, 'forged sibling frame message was not accepted');
-  assert.ok(results.rejectedSibling >= 1, 'forged sibling frame message was rejected');
+
+  // Verify real desktop/src/canvas-host.js rejects forged sibling-frame canvas:interaction messages
+  const realHostPage = await browser.newPage();
+  await realHostPage.goto(`http://127.0.0.1:${sandboxPort}/real-host`, { waitUntil: 'load' });
+  await realHostPage.locator('#stage iframe').waitFor({ state: 'attached' });
+  await realHostPage.evaluate(() => {
+    const sibling = document.createElement('iframe');
+    sibling.id = 'forgedSibling';
+    sibling.setAttribute('sandbox', 'allow-scripts');
+    sibling.src = '/sibling';
+    document.body.appendChild(sibling);
+  });
+  await until(() => realHostPage.evaluate(() => window.__siblingMessagesSeen >= 1), 'sibling frame posted forged interaction to real canvas-host.js');
+  assert.deepEqual(await realHostPage.evaluate(() => window.__realHostSubmitted), [], 'real canvas-host.js rejected forged sibling-frame message');
   assert.equal(typeof CANVAS_HOST_CSP, 'string');
 
   console.log('PASS: PR 1-4 Electron (on-demand, detach/return, native lifecycle, chess->spool) + Headless Chromium sandbox/sibling-forgery');

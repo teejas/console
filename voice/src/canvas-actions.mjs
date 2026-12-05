@@ -243,17 +243,15 @@ export function createCanvasActions({ store, sink, emit, now = Date.now }) {
     }
     if (event === 'set-data' && data?.id) {
       const payload = data.data && typeof data.data === 'object' && !Array.isArray(data.data) ? data.data : null;
-      const prefix = `${data.id}:${data.instanceId ?? ''}:`;
-      for (const [key, entry] of [...pendingGames.entries()]) {
-        if (!key.startsWith(prefix)) continue;
-        if (!payload) continue;
-        const resolved = payload.lastEventId === entry.eventId
-          || payload.appliedActionId === entry.actionId
-          || payload.rejectedEventId === entry.eventId
-          || (typeof payload.gameId === 'string' && payload.gameId !== entry.gameId)
-          || (Number.isSafeInteger(payload.ply) && payload.ply > entry.ply);
-        if (resolved) pendingGames.delete(key);
-      }
+      const key = `${data.id}:${data.instanceId ?? ''}`;
+      const entry = pendingGames.get(key);
+      if (!entry || !payload) return;
+      const resolved = payload.lastEventId === entry.eventId
+        || payload.appliedActionId === entry.actionId
+        || payload.rejectedEventId === entry.eventId
+        || (typeof payload.gameId === 'string' && payload.gameId !== entry.gameId)
+        || (Number.isSafeInteger(payload.ply) && payload.ply > entry.ply);
+      if (resolved) pendingGames.delete(key);
     }
   }) : () => {};
 
@@ -284,7 +282,8 @@ export function createCanvasActions({ store, sink, emit, now = Date.now }) {
       typedEvent = validateTypedInteractionPayload(input.payload, canvas);
       payload = typedEvent;
       if (canvas.interactions.mode === 'single_pending') {
-        pendingGameKey = `${canvasId}:${typedEvent.instanceId}:${typedEvent.gameId}`;
+        // Key per canvas instance so a frame cannot bypass the lock by inventing fresh gameIds.
+        pendingGameKey = `${canvasId}:${typedEvent.instanceId}`;
       }
     } else if (isTypedInteractionShape(input.payload)) {
       throw new CanvasError(403, 'Canvas interactions are not enabled for this canvas', { reason: 'interactions_disabled' });
