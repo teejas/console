@@ -1,5 +1,5 @@
 import { lstatSync } from 'node:fs';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { authorizeInternalHook } from './auth.mjs';
 import { createCanvasActions } from './canvas-actions.mjs';
@@ -452,6 +452,7 @@ function cloneCanvas(record) {
   const hasManifest = record.manifest !== null && record.manifestHtmlRevision === record.htmlRevision;
   return {
     id: record.id,
+    instanceId: record.instanceId,
     title: record.title,
     html: record.html,
     data: record.data === null ? null : structuredClone(record.data),
@@ -572,8 +573,13 @@ export class CanvasStore {
         } else if (item?.manifestHtmlRevision !== undefined && item?.manifestHtmlRevision !== null) {
           changed = true;
         }
+        // Migrate without emitting a render: persisted records must never open desktop UI.
+        const instanceId = typeof item.instanceId === 'string'
+          && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(item.instanceId)
+          ? item.instanceId : randomUUID();
+        if (instanceId !== item.instanceId) changed = true;
         this.canvases.set(id, {
-          id, title, html, data, pinned, htmlRevision, dataRevision, revision,
+          id, instanceId, title, html, data, pinned, htmlRevision, dataRevision, revision,
           manifest, manifestHtmlRevision,
           createdAtMs, updatedAtMs, expiresAtMs,
         });
@@ -905,6 +911,7 @@ export class CanvasStore {
         }
       : {
           id: validId,
+          instanceId: randomUUID(),
           title: validTitle,
           html: validHtml,
           data: validData,
@@ -957,6 +964,7 @@ export class CanvasStore {
     const snapshot = cloneCanvas(current);
     this.emit('set-data', {
       id: snapshot.id,
+      instanceId: snapshot.instanceId,
       data: snapshot.data,
       dataRevision: snapshot.dataRevision,
       revision: snapshot.revision,

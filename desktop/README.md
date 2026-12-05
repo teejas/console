@@ -339,6 +339,20 @@ npx --no-install @electron/fuses read --app "$HOME/Applications/Console Desktop.
   microphone permission remains usable and the installed entitlements/fuses
   have the expected values.
 
+### Isolated canvas Electron acceptance test
+
+Run `npm ci` in `desktop/`, then `npm run test:canvas-e2e`. Playwright 1.65.2
+launches the pinned Electron 45.6.0 against the actual canvas manager, host,
+preload and security guards. The fixture uses only port 4799, temporary voice
+state and a temporary Electron profile, with a static dashboard and no voice
+or microphone hooks. It fails if port 4799 is already occupied.
+
+The test asserts that a preseeded canvas opens no iframe, a live render opens
+exactly one sandboxed iframe, and local dismissal survives reconnect snapshots
+and data events. A display is required; on Linux use
+`xvfb-run -a npm run test:canvas-e2e`. This command is separate from the mocked
+unit suites and does not use the signed-in dashboard.
+
 ### Canvas window layout
 
 The canvas overlays the full window height without resizing the native window

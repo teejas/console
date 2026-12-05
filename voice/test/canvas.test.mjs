@@ -287,6 +287,9 @@ test('GET /api/canvas and SSE /api/canvas/events stream snapshot, render, set-da
   const liveEvents = await readNextEvents(3);
   assert.equal(liveEvents[0].event, 'render');
   assert.equal(liveEvents[0].data.canvas.id, 'todos');
+  assert.equal(liveEvents[0].data.canvas.instanceId, apiList.canvases[0].instanceId);
+  assert.equal(liveEvents[1].data.instanceId, apiList.canvases[0].instanceId);
+  assert.equal(liveEvents[1].data.revision, apiList.canvases[0].revision);
   assert.equal(liveEvents[1].event, 'set-data');
   assert.deepEqual(liveEvents[1].data.data, { n: 5 });
   assert.equal(liveEvents[2].event, 'close');
@@ -1159,4 +1162,39 @@ test('server and CLI reject never-opened or user-closed canvases until live re-r
   assert.equal(store.views.has(viewId), false, 'SSE disconnect revokes the open inventory');
   await rejected('a');
   assert.equal((await report([{ id: 'a', htmlRevision: 2 }])).status, 409, 'disconnected view IDs cannot re-register');
+});
+
+test('instance identity persists, migrates legacy records silently, and changes after removal', t => {
+  const stateDir = makeTempStateDir(t);
+  let now = 1_000;
+  let store = new CanvasStore({ stateDir, now: () => now, ttlMs: 100, maxCanvases: 1 });
+  const first = store.render({ id: 'board', html: '<p>One</p>' }).canvas;
+  assert.match(first.instanceId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  assert.equal(store.render({ id: 'board', html: '<p>Two</p>' }).canvas.instanceId, first.instanceId);
+  const events = [];
+  store.subscribe(event => events.push(event));
+  store.setData({ id: 'board', data: { n: 1 } });
+  assert.equal(events[0].data.instanceId, first.instanceId);
+  assert.equal(events[0].data.revision, 3);
+  store = new CanvasStore({ stateDir, now: () => now });
+  assert.equal(store.list()[0].instanceId, first.instanceId);
+  const persisted = JSON.parse(readFileSync(canvasStatePath(stateDir), 'utf8'));
+  delete persisted.canvases[0].instanceId;
+  writeFileSync(canvasStatePath(stateDir), JSON.stringify(persisted), { mode: 0o600 });
+  store = new CanvasStore({ stateDir, now: () => now, initialize: false, ttlMs: 100, maxCanvases: 1 });
+  const migrationEvents = [];
+  store.subscribe(event => migrationEvents.push(event));
+  store.initialize();
+  assert.deepEqual(migrationEvents, []);
+  const migrated = store.get('board').instanceId;
+  assert.notEqual(migrated, first.instanceId);
+  assert.equal(new CanvasStore({ stateDir, now: () => now }).get('board').instanceId, migrated);
+  store.close({ id: 'board' });
+  const recreated = store.render({ id: 'board', html: '<p>New</p>' }).canvas;
+  assert.notEqual(recreated.instanceId, migrated);
+  now += 101;
+  const expired = store.render({ id: 'board', html: '<p>After expiry</p>' }).canvas;
+  assert.notEqual(expired.instanceId, recreated.instanceId);
+  store.render({ id: 'other', html: '' }); // eviction also ends an instance
+  assert.notEqual(store.render({ id: 'board', html: '' }).canvas.instanceId, expired.instanceId);
 });

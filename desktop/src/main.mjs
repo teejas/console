@@ -8,7 +8,7 @@ import { appearanceMetrics, defaultConfigPath, loadConfig, mergeSettings, saveCo
 import { createDevReloader, isDevReloadEnabled, loadWindowBounds, saveWindowBounds } from './dev-reload.mjs';
 import { escapeHtml, installGuards, installSettingsSessionGuards, installSettingsWindowGuards, isAllowedUrl, isTrustedIpc, isTrustedSettingsIpc, OFFLINE_URL, SETTINGS_CSP, SETTINGS_URL } from './security.mjs';
 import { CANVAS_PARTITION } from './canvas-security.mjs';
-import { createCanvasClient, createCanvasViewController, MIN_PANEL_WIDTH } from './canvas-view.mjs';
+import { createCanvasClient, createCanvasManager, createCanvasViewController, MIN_PANEL_WIDTH } from './canvas-view.mjs';
 import { initialState, shortcutWarning, transition, trayState } from './state.mjs';
 import { createShutdown } from './shutdown.mjs';
 import { createAvailabilityCheck } from './availability.mjs';
@@ -43,6 +43,7 @@ let pttHintTimer;
 let updatePendingNotice = '';
 let devReloader;
 let canvasController;
+let canvasManager;
 let canvasClient;
 /** @type {Promise<unknown>} */
 let saveQueue = Promise.resolve();
@@ -142,6 +143,7 @@ function relaunchForDevUpdate() {
   clearInterval(availabilityTimer);
   canvasClient?.stop();
   canvasController?.destroy();
+  canvasManager?.destroy();
   ptt?.handle('cancel');
   ptt?.handle('up');
   ptt?.reset();
@@ -342,6 +344,7 @@ const shutdown = createShutdown({ disconnect: () => {
   devReloader?.stop();
   canvasClient?.stop();
   canvasController?.destroy();
+  canvasManager?.destroy();
   clearPttHint({ publish: false });
   ptt?.reset();
   stopHelper?.();
@@ -363,7 +366,7 @@ app.on('before-quit', event => {
     app.quit();
   });
 });
-app.on('will-quit', () => { devReloader?.stop(); canvasClient?.stop(); canvasController?.destroy(); clearTimeout(pttHintTimer); clearInterval(availabilityTimer); stopHelper?.(); globalShortcut.unregisterAll(); });
+app.on('will-quit', () => { devReloader?.stop(); canvasClient?.stop(); canvasController?.destroy(); canvasManager?.destroy(); clearTimeout(pttHintTimer); clearInterval(availabilityTimer); stopHelper?.(); globalShortcut.unregisterAll(); });
 app.on('activate', () => { if (window) show(); });
 
 if (!app.requestSingleInstanceLock()) {
@@ -511,7 +514,9 @@ if (!app.requestSingleInstanceLock()) {
     });
     availabilityTimer = setInterval(() => { void checkAvailability().catch(() => {}); }, 5000);
     const canvasSession = session.fromPartition(CANVAS_PARTITION);
+    canvasManager = createCanvasManager({ canvasSession, ipcMain });
     canvasController = createCanvasViewController({
+      manager: canvasManager,
       parentWindow: window,
       canvasSession,
       WebContentsViewClass: WebContentsView,
@@ -526,7 +531,7 @@ if (!app.requestSingleInstanceLock()) {
         saveQueue = job.catch(() => console.warn('[canvas] Could not save panel width.'));
       },
       onStateChange: state => (canvasClient ? canvasClient.reportState(state) : true),
-      onOpenChange: canvases => { if (canvasClient) void canvasClient.reportOpenCanvases(canvases); },
+      onOpenChange: () => { if (canvasClient) void canvasClient.reportOpenCanvases(canvasManager.getOpenCanvases()); },
       preloadPath: fileURLToPath(new URL('./preload-canvas.cjs', import.meta.url)),
       ipcMain,
       getAppMetrics: () => app.getAppMetrics(),
@@ -536,13 +541,13 @@ if (!app.requestSingleInstanceLock()) {
     canvasClient = createCanvasClient({
       origin: config.allowedOrigin,
       fetchImpl: (...args) => voiceSession.fetch(...args),
-      onSnapshot: list => canvasController.applySnapshot(list),
-      getOpenCanvases: () => canvasController.getOpenCanvases(),
-      onRender: (canvas, evicted) => canvasController.applyRender(canvas, evicted),
-      onSetData: payload => canvasController.applySetData(payload),
+      onSnapshot: list => canvasManager.applySnapshot(list),
+      getOpenCanvases: () => canvasManager.getOpenCanvases(),
+      onRender: (canvas, evicted) => canvasManager.applyRender(canvas, evicted),
+      onSetData: payload => canvasManager.applySetData(payload),
       onNavigate: payload => canvasController.applyNavigate(payload),
-      onClose: id => canvasController.applyClose(id),
-      onMissing: () => canvasController.applyMissing(),
+      onClose: id => canvasManager.applyClose(id),
+      onMissing: () => canvasManager.applyMissing(),
     });
     canvasClient.start();
     await loadDashboard();

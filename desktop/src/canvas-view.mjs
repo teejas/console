@@ -9,6 +9,7 @@ import {
   installCanvasViewGuards,
   isTrustedCanvasIpc,
   isValidCanvasId,
+  isValidCanvasInstanceId,
   parseCanvasFrameUrl,
   wrapCanvasFrameHtml,
 } from './canvas-security.mjs';
@@ -38,6 +39,7 @@ export function createSseParser(onEvent) {
 function normalizeCanvasRecord(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   if (!isValidCanvasId(raw.id) || typeof raw.html !== 'string') return null;
+  if (raw.instanceId !== undefined && !isValidCanvasInstanceId(raw.instanceId)) return null;
   const title = typeof raw.title === 'string' && raw.title.trim() ? raw.title.trim().slice(0, 160) : raw.id;
   const htmlRevision = Number.isInteger(raw.htmlRevision) && raw.htmlRevision >= 1 ? raw.htmlRevision : 1;
   const dataRevision = Number.isInteger(raw.dataRevision) && raw.dataRevision >= 0 ? raw.dataRevision : 0;
@@ -45,6 +47,8 @@ function normalizeCanvasRecord(raw) {
     && Number.isInteger(raw.pageCount) && raw.pageCount >= 1 && raw.pageCount <= 200;
   return {
     id: raw.id,
+    instanceId: raw.instanceId ?? null,
+    revision: Number.isSafeInteger(raw.revision) && raw.revision >= 1 ? raw.revision : htmlRevision + dataRevision,
     title,
     html: raw.html,
     data: raw.data === undefined ? null : raw.data,
@@ -112,7 +116,7 @@ export function createCanvasProtocolHandler({ getHostAssets, getCanvasHtml }) {
     if (asset) return new Response(asset.body, { status: 200, headers: asset.headers });
     const frame = parseCanvasFrameUrl(request.url);
     if (frame) {
-      const html = getCanvasHtml(frame.id);
+      const html = getCanvasHtml(frame.id, frame.rev);
       if (typeof html !== 'string') return new Response('Not found', { status: 404 });
       return new Response(wrapCanvasFrameHtml(html), {
         status: 200,
@@ -152,6 +156,7 @@ export function createCanvasClient({
   let controller = null;
   let retryTimer;
   let retryDelayMs = retryBaseMs;
+  let connectionGeneration = 0;
   let viewId = null;
   let queuedOpenKey = null;
   let openReports = Promise.resolve(true);
@@ -194,7 +199,8 @@ export function createCanvasClient({
     retryTimer?.unref?.();
   }
 
-  function handleSseEvent({ event, data }) {
+  function handleSseEvent({ event, data }, generation) {
+    if (stopped || generation !== connectionGeneration || controller?.signal.aborted) return;
     let payload;
     try { payload = JSON.parse(data); } catch { return; }
     if (!payload || typeof payload !== 'object') return;
@@ -217,13 +223,13 @@ export function createCanvasClient({
     }
   }
 
-  async function readSseBody(body) {
+  async function readSseBody(body, generation) {
     const decoder = new TextDecoder();
-    const parser = createSseParser(handleSseEvent);
+    const parser = createSseParser(event => handleSseEvent(event, generation));
     if (typeof body.getReader === 'function') {
       const reader = body.getReader();
       try {
-        while (!stopped) {
+        while (!stopped && generation === connectionGeneration) {
           const { done, value } = await reader.read();
           if (done) break;
           parser.push(typeof value === 'string' ? value : decoder.decode(value, { stream: true }));
@@ -233,7 +239,7 @@ export function createCanvasClient({
       }
     } else if (Symbol.asyncIterator in body) {
       for await (const chunk of body) {
-        if (stopped) break;
+        if (stopped || generation !== connectionGeneration) break;
         parser.push(typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true }));
       }
     }
@@ -247,30 +253,8 @@ export function createCanvasClient({
     running = true;
     controller = new AbortController();
     const signal = controller.signal;
+    const generation = ++connectionGeneration;
     try {
-      const listRes = await fetchImpl(`${origin}/api/canvas`, {
-        method: 'GET',
-        headers: { Accept: 'application/json' },
-        redirect: 'error',
-        cache: 'no-store',
-        signal,
-      });
-      if (listRes.status === 404) {
-        await listRes.body?.cancel?.().catch(() => {});
-        retryDelayMs = retryBaseMs;
-        onMissing();
-        scheduleRetry(missingRetryMs);
-        return;
-      }
-      if (!listRes.ok) {
-        await listRes.body?.cancel?.().catch(() => {});
-        throw new Error(`Canvas list returned ${listRes.status}`);
-      }
-      const listPayload = await listRes.json();
-      if (Array.isArray(listPayload?.canvases)) {
-        onSnapshot(listPayload.canvases);
-      }
-
       const eventsRes = await fetchImpl(`${origin}/api/canvas/events`, {
         method: 'GET',
         headers: { Accept: 'text/event-stream' },
@@ -278,6 +262,10 @@ export function createCanvasClient({
         cache: 'no-store',
         signal,
       });
+      if (stopped || signal.aborted || generation !== connectionGeneration) {
+        await eventsRes.body?.cancel?.().catch(() => {});
+        return;
+      }
       if (eventsRes.status === 404) {
         await eventsRes.body?.cancel?.().catch(() => {});
         retryDelayMs = retryBaseMs;
@@ -290,7 +278,7 @@ export function createCanvasClient({
         throw new Error(`Canvas events returned ${eventsRes.status}`);
       }
       retryDelayMs = retryBaseMs;
-      await readSseBody(eventsRes.body);
+      await readSseBody(eventsRes.body, generation);
       if (!stopped) scheduleRetry(retryBaseMs);
     } catch (error) {
       if (!stopped && error?.name !== 'AbortError') {
@@ -313,6 +301,7 @@ export function createCanvasClient({
     },
     stop() {
       stopped = true;
+      connectionGeneration += 1;
       clearTimer(retryTimer);
       retryTimer = undefined;
       controller?.abort();
@@ -339,8 +328,205 @@ export function createCanvasClient({
   });
 }
 
+// App-scoped ownership and transport registration. Hosts own only their presentation.
+export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = loadCanvasHostAssets }) {
+  const canvases = new Map();
+  const presentations = new Map();
+  const localPins = new Map();
+  const listeners = new Set();
+  const hosts = new Map();
+  const channels = ['collapse', 'resize', 'pin', 'close', 'state'];
+  const ipcListeners = new Map();
+  let hostAssets = new Map();
+  let initPromise;
+  let destroyed = false;
+  let nextHostGeneration = 0;
+  let nextPlacementGeneration = 0;
+  let attachedHost = null;
+
+  function notify(change) {
+    for (const listener of listeners) listener(change);
+  }
+  function remove(id) {
+    presentations.delete(id);
+    localPins.delete(id);
+    canvases.delete(id);
+  }
+  function trustedHost(event) {
+    const host = hosts.get(event?.sender?.id);
+    return host && isTrustedCanvasIpc(event, host.contents) ? host : null;
+  }
+  function isOwner(contents, id) {
+    const presentation = presentations.get(id), host = hosts.get(contents?.id);
+    return !!host && host.contents === contents && presentation?.ownerHostId === contents.id
+      && presentation.ownerGeneration === host.generation;
+  }
+  function visibleCanvases(contents = null) {
+    return [...presentations.keys()].filter(id => !contents || isOwner(contents, id))
+      .map(id => canvases.get(id))
+      .map(record => ({ ...record, pinned: localPins.get(record.id) ?? record.pinned }))
+      .sort((a, b) => Number(b.pinned) - Number(a.pinned));
+  }
+  const manager = {
+    getSession() { return canvasSession; },
+    // Shared canonical cache; never sent to a renderer (HTML stays in the protocol).
+    getRecord(id) { return presentations.has(id) ? canvases.get(id) : undefined; },
+    isOwner,
+    getPresentation(id) { const item = presentations.get(id); return item ? { ...item } : null; },
+    visibleCanvases,
+    getOpenCanvases() { return visibleCanvases().map(({ id, htmlRevision }) => ({ id, htmlRevision })); },
+    subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+    registerHost(contents, handlers, { role = 'host' } = {}) {
+      if (destroyed) throw new Error('Canvas manager is destroyed');
+      const host = { contents, handlers, role, generation: ++nextHostGeneration };
+      hosts.set(contents.id, host);
+      if (role === 'attached') {
+        if (attachedHost && attachedHost.contents.id !== contents.id) hosts.delete(attachedHost.contents.id);
+        attachedHost = host;
+        for (const presentation of presentations.values()) {
+          presentation.ownerHostId = contents.id;
+          presentation.ownerGeneration = host.generation;
+          presentation.placementGeneration = ++nextPlacementGeneration;
+        }
+        notify({ type: 'host' });
+      }
+      return () => {
+        if (hosts.get(contents.id)?.generation !== host.generation) return;
+        hosts.delete(contents.id);
+        if (attachedHost === host) attachedHost = null;
+      };
+    },
+    init() {
+      if (destroyed) return Promise.resolve();
+      if (initPromise) return initPromise;
+      initPromise = (async () => {
+        hostAssets = await loadHostAssets();
+        if (destroyed) return;
+        await installCanvasSessionGuards(canvasSession, {
+          allowRequest(details) {
+            const host = hosts.get(details?.webContentsId);
+            if (!host || host.contents.isDestroyed()) return false;
+            const frame = parseCanvasFrameUrl(details.url);
+            if (!frame) return true; // Static host assets already pass the URL allowlist.
+            const record = manager.getRecord(frame.id);
+            return !!record && isOwner(host.contents, frame.id) && record.htmlRevision === frame.rev;
+          },
+        });
+        if (destroyed) return;
+        canvasSession.protocol.handle('app', createCanvasProtocolHandler({
+          getHostAssets: () => hostAssets,
+          getCanvasHtml: (id, rev) => {
+            const record = manager.getRecord(id);
+            return record?.htmlRevision === rev ? record.html : null;
+          },
+        }));
+        ipcMain.handle('canvas:snapshot', event => {
+          const host = trustedHost(event);
+          if (!host) throw new Error('Untrusted canvas frame');
+          return host.handlers.snapshot(event);
+        });
+        for (const channel of channels) {
+          const listener = (event, payload) => trustedHost(event)?.handlers[channel]?.(event, payload);
+          ipcListeners.set(channel, listener);
+          ipcMain.on(`canvas:${channel}`, listener);
+        }
+      })();
+      return initPromise;
+    },
+    applySnapshot(list) {
+      if (destroyed || !Array.isArray(list)) return;
+      const seen = new Set();
+      for (const raw of list) {
+        const record = normalizeCanvasRecord(raw);
+        if (!record) continue;
+        seen.add(record.id);
+        const prev = canvases.get(record.id);
+        // A snapshot may reconcile an open incarnation, never open its replacement.
+        if (prev && prev.instanceId !== record.instanceId) {
+          presentations.delete(record.id);
+          localPins.delete(record.id);
+        }
+        if (!prev || prev.instanceId !== record.instanceId || record.revision >= prev.revision) {
+          canvases.set(record.id, record);
+        }
+      }
+      for (const id of canvases.keys()) if (!seen.has(id)) remove(id);
+      notify({ type: 'snapshot' });
+    },
+    applyRender(raw, evictedId = null) {
+      if (destroyed) return;
+      const record = normalizeCanvasRecord(raw);
+      if (!record) return;
+      const prev = canvases.get(record.id);
+      if (prev?.instanceId === record.instanceId && record.revision <= prev.revision) return;
+      if (evictedId && isValidCanvasId(evictedId)) remove(evictedId);
+      if (prev && prev.instanceId !== record.instanceId) {
+        localPins.delete(record.id);
+        presentations.delete(record.id);
+      }
+      canvases.set(record.id, record);
+      if (!presentations.has(record.id) || prev?.instanceId !== record.instanceId) {
+        presentations.set(record.id, { canvasId: record.id, instanceId: record.instanceId, placement: 'attached',
+          ownerHostId: attachedHost?.contents.id ?? null, ownerGeneration: attachedHost?.generation ?? null,
+          placementGeneration: ++nextPlacementGeneration });
+      }
+      notify({ type: 'render', record, prev });
+    },
+    applySetData(payload) {
+      if (destroyed || !isValidCanvasId(payload?.id)) return;
+      const record = canvases.get(payload.id);
+      if (!record || record.instanceId !== (payload.instanceId ?? null)
+          || !Number.isSafeInteger(payload.dataRevision) || payload.dataRevision <= record.dataRevision) return;
+      const revision = payload.revision ?? record.htmlRevision + payload.dataRevision;
+      if (!Number.isSafeInteger(revision) || revision <= record.revision) return;
+      record.data = payload.data === undefined ? null : payload.data;
+      record.dataRevision = payload.dataRevision;
+      record.revision = revision;
+      if (Number.isFinite(payload.updatedAtMs)) record.updatedAtMs = payload.updatedAtMs;
+      if (Number.isFinite(payload.expiresAtMs)) record.expiresAtMs = payload.expiresAtMs;
+      if (presentations.has(record.id)) notify({ type: 'set-data', record });
+    },
+    applyClose(id) {
+      if (destroyed || !isValidCanvasId(id)) return;
+      remove(id);
+      notify({ type: 'close', id });
+    },
+    applyMissing() {
+      if (destroyed) return;
+      canvases.clear(); presentations.clear(); localPins.clear();
+      notify({ type: 'missing' });
+    },
+    dismiss(id) {
+      if (destroyed || !presentations.delete(id)) return;
+      notify({ type: 'close', id });
+    },
+    togglePin(id) {
+      const record = manager.getRecord(id);
+      if (!record || destroyed) return;
+      localPins.set(id, !(localPins.get(id) ?? record.pinned));
+      notify({ type: 'pin' });
+    },
+    async reloadAssets() {
+      const assets = await loadHostAssets();
+      if (!destroyed) hostAssets = assets;
+    },
+    destroy() {
+      if (destroyed) return;
+      destroyed = true;
+      hosts.clear(); listeners.clear(); canvases.clear(); presentations.clear(); localPins.clear();
+      if (ipcListeners.size) {
+        ipcMain.removeHandler?.('canvas:snapshot');
+        for (const [channel, listener] of ipcListeners) ipcMain.removeListener(`canvas:${channel}`, listener);
+        canvasSession.protocol.unhandle?.('app');
+      }
+    },
+  };
+  return Object.freeze(manager);
+}
+
 export function createCanvasViewController({
   parentWindow,
+  manager: sharedManager = null,
   canvasSession,
   WebContentsViewClass,
   voiceView,
@@ -365,12 +551,14 @@ export function createCanvasViewController({
   setIntervalImpl = setInterval,
   clearIntervalImpl = clearInterval,
 }) {
-  const canvases = new Map();
-  const openedIds = new Set();
-  const dismissedRevisions = new Map();
-  const localPins = new Map();
+  const manager = sharedManager || createCanvasManager({ canvasSession, ipcMain, loadHostAssets });
+  const canvases = {
+    get: id => manager.isOwner(view?.webContents, id) ? manager.getRecord(id) : undefined,
+    has: id => manager.isOwner(view?.webContents, id),
+  };
+  let unregisterHost = () => {};
+  let unsubscribeManager = () => {};
   const subframeRecoveries = new Map();
-  let hostAssets = new Map();
   let containerView = null;
   let view = null;
   let panelWidth = normalizePanelWidth(initialPanelWidth);
@@ -390,6 +578,7 @@ export function createCanvasViewController({
   let recentCrashCount = 0;
   let lastCrashAtMs = 0;
   let currentState = null;
+  let currentStateInstanceId = null;
   let syncedStateKey = null;
   let inFlightStateKey = null;
   let stateSyncGeneration = 0;
@@ -416,9 +605,7 @@ export function createCanvasViewController({
     if (currentState.id === null) return collapsed || visibleCanvases().length === 0;
     if (collapsed) return false;
     const record = canvases.get(currentState.id);
-    if (!record || record.htmlRevision !== currentState.htmlRevision) return false;
-    const dismissedRev = dismissedRevisions.get(record.id);
-    if (dismissedRev !== undefined && dismissedRev >= record.htmlRevision) return false;
+    if (!record || record.instanceId !== currentStateInstanceId || record.htmlRevision !== currentState.htmlRevision) return false;
     if (currentState.page !== null && (!record.hasManifest || currentState.page > record.pageCount)) return false;
     return true;
   }
@@ -438,7 +625,8 @@ export function createCanvasViewController({
 
   function emitState(next, { force = false, isRetry = false } = {}) {
     currentState = next;
-    const key = JSON.stringify(next);
+    currentStateInstanceId = next.id === null ? null : canvases.get(next.id)?.instanceId;
+    const key = JSON.stringify([currentStateInstanceId, next]);
     if (!force && (key === syncedStateKey || key === inFlightStateKey)) return;
     clearStateRetry();
     if (!isRetry) stateRetryCount = 0;
@@ -477,25 +665,7 @@ export function createCanvasViewController({
   }
 
   function visibleCanvases() {
-    const items = [];
-    for (const record of canvases.values()) {
-      const dismissedRev = dismissedRevisions.get(record.id);
-      if (dismissedRev !== undefined && dismissedRev >= record.htmlRevision) continue;
-      const pinned = localPins.has(record.id) ? localPins.get(record.id) : record.pinned;
-      items.push({
-        id: record.id,
-        title: record.title,
-        pinned,
-        htmlRevision: record.htmlRevision,
-        dataRevision: record.dataRevision,
-        data: record.data,
-        hasManifest: record.hasManifest,
-        pageCount: record.pageCount,
-        updatedAtMs: record.updatedAtMs,
-      });
-    }
-    items.sort((a, b) => Number(b.pinned) - Number(a.pinned));
-    return items;
+    return (view ? manager.visibleCanvases(view.webContents) : []).map(({ html: _html, ...record }) => record);
   }
 
   function snapshotPayload() {
@@ -605,7 +775,7 @@ export function createCanvasViewController({
   function requestSubframeRecovery(id, reason) {
     const record = canvases.get(id);
     if (!record) return false;
-    const key = `${record.id}:${record.htmlRevision}`;
+    const key = `${record.id}:${record.instanceId}:${record.htmlRevision}`;
     const count = subframeRecoveries.get(key) || 0;
     if (count >= 3) return false;
     subframeRecoveries.set(key, count + 1);
@@ -678,6 +848,7 @@ export function createCanvasViewController({
     setScrim(false);
     if (!view) return;
     const oldView = view;
+    unregisterHost();
     view = null;
     try {
       if (parentWindow && !parentWindow.isDestroyed?.()) {
@@ -692,7 +863,7 @@ export function createCanvasViewController({
     detachView();
     const nextView = new WebContentsViewClass({
       webPreferences: {
-        session: canvasSession,
+        session: manager.getSession(),
         preload: preloadPath,
         contextIsolation: true,
         sandbox: true,
@@ -736,6 +907,10 @@ export function createCanvasViewController({
     wc.on('unresponsive', () => { if (view === nextView && !destroyed) cancelDrag(); });
     lastDragId = 0;
     view = nextView;
+    unregisterHost = manager.registerHost(wc, {
+      snapshot: handleSnapshotIpc, collapse: handleCollapseIpc, resize: handleResizeIpc,
+      pin: handlePinIpc, close: handleCloseIpc, state: handleStateIpc,
+    }, { role: 'attached' });
     (containerView || parentWindow.contentView)?.addChildView?.(nextView);
     updateLayout();
     void Promise.resolve(wc.loadURL(CANVAS_HOST_URL)).catch(() => {});
@@ -794,20 +969,12 @@ export function createCanvasViewController({
   const handlePinIpc = (event, payload) => {
     if (!isTrustedCanvasIpc(event, view?.webContents)) return;
     if (!isValidCanvasId(payload?.id) || !canvases.has(payload.id)) return;
-    const current = localPins.has(payload.id) ? localPins.get(payload.id) : canvases.get(payload.id).pinned;
-    localPins.set(payload.id, !current);
-    publishSnapshot();
+    manager.togglePin(payload.id);
   };
   const handleCloseIpc = (event, payload) => {
     if (!isTrustedCanvasIpc(event, view?.webContents)) return;
     if (!isValidCanvasId(payload?.id) || !canvases.has(payload.id)) return;
-    const record = canvases.get(payload.id);
-    openedIds.delete(record.id);
-    canvases.delete(record.id);
-    dismissedRevisions.set(record.id, record.htmlRevision);
-    if (activeId === record.id) activeId = null;
-    publishSnapshot();
-    clearStateIfEmpty();
+    manager.dismiss(payload.id);
   };
   const handleStateIpc = (event, payload) => {
     if (!isTrustedCanvasIpc(event, view?.webContents)) return;
@@ -830,8 +997,6 @@ export function createCanvasViewController({
     if (!isValidCanvasId(payload.id)) return;
     const record = canvases.get(payload.id);
     if (!record) return;
-    const dismissedRev = dismissedRevisions.get(record.id);
-    if (dismissedRev !== undefined && dismissedRev >= record.htmlRevision) return;
     if (!Number.isSafeInteger(payload.htmlRevision) || payload.htmlRevision !== record.htmlRevision) return;
     const page = payload.page === undefined ? null : payload.page;
     if (page !== null) {
@@ -850,79 +1015,40 @@ export function createCanvasViewController({
     async init() {
       if (initialized || destroyed) return;
       initialized = true;
-      hostAssets = await loadHostAssets();
-      await installCanvasSessionGuards(canvasSession);
-      canvasSession.protocol.handle('app', createCanvasProtocolHandler({
-        getHostAssets: () => hostAssets,
-        getCanvasHtml: id => canvases.get(id)?.html ?? null,
-      }));
+      await manager.init();
+      if (destroyed) return;
       containerView = parentWindow.contentView;
-      ipcMain.handle('canvas:snapshot', handleSnapshotIpc);
-      ipcMain.on('canvas:collapse', handleCollapseIpc);
-      ipcMain.on('canvas:resize', handleResizeIpc);
-      ipcMain.on('canvas:pin', handlePinIpc);
-      ipcMain.on('canvas:close', handleCloseIpc);
-      ipcMain.on('canvas:state', handleStateIpc);
+      unsubscribeManager = manager.subscribe(change => {
+        if (change.type === 'render' && change.prev?.instanceId !== change.record.instanceId) clearPendingNavigation();
+        if (change.type === 'render' && (!change.prev || change.prev.instanceId !== change.record.instanceId
+            || change.record.htmlRevision > change.prev.htmlRevision)) {
+          activeId = change.record.id;
+          collapsed = false;
+        }
+        if (change.type === 'set-data') {
+          const record = change.record;
+          if (!manager.isOwner(view?.webContents, record.id)) return;
+          sendToHost({ type: 'set-data', id: record.id, instanceId: record.instanceId,
+            revision: record.revision, data: record.data, dataRevision: record.dataRevision });
+          return;
+        }
+        publishSnapshot();
+        if (change.type === 'snapshot') {
+          syncedStateKey = null;
+          clearStateRetry();
+          stateRetryCount = 0;
+          if (isCurrentStateStillValid()) emitState(currentState, { force: true });
+          else if (currentState) { currentState = null; clearStateIfEmpty(); }
+        } else if (change.type !== 'host') clearStateIfEmpty();
+      });
       parentWindow.on('blur', cancelDrag);
       voiceView.webContents.on('did-finish-load', onVoiceLoad);
       for (const name of windowEvents) parentWindow.on(name, onResize);
       for (const name of displayEvents) screen.on(name, onResize);
       mountView();
     },
-    applySnapshot(list) {
-      if (destroyed || !Array.isArray(list)) return;
-      const seen = new Set();
-      canvases.clear();
-      for (const raw of list) {
-        const record = normalizeCanvasRecord(raw);
-        if (!record || !openedIds.has(record.id)) continue;
-        canvases.set(record.id, record);
-        seen.add(record.id);
-        const dismissedRev = dismissedRevisions.get(record.id);
-        if (dismissedRev !== undefined && record.htmlRevision > dismissedRev) {
-          dismissedRevisions.delete(record.id);
-        }
-      }
-      for (const id of [...openedIds]) {
-        if (!seen.has(id)) openedIds.delete(id);
-      }
-      for (const id of [...dismissedRevisions.keys()]) {
-        if (!seen.has(id)) dismissedRevisions.delete(id);
-      }
-      for (const id of [...localPins.keys()]) {
-        if (!seen.has(id)) localPins.delete(id);
-      }
-      publishSnapshot();
-      syncedStateKey = null;
-      clearStateRetry();
-      stateRetryCount = 0;
-      if (isCurrentStateStillValid()) {
-        emitState(currentState, { force: true });
-      } else if (currentState) {
-        currentState = null;
-        clearStateIfEmpty();
-      }
-    },
-    applyRender(raw, evictedId = null) {
-      if (destroyed) return;
-      if (evictedId && isValidCanvasId(evictedId)) {
-        openedIds.delete(evictedId);
-        canvases.delete(evictedId);
-        dismissedRevisions.delete(evictedId);
-        localPins.delete(evictedId);
-      }
-      const record = normalizeCanvasRecord(raw);
-      if (!record) return;
-      const prev = canvases.get(record.id);
-      openedIds.add(record.id);
-      canvases.set(record.id, record);
-      dismissedRevisions.delete(record.id);
-      if (!prev || record.htmlRevision > prev.htmlRevision) {
-        activeId = record.id;
-        collapsed = false;
-      }
-      publishSnapshot();
-    },
+    applySnapshot: manager.applySnapshot,
+    applyRender: manager.applyRender,
     applyNavigate(payload) {
       if (destroyed || !payload || typeof payload !== 'object' || Array.isArray(payload)) return;
       if (Object.keys(payload).some(key => !['id', 'htmlRevision', 'page', 'navSeq'].includes(key))) return;
@@ -942,51 +1068,13 @@ export function createCanvasViewController({
       publishSnapshot();
       sendToHost({ type: 'navigate', id: record.id, htmlRevision: record.htmlRevision, page: payload.page, navSeq: payload.navSeq });
     },
-    applySetData(payload) {
-      if (destroyed || !isValidCanvasId(payload?.id)) return;
-      const record = canvases.get(payload.id);
-      if (!record) return;
-      record.data = payload.data === undefined ? null : payload.data;
-      record.dataRevision = Number.isInteger(payload.dataRevision) && payload.dataRevision >= 0
-        ? payload.dataRevision : record.dataRevision + 1;
-      if (Number.isFinite(payload.updatedAtMs)) record.updatedAtMs = payload.updatedAtMs;
-      if (Number.isFinite(payload.expiresAtMs)) record.expiresAtMs = payload.expiresAtMs;
-      const dismissedRev = dismissedRevisions.get(record.id);
-      if (dismissedRev !== undefined && dismissedRev >= record.htmlRevision) return;
-      sendToHost({
-        type: 'set-data',
-        id: record.id,
-        data: record.data,
-        dataRevision: record.dataRevision,
-      });
-    },
-    applyClose(id) {
-      if (destroyed || !isValidCanvasId(id)) return;
-      openedIds.delete(id);
-      canvases.delete(id);
-      dismissedRevisions.delete(id);
-      localPins.delete(id);
-      if (activeId === id) activeId = null;
-      publishSnapshot();
-      clearStateIfEmpty();
-    },
-    applyMissing() {
-      if (destroyed) return;
-      openedIds.clear();
-      if (canvases.size === 0) {
-        updateLayout();
-        return;
-      }
-      canvases.clear();
-      dismissedRevisions.clear();
-      localPins.clear();
-      activeId = null;
-      publishSnapshot();
-      clearStateIfEmpty();
-    },
+    applySetData: manager.applySetData,
+    applyClose: manager.applyClose,
+    applyMissing: manager.applyMissing,
     async reloadAssets() {
       if (destroyed) return;
-      hostAssets = await loadHostAssets();
+      await manager.reloadAssets();
+      if (destroyed) return;
       const wc = view?.webContents;
       if (wc && !wc.isDestroyed?.()) { cancelDrag(); wc.reloadIgnoringCache?.(); }
     },
@@ -1006,18 +1094,14 @@ export function createCanvasViewController({
       stateSyncGeneration += 1;
       stopSubframeMonitor();
       if (initialized) {
-        ipcMain.removeHandler?.('canvas:snapshot');
-        ipcMain.removeListener?.('canvas:collapse', handleCollapseIpc);
-        ipcMain.removeListener?.('canvas:resize', handleResizeIpc);
-        ipcMain.removeListener?.('canvas:pin', handlePinIpc);
-        ipcMain.removeListener?.('canvas:close', handleCloseIpc);
-        ipcMain.removeListener?.('canvas:state', handleStateIpc);
         parentWindow.removeListener('blur', cancelDrag);
         voiceView.webContents.removeListener('did-finish-load', onVoiceLoad);
         for (const name of windowEvents) parentWindow.removeListener(name, onResize);
         for (const name of displayEvents) screen.removeListener(name, onResize);
       }
+      unsubscribeManager();
       detachView();
+      if (!sharedManager) manager.destroy();
       if (voiceView && parentWindow && !parentWindow.isDestroyed?.()) {
         const { width, height } = getContentDimensions();
         voiceView.setBounds?.({ x: 0, y: 0, width, height });

@@ -3,6 +3,13 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 const CANVAS_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 
+function cleanIdentity(item) {
+  if (item.instanceId !== null && (typeof item.instanceId !== 'string'
+      || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(item.instanceId))) return null;
+  if (!Number.isSafeInteger(item.revision) || item.revision < 1) return null;
+  return { instanceId: item.instanceId, revision: item.revision };
+}
+
 function cleanCanvasMeta(item) {
   if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
   if (typeof item.id !== 'string' || !CANVAS_ID_RE.test(item.id)) return null;
@@ -10,12 +17,15 @@ function cleanCanvasMeta(item) {
   if (typeof item.pinned !== 'boolean') return null;
   if (!Number.isInteger(item.htmlRevision) || item.htmlRevision < 1) return null;
   if (!Number.isInteger(item.dataRevision) || item.dataRevision < 0) return null;
+  const identity = cleanIdentity(item);
+  if (!identity) return null;
   const hasManifest = item.hasManifest === true;
   const pageCount = hasManifest && Number.isInteger(item.pageCount) && item.pageCount >= 1 && item.pageCount <= 200
     ? item.pageCount : 0;
   const updatedAtMs = Number.isFinite(item.updatedAtMs) ? item.updatedAtMs : 0;
   return Object.freeze({
     id: item.id,
+    ...identity,
     title: item.title,
     pinned: item.pinned,
     htmlRevision: item.htmlRevision,
@@ -77,11 +87,14 @@ function cleanUpdate(payload) {
       page: payload.page, navSeq: payload.navSeq });
   }
   if (payload.type === 'set-data') {
+    const identity = cleanIdentity(payload);
+    if (!identity) return null;
     if (typeof payload.id !== 'string' || !CANVAS_ID_RE.test(payload.id)) return null;
     if (!Number.isInteger(payload.dataRevision) || payload.dataRevision < 0) return null;
     return Object.freeze({
       type: 'set-data',
       id: payload.id,
+      ...identity,
       data: payload.data === undefined ? null : payload.data,
       dataRevision: payload.dataRevision,
     });

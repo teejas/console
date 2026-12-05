@@ -26,6 +26,11 @@ const CANVAS_HOST_ASSETS = new Set([
 
 const FORBIDDEN_BIND_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
+export function isValidCanvasInstanceId(value) {
+  return typeof value === 'string'
+    && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
+}
+
 export function isValidCanvasId(value) {
   return typeof value === 'string' && CANVAS_ID_RE.test(value);
 }
@@ -68,13 +73,13 @@ export function isTrustedCanvasIpc(event, canvasContents) {
   } catch { return false; }
 }
 
-export function installCanvasSessionGuards(canvasSession) {
+export function installCanvasSessionGuards(canvasSession, { allowRequest = /** @type {(details: any) => boolean} */ (_details => true) } = {}) {
   canvasSession.setPermissionCheckHandler(() => false);
   canvasSession.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
   canvasSession.setDisplayMediaRequestHandler((_request, callback) => callback({}));
   canvasSession.on('will-download', event => event.preventDefault());
   canvasSession.webRequest.onBeforeRequest((details, callback) => {
-    callback({ cancel: !isAllowedCanvasRequest(details?.url) });
+    callback({ cancel: !isAllowedCanvasRequest(details?.url) || !allowRequest(details) });
   });
   if (typeof canvasSession.setWebRTCIPHandlingPolicy === 'function') {
     canvasSession.setWebRTCIPHandlingPolicy(CANVAS_WEBRTC_POLICY);

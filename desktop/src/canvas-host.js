@@ -166,7 +166,7 @@
   }
 
   function recoveryKey(canvas) {
-    return `${canvas.id}:${canvas.htmlRevision}`;
+    return `${canvas.id}:${canvas.instanceId ?? "legacy"}:${canvas.htmlRevision}`;
   }
 
   function stopHeartbeat() {
@@ -240,7 +240,7 @@
       }
       return;
     }
-    if (mountedFrame && mountedFrame.id === active.id && mountedFrame.htmlRevision === active.htmlRevision) {
+    if (mountedFrame && mountedFrame.id === active.id && mountedFrame.instanceId === active.instanceId && mountedFrame.htmlRevision === active.htmlRevision) {
       if (mountedFrame.loaded && mountedFrame.dataRevision !== active.dataRevision) {
         mountedFrame.dataRevision = active.dataRevision;
         postDataToFrame(mountedFrame.iframe, active.data);
@@ -250,6 +250,9 @@
       return;
     }
     stopHeartbeat();
+    clearPendingPageReport();
+    if (mountedFrame && mountedFrame.instanceId !== active.instanceId) clearPendingNavigation();
+    lastReportedStateKey = null;
     const iframe = document.createElement('iframe');
     iframe.className = 'canvas-frame';
     iframe.setAttribute('sandbox', 'allow-scripts');
@@ -260,6 +263,7 @@
 
     const entry = {
       id: active.id,
+      instanceId: active.instanceId,
       htmlRevision: active.htmlRevision,
       dataRevision: -1,
       loaded: false,
@@ -410,7 +414,9 @@
       const idx = canvases.findIndex(item => item.id === update.id);
       if (idx === -1) return;
       const current = canvases[idx];
-      canvases[idx] = { ...current, data: update.data, dataRevision: update.dataRevision };
+      if (current.instanceId !== update.instanceId || update.revision <= current.revision
+          || update.dataRevision <= current.dataRevision) return;
+      canvases[idx] = { ...current, data: update.data, dataRevision: update.dataRevision, revision: update.revision };
       if (mountedFrame && mountedFrame.id === update.id && mountedFrame.loaded) {
         mountedFrame.dataRevision = update.dataRevision;
         postDataToFrame(mountedFrame.iframe, update.data);

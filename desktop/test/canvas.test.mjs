@@ -30,6 +30,7 @@ import {
   computeCanvasBounds,
   computePanelLayout,
   createCanvasClient,
+  createCanvasManager,
   createCanvasProtocolHandler,
   createCanvasViewController,
   createSseParser,
@@ -453,7 +454,7 @@ test('preload-canvas exposes frozen M3a host bridge without actions/patch and st
       assert.equal(channel, 'canvas:snapshot');
       return {
         type: 'snapshot',
-        canvases: [{ id: 'todos', title: 'Todos', pinned: true, htmlRevision: 1, dataRevision: 2, data: { n: 1 }, html: '<should-be-dropped>' }],
+        canvases: [{ id: 'todos', instanceId: null, revision: 3, title: 'Todos', pinned: true, htmlRevision: 1, dataRevision: 2, data: { n: 1 }, html: '<should-be-dropped>' }],
         activeId: 'todos',
         collapsed: false,
         panelWidth: 531, windowWidth: 1100, fullScreen: false, dragging: false,
@@ -489,11 +490,11 @@ test('preload-canvas exposes frozen M3a host bridge without actions/patch and st
 
   const received = [];
   const stop = bridge.onCanvasUpdate((...args) => received.push(args));
-  ipc.emit('canvas:update', { sender: 'secret-ipc-event' }, { type: 'set-data', id: 'todos', data: { count: 5 }, dataRevision: 3 });
+  ipc.emit('canvas:update', { sender: 'secret-ipc-event' }, { type: 'set-data', id: 'todos', instanceId: null, revision: 4, data: { count: 5 }, dataRevision: 3 });
   ipc.emit('canvas:update', { sender: 'secret' }, { type: 'patch', id: 'todos', selector: 'body', html: '<x>' });
   ipc.emit('canvas:update', { sender: 'secret' }, { type: 'set-data', id: 'BAD ID', data: {}, dataRevision: 4 });
   assert.equal(received.length, 1);
-  assert.deepEqual(JSON.parse(JSON.stringify(received[0])), [{ type: 'set-data', id: 'todos', data: { count: 5 }, dataRevision: 3 }]);
+  assert.deepEqual(JSON.parse(JSON.stringify(received[0])), [{ type: 'set-data', id: 'todos', instanceId: null, revision: 4, data: { count: 5 }, dataRevision: 3 }]);
   ipc.emit('canvas:update', {}, { type: 'layout', panelWidth: 700, windowWidth: 1100, fullScreen: false, dragging: true });
   ipc.emit('canvas:update', {}, { type: 'layout', panelWidth: '700', windowWidth: 1100, fullScreen: false, dragging: true });
   assert.equal(received.length, 2);
@@ -1241,6 +1242,7 @@ test('canvas client handles 404 endpoints quietly and syncs live HTTP + SSE upda
       res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store' });
       res.flushHeaders();
       sseRes = res;
+      res.write(`event: snapshot\ndata: ${JSON.stringify({ canvases: [{ id: 'init' }] })}\n\n`);
       res.write(`event: render\ndata: ${JSON.stringify({ canvas: { id: 'todos', title: 'Todos', html: '<b data-bind="n"></b>', data: null, pinned: true, htmlRevision: 1, dataRevision: 0 }, evicted: null })}\n\n`);
       res.write(`event: set-data\ndata: ${JSON.stringify({ id: 'todos', data: { n: 3 }, dataRevision: 1 })}\n\n`);
       res.write(`event: navigate\ndata: ${JSON.stringify({ id: 'todos', htmlRevision: 1, page: 2, navSeq: 4 })}\n\n`);
@@ -1736,7 +1738,7 @@ test('canvases open only on demand: load and reconnect snapshots never open unop
   assert.equal(controller.getView().visible, false);
 
   // Explicitly rendering an older canvas on demand opens only that canvas
-  controller.applyRender({ ...old1, htmlRevision: 2 });
+  controller.applyRender({ ...old1, htmlRevision: 2, revision: 3 });
   assert.deepEqual(controller.getSnapshot().canvases.map(c => c.id), ['old-1']);
   assert.equal(controller.getView().visible, true);
 
@@ -1883,7 +1885,7 @@ test('desktop open inventories are serialized, bound to SSE, and refreshed after
   };
   client.start(); await until(() => firstResponse !== null);
   assert.deepEqual(reports[0].canvases, [], 'stored snapshots never prove an open canvas');
-  [...streams][0].write(`event: render\ndata: ${JSON.stringify({ canvas: record('a') })}\n\n`);
+  [...streams][0].write(`event: render\ndata: ${JSON.stringify({ canvas: { ...record('a'), revision: 2, htmlRevision: 2 } })}\n\n`);
   await until(() => controller.getOpenCanvases().some(c => c.id === 'a'));
   send('canvas:close', { id: 'a' });
   assert.equal(reports.length, 1, 'new inventory requests wait for earlier ones to complete');
@@ -1891,8 +1893,171 @@ test('desktop open inventories are serialized, bound to SSE, and refreshed after
   await until(() => reports.length >= 3);
   assert.deepEqual(reports.slice(0, 3).map(report => report.canvases.map(c => c.id)), [[], ['a'], []]);
   failNext = true;
-  [...streams][0].write(`event: render\ndata: ${JSON.stringify({ canvas: record('b') })}\n\n`);
+  [...streams][0].write(`event: render\ndata: ${JSON.stringify({ canvas: { ...record('b'), revision: 2, htmlRevision: 2 } })}\n\n`);
   await until(() => reports.some(report => report.viewId === '2'.padStart(32, '0') && report.canvases.some(c => c.id === 'b')));
   assert.deepEqual(controller.getOpenCanvases().map(c => c.id), ['b'], 'reconnect cannot resurrect the user-closed a');
   client.stop(); await until(() => streams.size === 0);
+});
+
+const INSTANCE_A = '00000000-0000-4000-8000-000000000001';
+const INSTANCE_B = '00000000-0000-4000-8000-000000000002';
+const identifiedRecord = (overrides = {}) => ({ id: 'board', instanceId: INSTANCE_A, html: '<p>Board</p>',
+  revision: 1, htmlRevision: 1, dataRevision: 0, ...overrides });
+
+test('shared manager fences instances and revisions without opening from snapshots or data', async t => {
+  const { controller, send } = await layoutFixture();
+  t.after(() => controller.destroy());
+  const first = identifiedRecord();
+  controller.applySnapshot([first]);
+  assert.deepEqual(controller.getOpenCanvases(), []);
+  controller.applyRender({ ...first, revision: 2, htmlRevision: 2 });
+  controller.applyRender(first); // older render must not replace the current HTML
+  assert.equal(controller.getSnapshot().canvases[0].revision, 2);
+  controller.applySetData({ id: 'board', instanceId: INSTANCE_A, revision: 3, dataRevision: 1, data: { n: 3 } });
+  controller.applySetData({ id: 'board', instanceId: INSTANCE_A, revision: 2, dataRevision: 0, data: { n: 2 } });
+  controller.applySetData({ id: 'board', instanceId: INSTANCE_B, revision: 99, dataRevision: 99, data: {} });
+  assert.deepEqual(controller.getSnapshot().canvases[0].data, { n: 3 });
+  controller.applySnapshot([{ ...first, revision: 2, htmlRevision: 2 }]);
+  assert.equal(controller.getSnapshot().canvases[0].revision, 3);
+  const replacement = identifiedRecord({ instanceId: INSTANCE_B });
+  controller.applySnapshot([replacement]);
+  assert.deepEqual(controller.getOpenCanvases(), [], 'recreated snapshot retires the old presentation');
+  controller.applySetData({ id: 'board', instanceId: INSTANCE_B, revision: 2, dataRevision: 1, data: {} });
+  assert.deepEqual(controller.getOpenCanvases(), []);
+  controller.applyRender({ ...replacement, revision: 3, htmlRevision: 2, dataRevision: 1 });
+  assert.equal(controller.getSnapshot().canvases[0].instanceId, INSTANCE_B);
+  send('canvas:close', { id: 'board' });
+  controller.applyRender({ ...replacement, revision: 3, htmlRevision: 2, dataRevision: 1 });
+  controller.applySnapshot([{ ...replacement, revision: 4, htmlRevision: 2, dataRevision: 2 }]);
+  assert.deepEqual(controller.getOpenCanvases(), [], 'duplicate render and snapshot preserve dismissal');
+  controller.applyRender({ ...replacement, revision: 5, htmlRevision: 3, dataRevision: 2 });
+  assert.equal(controller.getSnapshot().canvases.length, 1);
+});
+
+test('shared protocol and IPC register once across host generations and revoke stale senders', async t => {
+  const session = makeMockSession(), ipcMain = makeMockIpcMain();
+  let registrations = 0;
+  const handle = session.protocol.handle;
+  session.protocol.handle = (...args) => { registrations++; return handle(...args); };
+  const manager = createCanvasManager({ canvasSession: session, ipcMain });
+  t.after(() => manager.destroy());
+  await Promise.all([manager.init(), manager.init()]);
+  assert.equal(registrations, 1);
+  for (const channel of ['collapse', 'resize', 'pin', 'close', 'state']) assert.equal(ipcMain.listenerCount(`canvas:${channel}`), 1);
+  const old = makeMockContents(11), current = makeMockContents(11), sibling = makeMockContents(12);
+  const revokeOld = manager.registerHost(old, { snapshot: () => 'old' });
+  manager.registerHost(sibling, { snapshot: () => 'sibling' });
+  manager.registerHost(current, { snapshot: () => 'current' }, { role: 'attached' });
+  revokeOld(); // an old cleanup must not revoke the replacement lease
+  const event = wc => ({ sender: wc, senderFrame: wc.mainFrame });
+  assert.throws(() => ipcMain.invoke('canvas:snapshot', event(old)), /Untrusted/);
+  assert.equal(ipcMain.invoke('canvas:snapshot', event(current)), 'current');
+  assert.equal(ipcMain.invoke('canvas:snapshot', event(sibling)), 'sibling');
+  assert.throws(() => ipcMain.invoke('canvas:snapshot', { sender: current, senderFrame: sibling.mainFrame }), /Untrusted/);
+  manager.applyRender(identifiedRecord());
+  const allowed = details => { let decision; session.webRequest.beforeRequest(details, value => { decision = value; }); return !decision.cancel; };
+  assert.equal(allowed({ url: 'app://canvas-frame/board?rev=1' }), false, 'missing request context fails closed');
+  assert.equal(allowed({ webContentsId: 99, url: 'app://canvas-frame/board?rev=1' }), false);
+  assert.equal(allowed({ webContentsId: current.id, url: 'app://canvas-frame/board?rev=1' }), true);
+  assert.equal(allowed({ webContentsId: sibling.id, url: 'app://canvas-frame/board?rev=1' }), false, 'same-origin sibling is not the owner');
+  assert.equal(allowed({ webContentsId: current.id, url: 'app://canvas-frame/board?rev=2' }), false);
+  manager.dismiss('board');
+  assert.equal(allowed({ webContentsId: current.id, url: 'app://canvas-frame/board?rev=1' }), false);
+  manager.destroy();
+  assert.throws(() => ipcMain.invoke('canvas:snapshot', event(current)), /No handler/);
+  assert.equal(ipcMain.listenerCount('canvas:close'), 0);
+});
+
+test('canvas client uses only stream snapshots and ignores callbacks after abort or stop', async () => {
+  let enqueue, calls = [], snapshots = [], renders = [];
+  const body = new ReadableStream({ start(controller) { enqueue = text => controller.enqueue(new TextEncoder().encode(text)); } });
+  let retry;
+  const client = createCanvasClient({ origin: 'http://fixture.invalid',
+    fetchImpl: async (url, options) => {
+      calls.push(url);
+      if (options.method === 'POST') return new Response('', { status: 503 });
+      return new Response(body);
+    },
+    onSnapshot: list => snapshots.push(list), onRender: record => renders.push(record),
+    getOpenCanvases: () => [], setTimer: fn => { retry = fn; }, clearTimer: () => {},
+  });
+  client.start();
+  await new Promise(resolve => setImmediate(resolve));
+  enqueue('event: snapshot\ndata: {"viewId":"00000000000000000000000000000001","canvases":[]}\n\n');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(snapshots.length, 1);
+  assert.ok(retry, 'failed open report aborted this connection');
+  enqueue('event: render\ndata: {"canvas":{"id":"board"}}\n\n');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(renders, []);
+  client.stop();
+  enqueue('event: snapshot\ndata: {"canvases":[{"id":"late"}]}\n\n');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(snapshots.length, 1);
+  assert.ok(calls.every(url => !url.endsWith('/api/canvas')), 'no preliminary list snapshot');
+});
+
+test('host replacement shares the sandbox and registrations while retaining one presentation owner', async t => {
+  const session = makeMockSession(), ipcMain = makeMockIpcMain();
+  const manager = createCanvasManager({ canvasSession: session, ipcMain });
+  let nextId = 100;
+  class HostView extends FakeView {
+    constructor(options) { super(); this.options = options; this.webContents = makeMockContents(++nextId); }
+  }
+  const host = () => {
+    const win = makeMockWindow();
+    return createCanvasViewController({ manager, parentWindow: win, voiceView: win.voiceView, screen: makeMockScreen(),
+      WebContentsViewClass: HostView, preloadPath: '/fake/preload.cjs', subframePollMs: 0 });
+  };
+  const first = host(), second = host();
+  t.after(() => { first.destroy(); second.destroy(); manager.destroy(); });
+  await first.init();
+  manager.applyRender(identifiedRecord());
+  const generation = manager.getPresentation('board').placementGeneration;
+  assert.equal(first.getSnapshot().canvases.length, 1);
+  await second.init();
+  assert.equal(first.getSnapshot().canvases.length, 0);
+  const oldContents = first.getView().webContents;
+  assert.throws(() => ipcMain.invoke('canvas:snapshot', { sender: oldContents, senderFrame: oldContents.mainFrame }), /Untrusted/);
+  assert.equal(second.getSnapshot().canvases.length, 1);
+  const sentBefore = oldContents.sent.length;
+  manager.applySetData({ id: 'board', instanceId: INSTANCE_A, revision: 2, dataRevision: 1, data: { n: 2 } });
+  assert.equal(oldContents.sent.length, sentBefore, 'data goes only to the owner');
+  assert.equal(second.getView().options.webPreferences.session, session);
+  const placement = manager.getPresentation('board');
+  assert.equal(placement.instanceId, INSTANCE_A);
+  assert.equal(placement.ownerHostId, second.getView().webContents.id);
+  assert.ok(placement.placementGeneration > generation);
+  assert.equal(ipcMain.listenerCount('canvas:close'), 1);
+  first.destroy();
+  const wc = second.getView().webContents;
+  assert.equal(ipcMain.invoke('canvas:snapshot', { sender: wc, senderFrame: wc.mainFrame }).canvases.length, 1);
+});
+
+test('a late missing-service response from a stopped canvas connection cannot clear ownership', async () => {
+  let resolveResponse, missing = 0;
+  const response = new Promise(resolve => { resolveResponse = resolve; });
+  const client = createCanvasClient({ origin: 'http://fixture.invalid', fetchImpl: () => response, onMissing: () => missing++ });
+  client.start(); client.stop();
+  resolveResponse(new Response('', { status: 404 }));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(missing, 0);
+});
+
+test('cached preseeded records never change local tab order or pin ordering', async t => {
+  const { controller, send } = await layoutFixture();
+  t.after(() => controller.destroy());
+  const preseed = identifiedRecord({ id: 'preseed' });
+  const live = identifiedRecord({ id: 'live', instanceId: INSTANCE_B });
+  controller.applySnapshot([preseed]);
+  controller.applyRender(live);
+  const opened = { ...preseed, htmlRevision: 2, revision: 2 };
+  controller.applyRender(opened);
+  const ids = () => controller.getSnapshot().canvases.map(record => record.id);
+  assert.deepEqual(ids(), ['live', 'preseed']);
+  send('canvas:pin', { id: 'preseed' });
+  assert.deepEqual(ids(), ['preseed', 'live']);
+  controller.applySnapshot([opened, live]);
+  send('canvas:pin', { id: 'preseed' });
+  assert.deepEqual(ids(), ['live', 'preseed'], 'unpin restores the original local order after reconnect');
 });
