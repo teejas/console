@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import http from 'node:http';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import {
   applyCanvasData,
@@ -459,7 +460,8 @@ test('preload-canvas exposes frozen M3a host bridge without actions/patch and st
       };
     },
   });
-  vm.runInNewContext(readFileSync(new URL('../src/preload-canvas.cjs', import.meta.url), 'utf8'), {
+  const preloadPath = fileURLToPath(new URL('../src/preload-canvas.cjs', import.meta.url));
+  vm.runInNewContext(readFileSync(preloadPath, 'utf8'), {
     require(name) {
       assert.equal(name, 'electron');
       return {
@@ -472,7 +474,7 @@ test('preload-canvas exposes frozen M3a host bridge without actions/patch and st
         ipcRenderer: ipc,
       };
     },
-  });
+  }, { filename: preloadPath });
 
   assert.equal(Object.isFrozen(bridge), true);
   assert.deepEqual(Object.keys(bridge).sort(), ['closeCanvas', 'getSnapshot', 'onCanvasUpdate', 'reportState', 'setCollapsed', 'setPanelWidth', 'togglePin']);
@@ -1070,7 +1072,8 @@ test('canvas-host keeps user selected tab across snapshots and recovers a dead i
     panelWidth: 531, windowWidth: 1100, fullScreen: false, dragging: false,
   };
 
-  vm.runInNewContext(readFileSync(new URL('../src/canvas-host.js', import.meta.url), 'utf8'), {
+  const hostJsPath = fileURLToPath(new URL('../src/canvas-host.js', import.meta.url));
+  vm.runInNewContext(readFileSync(hostJsPath, 'utf8'), {
     document: {
       body,
       getElementById: id => byId.get(id) || null,
@@ -1093,7 +1096,7 @@ test('canvas-host keeps user selected tab across snapshots and recovers a dead i
     },
     setInterval: (fn, ms) => { const id = ++nextIntervalId; intervals.set(id, { fn, ms }); return id; },
     clearInterval: id => { intervals.delete(id); },
-  });
+  }, { filename: hostJsPath });
 
   await Promise.resolve();
   const handle = byId.get('resizeHandle');
@@ -1335,7 +1338,8 @@ test('canvas-host debounces integer-only canvas:page, rate-limits at 5/s, drops 
     panelWidth: 531, windowWidth: 1100, fullScreen: false, dragging: false,
   };
 
-  vm.runInNewContext(readFileSync(new URL('../src/canvas-host.js', import.meta.url), 'utf8'), {
+  const hostJsPath = fileURLToPath(new URL('../src/canvas-host.js', import.meta.url));
+  vm.runInNewContext(readFileSync(hostJsPath, 'utf8'), {
     document: {
       body: new FakeElement('body'),
       getElementById: id => byId.get(id) || null,
@@ -1362,7 +1366,7 @@ test('canvas-host debounces integer-only canvas:page, rate-limits at 5/s, drops 
     clearTimeout: id => { timeouts.delete(id); },
     setInterval: () => 0,
     clearInterval: () => {},
-  });
+  }, { filename: hostJsPath });
 
   await Promise.resolve();
   const emitMessage = (source, data) => {
@@ -1471,10 +1475,23 @@ test('canvas view controller validates canvas:state IPC, clears on collapse/clos
   send('canvas:collapse', { collapsed: true });
   assert.deepEqual(states.at(-1), { id: null, htmlRevision: null, page: null, navSeq: null, autoNarrate: false });
 
-  // Uncollapse and close clears state
+  // Uncollapse and close clears state; server-side close and missing also clear state
   send('canvas:collapse', { collapsed: false });
   send('canvas:state', { id: 'wt', htmlRevision: 2, page: 2, navSeq: null, autoNarrate: false });
   send('canvas:close', { id: 'wt' });
+  assert.deepEqual(states.at(-1), { id: null, htmlRevision: null, page: null, navSeq: null, autoNarrate: false });
+
+  controller.applyRender({
+    id: 'wt2', title: 'W2', html: '<p>2</p>', data: null, pinned: false, htmlRevision: 1, dataRevision: 0, hasManifest: true, pageCount: 2,
+  });
+  send('canvas:state', { id: 'wt2', htmlRevision: 1, page: 1, navSeq: null, autoNarrate: false });
+  controller.applyClose('wt2');
+  assert.deepEqual(states.at(-1), { id: null, htmlRevision: null, page: null, navSeq: null, autoNarrate: false });
+  controller.applyRender({
+    id: 'wt3', title: 'W3', html: '<p>3</p>', data: null, pinned: false, htmlRevision: 1, dataRevision: 0, hasManifest: true, pageCount: 2,
+  });
+  send('canvas:state', { id: 'wt3', htmlRevision: 1, page: 2, navSeq: null, autoNarrate: false });
+  controller.applyMissing();
   assert.deepEqual(states.at(-1), { id: null, htmlRevision: null, page: null, navSeq: null, autoNarrate: false });
 
   // createCanvasClient.reportState posts JSON with explicit Origin header
