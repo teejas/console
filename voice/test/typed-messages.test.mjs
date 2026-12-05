@@ -807,12 +807,19 @@ test('server stop: typed-binding 409 guards, StopFailure/voice-tag on typed stay
       seeded.create({ id: 'v-1', kind: 'voice', sessionId: 's-1', transcript: 'voice', targetName: 'orch' });
       seeded.deliver('v-1', 'hc-send');
       seeded.ack('v-1', identity);
+      seeded.create({ id: 't-delivered', kind: 'typed', sessionId: null, transcript: 'delivered typed', targetName: 'orch' });
+      seeded.deliver('t-delivered', 'session-socket', identity);
     },
   });
   const voiceBindRes = await f.hook('stop', { ...identity, hookEvent: 'Stop', id: 'v-1', message: 'Hijack attempt', matchedBy: 'typed-binding' });
   assert.equal(voiceBindRes.status, 409);
   assert.equal(voiceBindRes.body.accepted, false);
   assert.equal(readInbox(f.stateDir).get('v-1').state, 'acked');
+
+  const deliveredBindRes = await f.hook('stop', { ...identity, hookEvent: 'Stop', id: 't-delivered', message: 'Too early same session', matchedBy: 'typed-binding' });
+  assert.equal(deliveredBindRes.status, 409);
+  assert.equal(deliveredBindRes.body.error, 'No matching active typed request');
+  assert.equal(readInbox(f.stateDir).get('t-delivered').state, 'delivered');
 
   const f2 = await serverFixture(t);
   const created = await f2.postTyped({ text: 'First typed', clientNonce: randomUUID() });
