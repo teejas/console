@@ -20,8 +20,13 @@ import { modeAProofValid } from '../bin/orch-watch.mjs';
 function temp(t) { const dir = mkdtempSync(path.join(os.tmpdir(), 'orch-io-test-')); t.after(() => rmSync(dir, { recursive: true, force: true })); return dir; }
 
 test('all loopback mutation endpoints reject missing/wrong Bearer token and proxy headers', async t => {
-  const calls = [];
-  const watcher = { retryMode: 'B', ack: (...args) => calls.push(args), enqueue: item => calls.push(item), claim: () => watcher.retryMode === 'A' ? [] : [{ taskId: 'tsk_1234abcd', message: 'report' }], hook: body => calls.push(body) };
+  const calls = [], claimed = [{ taskId: 'tsk_1234abcd', message: 'report' }];
+  const watcher = {
+    ack: (...args) => calls.push(['ack', ...args]),
+    enqueue: item => { calls.push(['enqueue', item]); },
+    claim: () => { calls.push(['claim']); return claimed; },
+    hook: body => calls.push(['hook', body]),
+  };
   const server = createWatcherServer({ watcher, token: 'test-token' }); server.listen(0, '127.0.0.1'); await once(server, 'listening');
   t.after(() => { server.closeAllConnections(); server.close(); });
   const url = `http://127.0.0.1:${server.address().port}`;
@@ -35,10 +40,17 @@ test('all loopback mutation endpoints reject missing/wrong Bearer token and prox
   assert.equal((await fetch(`${url}/internal/spool-claim`, { method: 'POST', body: '{}', headers: { authorization: 'Bearer test-token', 'x-forwarded-for': '127.0.0.1' } })).status, 401);
   const post = (endpoint, body) => fetch(`${url}/internal/${endpoint}`, { method: 'POST', body: JSON.stringify(body), headers: { authorization: 'Bearer test-token' } });
   assert.equal((await post('report-delivered', { taskId: 'tsk_1234abcd' })).status, 200);
-  assert.equal((await post('spool-enqueue', { taskId: 'tsk_1234abcd' })).status, 200);
-  assert.equal((await post('orch-hook', { kind: 'read_report' })).status, 200);
-  assert.equal((await (await post('spool-claim', {})).json()).items.length, 1);
-  watcher.retryMode = 'A'; assert.deepEqual((await (await post('spool-claim', {})).json()).items, []);
+  assert.equal((await post('spool-enqueue', { taskId: 'tsk_1234abcd', source: 't1', message: 'report' })).status, 200);
+  assert.equal((await post('orch-hook', { kind: 'read_report', path: '/tmp/report.md' })).status, 200);
+  const claimRes = await post('spool-claim', {});
+  assert.equal(claimRes.status, 200);
+  assert.deepEqual(await claimRes.json(), { items: claimed });
+  assert.deepEqual(calls, [
+    ['ack', 'tsk_1234abcd', 'hc_send_delivered'],
+    ['enqueue', { taskId: 'tsk_1234abcd', source: 't1', message: 'report' }],
+    ['hook', { kind: 'read_report', path: '/tmp/report.md' }],
+    ['claim'],
+  ]);
   assert.equal((await post('missing', {})).status, 404);
   assert.equal((await fetch(`${url}/internal/spool-claim`, { headers: { authorization: 'Bearer test-token' } })).status, 405);
   assert.equal((await fetch(`${url}/internal/spool-claim`, { method: 'POST', body: '{', headers: { authorization: 'Bearer test-token' } })).status, 400);
@@ -80,23 +92,57 @@ test('fake hc JSON-RPC snapshot/event/heartbeat/missed stream reconnect and read
   }) });
   assert.deepEqual(value, { terminals: [] }); assert.equal(request.method, 'terminal.list');
   await assert.rejects(rpcOnce('terminal.list', {}, { spawnImpl: () => fakeChild((message, child) => child.stdout.write('invalid\n')) }), /hc_unavailable/);
-  const calls = [], watcher = { store: { list: () => [{ id: 'tsk_1234abcd', terminal: 't1' }] }, now: Date.now,
-    lastHcHeartbeatMs: Date.now(), snapshot: rows => calls.push(['snapshot', rows]), observeLiveness: () => calls.push(['heartbeat']), disconnect: () => calls.push(['disconnect']), ack: (...args) => calls.push(['ack', ...args]) };
-  let child;
-  const client = new HcClient({ watcher, spawnImpl: () => (child = fakeChild((request, child) => {
-    assert.equal(request.method, 'events.subscribe'); child.stdout.write(JSON.stringify({ result: { seq: 1, terminals: [] } }) + '\n');
-  })), rpc: async () => ({ terminals: [{ address: 't2' }] }), execImpl: async (bin, args, options) => {
-    calls.push(['exec', args, options]); return { stdout: 'safe mock screen' };
+  const calls = [], bus = new EventEmitter();
+  const record = (...entry) => { calls.push(entry); bus.emit(entry[0], entry); };
+  const watcher = { store: { list: () => [{ id: 'tsk_1234abcd', terminal: 't1' }] }, now: Date.now,
+    lastHcHeartbeatMs: Date.now(), snapshot: rows => record('snapshot', rows), observeLiveness: () => record('heartbeat'),
+    disconnect: () => record('disconnect'), ack: (...args) => record('ack', ...args) };
+  let child, spawnCount = 0, rpcCount = 0;
+  const client = new HcClient({ watcher, refreshDebounceMs: 1, reconnectMs: 1, spawnImpl: () => {
+    const generation = ++spawnCount;
+    return (child = fakeChild((req, c) => {
+      assert.equal(req.method, 'events.subscribe');
+      const terminals = generation === 1 ? [] : [{ address: 'reconnected' }];
+      c.stdout.write(JSON.stringify({ result: { seq: generation, terminals } }) + '\n');
+    }));
+  }, rpc: async () => ({ terminals: [{ address: `t${++rpcCount + 1}` }] }), execImpl: async (bin, args, options) => {
+    record('exec', args, options); return { stdout: 'safe mock screen' };
   } });
-  t.after(() => client.close()); client.start(); await new Promise(resolve => setImmediate(resolve));
-  for (const message of [{ method: 'heartbeat', params: {} }, { method: 'missed', params: {} },
-    { method: 'event', params: { seq: 2, type: 'removed', terminal: 't1' } }]) child.stdout.write(JSON.stringify(message) + '\n');
-  await new Promise(resolve => setTimeout(resolve, 300));
-  assert.ok(calls.some(call => call[0] === 'ack' && call[2] === 'terminal_closed'));
-  assert.ok(calls.some(call => call[0] === 'snapshot' && call[1][0]?.address === 't2'));
-  await client.readScreen('t2'); await client.sendIdle('report');
+  t.after(() => client.close());
+  const initialSnapshot = once(bus, 'snapshot');
+  client.start();
+  const [[, initialRows]] = await initialSnapshot;
+  assert.deepEqual(initialRows, []);
+  const heartbeatsBefore = calls.filter(call => call[0] === 'heartbeat').length;
+  const nextHeartbeat = once(bus, 'heartbeat');
+  child.stdout.write(JSON.stringify({ method: 'heartbeat', params: {} }) + '\n');
+  await nextHeartbeat;
+  assert.equal(calls.filter(call => call[0] === 'heartbeat').length, heartbeatsBefore + 1);
+  assert.equal(client.refreshTimer ?? null, null);
+  assert.equal(rpcCount, 0);
+  const missedSnapshot = once(bus, 'snapshot');
+  child.stdout.write(JSON.stringify({ method: 'missed', params: {} }) + '\n');
+  const [[, missedRows]] = await missedSnapshot;
+  assert.equal(rpcCount, 1);
+  assert.deepEqual(missedRows, [{ address: 't2' }]);
+  const acked = once(bus, 'ack');
+  const eventSnapshot = once(bus, 'snapshot');
+  child.stdout.write(JSON.stringify({ method: 'event', params: { seq: 2, type: 'removed', terminal: 't1' } }) + '\n');
+  const [[, taskId, reason, closed]] = await acked;
+  assert.deepEqual([taskId, reason, closed], ['tsk_1234abcd', 'terminal_closed', true]);
+  const [[, eventRows]] = await eventSnapshot;
+  assert.equal(rpcCount, 2);
+  assert.deepEqual(eventRows, [{ address: 't3' }]);
+  assert.equal(await client.readScreen('t2'), 'safe mock screen');
+  await client.sendIdle('report');
   assert.deepEqual(calls.filter(call => call[0] === 'exec').map(call => call[1]), [['read', '--lines', '60', 't2'], ['send', '--if', 'idle', 'orch', 'report']]);
-  child.stdout.write('not json\n'); assert.ok(calls.some(call => call[0] === 'disconnect'));
+  const disconnected = once(bus, 'disconnect');
+  const reconnected = once(bus, 'snapshot');
+  child.stdout.write('not json\n');
+  await disconnected;
+  const [[, reconnectedRows]] = await reconnected;
+  assert.equal(spawnCount, 2);
+  assert.deepEqual(reconnectedRows, [{ address: 'reconnected' }]);
 });
 
 test('alert sink replay across asleep laptop, restart, and failed completion preserves one OSC', async t => {

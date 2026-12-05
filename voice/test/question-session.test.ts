@@ -130,8 +130,13 @@ test('correction reads back again and requires a new post-audio confirmation', a
 test('a plain no asks again; the second no, ambiguity, stop and skip fall through', () => {
   const f = fixture(); f.user('two'); f.readback(); f.user('no'); assert.equal(f.session.current!.phase, 'select');
   f.user('one'); f.readback(); f.user('no'); assert.equal(f.session.current!.result!.outcome, 'declined');
-  for (const text of ['I cannot tell', 'stop', 'skip']) {
-    const g = fixture(); g.user(text); assert.ok(['ambiguous', 'declined'].includes(g.session.current!.result!.outcome));
+  const expectedOutcomes: Array<[string, string]> = [
+    ['I cannot tell', 'ambiguous'],
+    ['stop', 'declined'],
+    ['skip', 'declined'],
+  ];
+  for (const [text, expected] of expectedOutcomes) {
+    const g = fixture(); g.user(text); assert.equal(g.session.current!.result!.outcome, expected);
   }
 });
 
@@ -151,13 +156,18 @@ test('timeout, supersession, stale bindings and duplicate waits cannot deliver a
 });
 
 test('close, disable, disconnect and cancelled queued read-backs release waiters', async () => {
-  for (const mode of ['close', 'disable', 'disconnect']) {
+  const cases: Array<['close' | 'disable' | 'disconnect', string]> = [
+    ['close', 'closed'],
+    ['disable', 'disabled'],
+    ['disconnect', 'disconnected'],
+  ];
+  for (const [mode, expected] of cases) {
     const f = fixture(), controller = new AbortController();
     const waiting = f.session.wait(f.opened.qid, binding, controller.signal);
     if (mode === 'close') f.bridge.onSidebandEvent({ type: 'session.closed' });
     if (mode === 'disable') f.bridge.onSettingsReload(DEFAULT_SETTINGS);
     if (mode === 'disconnect') controller.abort();
-    assert.ok(['closed', 'disabled', 'disconnected'].includes((await waiting)!.outcome));
+    assert.equal((await waiting)!.outcome, expected);
     assert.equal(f.session.active, false);
   }
   const f = fixture(), controller = new AbortController(); controller.abort();
@@ -173,9 +183,40 @@ test('unavailable notice delivery falls through; duplicate and invalid transcrip
   const time = clock();
   const session = new QuestionSession({ ...time, floor: {}, sessionStartMs: 0, enqueueNotice: () => false, dropNotice() {}, log() {} });
   session.start(binding, questions, 75000); assert.equal(session.current!.result!.outcome, 'unavailable');
-  assert.equal(session.onTranscript({ type: 'unrelated' }), false); session.onAudio({ role: 'user' });
   const f = fixture();
+  const promptsBefore = f.events.length;
+  assert.equal(f.session.active, true);
+  assert.equal(f.session.onTranscript({ type: 'unrelated' }), false);
+  assert.equal(f.session.onTranscript({ type: 'session.input_transcript.delta', delta: '   ' }), false);
+  f.session.onAudio({ role: 'user' });
+  assert.equal(f.session.active, true);
+  assert.equal(f.session.current!.phase, 'select');
+  assert.equal(f.session.current!.selected, null);
+  assert.equal(f.session.current!.turn, null);
+  assert.equal(f.session.current!.result, null);
+  assert.equal(f.session.userAudioStartMs, Infinity);
+  assert.equal(f.events.length, promptsBefore);
   const e = { type: 'session.input_transcript.delta', event_id: 'same', delta: 'two', start_ms: 1, end_ms: 2 };
   f.bridge.onSidebandEvent(e); f.bridge.onSidebandEvent(e); f.time.advance(1500);
   assert.equal(f.session.current!.selected, 1);
+
+  const deferredTime = clock();
+  let speaking = true;
+  const deferredSession = new QuestionSession({
+    ...deferredTime,
+    floor: { inputMuted: true, isUserSpeaking: () => speaking, userHoldOffMs: 800 },
+    sessionStartMs: 0,
+    enqueueNotice: n => { n.onEmit?.(); return true; },
+    dropNotice() {},
+    log() {},
+  });
+  deferredSession.start(binding, questions, 75000);
+  deferredSession.onAudio({ role: 'user', rms: 0.5, startMs: 1010 });
+  assert.equal(deferredSession.userAudioStartMs, Infinity);
+  deferredSession.onTranscript({ type: 'session.input_transcript.delta', delta: 'two', start_ms: 1010, end_ms: 1020 });
+  deferredTime.advance(800);
+  assert.equal(deferredSession.current!.selected, null);
+  speaking = false;
+  deferredTime.advance(800);
+  assert.equal(deferredSession.current!.selected, 1);
 });

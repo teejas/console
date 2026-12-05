@@ -434,7 +434,19 @@ def guard_argv(parent_fd, timeout_s, argv):
     return [sys.executable, str(Path(__file__).resolve()), '--guard', str(parent_fd), str(timeout_s), *argv]
 
 
-def guard_harness(parent_fd, timeout_s, argv):
+def guard_grace_s(environ=None):
+    env = os.environ if environ is None else environ
+    raw = env.get('CONSOLE_EXEC_GUARD_GRACE_S')
+    if raw is None:
+        return 2.0
+    try:
+        value = float(raw)
+    except ValueError:
+        return 2.0
+    return value if math.isfinite(value) and value >= 0 else 2.0
+
+
+def guard_harness(parent_fd, timeout_s, argv, *, grace_s=None):
     stopping = False
     def stop(*_):
         nonlocal stopping
@@ -453,7 +465,8 @@ def guard_harness(parent_fd, timeout_s, argv):
         os.killpg(child.pid, signal.SIGTERM)
     except ProcessLookupError:
         return child.wait()
-    grace_deadline = time.monotonic() + 2
+    grace = guard_grace_s() if grace_s is None else grace_s
+    grace_deadline = time.monotonic() + grace
     while True:
         child.poll()
         try:

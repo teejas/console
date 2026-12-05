@@ -5,7 +5,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import {
   alertsPath, checkAlertProducers, checkCompleteness, checkDowngrades, checkSchema, enumerateAll, enumerateCloudWorkerRoutes, enumerateEvents,
-  enumerateExecutor, enumerateExports, enumerateVoiceRoutes, enumerateInboxStates, loadBaseManifest, manifestPath, repoRoot,
+  enumerateExecutor, enumerateExports, enumerateInboxStates, loadBaseManifest, manifestPath, repoRoot,
   resolveVoiceFile, run, startReceiver, verifyCovered, scenarios,
 } from './monitoring-coverage.mjs';
 
@@ -19,20 +19,6 @@ test('full run passes: schema, completeness, downgrade ratchet and covered emiss
   assert.deepEqual(result.errors, []);
   assert.equal(result.total, result.enumerated);
   assert.ok(result.covered > 0);
-});
-
-test('every voice HTTP route is enumerated with its method', () => {
-  const ids = enumerateVoiceRoutes(serverSrc, canvasSrc).map(r => `${r.method} ${r.route}`).sort();
-  assert.deepEqual(ids, [
-    'GET /', 'GET /api/assets/events', 'GET /api/assets/version', 'GET /api/canvas',
-    'GET /api/canvas/events', 'GET /api/health', 'GET /api/history', 'GET /api/inbox',
-    'GET /api/session/:id/status', 'GET /api/settings', 'GET /api/todoit', 'GET /internal/canvas',
-    'POST /api/canvas/:id/action', 'POST /api/canvas/open', 'POST /api/canvas/state', 'POST /api/client-event', 'POST /api/orch/message', 'POST /api/session', 'POST /api/session/:id/close', 'POST /api/session/:id/mic-state', 'POST /api/settings',
-    'POST /internal/canvas/action-status', 'POST /internal/canvas/close', 'POST /internal/canvas/navigate', 'POST /internal/canvas/render', 'POST /internal/canvas/set-data', 'POST /internal/canvas/wait',
-    'POST /internal/escalation-result',
-    'POST /internal/hook/ack', 'POST /internal/hook/claim', 'POST /internal/hook/register', 'POST /internal/hook/state', 'POST /internal/hook/stop', 'POST /internal/notice',
-    'POST /internal/question', 'POST /internal/question/:qid/wait',
-  ].sort());
 });
 
 test('a new voice route without a manifest entry fails completeness', () => {
@@ -62,14 +48,24 @@ test('event enumeration reads ternary record() arguments', () => {
 });
 
 test('cloud worker routes are enumerated per handler method', () => {
-  const src = readFileSync(path.join(repoRoot, 'cloud-worker/server.py'), 'utf8');
-  assert.deepEqual(enumerateCloudWorkerRoutes(src), [{ method: 'GET', route: '/ping' }, { method: 'POST', route: '/invocations' }]);
-});
-
-test('executor states and phases come from the real Python classes', () => {
-  assert.deepEqual(executor.states, ['queued', 'starting', 'running', 'blocked', 'outcome_unknown', 'succeeded', 'failed',
-    'timed_out', 'rate_limited', 'cancelled']);
-  assert.deepEqual(executor.phases, ['cancel', 'cleanup', 'collect', 'start', 'status', 'stream']);
+  const src = `
+class Handler:
+    def helper(self):
+        if self.path == '/ignored': return
+    def do_GET(self):
+        if self.path == '/health': return
+        if self.path == '/ready': return
+    def do_POST(self):
+        if self.path != '/run': return
+    def do_DELETE(self):
+        if self.path == '/jobs': return
+`;
+  assert.deepEqual(enumerateCloudWorkerRoutes(src), [
+    { method: 'GET', route: '/health' },
+    { method: 'GET', route: '/ready' },
+    { method: 'POST', route: '/run' },
+    { method: 'DELETE', route: '/jobs' },
+  ]);
 });
 
 test('covered entries fail when the code path emits nothing', async () => {
@@ -170,9 +166,7 @@ test('new hook and delegated canvas routes must be declared', () => {
 
 test('durable inbox states and settings events are enumerated and ratcheted', () => {
   const inbox = readFileSync(path.join(repoRoot, 'voice/src/inbox.mjs'), 'utf8');
-  assert.deepEqual(enumerateInboxStates(inbox), ['acked', 'answered', 'delivered', 'expired', 'pending', 'withdrawn']);
   const settings = readFileSync(path.join(repoRoot, 'voice/src/settings.mjs'), 'utf8');
-  assert.deepEqual(enumerateEvents(settings), ['settings.changed', 'settings.rejected']);
   const points = enumerateAll({ executor, sources: {
     'voice/src/inbox.mjs': `${inbox}\ninbox.transition(id, 'paused');`,
     'voice/src/settings.mjs': `${settings}\nlog({ event: 'settings.saved' });`,
@@ -261,9 +255,11 @@ test('grouped scenarios execute once and still fail a missing signal rather than
 });
 
 test('resolveVoiceFile prefers .ts over .mjs and respects test source overrides', () => {
-  assert.equal(resolveVoiceFile('voice/src/server'), 'voice/src/server.mjs');
-  assert.equal(resolveVoiceFile('voice/src/server', { 'voice/src/server.ts': '// ts' }), 'voice/src/server.ts');
-  assert.equal(resolveVoiceFile('voice/src/server', { 'voice/src/server.mjs': '// mjs' }), 'voice/src/server.mjs');
+  const stem = 'voice/src/__synthetic_voice_module__';
+  assert.equal(resolveVoiceFile(stem, { [`${stem}.ts`]: 'export {};', [`${stem}.mjs`]: 'export {};' }), `${stem}.ts`);
+  assert.equal(resolveVoiceFile(stem, { [`${stem}.mjs`]: 'export {};' }), `${stem}.mjs`);
+  assert.equal(resolveVoiceFile(stem), `${stem}.mjs`);
+  assert.equal(resolveVoiceFile('voice/src/telemetry'), 'voice/src/telemetry.ts');
 });
 
 test('enumerators handle TypeScript syntax without false positives from type declarations', () => {

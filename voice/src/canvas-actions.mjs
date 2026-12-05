@@ -415,6 +415,8 @@ export function createCanvasActions({
   stateDir = store?.stateDir,
   emit,
   now = Date.now,
+  setTimer = setTimeout,
+  clearTimer = clearTimeout,
   waitCooldownMs = DEFAULT_WAIT_COOLDOWN_MS,
   reconcilePollMs = 250,
   uncertainRetryMs = 1000,
@@ -549,7 +551,7 @@ export function createCanvasActions({
   function scheduleUncertainRecovery() {
     if (disposed || uncertainRetryTimer || !sink || typeof lookupStatus !== 'function') return;
     if (!hasRecoverableUncertain()) return;
-    uncertainRetryTimer = setTimeout(() => {
+    uncertainRetryTimer = setTimer(() => {
       uncertainRetryTimer = null;
       if (disposed) return;
       void reconcilePending().then(() => {
@@ -558,7 +560,7 @@ export function createCanvasActions({
         if (!disposed && hasRecoverableUncertain()) scheduleUncertainRecovery();
       });
     }, uncertainRetryMs);
-    uncertainRetryTimer.unref?.();
+    if (typeof uncertainRetryTimer === 'object' && uncertainRetryTimer !== null) uncertainRetryTimer.unref?.();
   }
 
   function ensureLoaded() {
@@ -1221,12 +1223,12 @@ export function createCanvasActions({
 
     const sleepBounded = ms => new Promise(resolve => {
       if (aborted || disposed || ms <= 0) { resolve(); return; }
-      const timer = setTimeout(() => {
+      const timer = setTimer(() => {
         if (wakeResolve === finish) wakeResolve = null;
         resolve();
       }, ms);
       const finish = () => {
-        clearTimeout(timer);
+        clearTimer(timer);
         resolve();
       };
       wakeResolve = finish;
@@ -1342,7 +1344,7 @@ export function createCanvasActions({
 
   function dispose() {
     disposed = true;
-    if (uncertainRetryTimer) { clearTimeout(uncertainRetryTimer); uncertainRetryTimer = null; }
+    if (uncertainRetryTimer !== null) { clearTimer(uncertainRetryTimer); uncertainRetryTimer = null; }
     for (const waiter of [...activeWaiters.values()]) waiter.abort();
     activeWaiters.clear();
     waitListeners.clear();

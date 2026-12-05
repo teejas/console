@@ -28,8 +28,9 @@ export function rpcOnce(method, params = {}, { hcBin = 'hc', spawnImpl = spawn }
 }
 
 export class HcClient {
-  constructor({ watcher, hcBin = 'hc', spawnImpl = spawn, rpc = rpcOnce, execImpl = exec }) {
-    this.watcher = watcher; this.hcBin = hcBin; this.spawnImpl = spawnImpl; this.rpc = rpc; this.execImpl = execImpl; this.closed = false; this.refreshing = false;
+  constructor({ watcher, hcBin = 'hc', spawnImpl = spawn, rpc = rpcOnce, execImpl = exec, refreshDebounceMs = 250, reconnectMs = 3000 }) {
+    this.watcher = watcher; this.hcBin = hcBin; this.spawnImpl = spawnImpl; this.rpc = rpc; this.execImpl = execImpl;
+    this.refreshDebounceMs = refreshDebounceMs; this.reconnectMs = reconnectMs; this.closed = false; this.refreshing = false;
   }
   start() {
     if (this.closed) return;
@@ -58,7 +59,7 @@ export class HcClient {
     const disconnect = () => {
       if (ended) return; ended = true; lines.close(); this.watcher.disconnect();
       clearInterval(this.healthTimer); clearTimeout(this.refreshTimer);
-      if (!this.closed) { this.reconnectTimer = setTimeout(() => this.start(), 3000); this.reconnectTimer.unref?.(); }
+      if (!this.closed) { this.reconnectTimer = setTimeout(() => this.start(), this.reconnectMs); this.reconnectTimer.unref?.(); }
     };
     child.on('error', disconnect); child.on('exit', disconnect); child.stdin.on('error', () => child.kill());
     child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'events.subscribe', params: {} })}\n`);
@@ -72,7 +73,7 @@ export class HcClient {
     if (this.refreshTimer) return;
     this.refreshTimer = setTimeout(() => {
       this.refreshTimer = null; void this.refresh();
-    }, 250);
+    }, this.refreshDebounceMs);
   }
   async refresh() {
     if (this.refreshing || this.closed) return;

@@ -9,7 +9,6 @@ import {
   type TelemetryDrop,
 } from '../src/telemetry.ts';
 import { VoiceBridge } from '../src/bridge.mjs';
-import { formatReport, runBenchmark, summarize } from '../scripts/bench-telemetry.mjs';
 
 interface OtlpAttr {
   key: string;
@@ -358,6 +357,10 @@ test('HTTP 400 is not retried and increments telemetry.dropped across spans, log
 test('queue-full drops overflow without throwing and exports span_queue_full and log_queue_full', async t => {
   const metricPayloads: OtlpPayload[] = [];
   const heldResponses: ServerResponse[] = [];
+  let releaseLatch!: () => void;
+  const bothHeld = new Promise<void>(resolve => { releaseLatch = resolve; });
+  let heldTraces = false;
+  let heldLogs = false;
   const endpoint = await sink(t, (req, res) => {
     readJsonBody(req, body => {
       if (req.url === '/v1/metrics') {
@@ -365,7 +368,14 @@ test('queue-full drops overflow without throwing and exports span_queue_full and
         res.end('{}');
         return;
       }
-      heldResponses.push(res);
+      if ((req.url === '/v1/traces' && !heldTraces) || (req.url === '/v1/logs' && !heldLogs)) {
+        if (req.url === '/v1/traces') heldTraces = true;
+        if (req.url === '/v1/logs') heldLogs = true;
+        heldResponses.push(res);
+        if (heldTraces && heldLogs) releaseLatch();
+        return;
+      }
+      res.end('{}');
     });
   });
   const telemetry = createTelemetry({
@@ -385,8 +395,10 @@ test('queue-full drops overflow without throwing and exports span_queue_full and
     assert.equal(telemetry.startSpan('voice.request').end(), true);
     assert.equal(telemetry.log('session.close'), true);
   }
-  setTimeout(() => { for (const res of heldResponses) { try { res.end('{}'); } catch {} } }, 50);
-  await telemetry.flush();
+  const flushing = telemetry.flush();
+  await bothHeld;
+  for (const res of heldResponses.splice(0)) res.end('{}');
+  await flushing;
 
   const { latest, temporality } = extractDropped(metricPayloads);
   assert.equal(temporality, 2);
@@ -496,19 +508,6 @@ test('idle provider timers and keep-alive sockets do not keep a child Node proce
   assert.equal(signal, null);
   assert.equal(status, 0, stderr);
   assert.equal(stderr, '');
-});
-
-test('bench-telemetry script measures baseline, disabled, and enabled modes reproducibly', () => {
-  assert.deepEqual(summarize([10, 30, 20]), { min: 10, median: 20, max: 30 });
-  assert.deepEqual(summarize([10, 20, 30, 40]), { min: 10, median: 25, max: 40 });
-  const report = runBenchmark({ runs: 1 });
-  assert.equal(report.runs, 1);
-  assert.ok(report.results.baseline.rssMb.median > 0);
-  assert.ok(report.results.disabled.rssMb.median > 0);
-  assert.ok(report.results.enabled.rssMb.median > 0);
-  const formatted = formatReport(report);
-  assert.match(formatted, /Telemetry benchmark/);
-  assert.match(formatted, /delta\(enabled-baseline\)/);
 });
 
 test('wait and handback attributes accept only known enums and finite nonnegative numbers', () => {

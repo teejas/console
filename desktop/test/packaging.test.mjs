@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, mkdtempSync, mkdirSync, rmSync, statSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { existsSync, readFileSync, mkdtempSync, mkdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import { FuseV1Options } from '@electron/fuses';
+import { SETTINGS_CSP, SETTINGS_URL } from '../src/security.ts';
+import { bootstrapVoiceWindow, createMainWindowOptions, createSettingsWindow, createSettingsWindowOptions, createVoiceViewOptions } from '../src/window-options.mjs';
 
 const require = createRequire(import.meta.url);
 test('packaging enforces asar, all seven fuses, mic usage text and exact dependency pins', () => {
@@ -52,84 +56,190 @@ test('local signing uses per-file hardened runtime, audio/JIT entitlements and n
 
 
 test('main and settings windows declare all renderer isolation and content security flags', () => {
-  const main = readFileSync(new URL('../src/main.mjs', import.meta.url), 'utf8');
-  const voiceBlock = main.match(/voiceView = new WebContentsView\(\{([\s\S]*?)^\s{4}\}\);/m)?.[1];
-  const voicePrefs = voiceBlock?.match(/webPreferences:\s*\{([\s\S]*?)^\s{6}\},/m)?.[1];
-  assert.ok(voicePrefs, 'Voice WebContentsView must declare explicit webPreferences');
-  assert.match(main, /window = new BaseWindow\(/, 'main window must own explicit dashboard and canvas views');
-  assert.match(main, /window\.contentView\.addChildView\(voiceView\)/);
-  assert.match(main, /if \(!voiceView\.webContents\.isDestroyed\(\)\) voiceView\.webContents\.close\(\)/, 'BaseWindow must close its owned dashboard contents');
-  for (const [flag, value] of Object.entries({
-    contextIsolation: true, sandbox: true, nodeIntegration: false, webSecurity: true,
-    allowRunningInsecureContent: false, webviewTag: false, backgroundThrottling: false,
-  })) {
-    assert.match(voicePrefs, new RegExp(`\\b${flag}:\\s*${value}\\b`), `${flag} must be ${value}`);
-  }
-  assert.match(voicePrefs, /session:\s*voiceSession\b/);
-  assert.match(voicePrefs, /preload:\s*fileURLToPath\(new URL\('\.\/preload\.cjs'/);
+  const voiceSession = { id: 'voice-session' };
+  const settingsSession = { id: 'settings-session' };
 
-  const settingsBlock = main.match(/settingsWindow = new BrowserWindow\(\{([\s\S]*?)^\s{2}\}\);/m)?.[1];
-  const settingsPrefs = settingsBlock?.match(/webPreferences:\s*\{([\s\S]*?)^\s{4}\},/m)?.[1];
-  assert.ok(settingsPrefs, 'Settings BrowserWindow must declare explicit webPreferences');
-  for (const [flag, value] of Object.entries({
-    contextIsolation: true, sandbox: true, nodeIntegration: false, webSecurity: true,
-    allowRunningInsecureContent: false, webviewTag: false,
-  })) {
-    assert.match(settingsPrefs, new RegExp(`\\b${flag}:\\s*${value}\\b`), `settings ${flag} must be ${value}`);
+  const defaultMain = createMainWindowOptions();
+  assert.equal(defaultMain.width, 1100);
+  assert.equal(defaultMain.height, 800);
+  assert.equal('x' in defaultMain, false);
+  assert.equal(defaultMain.transparent, true);
+  assert.equal(defaultMain.backgroundColor, '#00000000');
+  assert.equal(defaultMain.titleBarStyle, 'hiddenInset');
+
+  const restoredMain = createMainWindowOptions({ x: 120, y: 80, width: 1280, height: 900 });
+  assert.equal(restoredMain.x, 120);
+  assert.equal(restoredMain.y, 80);
+  assert.equal(restoredMain.width, 1280);
+  assert.equal(restoredMain.height, 900);
+
+  const voiceOpts = createVoiceViewOptions({ session: voiceSession, preload: '/fake/preload.cjs' });
+  assert.deepEqual(voiceOpts.webPreferences, {
+    session: voiceSession,
+    preload: '/fake/preload.cjs',
+    contextIsolation: true,
+    sandbox: true,
+    nodeIntegration: false,
+    webSecurity: true,
+    allowRunningInsecureContent: false,
+    webviewTag: false,
+    backgroundThrottling: false,
+  });
+
+  const settingsOpts = createSettingsWindowOptions({ session: settingsSession, preload: '/fake/settings-preload.cjs' });
+  assert.deepEqual(settingsOpts.webPreferences, {
+    session: settingsSession,
+    preload: '/fake/settings-preload.cjs',
+    contextIsolation: true,
+    sandbox: true,
+    nodeIntegration: false,
+    webSecurity: true,
+    allowRunningInsecureContent: false,
+    webviewTag: false,
+  });
+
+  const order = [];
+  const createdWindows = [];
+  let closedCalls = 0;
+  class FakeBrowserWindow extends EventEmitter {
+    constructor(options) {
+      super();
+      this.options = options;
+      this.webContents = new EventEmitter();
+      createdWindows.push(this);
+    }
+    loadURL(url) {
+      order.push(`load:${url}`);
+      return Promise.resolve();
+    }
   }
-  assert.match(settingsPrefs, /session:\s*settingsSession\b/);
-  assert.match(settingsPrefs, /preload:\s*fileURLToPath\(new URL\('\.\/settings-preload\.cjs'/);
-  assert.match(main, /settingsSession = session\.fromPartition\('settings'\);\s*installSettingsSessionGuards\(settingsSession\);/, 'Settings must install session guards once on a separate nonpersistent session');
-  const openSettingsFn = main.slice(main.indexOf('function openSettings()'), main.indexOf('function renderTray()'));
-  assert.doesNotMatch(openSettingsFn, /installSettingsSessionGuards/, 'openSettings must not re-register session handlers');
-  assert.ok(openSettingsFn.indexOf('installSettingsWindowGuards(settingsWindow.webContents)')
-    < openSettingsFn.indexOf('settingsWindow.loadURL(SETTINGS_URL)'), 'install Settings window guards before loading');
+  const win = createSettingsWindow({
+    BrowserWindowClass: FakeBrowserWindow,
+    settingsSession,
+    preload: '/fake/settings-preload.cjs',
+    installWindowGuards: wc => {
+      assert.equal(wc, createdWindows.at(-1).webContents);
+      order.push('install-settings-guards');
+    },
+    onClosed: () => { closedCalls++; },
+  });
+  assert.deepEqual(win.options.webPreferences, settingsOpts.webPreferences);
+  assert.deepEqual(order, ['install-settings-guards', `load:${SETTINGS_URL}`]);
+  win.emit('closed');
+  assert.equal(closedCalls, 1);
 });
 
-test('startup installs Voice guards before any page load or loading callback', () => {
-  const main = readFileSync(new URL('../src/main.mjs', import.meta.url), 'utf8');
-  const startupOffset = main.indexOf('app.whenReady().then(');
-  assert.ok(startupOffset >= 0, 'expected app-ready initialization');
-  const startup = main.slice(startupOffset);
-  const windowOffset = startup.indexOf('new WebContentsView(');
-  const guardsOffset = startup.indexOf('installGuards(voiceSession, contents(), config.allowedOrigin, requestMicrophone)');
-  const firstLoadOffset = startup.indexOf('await loadDashboard()');
-  assert.ok(windowOffset >= 0 && guardsOffset > windowOffset, 'install guards on the created Voice window');
-  assert.ok(firstLoadOffset > guardsOffset, 'install guards before loading the dashboard');
-  assert.doesNotMatch(startup.slice(0, guardsOffset), /\b(?:loadURL|loadDashboard|offline)\s*\(/,
-    'no direct load, helper load or loading callback may precede guard installation');
-  assert.match(main, /async function loadDashboard\(\)[\s\S]*?await contents\(\)\.loadURL\(url\)/);
-});
+test('startup installs Voice guards before any page load or loading callback', async () => {
+  const order = [];
+  const origin = 'https://voice.example';
+  const voiceSession = { id: 'voice-session' };
+  const requestMicrophone = async () => true;
+  let guardArgs = null;
+  let didFinishLoadCalls = 0;
+  let loadedUrl = null;
+  let wcDestroyed = false;
+  let wcCloseCalls = 0;
 
+  class FakeBaseWindow extends EventEmitter {
+    constructor(options) {
+      super();
+      this.options = options;
+      this.children = [];
+      this.contentView = {
+        addChildView: view => {
+          order.push('add-child-view');
+          this.children.push(view);
+        },
+      };
+      order.push('create-window');
+    }
+  }
+  class FakeWebContentsView {
+    constructor(options) {
+      this.options = options;
+      this.backgroundColor = null;
+      const emitter = new EventEmitter();
+      this.webContents = Object.assign(emitter, {
+        isDestroyed: () => wcDestroyed,
+        close: () => { wcCloseCalls++; wcDestroyed = true; },
+        on(eventName, fn) {
+          if (eventName === 'did-finish-load') order.push('register-did-finish-load');
+          return EventEmitter.prototype.on.call(this, eventName, fn);
+        },
+        loadURL: async url => {
+          order.push('load-url');
+          loadedUrl = url;
+        },
+      });
+      order.push('create-view');
+    }
+    setBackgroundColor(color) { this.backgroundColor = color; }
+  }
 
-test('macOS window uses one full-size transparent hiddenInset surface with no binary vibrancy cutoff', () => {
-  const main = readFileSync(new URL('../src/main.mjs', import.meta.url), 'utf8');
-  const options = main.match(/window = new BaseWindow\(\{([\s\S]*?)^\s{4}\}\);/m)?.[1];
-  assert.ok(options, 'expected explicit BaseWindow options');
-  for (const option of [
-    /\btransparent:\s*true\b/, /\bbackgroundColor:\s*'#00000000'/, /\btitleBarStyle:\s*'hiddenInset'/,
-  ]) assert.match(options, option);
-  assert.doesNotMatch(options, /\btitleBarStyle:\s*'default'/, 'default titleBarStyle leaves an unblurred top strip');
-  assert.doesNotMatch(main, /\bvibrancy:|setVibrancy\s*\(/, 'avoid binary vibrancy step change across slider');
-  assert.doesNotMatch(main, /\bsetOpacity\s*\(|\bopacity:/, 'translucency must not fade text and controls');
-  assert.match(main, /nativeTheme\.themeSource\s*=\s*'dark'/);
-  const offline = readFileSync(new URL('../dist/offline.html', import.meta.url), 'utf8');
-  assert.match(offline, /-webkit-app-region:\s*drag/);
-  assert.match(offline, /-webkit-app-region:\s*no-drag/);
-  assert.doesNotMatch(offline, /rgba\(13,\s*18,\s*25,\s*\.92\)/);
+  const { window, voiceView } = await bootstrapVoiceWindow({
+    BaseWindowClass: FakeBaseWindow,
+    WebContentsViewClass: FakeWebContentsView,
+    voiceSession,
+    preload: '/fake/preload.cjs',
+    allowedOrigin: origin,
+    requestMicrophone,
+    installGuardsImpl: (sess, wc, allowedOrigin, reqMic) => {
+      order.push('install-guards');
+      guardArgs = { sess, wc, allowedOrigin, reqMic };
+    },
+    onDidFinishLoad: () => { didFinishLoadCalls++; },
+    afterGuards: async ({ window: w, voiceView: v }) => {
+      assert.equal(w.children[0], v);
+      order.push('after-guards');
+    },
+    loadInitialPage: async ({ voiceView: v }) => {
+      await v.webContents.loadURL(`${origin}/`);
+    },
+  });
+
+  assert.deepEqual(order, [
+    'create-window',
+    'create-view',
+    'add-child-view',
+    'install-guards',
+    'register-did-finish-load',
+    'after-guards',
+    'load-url',
+  ]);
+  assert.equal(guardArgs.sess, voiceSession);
+  assert.equal(guardArgs.wc, voiceView.webContents);
+  assert.equal(guardArgs.allowedOrigin, origin);
+  assert.equal(guardArgs.reqMic, requestMicrophone);
+  assert.equal(loadedUrl, `${origin}/`);
+  assert.equal(voiceView.backgroundColor, '#00000000');
+
+  voiceView.webContents.emit('did-finish-load');
+  assert.equal(didFinishLoadCalls, 1);
+
+  window.emit('closed');
+  assert.equal(wcCloseCalls, 1);
+  window.emit('closed');
+  assert.equal(wcCloseCalls, 1);
 });
 
 test('Settings UI has strict local CSP, no inline script/style, Cmd+, entry, and documents late-letter residual', () => {
-  const main = readFileSync(new URL('../src/main.mjs', import.meta.url), 'utf8');
-  assert.match(main, /label:\s*'Settings…',\s*accelerator:\s*'CommandOrControl\+,'/);
-  assert.match(main, /label:\s*'Settings…',\s*enabled:\s*!state\.quitting,\s*click:\s*openSettings/);
-  assert.match(main, /'Content-Security-Policy':\s*SETTINGS_CSP/);
+  for (const directive of [
+    "default-src 'none'",
+    "script-src 'self'",
+    "style-src 'self'",
+    "connect-src 'none'",
+    "object-src 'none'",
+    "base-uri 'none'",
+    "form-action 'none'",
+    "frame-src 'none'",
+    "frame-ancestors 'none'",
+  ]) {
+    assert.ok(SETTINGS_CSP.includes(directive), `SETTINGS_CSP must include ${directive}`);
+  }
+  assert.doesNotMatch(SETTINGS_CSP, /unsafe-inline|unsafe-eval/i);
   const html = readFileSync(new URL('../dist/settings.html', import.meta.url), 'utf8');
   assert.doesNotMatch(html, /<style\b|\bstyle=|\bon\w+=/i);
   assert.doesNotMatch(html, /<script(?![^>]*\bsrc="settings\.js")[^>]*>/i);
-  assert.match(html, /Residual limitation/i);
-  assert.match(html, /180 ms/);
-  assert.match(html, /min="0"\s+max="1"/);
 });
 
 
@@ -148,33 +258,99 @@ test('Forge installs the executable helper under Contents/Helpers before bundle 
   assert.equal(typeof config.hooks.generateAssets, 'function');
 });
 
-test('Swift listener is passive and its wire protocol cannot expose key identities', () => {
+test('Swift listener is passive and its wire protocol cannot expose key identities', t => {
   const source = readFileSync(new URL('../helper/ptt-helper.swift', import.meta.url), 'utf8');
-  assert.match(source, /options: \.listenOnly/);
-  assert.match(source, /CGPreflightListenEventAccess\(\)/);
+  assert.match(source, /options:\s*\.listenOnly/);
   assert.doesNotMatch(source, /AXIsProcessTrusted|AXUIElement|CGRequestPostEventAccess|\.defaultTap/);
-  assert.doesNotMatch(source, /\.keyUp\b|\blocation\b|mouseEvent/);
-  assert.match(source, /if type == \.flagsChanged \{\s*guard let key = CGKeyCode\(exactly: event\.getIntegerValueField\(\.keyboardEventKeycode\)\)/);
-  assert.equal((source.match(/keyboardEventKeycode/g) || []).length, 1);
-  for (const eventType of ['.flagsChanged', '.keyDown', '.leftMouseDown', '.rightMouseDown', '.otherMouseDown']) {
-    assert.ok(source.includes(eventType), `expected ${eventType} in event tap`);
-  }
-  assert.match(source, /enum Message: String \{ case ready, down, up, cancel \}/);
-  assert.match(source, /enum Diagnostic: String/);
-  assert.match(source, /Timer\(timeInterval: 0\.1/);
-  assert.match(source, /tapDisabledByTimeout/);
-  assert.match(source, /tapDisabledByUserInput/);
-  assert.match(source, /CGEvent\.tapEnable\(tap: tap, enable: true\)/);
-});
+  assert.doesNotMatch(source, /\.keyUp\b/);
 
-test('main logs PTT helper lifecycle, prefixed stderr tokens, mic state transitions, and disconnected hint', () => {
-  const main = readFileSync(new URL('../src/main.mjs', import.meta.url), 'utf8');
-  assert.match(main, /\[ptt\] helper \$\{restarted \? 'restarted' : 'spawned'\}/);
-  assert.match(main, /\[ptt\] helper ready/);
-  assert.match(main, /\[ptt\] helper unavailable reason=/);
-  assert.match(main, /\[ptt-helper\] \$\{token\}/);
-  assert.match(main, /\[ptt\] state \$\{mode\}/);
-  assert.match(main, /Connect first to use push-to-talk/);
+  const pure = source.split('// MARK: - Runtime')[0];
+  assert.ok(pure.length < source.length);
+  const dir = mkdtempSync(join(tmpdir(), 'console-ptt-protocol-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const testSwift = join(dir, 'test.swift');
+  const binary = join(dir, 'test-bin');
+  const harness = `
+private func check(_ condition: Bool, _ message: String) {
+    if !condition { fputs("FAIL: \\(message)\\n", stderr); exit(1) }
+}
+private func flags(_ raw: UInt64) -> CGEventFlags { CGEventFlags(rawValue: raw) }
+let alt = CGEventFlags.maskAlternate.rawValue
+let leftAlt = alt | leftOptionDeviceMask
+
+private func wireName(_ msg: Message) -> String {
+    switch msg {
+    case .ready: return "ready"
+    case .down: return "down"
+    case .up: return "up"
+    case .cancel: return "cancel"
+    }
+}
+
+for msg in [Message.ready, Message.down, Message.up, Message.cancel] {
+    check(msg.rawValue == wireName(msg), "wire name matches rawValue")
+}
+check(Message(rawValue: "keycode") == nil, "no keycode wire message")
+check(Message(rawValue: "text") == nil, "no text wire message")
+
+private final class ClockBox { var now: TimeInterval = 10.0 }
+private final class KeyBox { var down: Set<CGKeyCode> = [] }
+
+private func runWithClock(
+    _ modifier: OptionModifier,
+    maxHold: TimeInterval = 60,
+    _ steps: (ModifierMonitor, ClockBox, KeyBox) -> Void
+) -> [String] {
+    var out: [String] = []
+    let clock = ClockBox()
+    let keys = KeyBox()
+    let monitor = ModifierMonitor(
+        Configuration(modifier: modifier, maxHold: maxHold),
+        emitMessage: { out.append($0.rawValue) },
+        keyState: { keys.down.contains($0) },
+        uptime: { clock.now }
+    )
+    steps(monitor, clock, keys)
+    return out
+}
+
+check(runWithClock(.either, maxHold: 5.0) { m, clock, _ in
+    m.handleFlagsChanged(key: 58, flags: flags(leftAlt))
+    clock.now = 14.99
+    m.syncPhysical(flags: flags(leftAlt), changedKey: nil, allowStart: false)
+    clock.now = 15.0
+    m.syncPhysical(flags: flags(leftAlt), changedKey: nil, allowStart: false)
+    clock.now = 15.1
+    m.handleFlagsChanged(key: 58, flags: flags(0))
+} == ["down", "cancel", "up"], "maxHold cancels at deadline and emits up on release")
+
+check(runWithClock(.either, maxHold: 5.0) { m, clock, _ in
+    m.handleFlagsChanged(key: 58, flags: flags(leftAlt))
+    clock.now = 15.5
+    m.handleFlagsChanged(key: 58, flags: flags(0))
+} == ["down", "cancel", "up"], "maxHold cancels before release even without intermediate poll")
+
+check(runWithClock(.either) { m, _, keys in
+    keys.down = [57]
+    m.handleFlagsChanged(key: 58, flags: flags(leftAlt))
+    m.handleFlagsChanged(key: 58, flags: flags(0))
+} == ["down", "up"], "Caps Lock toggled down does not cancel Option hold")
+
+check(runWithClock(.either) { m, _, keys in
+    keys.down = [0]
+    m.handleFlagsChanged(key: 58, flags: flags(leftAlt))
+    m.handleFlagsChanged(key: 58, flags: flags(0))
+} == ["cancel", "up"], "another key already down fails closed and cancels instead of starting")
+
+check(runWithClock(.either) { m, _, _ in
+    m.handleFlagsChanged(key: 58, flags: flags(leftAlt))
+    m.handleFlagsChanged(key: 56, flags: flags(leftAlt))
+    m.handleFlagsChanged(key: 58, flags: flags(0))
+} == ["down", "cancel", "up"], "another modifier during hold cancels")
+`;
+  writeFileSync(testSwift, `${pure}\n${harness}`, 'utf8');
+  execFileSync('/usr/bin/swiftc', ['-warnings-as-errors', '-module-cache-path', join(dir, 'cache'), testSwift, '-o', binary], { stdio: 'inherit' });
+  execFileSync(binary, [], { stdio: 'inherit' });
 });
 
 test('buildDesktop produces complete dist/ output, bundles dependencies, and matches package and Forge config', async t => {

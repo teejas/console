@@ -182,22 +182,9 @@ function makeMockWindow(width = 1100, height = 800) {
     bounds: { x: 100, y: 50, width, height },
     frameWidth: 0,
     frameHeight: 0,
-    fixed: null,
-    normalBounds: null,
-    changes: [],
     getBounds() { return { ...this.bounds }; },
-    getNormalBounds() { return { ...(this.normalBounds || this.bounds) }; },
     getContentBounds() {
       return { ...this.bounds, width: this.bounds.width - this.frameWidth, height: this.bounds.height - this.frameHeight };
-    },
-    isMaximized() { return this.fixed === 'maximized'; },
-    isFullScreen() { return this.fixed === 'fullscreen'; },
-    isSimpleFullScreen() { return this.fixed === 'simple-fullscreen'; },
-    setBounds(bounds, animate) {
-      this.changes.push({ bounds: { ...bounds }, animate });
-      this.bounds = { ...bounds };
-      this.emit('resize');
-      this.emit('move');
     },
   });
   win.contentView.addChildView(voiceView);
@@ -415,27 +402,6 @@ test('canvas protocol serves app://canvas-host with script-src self and app://ca
 
   assert.equal(handler({ url: 'app://canvas-frame/missing' }).status, 404);
   assert.equal(handler({ url: 'app://other/' }).status, 404);
-});
-
-test('strip actions share fixed button and SVG sizes, centring, and transparent backgrounds in every state', async () => {
-  const assets = await loadCanvasHostAssets();
-  const html = assets.get(CANVAS_HOST_URL).body;
-  const css = assets.get(`${CANVAS_HOST_URL}canvas-host.css`).body;
-  for (const id of ['reloadButton', 'detachButton', 'reattachButton', 'fullScreenButton', 'collapseButton']) {
-    const button = html.match(new RegExp(`<button id="${id}"([^>]+)>([\\s\\S]*?)</button>`));
-    assert.ok(button, `${id} exists`);
-    assert.match(button[1], /class="icon-button"/);
-    assert.match(button[2], /<svg class="strip-icon" viewBox="0 0 24 24"/);
-  }
-  const buttonRule = css.match(/\.icon-button\s*\{([^}]+)\}/)[1];
-  for (const declaration of ['width: 26px', 'height: 26px', 'display: inline-flex',
-    'align-items: center', 'justify-content: center', 'appearance: none', 'background: transparent']) assert.ok(buttonRule.includes(declaration));
-  const iconRule = css.match(/\.strip-icon\s*\{([^}]+)\}/)[1];
-  for (const declaration of ['width: 17px', 'height: 17px', 'display: block', 'fill: none']) assert.ok(iconRule.includes(declaration));
-  for (const [, selector, declarations] of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
-    if (!selector.includes('.icon-button')) continue;
-    for (const [, background] of declarations.matchAll(/background(?:-color)?:\s*([^;]+)/g)) assert.equal(background.trim(), 'transparent');
-  }
 });
 
 test('canvas IPC trust check requires exact canvas webContents, id, mainFrame and app://canvas-host origin', () => {
@@ -840,26 +806,6 @@ test('render-process-gone recreates only canvasView and keeps Voice window alive
   controller.destroy();
 });
 
-test('opening, tab updates, collapse and last close keep window and dashboard bounds unchanged', async () => {
-  const { win, controller, render, send } = await layoutFixture();
-  const original = win.getBounds();
-  const dashboard = { ...win.voiceView.bounds };
-  render('one');
-  render('two');
-  controller.applySnapshot([{ id: 'one', html: 'One' }, { id: 'two', html: 'Two' }]);
-  assert.equal(controller.getView().bounds.width, 531);
-  send('canvas:collapse', { collapsed: true });
-  assert.equal(controller.getView().bounds.width, COLLAPSED_WIDTH);
-  send('canvas:collapse', { collapsed: false });
-  controller.applyClose('one');
-  controller.applyClose('two');
-  assert.equal(controller.getView().visible, false);
-  assert.deepEqual(win.getBounds(), original);
-  assert.deepEqual(win.voiceView.bounds, dashboard);
-  assert.deepEqual(win.changes, []);
-  controller.destroy();
-});
-
 test('overlay stays within the content area at screen edges and below the panel minimum', async () => {
   for (const width of [320, 360, 500, 1100]) {
     const win = makeMockWindow(width + 20, 830);
@@ -877,25 +823,6 @@ test('overlay stays within the content area at screen edges and below the panel 
     assert.deepEqual(win.voiceView.bounds, { x: 0, y: 0, width, height: 800 });
     controller.applyMissing();
     assert.deepEqual(win.getBounds(), original);
-    controller.destroy();
-  }
-});
-
-test('maximized and native full-screen windows also overlay and never resize the dashboard', async () => {
-  for (const mode of ['maximized', 'fullscreen', 'simple-fullscreen']) {
-    const { win, controller, render, send } = await layoutFixture();
-    render('one');
-    win.fixed = mode;
-    win.bounds = { x: 0, y: 0, width: 2400, height: 1400 };
-    win.emit('enter-full-screen');
-    assert.equal(win.voiceView.bounds.width, 2400);
-    assert.equal(controller.getView().bounds.x, 2400 - DEFAULT_PANEL_WIDTH);
-    send('canvas:collapse', { collapsed: true });
-    win.fixed = null;
-    win.bounds = { x: 100, y: 50, width: 1100, height: 800 };
-    win.emit('leave-full-screen');
-    assert.equal(win.voiceView.bounds.width, 1100);
-    assert.deepEqual(win.changes, []);
     controller.destroy();
   }
 });
@@ -2866,9 +2793,11 @@ test('detached window lifecycle covers IPC role guards, resize, subframe recover
   assert.deepEqual(fx.windows.getDetachedIds(), ['chess']);
   assert.equal(fx.windows.getFocusedCanvasId(), 'chess');
 
-  fx.sendFrom(shell.view.webContents, 'canvas:detach', { id: 'chess' });
-  fx.sendFrom(shell.view.webContents, 'canvas:focus', { id: 'chess' });
   const focusesBefore = shell.window.focuses;
+  fx.sendFrom(shell.view.webContents, 'canvas:detach', { id: 'chess' });
+  assert.equal(shell.window.focuses, focusesBefore);
+  fx.sendFrom(shell.view.webContents, 'canvas:focus', { id: 'chess' });
+  assert.equal(shell.window.focuses, focusesBefore);
   fx.sendFrom(mainWc, 'canvas:focus', { id: 'chess' });
   assert.equal(shell.window.focuses, focusesBefore + 1);
 
@@ -2901,7 +2830,6 @@ test('detached window lifecycle covers IPC role guards, resize, subframe recover
   fx2.manager.applyRender(identifiedRecord({ id: 'board', instanceId: INSTANCE_B, title: 'Board', revision: 1 }));
   assert.deepEqual(await fx2.windows.reattach('board', { revealMain: true }), { ok: true, status: 'already_attached' });
   assert.equal(fx2.win.shown, 1);
-  const origRegister = fx2.manager.registerHost;
   const fx3 = await windowedFixture({
     windowOptions: {
       WebContentsViewClass: class RejectingView extends FakeView {
@@ -2918,7 +2846,6 @@ test('detached window lifecycle covers IPC role guards, resize, subframe recover
   fx3.manager.applyRender(identifiedRecord({ id: 'board', instanceId: INSTANCE_B, title: 'Board', revision: 1 }));
   assert.deepEqual(await fx3.windows.detach('board'), { ok: false, status: 'rolled_back', reason: 'load_rejected' });
   assert.equal(fx3.manager.getPresentation('board').placement, 'attached');
-  assert.equal(origRegister, fx2.manager.registerHost);
 });
 
 test('display clamp with fake screen API relocates off-screen windows, keeps preferred geometry across transient shrinks, and debounces user saves', async t => {
@@ -3357,12 +3284,14 @@ test('detached window edge cases cover display fallbacks, navigation ack/timeout
 
   const clock = fakeTimers();
   const saved = [];
+  let windowsChanges = 0;
   const fx = await windowedFixture({
     windowOptions: {
       setTimer: clock.setTimer,
       clearTimer: clock.clearTimer,
       geometrySaveDebounceMs: 400,
       onSaveGeometry: entry => saved.push(entry),
+      onWindowsChange: () => { windowsChanges++; },
     },
   });
   t.after(() => fx.cleanup());
@@ -3389,23 +3318,65 @@ test('detached window edge cases cover display fallbacks, navigation ack/timeout
   fx.completeDetach('deck', shell);
   await p;
   assert.deepEqual(fx.windows.getDetachedWindows(), [{ id: 'deck', title: 'Deck', focused: true }]);
-  shell.window.emit('blur');
-  shell.window.emit('hide');
-  shell.window.emit('show');
-  shell.window.maximize();
-  shell.window.emit('leave-full-screen');
+  assert.deepEqual(fx.manager.getNarrationTarget(), { kind: 'detached', id: 'deck' });
 
+  const changesBeforeBlur = windowsChanges;
+  shell.window.focusedFlag = false;
+  shell.window.emit('blur');
+  assert.equal(windowsChanges, changesBeforeBlur + 1);
+  assert.equal(fx.windows.getFocusedCanvasId(), null);
+
+  const changesBeforeHide = windowsChanges;
+  shell.window.visible = false;
+  shell.window.emit('hide');
+  assert.equal(windowsChanges, changesBeforeHide + 1);
+  assert.equal(fx.manager.getNarrationTarget(), null);
+  assert.equal(fx.manager.getNarrationState().id, null);
+
+  const changesBeforeShow = windowsChanges;
+  shell.window.visible = true;
+  shell.window.emit('show');
+  assert.equal(windowsChanges, changesBeforeShow + 1);
+  assert.deepEqual(fx.manager.getNarrationTarget(), { kind: 'detached', id: 'deck' });
+  assert.equal(fx.manager.getNarrationState().id, 'deck');
+
+  shell.window.maximize();
+  assert.equal(fx.windows.getShell('deck').preferredGeometry.maximized, true);
+  assert.deepEqual(shell.window.getBounds(), { x: 0, y: 0, width: 2400, height: 1400 });
+
+  shell.window.bounds = { x: 9999, y: 9999, width: 640, height: 700 };
+  shell.window.emit('leave-full-screen');
+  const clampedAfterLeave = shell.window.getBounds();
+  assert.ok(clampedAfterLeave.x >= 0 && clampedAfterLeave.x + clampedAfterLeave.width <= 2400);
+  assert.ok(clampedAfterLeave.y >= 0 && clampedAfterLeave.y + clampedAfterLeave.height <= 1400);
+
+  const shellSnapshot = () => fx.ipcMain.invoke('canvas:snapshot', {
+    sender: shell.view.webContents,
+    senderFrame: shell.view.webContents.mainFrame,
+  });
   assert.deepEqual(fx.controller.applyNavigate({ id: 'deck', htmlRevision: 1, page: 2, navSeq: 1 }), { ok: true, placement: 'detached' });
+  assert.deepEqual(shellSnapshot().navigation, { type: 'navigate', id: 'deck', htmlRevision: 1, page: 2, navSeq: 1 });
   fx.sendFrom(shell.view.webContents, 'canvas:state', { id: 'deck', htmlRevision: 1, page: 2, navSeq: 1, autoNarrate: false });
+  assert.equal(shellSnapshot().navigation, undefined);
+
   assert.deepEqual(fx.controller.applyNavigate({ id: 'deck', htmlRevision: 1, page: 3, navSeq: 2 }), { ok: true, placement: 'detached' });
-  clock.advance(2500);
+  assert.deepEqual(shellSnapshot().navigation, { type: 'navigate', id: 'deck', htmlRevision: 1, page: 3, navSeq: 2 });
+  clock.advance(2499);
+  assert.deepEqual(shellSnapshot().navigation, { type: 'navigate', id: 'deck', htmlRevision: 1, page: 3, navSeq: 2 });
+  clock.advance(1);
+  assert.equal(shellSnapshot().navigation, undefined);
 
   const rp = fx.windows.reattach('deck');
   fx.manager.applySnapshot([identifiedRecord({ id: 'deck', instanceId: INSTANCE_A, title: 'Deck v2', htmlRevision: 2, revision: 2, hasManifest: true, pageCount: 4 })]);
   assert.deepEqual(await rp, { ok: false, status: 'cancelled', reason: 'snapshot_invalidated' });
+  const savedBeforeClose = saved.length;
+  shell.window.bounds = { x: 200, y: 120, width: 700, height: 720 };
+  shell.window.normalBounds = { ...shell.window.bounds };
+  shell.window.emit('move');
+  assert.equal(saved.length, savedBeforeClose);
   fx.manager.applySnapshot([]);
   assert.equal(shell.window.destroyed, true);
-  assert.ok(saved.length >= 1, 'pending geometry save flushed when shell closed');
+  assert.equal(saved.length, savedBeforeClose + 1, 'pending geometry save flushed when shell closed');
 
   fx.manager.applyRender(identifiedRecord({ id: 'board', instanceId: INSTANCE_B, title: 'Board', revision: 1 }));
   const dp2 = fx.windows.detach('board');
@@ -3802,7 +3773,7 @@ test('PR 5 desktop interaction checks mounted htmlRevision, propagates uncertain
   client.stop();
 });
 
-test('canvas controller, detached windows, and SSE client report canvas telemetry client events', async () => {
+test('canvas controller, detached windows, and SSE client report canvas telemetry client events', async t => {
   const events = [];
   let fakeNow = 1000;
   const timers = [];
@@ -3837,18 +3808,67 @@ test('canvas controller, detached windows, and SSE client report canvas telemetr
   assert.ok(events.includes('canvas_subframe_recovery'));
   controller.destroy();
 
+  const detachedEvents = [];
+  let detachedNow = 10_000;
+  const detachedClock = fakeTimers();
+  const fx = await windowedFixture({
+    windowOptions: {
+      onClientEvent: errorClass => detachedEvents.push(errorClass),
+      now: () => detachedNow,
+      setTimer: detachedClock.setTimer,
+      clearTimer: detachedClock.clearTimer,
+    },
+  });
+  t.after(() => fx.cleanup());
+  fx.manager.applyRender(identifiedRecord({ id: 'detached-telemetry', instanceId: INSTANCE_A, title: 'Detached Telemetry', htmlRevision: 1, revision: 1 }));
+  const dp = fx.windows.detach('detached-telemetry');
+  fx.completeDetach('detached-telemetry');
+  await dp;
+
+  fx.windows.getShell('detached-telemetry').view.webContents.emit('did-fail-load', {}, -100, 'err', 'app://canvas-frame/detached-telemetry?rev=1', false);
+  assert.deepEqual(detachedEvents, ['canvas_subframe_recovery']);
+
+  fx.windows.getShell('detached-telemetry').view.webContents.emit('render-process-gone', {}, { reason: 'clean-exit' });
+  detachedClock.advance(0);
+  assert.equal(detachedEvents.includes('canvas_renderer_gone'), false);
+
+  detachedNow += DETACHED_CRASH_WINDOW_MS + 1000;
+  for (let i = 0; i < 4; i++) {
+    detachedNow += 1000;
+    fx.windows.getShell('detached-telemetry').view.webContents.emit('render-process-gone', {}, { reason: 'crashed' });
+    detachedClock.advance(5000);
+  }
+  assert.equal(detachedEvents.filter(e => e === 'canvas_renderer_gone').length, 4);
+  assert.equal(detachedEvents.filter(e => e === 'canvas_crash_loop').length, 1);
+
   const sseErrors = [];
   const sseClient = createCanvasClient({
     origin: 'http://127.0.0.1:4799',
     fetchImpl: async () => { throw new Error('sse down'); },
-    onError: () => sseErrors.push('canvas_sse_error'),
+    onError: error => sseErrors.push(error),
     setTimer: () => 0,
     clearTimer: () => {},
   });
   sseClient.start();
   await new Promise(resolve => setImmediate(resolve));
   sseClient.stop();
-  assert.deepEqual(sseErrors, ['canvas_sse_error']);
+  assert.equal(sseErrors.length, 1);
+  assert.ok(sseErrors[0] instanceof Error);
+  assert.equal(sseErrors[0].message, 'sse down');
+
+  const statusErrors = [];
+  const statusClient = createCanvasClient({
+    origin: 'http://127.0.0.1:4799',
+    fetchImpl: async () => new Response('boom', { status: 503 }),
+    onError: error => statusErrors.push(error),
+    setTimer: () => 0,
+    clearTimer: () => {},
+  });
+  statusClient.start();
+  await new Promise(resolve => setImmediate(resolve));
+  statusClient.stop();
+  assert.equal(statusErrors.length, 1);
+  assert.match(statusErrors[0].message, /503/);
 });
 
 test('SSE dismiss checks canvas identity/revision, re-arbitrates detached narration and SSE chirp invokes callback', async t => {

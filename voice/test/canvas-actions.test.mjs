@@ -656,7 +656,7 @@ test('PR 5 persisted receipts retain lock across sink timeout, restart, orch re-
   assert.equal(events2.at(-1).status, 'canceled');
 });
 
-test('PR 5 watcher digest mismatch stays uncertain; lost-enqueue resubmits same actionId only when watcher proves absent', async t => {
+test('PR 5 watcher digest mismatch stays uncertain; lost-enqueue resubmits same actionId only when watcher proves absent', { timeout: 5_000 }, async t => {
   const dir = tempDir(t);
   const store = new CanvasStore({ stateDir: dir });
   const chess = store.render({
@@ -702,20 +702,26 @@ test('PR 5 watcher digest mismatch stays uncertain; lost-enqueue resubmits same 
   writeFileSync(stateFile, JSON.stringify(saved), { mode: 0o600 });
 
   watcherLookupResult = { ok: true, found: false };
+  let resolveResubmit, resolveQueued;
+  const resubmitted = new Promise(resolve => { resolveResubmit = resolve; });
+  const queuedByStartup = new Promise(resolve => { resolveQueued = resolve; });
   const reloaded = createCanvasActions({
     store: new CanvasStore({ stateDir: dir }),
     stateDir: dir,
-    emit: () => {},
+    emit: ev => { if (ev.status === 'queued') resolveQueued(); },
     sink: async item => {
       seenActionIds.push(item.actionId);
       const msg = buildCanvasSpoolMessage(item);
       watcherLookupResult = { ok: true, found: true, canvasId: 'chess', status: 'queued', digest: computeCanvasMessageDigest('chess', msg) };
+      if (seenActionIds.length === 2) resolveResubmit();
       return { ok: true };
     },
     lookupStatus: async () => watcherLookupResult,
   });
   t.after(() => reloaded.dispose());
-  for (let i = 0; i < 50 && seenActionIds.length < 2; i++) await new Promise(r => setTimeout(r, 10));
+  await resubmitted;
+  await queuedByStartup;
+  assert.equal(seenActionIds.length, 2);
   const retried = await reloaded.submit('chess', body({ payload: move }));
   assert.equal(retried.status, 'queued');
   assert.equal(retried.actionId, first.actionId, 'resubmit reuses exact same actionId');
@@ -758,8 +764,23 @@ test('PR 5 readiness wait returns IDs/status without payload or claiming, reconc
     heartbeatMs: 0,
     authorizeClient: () => ({ ok: true }),
   });
+  let notifyWaitRegistered = null;
+  const wait1Registered = new Promise(resolve => { notifyWaitRegistered = resolve; });
   const voiceServer = http.createServer(async (req, res) => {
-    if (!await handler.handleRequest(req, res, new URL(req.url, 'http://localhost').pathname)) {
+    const pathname = new URL(req.url, 'http://localhost').pathname;
+    if (pathname === '/internal/canvas/wait' && notifyWaitRegistered) {
+      const origOnce = res.once.bind(res);
+      res.once = (event, listener) => {
+        const out = origOnce(event, listener);
+        if (event === 'close' && notifyWaitRegistered) {
+          const notify = notifyWaitRegistered;
+          notifyWaitRegistered = null;
+          notify();
+        }
+        return out;
+      };
+    }
+    if (!await handler.handleRequest(req, res, pathname)) {
       res.writeHead(404); res.end();
     }
   });
@@ -776,7 +797,7 @@ test('PR 5 readiness wait returns IDs/status without payload or claiming, reconc
     headers: hAuth,
     body: JSON.stringify({ id: 'chess', timeoutMs: 2000, instanceId: chess.instanceId, gameId: 'g-wait', sessionId: 'sess-1' }),
   });
-  await new Promise(r => setTimeout(r, 40));
+  await wait1Registered;
   const concurrentWait = await fetch(`${base}/internal/canvas/wait`, {
     method: 'POST',
     headers: hAuth,
@@ -880,6 +901,11 @@ test('PR 5 edge cases: reconcilePending, watcher superseded/expired/missing/unkn
   let sinkMode = 'leased';
   let lookupMode = 'queued';
   let lookupCount = 0;
+  let slowSinkCalls = 0;
+  let notifySlowSinkEntered, releaseSlowSink;
+  const slowSinkEntered = new Promise(resolve => { notifySlowSinkEntered = resolve; });
+  const slowSinkGate = new Promise(resolve => { releaseSlowSink = resolve; });
+  let onActionsWaitTimer = null;
   const events = [];
   const actions = createCanvasActions({
     store,
@@ -888,15 +914,23 @@ test('PR 5 edge cases: reconcilePending, watcher superseded/expired/missing/unkn
     waitCooldownMs: 5,
     reconcilePollMs: 20,
     maxReconcileFailures: 2,
+    setTimer: (fn, ms) => {
+      if (onActionsWaitTimer) {
+        const notify = onActionsWaitTimer;
+        onActionsWaitTimer = null;
+        notify();
+      }
+      return setTimeout(fn, ms);
+    },
     emit: e => events.push(e),
     sink: async () => {
       if (sinkMode === 'leased') return { ok: false, status: 409, error: 'item_leased' };
       if (sinkMode === 'slow') {
-        await new Promise(r => setTimeout(r, 30));
+        slowSinkCalls += 1;
+        notifySlowSinkEntered();
+        await slowSinkGate;
         return { ok: true };
       }
-      if (sinkMode === 'dup409') return { ok: false, status: 409, error: 'duplicate' };
-      if (sinkMode === 'timeout') throw Object.assign(new Error('t'), { name: 'TimeoutError' });
       return { ok: true };
     },
     lookupStatus: async actionId => {
@@ -916,12 +950,14 @@ test('PR 5 edge cases: reconcilePending, watcher superseded/expired/missing/unkn
 
   sinkMode = 'slow';
   const m1 = makeMove();
-  const [r1, r2] = await Promise.all([
-    actions.submit('chess', body({ payload: m1 })),
-    actions.submit('chess', body({ payload: m1 })),
-  ]);
+  const p1 = actions.submit('chess', body({ payload: m1 }));
+  await slowSinkEntered;
+  const p2 = actions.submit('chess', body({ payload: m1 }));
+  releaseSlowSink();
+  const [r1, r2] = await Promise.all([p1, p2]);
   assert.equal(r1.actionId, r2.actionId);
   assert.equal(r1.status, 'queued');
+  assert.equal(slowSinkCalls, 1);
 
   await assert.rejects(actions.wait(null), err => err.status === 400);
   await assert.rejects(actions.wait({ id: 'chess', extra: 1 }), err => err.status === 400);
@@ -943,7 +979,6 @@ test('PR 5 edge cases: reconcilePending, watcher superseded/expired/missing/unkn
 
   lookupMode = 'unknown';
   assert.equal((await actions.reconcilePending('chess'))[0].reason, 'watcher_status_unknown');
-  lookupMode = 'missing';
   lookupMode = 'queued';
   await actions.reconcilePending('chess');
   lookupMode = 'missing';
@@ -956,24 +991,43 @@ test('PR 5 edge cases: reconcilePending, watcher superseded/expired/missing/unkn
   assert.equal(actions.listPending('chess').length, 0);
 
   sinkMode = 'ok';
+  const expSub = await actions.submit('chess', body({ payload: makeMove() }));
+  assert.equal(expSub.status, 'queued');
+  lookupMode = 'expired';
+  const expiredRec = await actions.reconcilePending('chess');
+  assert.equal(expiredRec[0].status, 'expired');
+  assert.equal(actions.listPending('chess').length, 0);
+  assert.equal(events.at(-1).status, 'expired');
+
+  let onNoLookupWaitTimer = null;
+  const noLookupWaitParked = new Promise(resolve => { onNoLookupWaitTimer = resolve; });
   const noLookupActions = createCanvasActions({
     store,
     emit: () => {},
     sink: async () => ({ ok: true }),
     waitCooldownMs: 5,
     reconcilePollMs: 20,
+    setTimer: (fn, ms) => {
+      if (onNoLookupWaitTimer) {
+        const notify = onNoLookupWaitTimer;
+        onNoLookupWaitTimer = null;
+        notify();
+      }
+      return setTimeout(fn, ms);
+    },
   });
   t.after(() => noLookupActions.dispose());
   const waitNoLookupP = noLookupActions.wait({ id: 'chess', timeoutMs: 500 });
-  await new Promise(r => setTimeout(r, 15));
+  await noLookupWaitParked;
   const m2 = makeMove();
   const s2 = await noLookupActions.submit('chess', body({ payload: m2 }));
   const waitNoLookup = await waitNoLookupP;
   assert.equal(waitNoLookup.ready, true);
   assert.equal(waitNoLookup.actionId, s2.actionId);
 
+  const closeWaitParked = new Promise(resolve => { onActionsWaitTimer = resolve; });
   const closeWaitP = actions.wait({ id: 'chess', timeoutMs: 1000 });
-  await new Promise(r => setTimeout(r, 15));
+  await closeWaitParked;
   store.close({ id: 'chess' });
   const closedWait = await closeWaitP;
   assert.equal(closedWait.ready, false);
@@ -999,7 +1053,7 @@ test('PR 5 edge cases: reconcilePending, watcher superseded/expired/missing/unkn
   const actions3 = createCanvasActions({ store, stateDir: dir, now, emit: () => {}, sink: async () => ({ ok: true }) });
   t.after(() => actions3.dispose());
   assert.equal(actions3.listPending('chess2').length, 0, 'startup repairs already-applied receipt from canonical data');
-  assert.ok(lookupCount >= 1);
+  assert.equal(lookupCount, 7);
 });
 
 test('PR 5 R2 B1/B3/NB1: pre-enqueue crash and watcher outage auto-resubmit via persisted payload; new gameId cancels (not applied); lost expired callback unlocks', async t => {
@@ -1116,12 +1170,28 @@ test('PR 5 R3 B4/N2: late watcher delivered callback never overwrites canceled/a
 
   let sinkBehavior = 'watcher';
   let sinkCalls = 0;
+  let nextTimerId = 0;
+  const fakeTimers = new Map();
+  let onRejectedEvent = null;
   const events = [];
   const actions = createCanvasActions({
     store,
     stateDir: dir,
     uncertainRetryMs: 30,
-    emit: e => events.push(e),
+    setTimer: (fn, ms) => {
+      const id = ++nextTimerId;
+      fakeTimers.set(id, { fn, ms });
+      return id;
+    },
+    clearTimer: id => { fakeTimers.delete(id); },
+    emit: e => {
+      events.push(e);
+      if (e.status === 'rejected' && onRejectedEvent) {
+        const notify = onRejectedEvent;
+        onRejectedEvent = null;
+        notify();
+      }
+    },
     sink: async item => {
       sinkCalls += 1;
       if (sinkBehavior === 'timeout_then_400') {
@@ -1205,14 +1275,21 @@ test('PR 5 R3 B4/N2: late watcher delivered callback never overwrites canceled/a
   const resUncertain = await actions.submit('chess', body({ payload: m400 }));
   assert.equal(resUncertain.status, 'uncertain');
   assert.equal(sinkCalls, 1);
-  for (let i = 0; i < 40 && actions.listPending('chess').length > 0; i++) await new Promise(r => setTimeout(r, 15));
+  assert.equal(fakeTimers.size, 1);
+  assert.equal([...fakeTimers.values()][0].ms, 30);
+  const rejectedEmitted = new Promise(resolve => { onRejectedEvent = resolve; });
+  for (const [id, timer] of [...fakeTimers.entries()]) {
+    fakeTimers.delete(id);
+    timer.fn();
+  }
+  await rejectedEmitted;
+  await new Promise(setImmediate);
   assert.equal(actions.listPending('chess').length, 0, 'definite 4xx on resubmit releases lock');
   assert.equal(events.at(-1).status, 'rejected');
-  const callsAfterReject = sinkCalls;
-  assert.equal(callsAfterReject, 2);
-  await new Promise(r => setTimeout(r, 110));
-  assert.equal(sinkCalls, callsAfterReject, 'definite 4xx stops background retry loop');
+  assert.equal(sinkCalls, 2);
+  assert.equal(fakeTimers.size, 0, 'definite 4xx stops background retry loop');
   assert.equal((await actions.submit('chess', body({ payload: m400 }))).status, 'rejected');
+  assert.equal(fakeTimers.size, 0);
 });
 
 test('/internal/canvas/wait cleans up activeWaiters on HTTP disconnect, enforces cross-canvas sessionId conflict, and respects afterActionId', { timeout: 10_000 }, async t => {

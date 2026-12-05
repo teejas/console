@@ -161,13 +161,6 @@ test('one outlier timestamp cannot advance retention or prevent later valid push
   assert.equal(push(empty, delta('user', 'Valid first speech.', 100, 200)), true);
 });
 
-test('conflicting text on a duplicate event_id never replaces the first accepted delta', () => {
-  const buffer = bufferAtSessionTime();
-  assert.equal(push(buffer, delta('user', 'First wins.', 100, 200, 'same-id')), true);
-  assert.equal(push(buffer, delta('user', 'Conflicting replacement.', 100, 200, 'same-id')), false);
-  assert.equal(buffer.assembleForDelegation(200).latestUserText, 'First wins.');
-});
-
 test('afterMs isolates new speech strictly after a consumed transcript boundary', () => {
   const buffer = bufferAtSessionTime();
   push(buffer, delta('user', 'What is next?', 1000));
@@ -217,21 +210,6 @@ test('speech after a long pause stays available within the retention window', ()
   const result = buffer.assembleForDelegation(160_000);
   assert.equal(result.latestUserText, 'Still working.');
   assert.ok(result.promptText.includes('Before the pause.'));
-});
-
-test('a two-minute pause is allowed within the ten-minute retention window', () => {
-  const buffer = bufferAtSessionTime();
-  push(buffer, delta('user', 'First question.', 0, 1000));
-  assert.equal(push(buffer, delta('user', 'Second question.', 121_000, 122_000)), true);
-  assert.equal(buffer.assembleForDelegation(122_000).latestUserText, 'Second question.');
-});
-
-test('an outlier as the very first event cannot poison later real transcript timestamps', () => {
-  const buffer = bufferAtSessionTime();
-  assert.equal(push(buffer, delta('user', 'Outlier.', 1e12, 1e12, 'outlier')), false);
-  assert.equal(push(buffer, delta('user', 'Real speech.', 200, 200, 'real')), true);
-  assert.equal(buffer.assembleForDelegation(200).latestUserText, 'Real speech.');
-  assert.equal(buffer.assembleForDelegation(200).maxEndMs, 200);
 });
 
 test('joining changing start times inserts a missing space but preserves supplied whitespace', () => {

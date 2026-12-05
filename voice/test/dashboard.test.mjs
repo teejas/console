@@ -176,9 +176,10 @@ async function browserFixture({ phone = false, desktop = false, initialVersion =
   const get = id => { if (!elements.has(id)) elements.set(id, new Element()); return elements.get(id); };
   if (initialVersion) get('dashboardVersion').content = initialVersion;
   let mediaListener;
+  const classes = new Set();
   const documentElement = {
     dataset: {},
-    classList: { add() {} },
+    classList: { add: cls => classes.add(cls), contains: cls => classes.has(cls) },
     style: { setProperty: (name, value) => styles.set(name, value), getPropertyValue: name => styles.get(name) || '' },
   };
   const desktopBridge = desktop === true
@@ -319,15 +320,9 @@ test('a real slow fake Todoit executable is killed at the configured timeout', a
 test('browser uses the design backdrop and Electron makes both root and body transparent', async () => {
   const browser = await browserFixture(), desktop = await browserFixture({ desktop: true });
   assert.equal(browser.context.document.documentElement.dataset.desktop, 'false');
+  assert.equal(browser.context.document.documentElement.classList.contains('desktop-shell'), false);
   assert.equal(desktop.context.document.documentElement.dataset.desktop, 'true');
-  assert.match(html, /radial-gradient\(1200px 700px at 12% 8%/);
-  assert.match(html, /html\[data-desktop="true"\], html\[data-desktop="true"\] body \{ background: transparent;/);
-});
-
-test('dashboard removes trial metrics and event logs while keeping call controls and both panels', () => {
-  assert.ok(!html.includes('Trial metrics')); assert.ok(!html.includes('id="events"'));
-  assert.ok(!script.includes('LatencyMeter')); assert.ok(!script.includes('recordTrial'));
-  for (const id of ['connect', 'mute', 'disconnect', 'voiceInbox', 'todoitQueue']) assert.ok(html.includes(`id="${id}"`));
+  assert.equal(desktop.context.document.documentElement.classList.contains('desktop-shell'), true);
 });
 
 test('background inbox polls never flash refresh disabled and diff rows in place without replacing nodes', async () => {
@@ -376,14 +371,6 @@ test('background inbox polls never flash refresh disabled and diff rows in place
 });
 
 test('translucency CSS variables use a more translucent default and update from desktop appearance bridge', async () => {
-  const panelDefault = Number(html.match(/--panel-alpha:\s*([0-9.]+)/)?.[1]);
-  const borderDefault = Number(html.match(/--border-alpha:\s*([0-9.]+)/)?.[1]);
-  const backdropDefault = Number(html.match(/--backdrop-alpha:\s*([0-9.]+)/)?.[1]);
-  assert.ok(panelDefault > 0 && panelDefault < 0.08);
-  assert.ok(borderDefault > 0 && borderDefault < 0.35);
-  assert.ok(backdropDefault >= 0 && backdropDefault <= 0.15);
-  assert.match(html, /--surface:\s*rgba\(148,163,184,var\(--panel-alpha\)\)/);
-  assert.match(html, /--border:\s*rgba\(125,180,255,var\(--border-alpha\)\)/);
   let onAppearance;
   const b = await browserFixture({ desktop: {
     reportState: () => {}, onCommand: () => {}, getCapabilities: async () => ({}),
@@ -402,7 +389,9 @@ test('translucency CSS variables use a more translucent default and update from 
   assert.ok(Number(b.styles.get('--panel-alpha')) < atDefault);
   assert.equal(b.styles.get('--backdrop-alpha'), '0');
   const before = b.styles.get('--panel-alpha');
-  for (const bad of [null, undefined, {}, { translucency: NaN }, { translucency: '0.5' }]) onAppearance(bad);
+  for (const bad of [null, undefined, {}, { translucency: NaN }, { translucency: Infinity }, { translucency: -Infinity }, { translucency: '0.5' }]) {
+    onAppearance(bad);
+  }
   assert.equal(b.styles.get('--panel-alpha'), before);
 });
 
@@ -442,12 +431,29 @@ test('asset version and SSE endpoints enforce client auth, debounce bursts, surv
   t.after(() => rmSync(assetDir, { recursive: true, force: true }));
   const page = path.join(assetDir, 'index.html');
   writeFileSync(page, '<html><head></head><body>v1</body></html>');
-  let watchers = 0, closedWatchers = 0, fireWatch;
+  let watchers = 0, closedWatchers = 0, fireWatch, resolveWatcherClosed;
+  const watcherClosed = new Promise(resolve => { resolveWatcherClosed = resolve; });
+  let nextTimerId = 0, clearedTimers = 0;
+  const fakeTimers = new Map();
+  const flushDebounceTimers = () => {
+    for (const [id, timer] of [...fakeTimers.entries()]) {
+      fakeTimers.delete(id);
+      timer.fn();
+    }
+  };
   const assets = new DashboardAssets({ file: page, debounceMs: 25, heartbeatMs: 60_000,
+    setTimer: (fn, ms) => {
+      const id = ++nextTimerId;
+      fakeTimers.set(id, { fn, ms });
+      return id;
+    },
+    clearTimer: id => {
+      if (fakeTimers.delete(id)) clearedTimers++;
+    },
     watchImpl: (_dir, _opts, cb) => {
       watchers++;
       const emitter = new EventEmitter();
-      emitter.close = () => { closedWatchers++; };
+      emitter.close = () => { closedWatchers++; resolveWatcherClosed(); };
       fireWatch = name => cb('rename', name);
       return emitter;
     } });
@@ -466,6 +472,24 @@ test('asset version and SSE endpoints enforce client auth, debounce bursts, surv
   assert.equal(served.status, 200);
   assert.ok(served.text.includes(`<meta id="dashboardVersion" name="console-voice-version" content="${ver1.body.hash}">`));
   const events = [];
+  const sseBus = new EventEmitter();
+  const waitForEvents = count => {
+    if (events.length >= count) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      const onEvent = () => {
+        if (events.length >= count) {
+          clearTimeout(deadline);
+          sseBus.off('event', onEvent);
+          resolve();
+        }
+      };
+      const deadline = setTimeout(() => {
+        sseBus.off('event', onEvent);
+        reject(new Error(`Timed out waiting for ${count} SSE events`));
+      }, 2000);
+      sseBus.on('event', onEvent);
+    });
+  };
   const sse = await new Promise((resolve, reject) => {
     const req = http.request(`${f.url}/api/assets/events`, {
       headers: { Host: 'voice.example.test', 'Tailscale-User-Login': 'owner@example.com' },
@@ -477,36 +501,52 @@ test('asset version and SSE endpoints enforce client auth, debounce bursts, surv
           const idx = buf.indexOf('\n\n');
           const block = buf.slice(0, idx); buf = buf.slice(idx + 2);
           const dataLine = block.split('\n').find(line => line.startsWith('data: '));
-          if (dataLine) events.push(JSON.parse(dataLine.slice(6)).hash);
+          if (dataLine) {
+            events.push(JSON.parse(dataLine.slice(6)).hash);
+            sseBus.emit('event');
+          }
         }
       });
       resolve({ req, res });
     });
     req.on('error', reject); req.end();
   });
-  const waitFor = async predicate => {
-    const end = Date.now() + 2000;
-    while (!predicate() && Date.now() < end) await new Promise(resolve => setTimeout(resolve, 10));
-    assert.ok(predicate(), 'SSE condition timed out');
-  };
-  await waitFor(() => events.length === 1);
+  await waitForEvents(1);
   assert.equal(events[0], ver1.body.hash);
   assert.equal(watchers, 1);
   const tmp = path.join(assetDir, 'index.html.tmp');
   writeFileSync(page, '<html><head></head><body>v2</body></html>'); fireWatch('index.html');
+  assert.equal(fakeTimers.size, 1);
+  assert.equal([...fakeTimers.values()][0].ms, 25);
+  assert.equal(clearedTimers, 0);
   writeFileSync(tmp, '<html><head></head><body>v3</body></html>'); renameSync(tmp, page); fireWatch('index.html');
+  assert.equal(fakeTimers.size, 1);
+  assert.equal(clearedTimers, 1);
   fireWatch('other.txt');
-  await waitFor(() => events.length === 2);
-  await new Promise(resolve => setTimeout(resolve, 60));
-  assert.equal(events.length, 2);
+  assert.equal(fakeTimers.size, 1);
+  assert.equal(clearedTimers, 1);
+  assert.equal(events.length, 1);
+  flushDebounceTimers();
+  await waitForEvents(2);
+  assert.equal(fakeTimers.size, 0);
   const ver3 = await f.get('/api/assets/version');
   assert.equal(events[1], ver3.body.hash);
   assert.notEqual(ver3.body.hash, ver1.body.hash);
   fireWatch('index.html');
-  await new Promise(resolve => setTimeout(resolve, 60));
-  assert.equal(events.length, 2);
+  assert.equal(fakeTimers.size, 1);
+  flushDebounceTimers();
+  assert.equal(fakeTimers.size, 0);
+  writeFileSync(page, '<html><head></head><body>v4</body></html>'); fireWatch('index.html');
+  flushDebounceTimers();
+  await waitForEvents(3);
+  const ver4 = await f.get('/api/assets/version');
+  assert.deepEqual(events, [ver1.body.hash, ver3.body.hash, ver4.body.hash]);
+  fireWatch('index.html');
+  assert.equal(fakeTimers.size, 1);
   sse.req.destroy();
-  await waitFor(() => closedWatchers === 1);
+  await watcherClosed;
+  assert.equal(closedWatchers, 1);
+  assert.equal(fakeTimers.size, 0);
 });
 
 test('hot reload reloads when idle, never reloads mid-call, and reloads right after disconnect', async () => {

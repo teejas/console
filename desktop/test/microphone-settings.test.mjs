@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import { sanitizeMicrophones } from '../src/microphone-devices.mjs';
+import { isTrustedIpc, isTrustedSettingsIpc, SETTINGS_ORIGIN, SETTINGS_URL } from '../src/security.mjs';
+import { registerVoiceAndSettingsIpc } from '../src/trusted-ipc.mjs';
 
 const plain = value => JSON.parse(JSON.stringify(value));
 const flush = async () => { for(let i=0;i<8;i++) await Promise.resolve(); };
-function fixture(settings = {}) {
+function fixture(settings = {}, extraGlobals = {}) {
   class Element {
     value='';textContent='';children=[];listeners={};disabled=false;
     append(...children){this.children.push(...children);}replaceChildren(...children){this.children=[...children];}
@@ -18,7 +21,7 @@ function fixture(settings = {}) {
   const patches=[],previews=[];let listener;
   let saved={appearance:{translucency:0.7},ptt:{modifier:'either',holdDelayMs:180,doubleTapMs:300,maxHoldMs:60000},muteShortcut:'Control+Alt+M',microphone:{deviceId:'default'},microphones:[],...settings};
   const api={load:async()=>saved,save:async patch=>{patches.push(plain(patch));saved={...saved,...patch};return saved;},previewAppearance:v=>previews.push(v),onMicrophones:fn=>{listener=fn;}};
-  const context=vm.createContext({window:{consoleDesktopSettings:api},document:{getElementById:get,createElement:()=>new Element(),documentElement:{style:{setProperty(){}}}}});
+  const context=vm.createContext({window:{consoleDesktopSettings:api},document:{getElementById:get,createElement:()=>new Element(),documentElement:{style:{setProperty(){}}}},...extraGlobals});
   vm.runInContext(readFileSync(new URL('../src/settings.js',import.meta.url),'utf8'),context,{filename:fileURLToPath(new URL('../src/settings.js',import.meta.url))});
   return{get,patches,previews,context,update(devices){listener(devices);}};
 }
@@ -44,9 +47,125 @@ test('local device reports are bounded, copied, deduplicated, and contain no ext
   const clean=sanitizeMicrophones(input);assert.deepEqual(clean,[{deviceId:'usb',label:'USBinput'}]);input[1].label='changed';assert.equal(clean[0].label,'USBinput');
   for(const value of [null,{},Array.from({length:65},()=>({deviceId:'id',label:''})),[{deviceId:'',label:'bad'}],[{deviceId:'id',label:42}],[{deviceId:'id',label:'x'.repeat(201)}]]) assert.equal(sanitizeMicrophones(value),null);
 });
-test('new device IPC retains the existing trusted-frame guards and Settings never requests media itself',()=>{
-  const main=readFileSync(new URL('../src/main.mjs',import.meta.url),'utf8');
-  assert.match(main,/ipcMain\.handle\('voice:microphone', event => \{\s*if \(!trusted\(event\)\)/);
-  assert.match(main,/ipcMain\.on\('voice:microphones', \(event, value\) => \{\s*if \(!trusted\(event\)\)/);
-  assert.doesNotMatch(readFileSync(new URL('../src/settings.js',import.meta.url),'utf8'),/getUserMedia|enumerateDevices/);
+test('new device IPC retains the existing trusted-frame guards and Settings never requests media itself', async () => {
+  const origin = 'https://voice.example';
+  const voiceFrame = { origin };
+  const voiceContents = { id: 10, mainFrame: voiceFrame, getURL: () => `${origin}/`, isDestroyed: () => false };
+  const settingsFrame = { origin: SETTINGS_ORIGIN, url: SETTINGS_URL };
+  const settingsContents = { id: 20, mainFrame: settingsFrame, getURL: () => SETTINGS_URL, isDestroyed: () => false };
+  const handlers = new Map();
+  const ipcMain = Object.assign(new EventEmitter(), {
+    handle(channel, fn) { handlers.set(channel, fn); },
+    invoke(channel, event, ...args) { return handlers.get(channel)(event, ...args); },
+  });
+
+  const calls = {
+    capabilities: 0,
+    appearance: 0,
+    microphone: 0,
+    microphones: [],
+    states: [],
+    clientEvents: [],
+    commandResults: [],
+    loaded: 0,
+    previews: [],
+    saved: [],
+  };
+  registerVoiceAndSettingsIpc({
+    ipcMain,
+    isTrustedVoice: event => isTrustedIpc(event, voiceContents, origin),
+    isTrustedSettings: event => isTrustedSettingsIpc(event, settingsContents),
+    getCapabilities: () => { calls.capabilities++; return { pushToTalk: true }; },
+    getAppearance: () => { calls.appearance++; return { translucency: 0.7 }; },
+    getMicrophone: () => { calls.microphone++; return { deviceId: 'usb' }; },
+    onMicrophones: devices => calls.microphones.push(devices),
+    onState: value => calls.states.push(value),
+    onClientEvent: value => calls.clientEvents.push(value),
+    onCommandResult: value => calls.commandResults.push(value),
+    loadSettings: () => { calls.loaded++; return { microphone: { deviceId: 'usb' } }; },
+    previewAppearance: translucency => calls.previews.push(translucency),
+    saveSettings: patch => { calls.saved.push(patch); return patch; },
+  });
+
+  const trustedVoiceEvent = { sender: voiceContents, senderFrame: voiceFrame };
+  const trustedSettingsEvent = { sender: settingsContents, senderFrame: settingsFrame };
+  const untrustedVoiceEvents = [
+    { sender: settingsContents, senderFrame: settingsFrame },
+    { sender: { ...voiceContents }, senderFrame: voiceFrame },
+    { sender: voiceContents, senderFrame: { origin } },
+    { sender: voiceContents, senderFrame: null },
+  ];
+  const untrustedSettingsEvents = [
+    { sender: voiceContents, senderFrame: voiceFrame },
+    { sender: { ...settingsContents }, senderFrame: settingsFrame },
+    { sender: settingsContents, senderFrame: { origin: SETTINGS_ORIGIN, url: SETTINGS_URL } },
+    { sender: settingsContents, senderFrame: null },
+  ];
+
+  for (const event of untrustedVoiceEvents) {
+    assert.throws(() => ipcMain.invoke('voice:microphone', event), /Untrusted voice frame/);
+    assert.throws(() => ipcMain.invoke('voice:capabilities', event), /Untrusted voice frame/);
+    assert.throws(() => ipcMain.invoke('voice:appearance', event), /Untrusted voice frame/);
+    ipcMain.emit('voice:microphones', event, [{ deviceId: 'usb', label: 'USB' }]);
+    ipcMain.emit('voice:state', event, { phase: 'connected' });
+    ipcMain.emit('voice:client-event', event, { errorClass: 'mic_error' });
+    ipcMain.emit('voice:command-result', event, { id: 'cmd-1', confirmed: true });
+  }
+  assert.equal(calls.microphone, 0);
+  assert.equal(calls.capabilities, 0);
+  assert.equal(calls.appearance, 0);
+  assert.deepEqual(calls.microphones, []);
+  assert.deepEqual(calls.states, []);
+  assert.deepEqual(calls.clientEvents, []);
+  assert.deepEqual(calls.commandResults, []);
+
+  assert.deepEqual(ipcMain.invoke('voice:microphone', trustedVoiceEvent), { deviceId: 'usb' });
+  assert.deepEqual(ipcMain.invoke('voice:capabilities', trustedVoiceEvent), { pushToTalk: true });
+  assert.deepEqual(ipcMain.invoke('voice:appearance', trustedVoiceEvent), { translucency: 0.7 });
+  ipcMain.emit('voice:microphones', trustedVoiceEvent, [{ deviceId: 'usb', label: 'USB', groupId: 'drop-me' }]);
+  ipcMain.emit('voice:microphones', trustedVoiceEvent, 'malformed');
+  ipcMain.emit('voice:state', trustedVoiceEvent, { phase: 'connected' });
+  ipcMain.emit('voice:client-event', trustedVoiceEvent, { errorClass: 'mic_error' });
+  ipcMain.emit('voice:command-result', trustedVoiceEvent, { id: 'cmd-1', confirmed: true });
+  assert.deepEqual(calls.microphones, [[{ deviceId: 'usb', label: 'USB' }]]);
+  assert.deepEqual(calls.states, [{ phase: 'connected' }]);
+  assert.deepEqual(calls.clientEvents, [{ errorClass: 'mic_error' }]);
+  assert.deepEqual(calls.commandResults, [{ id: 'cmd-1', confirmed: true }]);
+
+  for (const event of untrustedSettingsEvents) {
+    assert.throws(() => ipcMain.invoke('settings:load', event), /Untrusted settings frame/);
+    assert.throws(() => ipcMain.invoke('settings:save', event, { microphone: { deviceId: 'usb' } }), /Untrusted settings frame/);
+    ipcMain.emit('settings:preview-appearance', event, { translucency: 0.5 });
+  }
+  assert.equal(calls.loaded, 0);
+  assert.deepEqual(calls.saved, []);
+  assert.deepEqual(calls.previews, []);
+
+  assert.deepEqual(ipcMain.invoke('settings:load', trustedSettingsEvent), { microphone: { deviceId: 'usb' } });
+  assert.deepEqual(ipcMain.invoke('settings:save', trustedSettingsEvent, { microphone: { deviceId: 'builtin' } }), { microphone: { deviceId: 'builtin' } });
+  for (const bad of [null, { translucency: -0.1 }, { translucency: 1.1 }, { translucency: Number.NaN }, { translucency: '0.5' }]) {
+    ipcMain.emit('settings:preview-appearance', trustedSettingsEvent, bad);
+  }
+  ipcMain.emit('settings:preview-appearance', trustedSettingsEvent, { translucency: 0.4 });
+  assert.deepEqual(calls.previews, [0.4]);
+
+  let mediaTouched = 0;
+  const f = fixture(
+    { microphone: { deviceId: 'usb' }, microphones: [{ deviceId: 'usb', label: 'USB input' }] },
+    {
+      navigator: {
+        mediaDevices: {
+          getUserMedia() { mediaTouched++; throw new Error('Settings must not call getUserMedia'); },
+          enumerateDevices() { mediaTouched++; throw new Error('Settings must not call enumerateDevices'); },
+        },
+      },
+    },
+  );
+  await flush();
+  f.update([{ deviceId: 'builtin', label: 'Built-in input' }]);
+  f.get('settingsForm').listeners.submit({ preventDefault() {} });
+  await flush();
+  f.get('resetButton').listeners.click();
+  await flush();
+  assert.equal(mediaTouched, 0);
 });

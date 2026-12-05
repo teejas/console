@@ -74,14 +74,25 @@ test('actual callback server receives canvas bearer and a late 404 never changes
 
 test('callback network timeout aborts within one second while confirm/tick complete independently', async t => {
   const { dir, tokenFile } = fixture(t), logs = [], completed = [];
-  const notify = createCanvasStatusNotifier({ tokenFile, callbackPort: 4791, log: event => logs.push(event), fetchImpl: async (_url, init) =>
-    new Promise((_resolve, reject) => init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true })) });
+  let aborted = false, abortReason = null;
+  const notify = createCanvasStatusNotifier({ tokenFile, callbackPort: 4791, timeoutMs: 40, log: event => logs.push(event), fetchImpl: async (_url, init) =>
+    new Promise((_resolve, reject) => init.signal.addEventListener('abort', () => {
+      aborted = true; abortReason = init.signal.reason; reject(init.signal.reason);
+    }, { once: true })) });
   const watcher = new HcWatcher({ store: new TaskStore(dir), router: { reconcile: async () => {} }, canvasCallbackPort: 4791,
     notifyCanvasStatus: (item, status) => { const promise = notify(item, status); completed.push(promise); return promise; } });
-  watcher.enqueue(entry); watcher.claim(); watcher.hook({ kind: 'confirm_claim', itemIds: [entry.actionId] });
-  await watcher.tick(); assert.equal(watcher.saved.spool.length, 0);
-  const keepAlive = setTimeout(() => {}, 1500); t.after(() => clearTimeout(keepAlive));
-  await Promise.all(completed); assert.deepEqual(logs, ['canvas_callback_failed']);
+  watcher.enqueue(entry); watcher.claim();
+  const started = performance.now();
+  watcher.hook({ kind: 'confirm_claim', itemIds: [entry.actionId] });
+  await watcher.tick();
+  assert.equal(watcher.saved.spool.length, 0);
+  assert.equal(completed.length, 1);
+  assert.equal(aborted, false);
+  await Promise.all(completed);
+  assert.equal(aborted, true);
+  assert.equal(abortReason?.name, 'TimeoutError');
+  assert.ok(performance.now() - started < 500);
+  assert.deepEqual(logs, ['canvas_callback_failed']);
 });
 
 

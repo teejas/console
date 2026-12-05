@@ -83,12 +83,19 @@ function fixturePayloads() {
 test('pinned collector validates base/overlay and sanitizes native OTLP fixtures without network access', { timeout: 180_000 }, async t => {
   try { docker(['version', '--format', '{{.Server.Version}}'], 3000); }
   catch { if (process.env.REQUIRE_COLLECTOR_FIXTURE === '1') assert.fail('Docker is required for collector fixtures'); t.skip('Docker unavailable; set REQUIRE_COLLECTOR_FIXTURE=1 to require this gate'); return; }
-  try { docker(['image', 'inspect', image], 3000); } catch { docker(['pull', image], 120_000); }
+  try { docker(['image', 'inspect', image], 3000); }
+  catch {
+    if (process.env.REQUIRE_COLLECTOR_FIXTURE !== '1') {
+      t.skip('Collector image not cached locally; pull it or set REQUIRE_COLLECTOR_FIXTURE=1');
+      return;
+    }
+    docker(['pull', image], 120_000);
+  }
   const dir = mkdtempSync(path.join(root, '.collector-fixture-')); let container;
   t.after(() => { if (container) { try { docker(['rm', '-f', container], 5000); } catch {} } rmSync(dir, { recursive: true, force: true }); });
   mkdirSync(path.join(dir, 'queue'), { mode: 0o700 });
   writeFileSync(path.join(dir, 'token'), 'VALIDATION_PLACEHOLDER\n', { mode: 0o600 });
-  const common = ['--rm', '--network', 'none', '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+  const common = ['--rm', '--pull=never', '--network', 'none', '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
     '--user', `${process.getuid()}:${process.getgid()}`, '--mount', `type=bind,src=${obs},dst=/config,readonly`,
     '--mount', `type=bind,src=${dir},dst=/fixture`, '-e', 'CONSOLE_OBS_STATE=/fixture',
     '-e', 'OPENOBSERVE_AUTHORIZATION=Basic VALIDATION_PLACEHOLDER', '-e', 'CONSOLE_OTLP_TOKEN_FILE=/fixture/token'];
@@ -101,7 +108,14 @@ test('pinned collector validates base/overlay and sanitizes native OTLP fixtures
     service: { telemetry: base.service.telemetry, pipelines: Object.fromEntries(signals.map(signal => [signal, {
       receivers: ['otlp_json_file'], processors: base.service.pipelines[signal].processors, exporters: [`file/${signal}`],
     }])) } };
-  for (const [signal, payload] of Object.entries(fixturePayloads())) writeFileSync(path.join(dir, `${signal}.input.jsonl`), `${JSON.stringify(payload)}\n`, { mode: 0o600 });
+  const payloads = fixturePayloads();
+  const recordCount = {
+    logs: items => items.flatMap(p => p.resourceLogs ?? []).flatMap(r => r.scopeLogs ?? []).flatMap(s => s.logRecords ?? []).length,
+    traces: items => items.flatMap(p => p.resourceSpans ?? []).flatMap(r => r.scopeSpans ?? []).flatMap(s => s.spans ?? []).length,
+    metrics: items => items.flatMap(p => p.resourceMetrics ?? []).flatMap(r => r.scopeMetrics ?? []).flatMap(s => s.metrics ?? []).flatMap(m => m.sum?.dataPoints ?? []).length,
+  };
+  const expectedCounts = Object.fromEntries(signals.map(signal => [signal, recordCount[signal]([payloads[signal]])]));
+  for (const [signal, payload] of Object.entries(payloads)) writeFileSync(path.join(dir, `${signal}.input.jsonl`), `${JSON.stringify(payload)}\n`, { mode: 0o600 });
   writeFileSync(path.join(dir, 'fixture.yaml'), stringify(config, { lineWidth: 0 }), { mode: 0o600 });
   container = docker(['run', '--detach', ...common, image, '--config=/fixture/fixture.yaml']).trim();
   const output = {};
@@ -114,10 +128,12 @@ test('pinned collector validates base/overlay and sanitizes native OTLP fixtures
         if (lines.length) { try { output[signal] = lines.map(line => JSON.parse(line)); } catch {} }
       }
     }
-    if (signals.every(signal => output[signal]?.length)) break;
+    if (signals.every(signal => recordCount[signal](output[signal] ?? []) >= expectedCounts[signal])) break;
     await delay(100);
   }
-  assert.ok(signals.every(signal => output[signal]?.length), 'Collector must export all fixture signals');
+  for (const signal of signals) {
+    assert.equal(recordCount[signal](output[signal] ?? []), expectedCounts[signal], `Collector must export all ${signal} fixture records`);
+  }
   const wire = JSON.stringify(output);
   for (const forbidden of ['PRIVATE_', 'private@example.invalid', 'mcp__custom__foo', 'custom_tool']) assert.ok(!wire.includes(forbidden), forbidden);
   for (const entry of allAttributes(output)) assert.ok(COLLECTOR_ALLOWED_KEYS.includes(entry.key), entry.key);

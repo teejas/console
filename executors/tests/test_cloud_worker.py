@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import socket
 import subprocess
@@ -166,11 +167,57 @@ class RecipeTests(unittest.TestCase):
 
     def test_container_pins_arm64_claude_and_reuses_runner_without_building(self):
         dockerfile = (ROOT / 'cloud-worker/Dockerfile').read_text()
-        self.assertIn('--platform=linux/arm64', dockerfile); self.assertIn('openssl-snapsafe-libs', dockerfile)
-        self.assertIn('CLAUDE_CODE_VERSION=2.1.335', dockerfile)
-        self.assertIn('executors/exec_runner.py', dockerfile); self.assertIn('USER worker', dockerfile)
-        allowed = (ROOT / 'cloud-worker/Dockerfile.dockerignore').read_text().splitlines()
+        self.assertIn('--platform=linux/arm64', dockerfile)
+        self.assertIn('openssl-snapsafe-libs', dockerfile)
+        self.assertRegex(dockerfile, r'(?m)^ARG CLAUDE_CODE_VERSION=\d+\.\d+\.\d+\s*$')
+        self.assertIn('@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}', dockerfile)
+        self.assertIn('USER worker', dockerfile)
+        instructions = [line.strip() for line in re.sub(r'\\\n[ \t]*', ' ', dockerfile).splitlines()
+                        if line.strip() and not line.lstrip().startswith('#')]
+        def installs_requirements_without_cache(line):
+            if not re.match(r'^RUN\s+', line):
+                return False
+            for segment in re.split(r'\s*(?:&&|;)\s*', line[3:].strip()):
+                tokens = shlex.split(segment)
+                has_pip = any(tok == 'pip' or tok.endswith('/pip') or tok.startswith('pip3') for tok in tokens)
+                if not (has_pip and 'install' in tokens and '--no-cache-dir' in tokens):
+                    continue
+                for idx, tok in enumerate(tokens):
+                    if tok in ('-r', '--requirement') and idx + 1 < len(tokens) and Path(tokens[idx + 1]).name == 'requirements.txt':
+                        return True
+                    if tok.startswith('--requirement=') and Path(tok.split('=', 1)[1]).name == 'requirements.txt':
+                        return True
+            return False
+        self.assertTrue(any(installs_requirements_without_cache(line) for line in instructions))
+        copy_sources = []
+        for line in instructions:
+            if not re.match(r'^COPY\s+', line):
+                continue
+            rest = line[4:].strip()
+            if rest.startswith('['):
+                tokens = json.loads(rest)
+            else:
+                tokens = shlex.split(rest)
+            if any(tok.startswith('--from=') for tok in tokens):
+                continue
+            paths = [tok for tok in tokens if not tok.startswith('--')]
+            self.assertGreaterEqual(len(paths), 2, line)
+            copy_sources.extend(paths[:-1])
+        self.assertIn('executors/exec_runner.py', copy_sources)
         for name in ('task.schema.json', 'result.schema.json', 'requirements.txt'):
-            self.assertIn('executors/' + name, dockerfile)
-            self.assertIn('!executors/' + name, allowed)
-        self.assertIn('python3.12 -m pip install --no-cache-dir -r executors/requirements.txt', dockerfile)
+            self.assertIn('executors/' + name, copy_sources)
+        dockerignore = [line.strip() for line in (ROOT / 'cloud-worker/Dockerfile.dockerignore').read_text().splitlines()
+                        if line.strip() and not line.lstrip().startswith('#')]
+        self.assertGreater(len(dockerignore), 1)
+        self.assertEqual(dockerignore[0], '**')
+        unignored = dockerignore[1:]
+        for source in copy_sources:
+            with self.subTest(source=source):
+                self.assertTrue((ROOT / source).exists())
+                normalized = source.lstrip('./')
+                self.assertIn('!' + normalized, unignored)
+                parent_parts = Path(normalized).parts[:-1]
+                for depth in range(1, len(parent_parts) + 1):
+                    self.assertIn('!' + '/'.join(parent_parts[:depth]) + '/', unignored)
+                last_rule = [rule for rule in dockerignore if rule in (normalized, '!' + normalized)][-1]
+                self.assertEqual(last_rule, '!' + normalized)

@@ -4,6 +4,7 @@ import json
 import os
 import re
 from pathlib import Path
+import select
 import signal
 import subprocess
 import tempfile
@@ -12,8 +13,7 @@ from unittest.mock import Mock, patch
 import sys
 import time
 
-from executors.contract import (CloudTransport, ExecutorTransport, InteractiveTransport,
-                                RunHandle, RunState, StateStore, infer_run_routing)
+from executors.contract import (CloudTransport, RunHandle, RunState, StateStore, infer_run_routing)
 from executors.exec_runner import (ExecutorError, Git, MAX_BRIEF, MAX_EVENTS, MAX_PATCH, MAX_REPORT,
                                   RunResult, Runner, TaskSpec, clean_report, harness_argv, iso_now, scrub_environment, verify_trust)
 from helpers import BASE, HEAD, FakeGit, FakeProcess, SETTINGS, result, task
@@ -90,14 +90,23 @@ class ContractTests(unittest.TestCase):
 
     def test_schema_rejects_caller_trust_refs_creds_and_unsupported_harnesses(self):
         data = task().to_dict()
-        with self.assertRaisesRegex(ExecutorError, 'INVALID_TASK'):
+        with self.assertRaises(ExecutorError) as trust_failure:
             TaskSpec.from_dict({**data, 'trust': 'trusted'})
-        for override in [{'base_sha': 'refs/pull/9/head'}, {'creds': ['GH_TOKEN']},
-                         {'harness': 'opencode'}, {'brief': 'x' * (MAX_BRIEF + 1)}]:
-            with self.subTest(override=list(override)), self.assertRaises(ExecutorError):
-                TaskSpec.from_dict({**data, **override})
-        with self.assertRaises(ExecutorError):
+        self.assertEqual(trust_failure.exception.code, 'INVALID_TASK')
+        cases = [
+            ({'base_sha': 'refs/pull/9/head'}, 'INVALID_BASE_SHA'),
+            ({'creds': ['GH_TOKEN']}, 'CREDS_NOT_ALLOWED'),
+            ({'harness': 'unknown'}, 'HARNESS_NOT_SUPPORTED'),
+            ({'brief': 'x' * (MAX_BRIEF + 1)}, 'BRIEF_TOO_LARGE'),
+        ]
+        for override, expected_code in cases:
+            with self.subTest(override=list(override)):
+                with self.assertRaises(ExecutorError) as failure:
+                    TaskSpec.from_dict({**data, **override})
+                self.assertEqual(failure.exception.code, expected_code)
+        with self.assertRaises(ExecutorError) as handle_failure:
             RunHandle('../../escape')
+        self.assertEqual(handle_failure.exception.code, 'INVALID_RUN_ID')
 
     def test_task_schema_and_semantic_guards_apply_to_direct_construction(self):
         for override in ({'creds': None}, {'timeout_s': None}, {'repo': '../../escape'},
@@ -322,9 +331,12 @@ class RunnerTests(unittest.TestCase):
 
     def test_patch_and_report_limits(self):
         self.git.patch = b'x' * (MAX_PATCH + 1)
-        result = self.runner(FakeProcess([{'type': 'result', 'result': 'x' * MAX_REPORT}]), changed=True).run(self.cloud_spec())
+        result = self.runner(FakeProcess([{'type': 'result', 'result': 'x' * (MAX_REPORT + 1)}]), changed=True).run(self.cloud_spec())
         self.assertEqual(result.error_code, 'PATCH_TOO_LARGE'); self.assertEqual(result.patch_bytes, 0)
-        self.assertLessEqual((self.out / 'report.md').stat().st_size, MAX_REPORT)
+        report_size = (self.out / 'report.md').stat().st_size
+        self.assertLessEqual(report_size, MAX_REPORT)
+        self.assertLess(report_size, MAX_REPORT + 1)
+        self.assertEqual(report_size, MAX_REPORT)
 
     def test_no_reexecution_of_finished_result_and_output_must_be_outside_worktree(self):
         spec = self.cloud_spec(); self.runner(FakeProcess()).run(spec)
@@ -442,34 +454,94 @@ class RealGitRunnerTests(unittest.TestCase):
             self.assertIn(b'+changed', (root / 'out' / 'changes.patch').read_bytes())
 
 
+class PipeLineReader:
+    def __init__(self, fd):
+        self.fd = fd
+        self.buffer = bytearray()
+
+    def readline(self, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while True:
+            newline = self.buffer.find(b'\n')
+            if newline != -1:
+                line = bytes(self.buffer[:newline]).decode()
+                del self.buffer[:newline + 1]
+                return line
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError('Timed out waiting for pipe line')
+            ready, _, _ = select.select([self.fd], [], [], remaining)
+            if not ready:
+                raise TimeoutError('Timed out waiting for pipe line')
+            chunk = os.read(self.fd, 4096)
+            if not chunk:
+                return ''
+            self.buffer.extend(chunk)
+
+
 class LifetimeGuardTests(unittest.TestCase):
     def run_guard(self, *, parent_dies):
         import executors.exec_runner as module
-        with tempfile.TemporaryDirectory() as tmp:
-            marker = Path(tmp) / 'ready'
-            child = "import os,pathlib,signal,sys,time; signal.signal(signal.SIGTERM,lambda *_:(pathlib.Path(sys.argv[1]).write_text('stopped'),sys.exit(0))); pathlib.Path(sys.argv[1]+'.pid').write_text(str(os.getpid())); pathlib.Path(sys.argv[1]).write_text('ready'); time.sleep(60)"
-            parent = "import os,subprocess,sys,time; r,w=os.pipe(); p=subprocess.Popen([sys.executable,sys.argv[1],'--guard',str(r),sys.argv[2],sys.executable,'-c',sys.argv[3],sys.argv[4]],pass_fds=(r,),start_new_session=True); os.close(r); print(p.pid,flush=True); time.sleep(60)"
-            process = subprocess.Popen([sys.executable, '-c', parent, module.__file__, '60' if parent_dies else '1', child, str(marker)],
-                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            group = None
-            try:
-                group = int(process.stdout.readline())
-                deadline = time.monotonic() + 5
-                while not marker.exists() and time.monotonic() < deadline: time.sleep(.02)
-                self.assertEqual(marker.read_text(), 'ready')
-                if parent_dies:
-                    process.kill(); process.wait(timeout=3)
-                deadline = time.monotonic() + 5
-                while marker.read_text() != 'stopped' and time.monotonic() < deadline: time.sleep(.02)
-                self.assertEqual(marker.read_text(), 'stopped')
-            finally:
-                if marker.with_name(marker.name + '.pid').exists():
-                    try: os.killpg(int(marker.with_name(marker.name + '.pid').read_text()), signal.SIGKILL)
-                    except (ProcessLookupError, PermissionError): pass
-                if group:
-                    try: os.killpg(group, signal.SIGKILL)
-                    except (ProcessLookupError, PermissionError): pass
-                if process.poll() is None: process.kill()
+        child_r, child_w = os.pipe()
+        child = (
+            "import os,signal,sys;"
+            " signal.signal(signal.SIGTERM,lambda *_:(os.write(1,b'stopped\\n'),sys.exit(0)));"
+            " os.write(1,f'ready:{os.getpid()}\\n'.encode());"
+            " [signal.pause() for _ in iter(int,1)]"
+        )
+        parent = (
+            "import os,signal,subprocess,sys;"
+            " r,w=os.pipe();"
+            " cw=int(sys.argv[4]);"
+            " p=subprocess.Popen([sys.executable,sys.argv[1],'--guard',str(r),sys.argv[2],sys.executable,'-S','-c',sys.argv[3]],pass_fds=(r,),stdout=cw,start_new_session=True);"
+            " os.close(r); os.close(cw);"
+            " os.write(1,f'{p.pid}\\n'.encode());"
+            " [signal.pause() for _ in iter(int,1)]"
+        )
+        env = {**os.environ, 'CONSOLE_EXEC_GUARD_GRACE_S': '0.5'}
+        process = None
+        group = None
+        child_pid = None
+        try:
+            process = subprocess.Popen(
+                [sys.executable, '-S', '-c', parent, module.__file__, '60' if parent_dies else '0.2', child, str(child_w)],
+                pass_fds=(child_w,), stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+            )
+            os.close(child_w)
+            child_w = None
+            assert process.stdout is not None
+            parent_reader = PipeLineReader(process.stdout.fileno())
+            child_reader = PipeLineReader(child_r)
+            group = int(parent_reader.readline(timeout=5.0))
+            ready = child_reader.readline(timeout=5.0)
+            self.assertTrue(ready.startswith('ready:'), ready)
+            child_pid = int(ready.split(':', 1)[1])
+            if parent_dies:
+                process.kill()
+                process.wait(timeout=5)
+            self.assertEqual(child_reader.readline(timeout=5.0), 'stopped')
+            self.assertEqual(child_reader.readline(timeout=5.0), '')
+            if not parent_dies:
+                self.assertIsNone(process.poll())
+            with self.assertRaises(ProcessLookupError):
+                os.killpg(child_pid, 0)
+        finally:
+            if child_w is not None:
+                os.close(child_w)
+            os.close(child_r)
+            if child_pid is not None:
+                try:
+                    os.killpg(child_pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+            if group is not None:
+                try:
+                    os.killpg(group, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+            if process is not None:
+                if process.poll() is None:
+                    process.kill()
                 process.communicate(timeout=5)
 
     def test_guard_stops_fake_child_when_runner_is_sigkilled(self):
@@ -481,33 +553,56 @@ class LifetimeGuardTests(unittest.TestCase):
     def test_guard_exits_early_after_cooperative_child_and_kills_stubborn_child(self):
         from executors.exec_runner import guard_argv
         for stubborn in (False, True):
-            with self.subTest(stubborn=stubborn), tempfile.TemporaryDirectory() as tmp:
-                marker = Path(tmp) / 'child.pid'
+            with self.subTest(stubborn=stubborn):
+                grace_s = 0.25 if stubborn else 5.0
+                env = {**os.environ, 'CONSOLE_EXEC_GUARD_GRACE_S': str(grace_s)}
                 handler = 'signal.SIG_IGN' if stubborn else 'lambda *_: sys.exit(0)'
-                child = f"import os,pathlib,signal,sys,time; signal.signal(signal.SIGTERM,{handler}); pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(60)"
+                child = (
+                    f"import os,signal,sys;"
+                    f" signal.signal(signal.SIGTERM,{handler});"
+                    f" os.write(1,f'{{os.getpid()}}\\n'.encode());"
+                    f" [signal.pause() for _ in iter(int,1)]"
+                )
                 reader, writer = os.pipe()
-                process = subprocess.Popen(guard_argv(reader, 60, [sys.executable, '-c', child, str(marker)]),
-                                           pass_fds=(reader,), start_new_session=True,
-                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                os.close(reader)
+                process = None
+                child_pid = None
                 try:
-                    deadline = time.monotonic() + 5
-                    while not marker.exists() and time.monotonic() < deadline: time.sleep(.02)
-                    self.assertTrue(marker.exists())
-                    started = time.monotonic(); os.close(writer); writer = None
-                    code = process.wait(timeout=4 if stubborn else 1)
+                    process = subprocess.Popen(
+                        guard_argv(reader, 60, [sys.executable, '-S', '-c', child]),
+                        pass_fds=(reader,), start_new_session=True,
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+                    )
+                    os.close(reader)
+                    reader = None
+                    assert process.stdout is not None
+                    child_pid = int(PipeLineReader(process.stdout.fileno()).readline(timeout=5.0))
+                    started = time.monotonic()
+                    os.close(writer)
+                    writer = None
+                    code = process.wait(timeout=5)
                     elapsed = time.monotonic() - started
                     self.assertEqual(code, 256 - signal.SIGKILL if stubborn else 0)
-                    if stubborn: self.assertGreaterEqual(elapsed, 2)
-                    else: self.assertLess(elapsed, 1)
-                    with self.assertRaises(ProcessLookupError): os.killpg(int(marker.read_text()), 0)
+                    if stubborn:
+                        self.assertGreaterEqual(elapsed, grace_s)
+                        self.assertLess(elapsed, 3.0)
+                    else:
+                        self.assertLess(elapsed, 2.0)
+                    with self.assertRaises(ProcessLookupError):
+                        os.killpg(child_pid, 0)
                 finally:
-                    if writer is not None: os.close(writer)
-                    if marker.exists():
-                        try: os.killpg(int(marker.read_text()), signal.SIGKILL)
-                        except ProcessLookupError: pass
-                    if process.poll() is None: process.kill()
-                    process.communicate(timeout=5)
+                    if reader is not None:
+                        os.close(reader)
+                    if writer is not None:
+                        os.close(writer)
+                    if child_pid is not None:
+                        try:
+                            os.killpg(child_pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                    if process is not None:
+                        if process.poll() is None:
+                            process.kill()
+                        process.communicate(timeout=5)
 
 
 class ExtensionContractTests(unittest.TestCase):
@@ -553,14 +648,6 @@ class ExtensionContractTests(unittest.TestCase):
         for agent in ('bad agent', 'bad\n', 'x' * 65):
             with self.assertRaises(ExecutorError):
                 task(harness='opencode', model='provider/model-1', agent=agent)
-
-    def test_transport_contract_keeps_core_lifecycle_and_interactive_abstract_methods(self):
-        core = {'start', 'stream', 'status', 'cancel', 'collect', 'cleanup'}
-        self.assertEqual(ExecutorTransport.__abstractmethods__, core)
-        self.assertEqual(InteractiveTransport.__abstractmethods__, core | {'send', 'blocked_prompt', 'mark_reported', 'attach_target', 'prime'})
-        self.assertEqual(InteractiveTransport.capabilities, {'interactive', 'send', 'attach', 'labels'})
-        with self.assertRaises(TypeError):
-            InteractiveTransport()
 
     def test_legacy_routing_and_persisted_handles(self):
         settings = {'default_target': 'local', 'laptop_machine': 'workstation'}

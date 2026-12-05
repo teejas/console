@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
 import { test } from 'node:test';
-import { DEFAULT_SETTINGS, SETTINGS_RANGES, SettingsValidationError, validateSettings } from '../src/settings-schema.ts';
+import { DEFAULT_SETTINGS, ORCH_TRANSPORTS, SETTINGS_RANGES, SettingsValidationError, validateSettings } from '../src/settings-schema.ts';
 import { VoiceSettings } from '../src/settings.mjs';
 
 function fixture(t, initial) {
@@ -48,14 +48,34 @@ function replace(file, values) {
 
 test('missing file and missing keys use the approved defaults', t => {
   const f = fixture(t);
-  assert.deepEqual(f.settings.describe(), { values: DEFAULT_SETTINGS, defaults: DEFAULT_SETTINGS, ranges: SETTINGS_RANGES });
+  const described = f.settings.describe();
+  assert.deepEqual(described, { values: DEFAULT_SETTINGS, defaults: DEFAULT_SETTINGS, ranges: SETTINGS_RANGES });
+  assert.deepEqual(f.settings.snapshot(), described.values);
+  assert.equal(Object.isFrozen(f.settings.snapshot()), true);
+  assert.equal(Object.isFrozen(DEFAULT_SETTINGS), true);
   assert.deepEqual(validateSettings({}), DEFAULT_SETTINGS);
   assert.deepEqual(DEFAULT_SETTINGS, { alertNoticesEnabled: true, idleCloseMs: 600000, voiceAnswersEnabled: false, voiceAnswerWindowMs: 75000, orchTransport: 'hc', presendMs: 5000, sendMs: 15000, ackWaitMs: 15000,
     settleMs: 2000, stabilityGapMs: 1000, requestTimeoutMs: 45000, answerTimeoutMs: 120000, pendingTtlMs: 900000,
     transcriptWindowMs: 600000, transcriptCapChars: 4000,
     userHoldOffMs: 1500, pttUserHoldOffMs: 500, assistantHoldOffMs: 800,
     userRmsThreshold: 0.015, assistantRmsThreshold: 0.008 });
-  assert.equal(Object.isFrozen(f.settings.snapshot()), true);
+  const expectedKeys = ['alertNoticesEnabled', 'voiceAnswersEnabled', 'orchTransport', ...Object.keys(SETTINGS_RANGES)].sort();
+  assert.deepEqual(Object.keys(DEFAULT_SETTINGS).sort(), expectedKeys);
+  assert.equal(typeof DEFAULT_SETTINGS.alertNoticesEnabled, 'boolean');
+  assert.equal(typeof DEFAULT_SETTINGS.voiceAnswersEnabled, 'boolean');
+  assert.ok(ORCH_TRANSPORTS.includes(DEFAULT_SETTINGS.orchTransport));
+  for (const [key, range] of Object.entries(SETTINGS_RANGES)) {
+    const value = DEFAULT_SETTINGS[key];
+    assert.equal(typeof value, 'number', `${key} default must be a number`);
+    assert.ok(Number.isFinite(value), `${key} default must be finite`);
+    assert.ok(value >= range.min && value <= range.max, `${key} default ${value} out of [${range.min}, ${range.max}]`);
+    if (range.step === undefined || Number.isInteger(range.step)) {
+      assert.equal(Number.isInteger(value), true, `${key} default must be an integer`);
+    }
+  }
+  assert.ok(DEFAULT_SETTINGS.presendMs + DEFAULT_SETTINGS.sendMs + DEFAULT_SETTINGS.ackWaitMs < DEFAULT_SETTINGS.requestTimeoutMs);
+  const partial = fixture(t, JSON.stringify({ settleMs: SETTINGS_RANGES.settleMs.max }));
+  assert.deepEqual(partial.settings.snapshot(), { ...DEFAULT_SETTINGS, settleMs: SETTINGS_RANGES.settleMs.max });
 });
 
 test('every setting rejects invalid types, fractions and values outside its range', () => {

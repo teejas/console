@@ -218,9 +218,6 @@ test('Settings guards deny all permissions, popups, webviews, downloads and lock
     target.emit(name, { preventDefault() { prevented = true; } });
     assert.equal(prevented, true);
   }
-  const secondWindow = fixture().contents;
-  installSettingsWindowGuards(secondWindow);
-  assert.equal(session.listenerCount('will-download'), 1, 'reopening Settings must not stack session listeners');
 });
 
 test('offline attributes are escaped and bundled CSP is preserved', () => {

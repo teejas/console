@@ -458,17 +458,27 @@ test('validateManifest and countWalkthroughRadios enforce schema, size, and radi
   assert.equal(countWalkthroughRadios(trickyHtml), 3);
   assert.equal(countWalkthroughRadios('<p>no radios</p>'), 0);
 
-  for (const [label, hostile] of [
-    ['<input ', '<input '.repeat(Math.ceil(MAX_RENDER_HTML_BYTES / 7)).slice(0, MAX_RENDER_HTML_BYTES)],
-    ['<input ...>', `${'<input '.repeat(Math.ceil(MAX_RENDER_HTML_BYTES / 7)).slice(0, MAX_RENDER_HTML_BYTES - 1)}>`],
-    ['<!--', '<!--'.repeat(Math.ceil(MAX_RENDER_HTML_BYTES / 4)).slice(0, MAX_RENDER_HTML_BYTES)],
-    ['<script>', '<script>'.repeat(Math.ceil(MAX_RENDER_HTML_BYTES / 8)).slice(0, MAX_RENDER_HTML_BYTES)],
-    ['<style>', '<style>'.repeat(Math.ceil(MAX_RENDER_HTML_BYTES / 7)).slice(0, MAX_RENDER_HTML_BYTES)],
+  const smallBytes = 32 * 1024;
+  const repeatToBytes = (unit, bytes) => unit.repeat(Math.ceil(bytes / unit.length)).slice(0, bytes);
+  countWalkthroughRadios('<input '.repeat(32));
+  for (const [label, build] of [
+    ['<input ', bytes => repeatToBytes('<input ', bytes)],
+    ['<input ...>', bytes => `${repeatToBytes('<input ', bytes - 1)}>`],
+    ['<!--', bytes => repeatToBytes('<!--', bytes)],
+    ['<script>', bytes => repeatToBytes('<script>', bytes)],
+    ['<style>', bytes => repeatToBytes('<style>', bytes)],
   ]) {
-    const start = performance.now();
-    assert.equal(countWalkthroughRadios(hostile), 0);
-    const elapsedMs = performance.now() - start;
-    assert.ok(elapsedMs < 100, `countWalkthroughRadios(${label}) took ${elapsedMs.toFixed(1)} ms`);
+    const smallStart = performance.now();
+    assert.equal(countWalkthroughRadios(build(smallBytes)), 0);
+    const smallMs = performance.now() - smallStart;
+    const largeStart = performance.now();
+    assert.equal(countWalkthroughRadios(build(MAX_RENDER_HTML_BYTES)), 0);
+    const largeMs = performance.now() - largeStart;
+    assert.ok(largeMs < 1000, `countWalkthroughRadios(${label}) took ${largeMs.toFixed(1)} ms`);
+    assert.ok(
+      largeMs <= Math.max(smallMs * 32, 500),
+      `countWalkthroughRadios(${label}) scaled super-linearly: 32KiB=${smallMs.toFixed(2)} ms, 256KiB=${largeMs.toFixed(2)} ms`,
+    );
   }
 
   const valid = validateManifest({

@@ -4,12 +4,16 @@ import type { ServerResponse } from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+export type TimerHandle = ReturnType<typeof setTimeout> | number;
+
 export interface DashboardAssetsOptions {
   file?: string | URL;
   debounceMs?: number;
   heartbeatMs?: number;
   maxSseClients?: number;
   watchImpl?: typeof watch;
+  setTimer?: (fn: () => void, ms: number) => TimerHandle;
+  clearTimer?: (id: TimerHandle | undefined) => void;
 }
 
 export interface DashboardRenderResult {
@@ -29,14 +33,25 @@ export class DashboardAssets {
   heartbeatMs: number;
   maxSseClients: number;
   watchImpl: typeof watch;
+  setTimer: (fn: () => void, ms: number) => TimerHandle;
+  clearTimer: (id: TimerHandle | undefined) => void;
   clients: Set<SseClient>;
   watcher: FSWatcher | null;
-  timer: ReturnType<typeof setTimeout> | null;
+  timer: TimerHandle | null;
   heartbeat: ReturnType<typeof setInterval> | null;
 
-  constructor({ file = '', debounceMs = 150, heartbeatMs = 15_000, maxSseClients = 32, watchImpl = watch }: DashboardAssetsOptions = {}) {
+  constructor({
+    file = '',
+    debounceMs = 150,
+    heartbeatMs = 15_000,
+    maxSseClients = 32,
+    watchImpl = watch,
+    setTimer = setTimeout,
+    clearTimer = clearTimeout,
+  }: DashboardAssetsOptions = {}) {
     this.file = file instanceof URL ? fileURLToPath(file) : file;
     this.debounceMs = debounceMs; this.heartbeatMs = heartbeatMs; this.maxSseClients = maxSseClients; this.watchImpl = watchImpl;
+    this.setTimer = setTimer; this.clearTimer = clearTimer;
     this.clients = new Set(); this.watcher = null; this.timer = null; this.heartbeat = null;
   }
 
@@ -77,15 +92,15 @@ export class DashboardAssets {
     if (!this.watcher) {
       this.watcher = this.watchImpl(path.dirname(this.file), { persistent: false }, (_event, filename) => {
         if (filename !== null && filename !== undefined && filename.toString() !== path.basename(this.file)) return;
-        if (this.timer) clearTimeout(this.timer);
-        this.timer = setTimeout(() => {
+        if (this.timer !== null) this.clearTimer(this.timer);
+        this.timer = this.setTimer(() => {
           this.timer = null;
           try {
             const next = this.read().hash;
             for (const client of this.clients) this.send(client, next);
           } catch {}
         }, this.debounceMs);
-        this.timer.unref?.();
+        if (typeof this.timer === 'object' && this.timer !== null) this.timer.unref?.();
       });
       this.watcher.on('error', () => this.close());
     }
@@ -111,7 +126,7 @@ export class DashboardAssets {
   }
 
   stopWatching(): void {
-    if (this.timer) clearTimeout(this.timer);
+    if (this.timer !== null) this.clearTimer(this.timer);
     this.timer = null;
     if (this.heartbeat) clearInterval(this.heartbeat);
     this.heartbeat = null;

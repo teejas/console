@@ -41,10 +41,24 @@ async function fixture(t, { enabled = true, mode = 'client' } = {}) {
     send(text) { const e=JSON.parse(text); this.sent.push(e); if(e.type==='session.close') queueMicrotask(()=>this.emit({type:'session.closed'})); }
     close() { this.readyState=3; }
   }
+  const waitLatches = new Map();
+  const activeWaits = new Set();
+  const onQuestionWait = (qid, active) => {
+    if (!active) return;
+    activeWaits.add(qid);
+    waitLatches.get(qid)?.();
+    waitLatches.delete(qid);
+  };
+  const waitEntered = qid => activeWaits.has(qid)
+    ? Promise.resolve()
+    : new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { waitLatches.delete(qid); reject(new Error(`Waiter for ${qid} did not register`)); }, 3000);
+      waitLatches.set(qid, () => { clearTimeout(timer); resolve(); });
+    });
   const server=createAppServer({ config:{...loadConfig({PORT:'0',VOICE_MODE:mode,VOICE_STATE_DIR:dir,VOICE_SETTINGS_PATH:path.join(dir,'settings.json')}),transcriptGraceMs:0,transcriptMaxGraceMs:0},
     apiKey:'obviously-fake-question-api-key',hookToken:token,now:time.now,bridgeSetTimer:time.setTimer,bridgeClearTimer:time.clearTimer,
     WebSocketImpl:MockSocket,readManagedTerminalsImpl:async()=>[],readOrchestratorStatus:async()=>({state:'working'}),
-    readTargetImpl:async()=>({state:'live',address:identity.terminalId,status:{app:'claude-code',state:'idle'}}),log:e=>logs.push(e),
+    readTargetImpl:async()=>({state:'live',address:identity.terminalId,status:{app:'claude-code',state:'idle'}}),onQuestionWait,log:e=>logs.push(e),
     transport:{send:async r=>{requests.push(r);return {status:'sent'};}},
     fetchImpl:async()=>new Response(JSON.stringify({session:{id:'fixture-live'},transport:{type:'webrtc',sdp:'v=0\r\ns=fake\r\n'}}),{status:201}) });
   server.listen(0,'127.0.0.1');await once(server,'listening');
@@ -61,7 +75,7 @@ async function fixture(t, { enabled = true, mode = 'client' } = {}) {
     assert.equal(ack.status,200);time.advance(3000);
   };
   const transcript=(role,text,start=time.now()-10000,end=start+100)=>socket.emit({type:`session.${role==='user'?'input':'output'}_transcript.delta`,start_ms:start,end_ms:end,delta:text});
-  return {server,url,post,create,openVoiceTurn,time,logs,requests,dir,transcript,get socket(){return socket;}};
+  return {server,url,post,create,openVoiceTurn,waitEntered,time,logs,requests,dir,transcript,get socket(){return socket;}};
 }
 
 test('question endpoint accepts only top-level AskUserQuestion PreToolUse, with loopback hook auth',async t=>{
@@ -114,17 +128,20 @@ test('75 second expiry, supersession, turn changes, stale hashes and duplicate w
   const first=await (await f.post('/internal/question',body)).json();
   assert.equal((await f.post(`/internal/question/${first.qid}/wait`,{...body,questionsHash:'0'.repeat(64)})).status,409);
   const old=f.post(`/internal/question/${first.qid}/wait`,body);
-  await tick();await tick();
+  await f.waitEntered(first.qid);
+  assert.equal((await f.post(`/internal/question/${first.qid}/wait`,body)).status,409);
   const second=await(await f.post('/internal/question',{...body,toolUseId:'toolu_next'})).json();
   assert.equal((await old).status,409);
   assert.equal((await f.post(`/internal/question/${first.qid}/wait`,body)).status,409);
   const nextBody={...body,toolUseId:'toolu_next'};
-  const waiting=f.post(`/internal/question/${second.qid}/wait`,nextBody);await tick();await tick();
+  const waiting=f.post(`/internal/question/${second.qid}/wait`,nextBody);
+  await f.waitEntered(second.qid);
   f.time.advance(75000);
   const result=await waiting;assert.equal(result.status,200);assert.equal((await result.json()).outcome,'timeout');
   assert.equal((await f.post(`/internal/question/${second.qid}/wait`,nextBody)).status,409);
   const third=await(await f.post('/internal/question',{...body,toolUseId:'toolu_third'})).json();
-  const pending=f.post(`/internal/question/${third.qid}/wait`,{...body,toolUseId:'toolu_third'});await tick();await tick();
+  const pending=f.post(`/internal/question/${third.qid}/wait`,{...body,toolUseId:'toolu_third'});
+  await f.waitEntered(third.qid);
   await f.post('/internal/hook/state',{...identity,hookEvent:'Stop'});
   assert.equal((await pending).status,409);
 });

@@ -1,10 +1,9 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { once } from 'node:events';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { createTelemetry as voiceTelemetry, safeAttributes as voiceAttributes, SAFE_ATTRIBUTE_KEYS, type TelemetryOptions } from '../src/telemetry.ts';
+import { createTelemetry as voiceTelemetry, safeAttributes as voiceAttributes } from '../src/telemetry.ts';
 import { createTelemetry, safeAttributes } from '../../observability/telemetry-core.ts';
 import { COMMON_SAFE_ATTRIBUTE_KEYS, VOICE_SAFE_ATTRIBUTE_KEYS, ORCH_SAFE_ATTRIBUTE_KEYS, CLAUDE_SAFE_ATTRIBUTE_KEYS, METRIC_IDENTIFIER_KEYS } from '../../observability/safe-attributes.ts';
 
@@ -40,13 +39,36 @@ function attrKeys(value: unknown, keys: string[] = []): string[] {
   return keys;
 }
 
-test('voice allowlist matches its pre-extraction contract exactly and rejects new profiles', () => {
-  const previous = JSON.parse(readFileSync(new URL('./fixtures/voice-safe-attributes.json', import.meta.url), 'utf8')) as string[];
-  assert.deepEqual(VOICE_SAFE_ATTRIBUTE_KEYS, previous); assert.deepEqual(SAFE_ATTRIBUTE_KEYS, previous);
-  const newKeys = [...ORCH_SAFE_ATTRIBUTE_KEYS, ...CLAUDE_SAFE_ATTRIBUTE_KEYS].filter(key => !previous.includes(key));
-  assert.deepEqual(voiceAttributes(Object.fromEntries(newKeys.map(key => [key, 'fixture_value']))), {});
+test('voice allowlist includes common keys, excludes orch and claude keys, and rejects unknown profiles', () => {
+  for (const key of COMMON_SAFE_ATTRIBUTE_KEYS) {
+    assert.ok(VOICE_SAFE_ATTRIBUTE_KEYS.includes(key), `missing common key in voice: ${key}`);
+    assert.ok(ORCH_SAFE_ATTRIBUTE_KEYS.includes(key), `missing common key in orch: ${key}`);
+  }
+  const orchOnly = ORCH_SAFE_ATTRIBUTE_KEYS.filter(key => !COMMON_SAFE_ATTRIBUTE_KEYS.includes(key));
+  const claudeOnly = CLAUDE_SAFE_ATTRIBUTE_KEYS.filter(key => !COMMON_SAFE_ATTRIBUTE_KEYS.includes(key));
+  assert.ok(orchOnly.length > 0 && claudeOnly.length > 0);
+  for (const key of [...orchOnly, ...claudeOnly]) {
+    assert.equal(VOICE_SAFE_ATTRIBUTE_KEYS.includes(key), false, `leaked key into voice: ${key}`);
+  }
+  assert.deepEqual(voiceAttributes({
+    ...Object.fromEntries([...orchOnly, ...claudeOnly].map(key => [key, 'fixture_value'])),
+    'task.id': 'tsk_1234abcd',
+    'parent_task.id': 'tsk_abcdef12',
+    'branch.hash': 'br_123456abcdef',
+    'hc.terminal': 't1',
+    'worker.harness': 'codex',
+    'claude.decision': 'allow',
+    tool_use_id: 'tool-1',
+  }), {});
   assert.deepEqual(voiceAttributes({ 'failure.count': 2, 'orch.session_id': 'session-opaque' }), { 'failure.count': 2, 'orch.session_id': 'session-opaque' });
-  for (const key of COMMON_SAFE_ATTRIBUTE_KEYS) assert.ok(VOICE_SAFE_ATTRIBUTE_KEYS.includes(key) && ORCH_SAFE_ATTRIBUTE_KEYS.includes(key));
+  for (const badProfile of [
+    { allowedKeys: ['unknown.profile.key'] },
+    { allowedKeys: CLAUDE_SAFE_ATTRIBUTE_KEYS },
+    { serviceName: 'unknown profile' },
+    { scopeName: 'unknown scope' },
+  ]) {
+    assert.throws(() => createTelemetry({ ...badProfile, env: {} }), TypeError);
+  }
 });
 
 test('voice callers cannot override the service, scope, or allowed keys', async t => {
@@ -120,26 +142,56 @@ test('shared core refuses arbitrary content allowlists and invalid service profi
 
 test('all producer profiles export string bodies without widening attribute profiles', async t => {
   const sink = await receiver(t), env = { OTEL_EXPORTER_OTLP_ENDPOINT: sink.endpoint };
-  const metadata = { 'voice.session_id': 'profile_fixture', 'voice.turn.role': 'user', prompt: 'PRIVATE_ATTRIBUTE' };
-  const profiles = [VOICE_SAFE_ATTRIBUTE_KEYS, ORCH_SAFE_ATTRIBUTE_KEYS, [...VOICE_SAFE_ATTRIBUTE_KEYS], [...new Set([...VOICE_SAFE_ATTRIBUTE_KEYS, ...ORCH_SAFE_ATTRIBUTE_KEYS])]];
-  for (const allowedKeys of profiles) {
-    const telemetry = createTelemetry({ env, serviceName: 'console-voice', scopeName: 'console.voice', allowedKeys });
-    telemetry.log('voice.transcript', metadata, { body: 'PRIVATE_NONVOICE_BODY' }); await telemetry.close();
-  }
-  const native = createTelemetry({ env, serviceName: 'claude-code', scopeName: 'console.voice', allowedKeys: VOICE_SAFE_ATTRIBUTE_KEYS });
-  native.log('voice.transcript', metadata, { body: 'PRIVATE_NATIVE_BODY' }); await native.close();
-  const defaultProfile = createTelemetry({ env, serviceName: 'console-voice', scopeName: 'console.voice' });
-  defaultProfile.log('voice.transcript', metadata, { body: 'PRIVATE_DEFAULT_PROFILE_BODY' }); await defaultProfile.close();
-  const forged = createTelemetry({ env, serviceName: 'console-voice', scopeName: 'console.voice', allowedKeys: VOICE_SAFE_ATTRIBUTE_KEYS,
-    voiceWrapperToken: Symbol('voice-wrapper'), allowTranscriptBodies: true } as TelemetryOptions);
-  forged.log('voice.transcript', metadata, { body: 'PRIVATE_FORGED_CAPABILITY' }); await forged.close();
+  const secretToken = 'sk-fakeSecret12345678';
+  const metadata = {
+    'voice.session_id': 'profile_fixture',
+    'voice.turn.role': 'user',
+    'task.id': 'tsk_1234abcd',
+    prompt: 'PRIVATE_ATTRIBUTE',
+  };
+
   const voice = voiceTelemetry({ env, serviceName: 'custom-service', scopeName: 'custom.scope', allowedKeys: ORCH_SAFE_ATTRIBUTE_KEYS });
-  assert.equal(voice.log('voice.transcript', metadata, { body: 'Synthetic approved voice words.' }), true); await voice.close();
+  assert.equal(voice.log('voice.transcript', { 'voice.session_id': 'profile_fixture' }, { body: 'Missing role.' }), false);
+  assert.equal(voice.log('voice.transcript', { 'voice.turn.role': 'user' }, { body: 'Missing session.' }), false);
+  assert.equal(voice.log('voice.transcript', metadata, { body: '   ' }), false);
+  assert.equal(voice.log('voice.transcript', metadata, { body: `Synthetic ${secretToken} voice words.` }), true);
+  await voice.close();
+
+  const directVoice = createTelemetry({ env, serviceName: 'console-voice', scopeName: 'console.voice', allowedKeys: VOICE_SAFE_ATTRIBUTE_KEYS });
+  assert.equal(directVoice.log('voice.transcript', { 'voice.session_id': 'profile_fixture', 'task.id': 'tsk_1234abcd', prompt: 'PRIVATE_ATTRIBUTE' }, { body: `Direct ${secretToken} body.` }), true);
+  await directVoice.close();
+
+  const orch = createTelemetry({ env, serviceName: 'console-orch-watcher', scopeName: 'console.orch', allowedKeys: ORCH_SAFE_ATTRIBUTE_KEYS });
+  assert.equal(orch.log('task.note', metadata, { body: 'Orch string body.' }), true);
+  await orch.close();
+
+  const common = createTelemetry({ env, serviceName: 'console-common', scopeName: 'console.common' });
+  assert.equal(common.log('common.note', metadata, { body: 'Common string body.' }), true);
+  await common.close();
+
   const records = sink.received.filter(item => item.url === '/v1/logs').flatMap(item => item.body.resourceLogs ?? [])
     .flatMap(group => group.scopeLogs).flatMap(group => group.logRecords);
-  assert.equal(records.length, 8);
-  assert.deepEqual(records.map(record => record.body.stringValue), [...Array<string>(4).fill('PRIVATE_NONVOICE_BODY'),
-    'PRIVATE_NATIVE_BODY', 'PRIVATE_DEFAULT_PROFILE_BODY', 'PRIVATE_FORGED_CAPABILITY', 'Synthetic approved voice words.']);
+  assert.equal(records.length, 4);
+
+  const [voiceRec, directRec, orchRec, commonRec] = records;
+  assert.equal(voiceRec.body.stringValue, 'Synthetic [redacted] voice words.');
+  assert.equal(decode(voiceRec.attributes)['voice.session_id'], 'profile_fixture');
+  assert.equal(decode(voiceRec.attributes)['voice.turn.role'], 'user');
+  assert.equal(decode(voiceRec.attributes)['task.id'], undefined);
+
+  assert.equal(directRec.body.stringValue, `Direct ${secretToken} body.`);
+  assert.equal(decode(directRec.attributes)['voice.session_id'], 'profile_fixture');
+  assert.equal(decode(directRec.attributes)['task.id'], undefined);
+
+  assert.equal(orchRec.body.stringValue, 'Orch string body.');
+  assert.equal(decode(orchRec.attributes)['task.id'], 'tsk_1234abcd');
+  assert.equal(decode(orchRec.attributes)['voice.session_id'], undefined);
+  assert.equal(decode(orchRec.attributes)['voice.turn.role'], undefined);
+
+  assert.equal(commonRec.body.stringValue, 'Common string body.');
+  assert.equal(decode(commonRec.attributes)['task.id'], undefined);
+  assert.equal(decode(commonRec.attributes)['voice.session_id'], undefined);
+
   assert.ok(!JSON.stringify(sink.received).includes('PRIVATE_ATTRIBUTE'));
 });
 

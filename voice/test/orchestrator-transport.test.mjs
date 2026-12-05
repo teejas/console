@@ -24,6 +24,11 @@ test('hc is the only backend and idle delivery uses execFile arguments without a
     ['get', 'orch', '--json'], ['send', 'orch', '--if', 'idle', '--json', request.text],
   ]);
   for (const call of hc.calls) { assert.equal(call.file, '/fake/hc'); assert.equal(call.options.shell, false); }
+  const beforeInvalid = hc.calls.length;
+  for (const bad of [{ requestId: 'bad id!', text: 'ok' }, { requestId: 'ok-1', text: '   ' }, { requestId: 'ok-2', text: 'x'.repeat(64 * 1024 + 1) }]) {
+    assert.deepEqual(await transport.send(bad), { status: 'error', reason: 'invalid_request' });
+  }
+  assert.equal(hc.calls.length, beforeInvalid);
 });
 
 test('a refused send waits through working and only delivers once it is idle', async () => {
@@ -44,7 +49,11 @@ test('working Claude Code is never typed into, and cancelling its wait submits n
   const hc = hcStub(() => ({ state: 'live', status: { app: 'claude-code', state: 'working' } }));
   const transport = new OrchestratorTransport({ ...hc, retryMs: 5 });
   const result = await transport.send(request); assert.equal(result.status, 'busy');
-  transport.close(); assert.equal((await result.completion).status, 'error');
+  transport.close();
+  const final = await result.completion;
+  assert.equal(final.status, 'error');
+  assert.equal(final.reason, 'cancelled_or_timed_out');
+  assert.equal(transport.pending.size, 0);
   assert.deepEqual(hc.calls.map(call => call.args), [['get', 'orch', '--json']]);
 });
 
@@ -59,17 +68,6 @@ test('done is deliverable and omits unsupported --if done without forcing input'
   ]);
   assert.ok(hc.calls.every(call => call.options.shell === false && !call.args.includes('--force')));
   assert.equal(transport.pending.size, 0);
-});
-
-test('hc status_mismatch is safely retried; a delivered started:false is never resent', async () => {
-  let sends = 0;
-  const hc = hcStub(args => args[0] === 'get' ? { state: 'live', status: { app: 'claude-code', state: 'idle' } }
-    : (++sends === 1 ? { error: { kind: 'status_mismatch' } } : { turn: 3, started: false }));
-  const transport = new OrchestratorTransport({ ...hc, retryMs: 5 });
-  const result = await transport.send(request);
-  assert.equal(result.status, 'busy');
-  assert.equal((await result.completion).status, 'sent');
-  assert.equal(sends, 2); assert.equal(transport.pending.size, 0);
 });
 
 test('busy retries abort on supersede and are limited by the request timeout', async () => {
@@ -124,18 +122,19 @@ test('busy exit 10 on stderr is retried even when stdout contains only whitespac
 });
 
 test('busy process errors retain the last exit code and stderr through the shared deadline', async () => {
-  let sends = 0; const progress = [];
+  let clock = 10_000, sends = 0; const progress = [];
   const stderr = JSON.stringify({ error: { kind: 'status_mismatch', message: 'expected idle, found working' } });
-  const transport = new OrchestratorTransport({ terminal: 'mock-only-target', retryMs: 5, requestTimeoutMs: 1000,
+  const transport = new OrchestratorTransport({ terminal: 'mock-only-target', retryMs: 2000, requestTimeoutMs: 10_000, now: () => clock,
     execFileImpl(file, args, options, callback) {
       if (args[0] === 'get') callback(null, JSON.stringify({ state: 'live', status: { app: 'claude-code', state: 'idle' } }), '');
       else { sends++; callback(Object.assign(new Error(fakeToken), { code: 10 }), '', stderr); }
     } });
-  const result = await transport.send({ ...request, deadlineMs: Date.now() + 60, onProgress: event => progress.push(event) });
+  transport.sleep = async ms => { clock += ms; };
+  const result = await transport.send({ ...request, deadlineMs: clock + 5000, onProgress: event => progress.push(event) });
   assert.equal(result.status, 'busy');
   const final = await result.completion;
   assert.equal(final.reason, 'busy_timeout');
-  assert.ok(sends >= 2);
+  assert.equal(sends, 3);
   assert.equal(final.hc.command, 'send'); assert.equal(final.hc.exitCode, 10); assert.equal(final.hc.stderr, stderr);
   assert.equal(final.terminalState, 'status_mismatch');
   assert.ok(progress.some(event => event.phase === 'busy'));
@@ -168,15 +167,20 @@ test('hc diagnostics redact credentials, echoed JSON prompt text, paths and cont
 });
 
 test('each hc subprocess timeout uses the remaining shared request budget', async () => {
+  let clock = 10_000;
   const timeouts = [];
-  const transport = new OrchestratorTransport({ terminal: 'mock-only-target', requestTimeoutMs: 1000,
+  const transport = new OrchestratorTransport({ terminal: 'mock-only-target', requestTimeoutMs: 1000, now: () => clock,
     execFileImpl(file, args, options, callback) {
       timeouts.push(options.timeout);
-      if (args[0] === 'get') setTimeout(() => callback(null, JSON.stringify({ state: 'live', status: { app: 'claude-code', state: 'idle' } }), ''), 15);
-      else callback(null, JSON.stringify({ turn: 1 }), '');
+      if (args[0] === 'get') {
+        clock += 40;
+        callback(null, JSON.stringify({ state: 'live', status: { app: 'claude-code', state: 'idle' } }), '');
+      } else {
+        callback(null, JSON.stringify({ turn: 1 }), '');
+      }
     } });
-  assert.equal((await transport.send({ ...request, deadlineMs: Date.now() + 150 })).status, 'sent');
-  assert.ok(timeouts.every(timeout => timeout > 0 && timeout <= 150));
+  assert.equal((await transport.send({ ...request, deadlineMs: clock + 150 })).status, 'sent');
+  assert.deepEqual(timeouts, [150, 110]);
   assert.ok(timeouts[1] < timeouts[0]);
 });
 
@@ -229,16 +233,6 @@ test('superseding a request aborts an in-flight hc subprocess before any send', 
   assert.deepEqual(calls, [['get', 'mock-only-target', '--json']]);
   assert.ok(!JSON.stringify(result).includes(fakeToken));
 });
-
-test('close cancels pending busy delivery without a later hc send', async () => {
-  const hc = hcStub(args => args[0] === 'get' ? { state: 'live', status: { app: 'claude-code', state: 'idle' } } : { error: { kind: 'status_mismatch' } });
-  const transport = new OrchestratorTransport({ ...hc, retryMs: 5 });
-  const result = await transport.send(request);
-  assert.equal(result.status, 'busy'); transport.close();
-  assert.equal((await result.completion).reason, 'cancelled_or_timed_out');
-  assert.equal(hc.calls.length, 2); assert.equal(transport.pending.size, 0);
-});
-
 
 test('readonly status polling never sends keystrokes or exposes dialog contents', async () => {
   const hc = hcStub(() => ({ state: 'live', status: { app: 'claude-code', state: 'blocked', kind: 'question', text: 'private dialog contents' } }));

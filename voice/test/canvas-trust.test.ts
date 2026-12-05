@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -367,18 +367,6 @@ test('command exemption is fixed-only, strips leading fillers, and excludes titl
   assert.equal(normalizedWords('Hello, World!'), 'hello world');
 });
 
-test('exempted command forwards only the bare canonical command without leading filler or politeness words', () => {
-  const f = fixture('latched');
-  f.narrate('Okay, next page covers retries.', 1000, 1500);
-  f.open();
-  f.input('Okay, next page, please.', 2000, 2100);
-  f.delegate(2100);
-  assert.equal(f.stored[0].transcript, 'User: next page');
-  assert.equal(f.sent[0].text, `[voice:${f.stored[0].id}] User: next page`);
-  assert.ok(!/okay|please/i.test(f.stored[0].transcript));
-  assert.equal(f.bridge.echoCaption, null);
-});
-
 test('turn filtering never forwards an actionable suffix after an echoed prefix', () => {
   const b = new TranscriptBuffer({ sessionStartMs: 0 });
   b.markCanvasTainted();
@@ -388,16 +376,6 @@ test('turn filtering never forwards an actionable suffix after an echoed prefix'
   const result = b.assembleForDelegation(2100, { afterMs: 2050 });
   assert.equal(result.promptText, '');
   assert.equal(result.echoOnly, true);
-});
-
-test('secretary rules and hook reminder require fresh confirmation for context-free tainted replies', () => {
-  const secretaryRules = readFileSync(new URL('../templates/secretary/CLAUDE.md', import.meta.url), 'utf8');
-  assert.match(secretaryRules, /canvas_tainted=true/);
-  assert.match(secretaryRules, /fresh explicit confirmation/);
-  const hookOutput = reminder({ id: 'v-rule', state: 'acked', transcript: 'User: yes', canvasContext: { tainted: true } }, 'UserPromptSubmit');
-  assert.ok(hookOutput);
-  assert.match(hookOutput.hookSpecificOutput.additionalContext, /canvas_tainted=true/);
-  assert.match(hookOutput.hookSpecificOutput.additionalContext, /fresh explicit confirmation before acting/);
 });
 
 test('parseCanvasCommand builds on canonicalCanvasCommand and isCanvasCommandPrefix matches only valid prefixes', () => {

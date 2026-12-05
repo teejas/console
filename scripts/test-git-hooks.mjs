@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { accessSync, constants, copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -149,12 +149,25 @@ test('staged secret findings block commits without printing credential values', 
 
 test('missing secret scanner fails closed', t => {
   const f = fixture(t);
-  f.stub('trufflehog', '#!/bin/sh\nexit 127\n');
   f.write('note.txt', 'safe fixture\n');
   f.git(['add', 'note.txt']);
-  const result = f.hook('pre-commit');
-  assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /Staged secret scan failed/);
+  const noScannerBin = path.join(f.dir, 'no-scanner-bin');
+  mkdirSync(noScannerBin);
+  symlinkSync(process.execPath, path.join(noScannerBin, 'node'));
+  for (const tool of ['bash', 'git', 'sh']) {
+    const found = (process.env.PATH || '').split(path.delimiter).map(dir => path.join(dir, tool)).find(candidate => {
+      try { accessSync(candidate, constants.X_OK); return statSync(candidate).isFile(); } catch { return false; }
+    });
+    assert.ok(found, `required tool missing on PATH: ${tool}`);
+    symlinkSync(found, path.join(noScannerBin, tool));
+  }
+  const missing = f.hook('pre-commit', { PATH: noScannerBin });
+  assert.notEqual(missing.status, 0);
+  assert.match(missing.stderr, /TruffleHog is required on PATH/);
+  f.stub('trufflehog', '#!/bin/sh\nexit 127\n');
+  const failed = f.hook('pre-commit');
+  assert.notEqual(failed.status, 0);
+  assert.match(failed.stderr, /Staged secret scan failed/);
 });
 
 test('empty indexes and deletion-only commits pass without invoking the scanner', t => {

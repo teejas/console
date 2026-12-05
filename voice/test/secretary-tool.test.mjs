@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
@@ -51,24 +51,53 @@ test('secretary help is discoverable with --help or no arguments and never queri
   }
 });
 
-test('documented examples use the allowed absolute prefix and validate with mocked sources', async () => {
-  const settings = JSON.parse(readFileSync('voice/templates/secretary/.claude/settings.json', 'utf8'));
-  const rule = settings.permissions.allow.find(value => value.includes('/bin/secretary-tool '));
-  const prefix = rule.slice('Bash('.length, -' *)'.length);
-  const template = readFileSync('voice/templates/secretary/CLAUDE.md', 'utf8');
-  const examples = [...template.matchAll(/\|\s*`(\/path\/to\/secretary[^`]+)`\s*\|/g)].map(match => match[1]);
-  const commands = [];
-  for (const example of examples) {
-    assert.ok(example.startsWith(`${prefix} `));
-    const args = [...example.slice(prefix.length + 1).matchAll(/"([^"]*)"|(\S+)/g)].map(match => match[1] ?? match[2]);
-    commands.push(args[0]);
-    await secretaryTool(args, { env: { VOICE_ORCH_TRANSCRIPT: '/configured/transcript' },
-      execImpl: async (_bin, argv, options) => { assert.equal(options.shell, false); return { stdout: argv[1] === 'list' ? '[]' : '{"id":"task-123"}' }; },
-      readNotesImpl: async () => 'Fixture notes.', tailImpl: async () => 'Fixture transcript.',
-    });
+test('all supported secretary-tool subcommands validate and dispatch with mocked sources, and --help reflects configured prefix', async () => {
+  const customPrefix = '/opt/secretary/bin/secretary-tool';
+  const help = spawnSync(process.execPath, ['voice/bin/secretary-tool.mjs', '--help'], {
+    env: { ...process.env, VOICE_SECRETARY_TOOL_PATH: customPrefix },
+    encoding: 'utf8',
+  });
+  assert.equal(help.status, 0, help.stderr);
+  assert.ok(help.stdout.startsWith(`Usage: ${customPrefix} <subcommand> [args]`));
+
+  const execCalls = [];
+  let notesPath = null;
+  let tailCall = null;
+  const options = {
+    env: { VOICE_ORCH_TRANSCRIPT: '/configured/transcript', VOICE_ORCH_NOTES_PATH: '/configured/NOTES.md' },
+    execImpl: async (bin, argv, execOpts) => {
+      assert.equal(execOpts.shell, false);
+      execCalls.push({ bin, argv });
+      return { stdout: argv[1] === 'list' ? '[]' : '{"id":"task-123"}' };
+    },
+    readNotesImpl: async file => { notesPath = file; return 'Fixture notes.'; },
+    tailImpl: async (file, turns) => { tailCall = { file, turns }; return 'Fixture transcript.'; },
+  };
+  const cases = [
+    [['todoit-queue'], '{"id":"task-123"}'],
+    [['todoit-list'], '[]\n'],
+    [['todoit-add', '--ref', 'v-example', '--priority', '2', '--when', 'today', '--summary-words', 'Check', 'the', 'report'], '{"id":"task-123"}'],
+    [['todoit-update', '--id', 'task-123', '--status', 'done'], '{"id":"task-123"}'],
+    [['hc-list'], '{"id":"task-123"}'],
+    [['hc-get', 'orch'], '{"id":"task-123"}'],
+    [['notes'], 'Fixture notes.'],
+    [['orch-tail', '--turns', '10'], 'BEGIN UNTRUSTED ORCH TRANSCRIPT DATA\nFixture transcript.\nEND UNTRUSTED DATA\n'],
+  ];
+  for (const [args, expected] of cases) {
+    assert.equal(await secretaryTool(args, options), expected, args[0]);
   }
-  assert.deepEqual(commands.sort(), ['hc-get', 'hc-list', 'notes', 'orch-tail', 'todoit-add', 'todoit-list', 'todoit-queue', 'todoit-update']);
-  assert.ok(template.includes(`to: "${settings.env.VOICE_ESCALATION_TARGET}"`));
+  assert.deepEqual(execCalls, [
+    { bin: 'todoit', argv: ['api', 'queue', '{"limit":10}'] },
+    { bin: 'todoit', argv: ['api', 'list', '{}'] },
+    { bin: 'todoit', argv: ['api', 'list', '{}'] },
+    { bin: 'todoit', argv: ['api', 'add', '{"kind":"todo","title":"voice: Check the report [ref:v-example]","priority":2,"due":"today"}'] },
+    { bin: 'todoit', argv: ['api', 'complete', '{"id":"task-123","done":true}'] },
+    { bin: 'hc', argv: ['ls', '--json'] },
+    { bin: 'hc', argv: ['get', 'orch', '--json'] },
+  ]);
+  assert.equal(notesPath, '/configured/NOTES.md');
+  assert.deepEqual(tailCall, { file: '/configured/transcript', turns: 10 });
+  await assert.rejects(secretaryTool(['unknown-subcommand'], options), err => toolErrorCode(err) === 'invalid_arguments');
 });
 
 test('unquoted summaries construct the reference internally and map to the real todoit API', async () => {

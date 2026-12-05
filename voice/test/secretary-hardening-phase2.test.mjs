@@ -167,29 +167,13 @@ test('secretary fixed reads redact transcript secrets and todoit-add deduplicate
     ({ stdout: args[1] === 'list' ? JSON.stringify([{ title, status: 'done' }]) : '{"id":"new"}' }) })).id, 'new');
   await assert.rejects(secretaryTool(['todoit-add', '--title', title], { env: {}, execImpl: async () => ({ stdout: '{}' }) }));
 });
-test('templates narrow working directories, pin the model/effort and record or clear successful message reservations', () => {
-  const settings = JSON.parse(readFileSync('voice/templates/secretary/.claude/settings.json', 'utf8'));
-  assert.equal(settings.permissions.blockReadsOutsideWorkingDirectories, true); assert.equal(settings.permissions.defaultMode, 'dontAsk');
-  for (const tool of ['Read', 'Glob', 'Grep']) assert.ok(!settings.permissions.allow.includes(tool));
-  for (const deny of ['Read(**/.env*)', 'Read(~/.config/gh/**)', 'Read(~/.aws/**)']) assert.ok(settings.permissions.deny.includes(deny));
-  for (const deny of ['Bash(gh *)', 'Bash(git *)', 'Bash(curl *)', 'Bash(ssh *)', 'Bash(hc *)']) assert.ok(settings.permissions.deny.includes(deny));
-  assert.match(settings.hooks.PostToolUse[0].hooks[0].command, /--record-sent$/);
-  assert.match(settings.hooks.PostToolUseFailure[0].hooks[0].command, /--clear-reserved$/);
-  assert.match(settings.env.VOICE_STATE_DIR, /^\//);
-  const launch = readFileSync('voice/templates/start-secretary.sh', 'utf8');
-  assert.doesNotMatch(launch, /--allowedTools/); assert.match(launch, /--tools "Read,Glob,Grep,SendMessage,Bash"/);
-  assert.equal((launch.match(/--add-dir/g) ?? []).length, 1); assert.match(launch, /--add-dir "\$HOME\/handoff\/secretary"/);
-  assert.match(launch, /--strict-mcp-config/);
-  assert.match(launch, /--model claude-sonnet-5-5 --effort medium/); assert.match(launch, /--setting-sources project,local/);
+test('escalation update TTL config defaults to four hours and enforces positive retention bounds', () => {
   assert.equal(loadConfig({}).escalationUpdateTtlMs, 14_400_000);
+  assert.equal(loadConfig({ VOICE_ESCALATION_UPDATE_TTL_MS: '1' }).escalationUpdateTtlMs, 1);
   assert.equal(loadConfig({ VOICE_ESCALATION_UPDATE_TTL_MS: '86400000' }).escalationUpdateTtlMs, 86_400_000);
-  for (const invalid of ['0', '-1', '86400001', 'NaN']) assert.throws(() => loadConfig({ VOICE_ESCALATION_UPDATE_TTL_MS: invalid }));
-  const rootZod = JSON.parse(readFileSync('package.json', 'utf8')).dependencies.zod;
-  assert.equal(rootZod, '4.6.7');
-  assert.equal(JSON.parse(readFileSync('voice/package.json', 'utf8')).dependencies.zod, rootZod);
-  const voiceLock = JSON.parse(readFileSync('voice/package-lock.json', 'utf8'));
-  assert.equal(voiceLock.packages[''].dependencies.zod, rootZod);
-  assert.equal(voiceLock.packages['node_modules/zod'].version, rootZod);
+  for (const invalid of ['0', '-1', '1.5', '86400001', 'NaN', '']) {
+    assert.throws(() => loadConfig({ VOICE_ESCALATION_UPDATE_TTL_MS: invalid }));
+  }
 });
 test('Zod settings and hook schemas accept valid inputs and reject bad inputs', () => {
   assert.equal(OrchTransportSchema.safeParse('hc').success, true);

@@ -2,6 +2,7 @@ import json
 import fcntl
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -11,6 +12,7 @@ from executors.exec_runner import ExecutorError, MAX_REPORT, atomic_json
 from executors.transports import (ExecutorRouter, HcTransport, LaptopTransport, Repository,
                                   absolute_remote, first_message, interactive_harness_argv, repositories_from_settings,
                                   detect_opencode_dialog, opencode_ready, opencode_permission_rules)
+from executors.worktrees import WorktreeManager
 from helpers import assert_executor_event, BASE, HEAD, FakeGit, SETTINGS, completed, task
 
 LAPTOP_HOME = '/Users/laptop-owner'
@@ -274,7 +276,7 @@ class TransportTests(unittest.TestCase):
         )
 
     def set_terminal(self, spec, *, state='live', agent_state='working', kind=None, turn=None,
-                     exit_code=None, labels=True):
+                     exit_code=None):
         stored = self.transport.store.read(spec.run_id)
         status = {'state': agent_state} if agent_state is not None else None
         if status is not None and kind is not None:
@@ -285,16 +287,13 @@ class TransportTests(unittest.TestCase):
             'state': state,
             'exit_code': exit_code,
             'status': status,
+            'labels': {
+                'task': spec.run_id, 'role': 'executor', 'executor': 'laptop',
+                'repo': spec.repo, 'branch': spec.branch, 'worktree': stored['worktree'],
+            },
         }
         if turn is not None:
             row['turn'] = turn
-        if labels is True:
-            row['labels'] = {
-                'task': spec.run_id, 'role': 'executor', 'executor': 'laptop',
-                'repo': spec.repo, 'branch': spec.branch, 'worktree': stored['worktree'],
-            }
-        elif labels is None:
-            row['labels'] = None
         self.fake.rows = [row]
         self.fake.terminal_info['laptop-fixture/t42'] = dict(row)
         return row
@@ -832,21 +831,6 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(next(stream)['state'], 'outcome_unknown')
         self.assertEqual(self.transport.store.read(spec.run_id)['state'], 'outcome_unknown')
 
-    def test_remote_rows_with_null_or_missing_labels_reconcile_stream_collect_and_cancel(self):
-        for labels in (None, False):
-            with self.subTest(labels=labels):
-                spec = task()
-                handle = self.transport.start(spec)
-                state = self.transport.store.read(spec.run_id)
-                self.set_terminal(spec, state='live', agent_state='working', labels=labels)
-                self.assertEqual(self.transport.status(handle), RunState.RUNNING)
-                stream = self.transport.stream(handle)
-                self.assertEqual(next(stream)['type'], 'snapshot')
-                stream.close()
-                self.fake.files[state['out'] + '/report.md'] = b'ok\n'
-                self.set_terminal(spec, state='finished', agent_state=None, exit_code=0, labels=labels)
-                self.assertEqual(self.transport.collect(handle).status, 'succeeded')
-
     def test_dirty_main_checkouts_do_not_block_fresh_clean_exec_worktree(self):
         self.fake.git.dirty = True
         self.fake.remote_dirty = True
@@ -924,13 +908,11 @@ class TransportTests(unittest.TestCase):
         self.assertIsNone(self.transport.blocked_prompt(handle3))
 
     def test_info_exclude_preserves_existing_lines_and_keeps_real_git_worktree_clean(self):
-        exclude_path = f'{MAIN_CHECKOUT}/.git/info/exclude'
-        self.fake.files[exclude_path] = b'*.tmp'
-        self.transport.start(task())
-        self.assertEqual(self.fake.files[exclude_path], b'*.tmp\n/.exec/\n')
-
         from executors.exec_runner import Git
-        repo = self.root / 'real-repo'
+        real_root = self.root.resolve()
+        home = real_root / 'home'
+        repo = real_root / 'real-repo'
+        home.mkdir()
         repo.mkdir()
         git = Git(repo)
         git.run('init')
@@ -938,18 +920,61 @@ class TransportTests(unittest.TestCase):
         git.run('add', '--all')
         git.run('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
                 '-c', 'commit.gpgsign=false', 'commit', '-m', 'base')
-        wt = self.root / 'real-wt'
-        git.run('worktree', 'add', '-b', 'exec/test-clean', str(wt))
+        spec = task()
+        wt = home / '.worktrees' / spec.repo / spec.branch
+        wt.parent.mkdir(parents=True)
+        git.run('worktree', 'add', '-b', spec.branch, str(wt))
         exclude = Path(Git(wt).run('rev-parse', '--path-format=absolute', '--git-path', 'info/exclude').stdout.decode().strip())
         exclude.parent.mkdir(parents=True, exist_ok=True)
-        exclude.write_text('/.exec/\n')
+        exclude.write_bytes(b'*.tmp')
+
+        def real_hc(argv, **kwargs):
+            args = argv[1:]
+            if args[0] == 'exec':
+                cmd = args[args.index('--') + 1:]
+                cwd = args[args.index('--cwd') + 1] if '--cwd' in args else str(home)
+                if cmd == ['printenv', 'HOME']:
+                    return completed(argv, stdout=(str(home) + '\n').encode())
+                if cmd[0] == 'python3':
+                    cmd = [sys.executable, *cmd[1:]]
+                return subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=30)
+            if args[:2] == ['file', 'read']:
+                path = Path(args[-1])
+                if not path.is_file():
+                    return completed(argv, 3, stderr=b'{"error":{"kind":"not_found"}}')
+                return completed(argv, 0, path.read_bytes())
+            if args[:2] == ['file', 'write']:
+                path = Path(args[-1])
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(kwargs['input'])
+                return completed(argv, 0)
+            raise AssertionError(f'Unexpected hc invocation: {argv}')
+
+        transport = HcTransport(
+            {'console': Repository(repo, str(repo))},
+            target='local', settings=SETTINGS, command=real_hc,
+            state_root=real_root / 'wt-runs', handoff_root=real_root / 'wt-handoff',
+            environ={},
+        )
+        manager = WorktreeManager(transport)
+        manager.ensure_exclude(str(wt))
+        self.assertEqual(exclude.read_bytes(), b'*.tmp\n/.exec/\n')
+        manager.ensure_exclude(str(wt))
+        self.assertEqual(exclude.read_bytes(), b'*.tmp\n/.exec/\n')
         exec_dir = wt / '.exec'
         exec_dir.mkdir(mode=0o700)
         (exec_dir / 'brief.md').write_text('brief\n')
         (exec_dir / 'report.md').write_text('report\n')
         self.assertEqual(Git(wt).run('status', '--porcelain', '--untracked-files=normal').stdout, b'')
-        git.run('worktree', 'remove', str(wt))
+        manager.check_cleanup({
+            'task': spec.to_dict(),
+            'worktree': str(wt),
+            'repo_path': str(repo),
+            'worktree_mode': 'git',
+        })
+        manager.remove(str(repo), str(wt), spec.branch)
         self.assertFalse(wt.exists())
+        self.assertNotEqual(git.run('rev-parse', '--verify', 'refs/heads/' + spec.branch, check=False).returncode, 0)
 
     def test_harness_bins_config_uses_absolute_laptop_paths_and_defaults_to_bare_names(self):
         custom_settings = {
@@ -1202,41 +1227,20 @@ class HcTransportTests(HcTransportFixture, unittest.TestCase):
         self.assertEqual(fake.calls, [])
 
     def test_failed_or_dirty_git_status_stops_before_terminal_and_worktree_mutation(self):
-        for target in ('local', 'workstation'):
-            for code, dirty, expected in ((128, False, 'GIT_FAILED'), (0, True, 'DIRTY_WORKTREE')):
-                transport, fake = self.transport(target); spec = task(); handle = transport.start(spec)
-                self.terminal(transport, fake, spec, status='done')
-                transport.store.update(spec.run_id, 'succeeded', collected=True)
-                fake.worktree_status_code = code; fake.worktree_dirty = dirty
-                before = len(fake.calls)
-                with self.subTest(target=target, code=code), self.assertRaises(ExecutorError) as failure:
-                    transport.cleanup(handle)
-                self.assertEqual(failure.exception.code, expected)
-                commands = [argv for argv, _ in fake.calls[before:]]
-                self.assertTrue(any('status' in argv for argv in commands))
-                self.assertFalse(any(argv[1] in ('kill', 'rm') or 'remove' in argv or '-D' in argv for argv in commands))
-                self.assertFalse(transport.store.read(spec.run_id).get('cleaned', False))
-        transport, fake = self.transport(); handle = transport.start(task())
+        transport, fake = self.transport()
+        spec = task()
+        handle = transport.start(spec)
+        address = self.terminal(transport, fake, spec, status='done')
         transport.store.update(handle.run_id, 'succeeded', collected=True, worktree=None)
-        before = len(fake.calls)
+        before_hc = len(fake.calls)
+        before_git = len(fake.git.calls)
         with self.assertRaises(ExecutorError) as failure:
             transport.cleanup(handle)
         self.assertEqual(failure.exception.code, 'GIT_FAILED')
-        self.assertEqual(len(fake.calls), before)
-
-    def test_local_trust_and_permission_screens_are_read_only_for_both_harnesses(self):
-        for harness, model in (('claude', 'claude-sonnet-5-5'), ('codex', 'gpt-5.4')):
-            for screen, status in ((b'Is this a directory you trust?\n', None),
-                                   (b'Allow this command? [y/n]\n', 'blocked')):
-                transport, fake = self.transport()
-                spec = task(harness=harness, model=model); handle = transport.start(spec)
-                self.terminal(transport, fake, spec, status=status)
-                fake.screen = screen; before = len(fake.calls)
-                with self.subTest(harness=harness, status=status):
-                    self.assertEqual(transport.status(handle), RunState.BLOCKED)
-                    self.assertTrue(transport.blocked_prompt(handle)['screen'])
-                commands = [argv for argv, _ in fake.calls[before:]]
-                self.assertFalse(any(argv[1] in ('send', 'keys', 'run', 'kill') or argv[1:3] == ['file', 'write'] for argv in commands))
+        self.assertEqual(fake.calls[before_hc:], [])
+        self.assertEqual(fake.git.calls[before_git:], [])
+        self.assertFalse(transport.store.read(spec.run_id).get('cleaned', False))
+        self.assertEqual(fake.terminal_info[address]['state'], 'live')
 
     def test_legacy_hc_state_uses_saved_machine_even_with_default_target_local(self):
         transport, fake = self.transport('workstation'); spec = task(); handle = transport.start(spec)

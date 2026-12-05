@@ -94,10 +94,27 @@ test('a competing stale recovery cannot remove a replacement owner', t => {
 test('bounded lock contention waits for the owning process to release', async t => {
   const dir = fixture(t), moduleUrl = new URL('../src/process-lock.mjs', import.meta.url).href;
   const child = spawn(process.execPath, ['--input-type=module', '-e', `import { acquireProcessLock } from ${JSON.stringify(moduleUrl)};
-const release = acquireProcessLock(process.argv[1], 'tasks.lock'); process.stdout.write('ready'); setTimeout(release, 50);`, dir]);
+const release = acquireProcessLock(process.argv[1], 'tasks.lock');
+process.stdin.resume();
+process.once('SIGUSR2', () => { release(); });
+process.stdin.once('end', () => process.exit(0));
+process.stdout.write('ready');`, dir]);
   t.after(() => child.kill()); const closed = once(child, 'close');
   await once(child.stdout, 'data');
-  const release = acquireProcessLock(dir, 'tasks.lock', { waitMs: 1000 }); release();
+  assert.throws(() => acquireProcessLock(dir, 'tasks.lock'), { code: 'LOCK_BUSY' });
+  let checks = 0;
+  const release = acquireProcessLock(dir, 'tasks.lock', {
+    waitMs: 1000,
+    killImpl: (pid, signal) => {
+      assert.equal(pid, child.pid);
+      if (++checks === 2) process.kill(child.pid, 'SIGUSR2');
+      return process.kill(pid, signal);
+    },
+  });
+  assert.ok(checks >= 2);
+  assert.throws(() => acquireProcessLock(dir, 'tasks.lock'), { code: 'LOCK_BUSY' });
+  release();
+  child.stdin.end();
   assert.equal((await closed)[0], 0);
 });
 

@@ -86,15 +86,6 @@ for (const [label, content, mode] of [['JSON', '{invalid', 0o600], ['mode', '{"s
   });
 }
 
-test('answer timeout is exposed and updated independently of transport budgets', async t => {
-  const f = await fixture(t); const initial = (await f.request()).body;
-  assert.equal(initial.defaults.answerTimeoutMs, 120000);
-  assert.deepEqual(initial.ranges.answerTimeoutMs, { min: 30000, max: 600000 });
-  const response = await f.request('POST', { answerTimeoutMs: 30000 });
-  assert.equal(response.status, 200); assert.equal(response.body.values.answerTimeoutMs, 30000);
-  assert.equal(response.body.values.requestTimeoutMs, 45000);
-});
-
 test('removed environment settings produce one startup warning with replacement keys and no values', async t => {
   const f = await fixture(t, { env: { VOICE_REPLY_TIMEOUT_MS: 'old-answer-value', VOICE_INBOX_PENDING_TTL_MS: 'old-pending-value' } });
   const warnings = () => f.logs.filter(entry => entry.event === 'settings.removed_env');

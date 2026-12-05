@@ -31,15 +31,26 @@ test('voice coverage gate accepts sufficient coverage and fails on drops or miss
 test('Python component floors are independent and empty components fail closed', t => {
   const { write, run } = fixture(t);
   const summary = (covered_lines, covered_branches) => ({ covered_lines, num_statements: 100, covered_branches, num_branches: 100 });
+  const pass = name => summary(Math.min(100, thresholds[name].lines + 1), Math.min(100, thresholds[name].branches + 1));
   const files = {
-    'executors/module.py': { summary: summary(85, 72) },
-    'cloud-worker/server.py': { summary: summary(53, 49) },
+    'executors/module.py': { summary: pass('executors') },
+    'cloud-worker/server.py': { summary: pass('cloud-worker') },
   };
   write('python.json', { files });
   assert.equal(run('python').status, 0);
-  write('python.json', { files: { ...files, 'cloud-worker/server.py': { summary: summary(51, 49) } } });
+  write('python.json', { files: {
+    'executors/module.py': { summary: summary(100, 100) },
+    'cloud-worker/server.py': { summary: summary(thresholds['cloud-worker'].lines - 1, Math.min(100, thresholds['cloud-worker'].branches + 1)) },
+  } });
+  assert.equal(run('python').status, 1);
+  write('python.json', { files: {
+    'executors/module.py': { summary: summary(Math.min(100, thresholds.executors.lines + 1), thresholds.executors.branches - 1) },
+    'cloud-worker/server.py': { summary: summary(100, 100) },
+  } });
   assert.equal(run('python').status, 1);
   write('python.json', { files: { 'executors/module.py': files['executors/module.py'] } });
+  assert.notEqual(run('python').status, 0);
+  write('python.json', { files: { 'cloud-worker/server.py': files['cloud-worker/server.py'] } });
   assert.notEqual(run('python').status, 0);
 });
 

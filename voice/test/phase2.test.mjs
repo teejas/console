@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtempSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
@@ -132,19 +132,31 @@ test('SendMessage gate permits only exact orchestrator addresses and rejects alt
   for (const bad of [null, {}, { ...input, agent_id: 'child' }, { ...input, tool_input: { ...input.tool_input, options: { session_name: 'orch' } } }]) assert.equal((await gateSecretarySendMessage({ input: bad })).hookSpecificOutput.permissionDecision, 'deny');
   const bomb = { get tool_input() { throw new Error(); } }; assert.equal((await gateSecretarySendMessage({ input: bomb })).hookSpecificOutput.permissionDecision, 'deny');
 });
-test('gate process blocks malformed input, missing paths and thrown errors; template pins model and effort', t => {
+test('gate CLI fails closed on malformed input, unauthorized targets, and missing state paths, and allows valid escalations', t => {
   for (const stdin of ['bad json', '{}', JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'SendMessage', tool_input: { to: 'worker', message: 'x' } })]) {
-    assert.equal(spawnSync(process.execPath, ['voice/hooks/gate-secretary-send-message.mjs'], { input: stdin }).status, 2);
+    const blocked = spawnSync(process.execPath, ['voice/hooks/gate-secretary-send-message.mjs'], { input: stdin, encoding: 'utf8' });
+    assert.equal(blocked.status, 2);
+    assert.equal(JSON.parse(blocked.stdout).hookSpecificOutput.permissionDecision, 'deny');
   }
-  assert.equal(spawnSync('/bin/sh', ['-c', 'node /nonexistent/gate.mjs || exit 2']).status, 2);
-  const f = fixture(t), live = new VoiceInbox({ stateDir: f.dir });
+  const f = fixture(t);
+  const missingState = spawnSync(process.execPath, ['voice/hooks/gate-secretary-send-message.mjs'], {
+    env: { ...process.env, VOICE_STATE_DIR: path.join(f.dir, 'missing-state-dir') },
+    input: JSON.stringify({ session_id: identity.sessionId, tool_use_id: 'missing', hook_event_name: 'PreToolUse', tool_name: 'SendMessage', tool_input: { to: 'orch', message: '[voice-escalation:v-process] x' } }),
+    encoding: 'utf8',
+  });
+  assert.equal(missingState.status, 2);
+  assert.equal(JSON.parse(missingState.stdout).hookSpecificOutput.permissionDecision, 'deny');
+  const badFlag = spawnSync(process.execPath, ['voice/hooks/gate-secretary-send-message.mjs', '--unknown-mode'], { input: '{}', encoding: 'utf8' });
+  assert.equal(badFlag.status, 2);
+  const live = new VoiceInbox({ stateDir: f.dir });
   live.create({ id: 'v-process', transcript: 'fixture', sessionId: 'call', targetName: 'secretary' }); live.deliver('v-process', 'hc-send', identity); live.ack('v-process', identity);
-  const valid = spawnSync(process.execPath, ['voice/hooks/gate-secretary-send-message.mjs'], { env: { ...process.env, VOICE_STATE_DIR: f.dir }, input: JSON.stringify({ session_id: identity.sessionId, tool_use_id: 'process', hook_event_name: 'PreToolUse', tool_name: 'SendMessage', tool_input: { to: 'orch', message: '[voice-escalation:v-process] x' } }) });
+  const valid = spawnSync(process.execPath, ['voice/hooks/gate-secretary-send-message.mjs'], {
+    env: { ...process.env, VOICE_STATE_DIR: f.dir },
+    input: JSON.stringify({ session_id: identity.sessionId, tool_use_id: 'process', hook_event_name: 'PreToolUse', tool_name: 'SendMessage', tool_input: { to: 'orch', message: '[voice-escalation:v-process] x' } }),
+    encoding: 'utf8',
+  });
   assert.equal(valid.status, 0);
-  const settings = JSON.parse(readFileSync('voice/templates/secretary/.claude/settings.json', 'utf8'));
-  assert.equal(settings.model, 'claude-sonnet-5-5'); assert.equal(settings.effortLevel, 'medium'); assert.equal(settings.permissions.defaultMode, 'dontAsk');
-  const gate = settings.hooks.PreToolUse[0].hooks[0]; assert.equal(gate.onFailure, 'block'); assert.match(gate.command, /\|\| exit 2$/);
-  const launch = readFileSync('voice/templates/start-secretary.sh', 'utf8'); assert.match(launch, /--model claude-sonnet-5-5 --effort medium/); assert.match(launch, /crossSessionInbound.*accept/);
+  assert.equal(JSON.parse(valid.stdout).hookSpecificOutput.permissionDecision, 'allow');
 });
 test('startup registration retries classification, skips children and failures, and reminds after compaction', async t => {
   const f = fixture(t); writeFileSync(path.join(f.dir, 'hook-token'), 'fake-token', { mode: 0o600 });

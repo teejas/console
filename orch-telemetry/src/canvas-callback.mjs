@@ -3,7 +3,7 @@ import { loadPrivateFile } from '../../voice/src/config.mjs';
 import { pinnedCallbackUrl, validCallbackPort } from './canvas-spool.mjs';
 
 export function createCanvasStatusNotifier({ tokenFile, callbackPort = undefined, fetchImpl = fetch,
-  log = event => process.stderr.write(`${event}\n`) } = {}) {
+  timeoutMs = 1000, log = event => process.stderr.write(`${event}\n`) } = {}) {
   const warned = new Set();
   const diagnostic = event => { if (!warned.has(event)) { warned.add(event); try { log(event); } catch {} } };
   return async (item, status) => {
@@ -20,7 +20,7 @@ export function createCanvasStatusNotifier({ tokenFile, callbackPort = undefined
       const response = await fetchImpl(item.statusCallbackUrl, {
         method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ actionId: item.actionId, canvasId: item.canvasId, status }),
-        signal: AbortSignal.timeout(1000), redirect: 'error',
+        signal: AbortSignal.timeout(timeoutMs), redirect: 'error',
       });
       if (!response.ok) diagnostic('canvas_callback_failed');
       await response.body?.cancel?.();

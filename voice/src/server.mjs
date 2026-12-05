@@ -158,16 +158,16 @@ export function loadTailnetTlsCredentials(config, { now = Date.now } = {}) {
 
 /**
  * @param {{ config: any, apiKey: string, fetchImpl?: typeof fetch, WebSocketImpl?: typeof WebSocket,
- *   transport?: any, typedTransport?: any, bridgeSetTimer?: any, bridgeClearTimer?: any, idleSetTimer?: typeof setTimeout, idleClearTimer?: typeof clearTimeout, hcExecFileImpl?: any, deliverySetTimer?: any, deliveryClearTimer?: any, readTargetImpl?: any, socketTransport?: any, hookToken?: string, canvasToken?: string, canvasStore?: CanvasStore, canvasActionSink?: any, canvasSpoolEnv?: any,
+ *   transport?: any, typedTransport?: any, bridgeSetTimer?: any, bridgeClearTimer?: any, sessionSetTimer?: any, sessionClearTimer?: any, idleSetTimer?: typeof setTimeout, idleClearTimer?: typeof clearTimeout, hcExecFileImpl?: any, deliverySetTimer?: any, deliveryClearTimer?: any, readTargetImpl?: any, socketTransport?: any, hookToken?: string, canvasToken?: string, canvasStore?: CanvasStore, canvasActionSink?: any, canvasSpoolEnv?: any,
  *   todoitExecFileImpl?: any, dashboardAssets?: DashboardAssets, watcherHeartbeatPath?: string, stateDir?: string, now?: () => number,
- *   closeTimeoutMs?: number, closeRetryMs?: number, statusRetentionMs?: number, serverHeartbeatMs?: number, sessionHeartbeatMs?: number, hookIdleSettleMs?: any,
- *   screenStabilityMs?: any, readOrchestratorStatus?: any, readManagedTerminalsImpl?: any, log?: (entry: any) => void,
+ *   closeTimeoutMs?: number, closeRetryMs?: number, statusRetentionMs?: number, telemetryCloseTimeoutMs?: number, serverHeartbeatMs?: number, sessionHeartbeatMs?: number, hookIdleSettleMs?: any,
+ *   screenStabilityMs?: any, readOrchestratorStatus?: any, readManagedTerminalsImpl?: any, onQuestionWait?: (qid: string, active: boolean) => void, log?: (entry: any) => void,
  *   telemetry?: ReturnType<typeof createTelemetry>, tailnetWhois?: import('./tailnet-whois.ts').TailnetWhois,
  *   allowLoopbackTlsForTest?: boolean, alertPollerFactory?: (options: any) => any }} options
  */
 export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketImpl = WebSocket,
-  transport, typedTransport, bridgeSetTimer, bridgeClearTimer, idleSetTimer, idleClearTimer, hcExecFileImpl, deliverySetTimer, deliveryClearTimer, readTargetImpl, socketTransport, hookToken, canvasToken, canvasStore, canvasActionSink, canvasSpoolEnv = process.env, todoitExecFileImpl, dashboardAssets = new DashboardAssets({ file: indexUrl }), watcherHeartbeatPath = process.env.ORCH_WATCH_HEARTBEAT_PATH, stateDir = config.stateDir, now = Date.now, closeTimeoutMs = 10_000,
-  closeRetryMs = 10_000, statusRetentionMs = 30_000, serverHeartbeatMs = 60_000, sessionHeartbeatMs = 60_000, hookIdleSettleMs, screenStabilityMs, readOrchestratorStatus, readManagedTerminalsImpl,
+  transport, typedTransport, bridgeSetTimer, bridgeClearTimer, sessionSetTimer = setTimeout, sessionClearTimer = clearTimeout, idleSetTimer, idleClearTimer, hcExecFileImpl, deliverySetTimer, deliveryClearTimer, readTargetImpl, socketTransport, hookToken, canvasToken, canvasStore, canvasActionSink, canvasSpoolEnv = process.env, todoitExecFileImpl, dashboardAssets = new DashboardAssets({ file: indexUrl }), watcherHeartbeatPath = process.env.ORCH_WATCH_HEARTBEAT_PATH, stateDir = config.stateDir, now = Date.now, closeTimeoutMs = 10_000,
+  closeRetryMs = 10_000, statusRetentionMs = 30_000, telemetryCloseTimeoutMs = 2000, serverHeartbeatMs = 60_000, sessionHeartbeatMs = 60_000, hookIdleSettleMs, screenStabilityMs, readOrchestratorStatus, readManagedTerminalsImpl, onQuestionWait,
   telemetry = createTelemetry(), log = createJsonlLogger(config, { telemetry }), tailnetWhois, allowLoopbackTlsForTest = false,
   alertPollerFactory = options => new AlertPoller(options) }) {
   if (config.host !== '127.0.0.1') throw new Error('Server must bind to 127.0.0.1');
@@ -646,7 +646,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
   function forgetSession(session) {
     session.idleTimer?.stop(); session.usage.finish();
     recordUsage(session);
-    clearTimeout(session.capTimer); clearTimeout(session.retryTimer); clearTimeout(session.pruneTimer);
+    sessionClearTimer(session.capTimer); sessionClearTimer(session.retryTimer); sessionClearTimer(session.pruneTimer);
     clearInterval(session.heartbeatTimer); session.heartbeatTimer = null;
     const key = encodeURIComponent(session.id);
     if (sessions.get(key) === session) {
@@ -665,7 +665,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
 
   function finishSession(session, confirmed) {
     session.idleTimer?.stop(); session.usage.finish();
-    clearTimeout(session.capTimer); clearTimeout(session.retryTimer); clearTimeout(session.pruneTimer);
+    sessionClearTimer(session.capTimer); sessionClearTimer(session.retryTimer); sessionClearTimer(session.pruneTimer);
     clearInterval(session.heartbeatTimer); session.heartbeatTimer = null;
     session.alerts?.stop();
     for (const [id, pending] of updateSpans) if (pending.sessionId === session.id) {
@@ -681,8 +681,8 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
       recordUsage(session);
       if (stopping) forgetSession(session);
       else {
-        session.pruneTimer = setTimeout(() => forgetSession(session), statusRetentionMs);
-        session.pruneTimer.unref?.();
+        session.pruneTimer = sessionSetTimer(() => forgetSession(session), statusRetentionMs);
+        session.pruneTimer?.unref?.();
       }
     }
   }
@@ -752,7 +752,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
       session.closeAttempts++;
       session.closing = true; session.reason ||= reason;
       session.idleTimer?.stop(); session.usage.sample();
-      clearTimeout(session.capTimer); clearTimeout(session.retryTimer);
+      sessionClearTimer(session.capTimer); sessionClearTimer(session.retryTimer);
       clearInterval(session.heartbeatTimer); session.heartbeatTimer = null;
       record('session.close_requested', session.id);
       telemetry.log('session.close_requested', {
@@ -773,16 +773,16 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
       })().catch(() => false);
       let timer;
       const result = await Promise.race([attempt,
-        new Promise(resolve => { timer = setTimeout(() => resolve(false), closeTimeoutMs); })]);
+        new Promise(resolve => { timer = sessionSetTimer(() => resolve(false), closeTimeoutMs); })]);
       const confirmed = session.confirmed || result;
-      clearTimeout(timer); finishSession(session, confirmed);
+      sessionClearTimer(timer); finishSession(session, confirmed);
       record(confirmed ? 'session.closed' : 'session.close_unconfirmed', session.id, confirmed ? 200 : 504);
       if (!confirmed) emitSessionClose(session, false, 504);
       const remaining = session.retryDeadlineMs - now();
       if (!confirmed && remaining <= 0) forgetSession(session);
       else if (!confirmed && !stopping) {
-        session.retryTimer = setTimeout(() => { void closeSession(session, session.reason); }, Math.min(closeRetryMs, remaining));
-        session.retryTimer.unref?.();
+        session.retryTimer = sessionSetTimer(() => { void closeSession(session, session.reason); }, Math.min(closeRetryMs, remaining));
+        session.retryTimer?.unref?.();
       }
       return confirmed;
     })().finally(() => { session.closing = false; session.closePromise = null; });
@@ -856,8 +856,8 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
       })),
     });
     active = session; sessions.set(encodeURIComponent(id), session);
-    session.capTimer = setTimeout(() => { void closeSession(session, 'session_limit'); }, Math.max(0, session.retryDeadlineMs - now()));
-    session.capTimer.unref?.();
+    session.capTimer = sessionSetTimer(() => { void closeSession(session, 'session_limit'); }, Math.max(0, session.retryDeadlineMs - now()));
+    session.capTimer?.unref?.();
     try {
       await openSideband(session);
       if (session.ended) throw new Error('Session closed during attachment');
@@ -960,14 +960,14 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
       if (typedDelivery && typedDelivery !== delivery) typedDelivery.close();
       if (creating) { try { await creating; } catch {} }
       const tracked = [...sessions.values()];
-      for (const session of tracked) { clearTimeout(session.retryTimer); clearTimeout(session.pruneTimer); }
+      for (const session of tracked) { sessionClearTimer(session.retryTimer); sessionClearTimer(session.pruneTimer); }
       const results = await Promise.all(tracked.map(session => closeSession(session, 'server_shutdown')));
       for (const session of tracked) forgetSession(session);
       orchestrator?.close?.();
       if (typedOrchestrator && typedOrchestrator !== orchestrator) typedOrchestrator.close?.();
       const confirmed = results.every(Boolean);
       if (!crashRecorded) telemetry.log('server.stop', { 'session.close_confirmed': confirmed });
-      await telemetry.close({ timeoutMs: 2000 });
+      await telemetry.close({ timeoutMs: telemetryCloseTimeoutMs });
       return confirmed;
     })();
     return shutdownPromise;
@@ -1093,7 +1093,9 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
         const disconnected = () => { if (!res.writableEnded) controller.abort(); };
         res.once('close', disconnected);
         let result;
-        try { result = await live.bridge.questions.wait(waiting[1], body, controller.signal); }
+        const waitPromise = live.bridge.questions.wait(waiting[1], body, controller.signal);
+        onQuestionWait?.(waiting[1], Boolean(live.bridge.questions.current?.qid === waiting[1] && live.bridge.questions.current.waiters.size > 0));
+        try { result = await waitPromise; }
         finally { res.off('close', disconnected); }
         if (!result || !voiceTurn() || live.bridge.questions.current?.qid !== waiting[1]) {
           json(res, 409, { error: 'Stale question' }); return;
@@ -1641,8 +1643,8 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
   return server;
 }
 
-/** @param {{ config?: any, apiKey?: string, log?: (entry: any) => void, createServer?: typeof createAppServer, exit?: ((code?: number) => void) | null, telemetry?: ReturnType<typeof createTelemetry> | null }} [options] */
-export function main({ config = loadConfig(), apiKey = loadApiKey(config.keyPath), log, createServer = createAppServer, exit = null, telemetry = null } = {}) {
+/** @param {{ config?: any, apiKey?: string, log?: (entry: any) => void, createServer?: typeof createAppServer, exit?: ((code?: number) => void) | null, telemetry?: ReturnType<typeof createTelemetry> | null, telemetryCloseTimeoutMs?: number, crashCloseTimeoutMs?: number }} [options] */
+export function main({ config = loadConfig(), apiKey = loadApiKey(config.keyPath), log, createServer = createAppServer, exit = null, telemetry = null, telemetryCloseTimeoutMs = 2000, crashCloseTimeoutMs = 1000 } = {}) {
   const dropEvent = 'telemetry.dropped';
   /** @type {ReturnType<typeof createTelemetry> | undefined} */
   let resolvedTelemetry;
@@ -1650,7 +1652,7 @@ export function main({ config = loadConfig(), apiKey = loadApiKey(config.keyPath
   resolvedTelemetry = telemetry ?? createTelemetry({
     onDrop: drop => log({ ts: new Date().toISOString(), event: dropEvent, ...drop }),
   });
-  const server = createServer({ config, apiKey, log, telemetry: resolvedTelemetry });
+  const server = createServer({ config, apiKey, log, telemetry: resolvedTelemetry, telemetryCloseTimeoutMs });
   let shuttingDown = false;
   let crashStopping = null;
   const stop = async () => {
@@ -1674,7 +1676,7 @@ export function main({ config = loadConfig(), apiKey = loadApiKey(config.keyPath
       let timer;
       await Promise.race([
         server.shutdown(),
-        new Promise(resolve => { timer = setTimeout(resolve, 1000); timer.unref?.(); }),
+        new Promise(resolve => { timer = setTimeout(resolve, crashCloseTimeoutMs); timer.unref?.(); }),
       ]).finally(() => { clearTimeout(timer); });
       server.closeAllConnections(); server.tlsServer?.closeAllConnections();
       if (exit) exit(1);

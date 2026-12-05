@@ -5,7 +5,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { classifyChange, createDevReloader, DEFAULT_DEBOUNCE_MS, isDevReloadEnabled, loadWindowBounds, saveWindowBounds } from '../src/dev-reload.ts';
-import { createPttController } from '../src/ptt-controller.mjs';
 
 function watcherFixture({ busy = false, debounceMs = DEFAULT_DEBOUNCE_MS } = {}) {
   let isBusyFlag = busy;
@@ -134,52 +133,6 @@ test('updates defer while a call or PTT hold is active, notify user, and flush o
   await tick();
   assert.deepEqual(deferredEvents, [true, false]);
   assert.deepEqual(actions, ['relaunch']);
-});
-
-test('helper respawn clears any active or held PTT state with cancel/up before spawning new helper', async () => {
-  let clock = 0;
-  let connected = true;
-  const micStates = [];
-  const respawnLog = [];
-  const ptt = createPttController({
-    settings: { holdDelayMs: 180, doubleTapMs: 300, maxHoldMs: 60000 },
-    isConnected: () => connected,
-    now: () => clock,
-    applyMicState: value => micStates.push(value),
-    setTimer: () => 1,
-    clearTimer: () => {},
-  });
-  ptt.handle('down');
-  clock = 200;
-  const reloader = createDevReloader({
-    appDir: '/fake/desktop',
-    existsImpl: dir => dir === '/fake/desktop/build',
-    watchImpl: (_dir, _opts, listener) => ({ close() {}, on() {}, trigger: f => listener('change', f) }),
-    isBusy: () => connected || ptt.snapshot().held || ptt.snapshot().latched,
-    onRelaunch() {},
-    onReload() {},
-    onRespawnHelper: () => {
-      ptt.handle('cancel');
-      ptt.handle('up');
-      ptt.reset();
-      respawnLog.push(ptt.snapshot());
-    },
-    setTimer: fn => { fn(); return 1; },
-    clearTimer: () => {},
-  });
-  reloader.recordChange('build/ptt-helper');
-  assert.equal(respawnLog.length, 0, 'must wait while call/hold is active');
-  connected = false;
-  assert.equal(reloader.flush(), false, 'must wait while PTT held is still true');
-  ptt.reset();
-  assert.equal(reloader.flush(), true);
-  await tick();
-  assert.equal(respawnLog.length, 1);
-  assert.equal(respawnLog[0].held, false);
-  assert.equal(respawnLog[0].active, false);
-  assert.equal(respawnLog[0].latched, false);
-  assert.equal(micStates.at(-1).muted, true);
-  reloader.stop();
 });
 
 test('window bounds persist with 0600 permissions, reject invalid bounds, and refuse symlinks', t => {

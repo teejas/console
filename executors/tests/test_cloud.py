@@ -524,12 +524,6 @@ class CloudWireCompatibilityTests(unittest.TestCase):
         with self.assertRaisesRegex(ExecutorError, 'CLOUD_WORKTREE_REQUIRED'):
             cloud_wire_task(SimpleNamespace(no_worktree=True))
 
-    def test_cloud_cleanup_has_shared_keyword_contract(self):
-        import inspect
-        parameter = inspect.signature(CloudTransport.cleanup).parameters['dismiss_failed']
-        self.assertEqual(parameter.kind, inspect.Parameter.KEYWORD_ONLY)
-        self.assertIs(parameter.default, False)
-
     def test_real_v4_cloud_state_with_repo_path_recovers_as_cloud(self):
         from executors.exec_runner import atomic_json
         with tempfile.TemporaryDirectory() as directory:

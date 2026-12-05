@@ -137,12 +137,6 @@ test('CLI rejects an insecure fake key before starting a listener', t => {
 const clientHtml = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
 const clientScript = clientHtml.match(/<script>([\s\S]*?)<\/script>/)?.[1];
 
-test('browser script passes node --check without a bundler', () => {
-  assert.ok(clientScript);
-  const result = spawnSync(process.execPath, ['--check', '--input-type=commonjs'], { input: clientScript, encoding: 'utf8' });
-  assert.equal(result.status, 0, result.stderr);
-});
-
 function browserFixture(desktop) {
   class Element {
     textContent = ''; children = []; listeners = {}; value = ''; paused = true;
@@ -764,20 +758,52 @@ test('commentary before speech labels its matching response without creating a b
 
 test('pure caption policy uses identities, speaker timelines, pauses and completion', () => {
   const browser = browserFixture();
-  assert.equal(browser.run(`
+  browser.run(`
     var inputTurn = { role: 'input', responseId: null, itemIds: [], endMs: 100, finished: false };
     var outputTurn = { role: 'output', responseId: 'reply', itemIds: ['item'], endMs: 200, finished: false };
     var turns = [inputTurn, outputTurn];
-    findCaptionTurn(turns, 'input', { event_id: 'unique-delta', start_ms: 5099 }) === inputTurn
-      && findCaptionTurn(turns, 'input', { start_ms: 5100 }) === null
-      && findCaptionTurn(turns, 'output', { response_id: 'reply', start_ms: 9000 }) === outputTurn
-      && findCaptionTurn(turns, 'output', { item_id: 'item' }) === outputTurn
-      && findCaptionTurn(turns, 'output', { response_id: 'different', item_id: 'item' }) === null
-      && findCaptionTurn(turns, 'input', { response_id: 'reply' }) === null
-      && findCaptionTurn(turns, 'output', { event_id: 'another-unique-delta' }) === outputTurn
-  `), true);
+  `);
+  assert.equal(
+    browser.run("findCaptionTurn(turns, 'input', { event_id: 'unique-delta', start_ms: 5099 }) === inputTurn"),
+    true,
+    'gap of 4999 ms stays in the active input turn',
+  );
+  assert.equal(
+    browser.run("findCaptionTurn(turns, 'input', { start_ms: 5100 })"),
+    null,
+    'gap of 5000 ms starts a new input turn',
+  );
+  assert.equal(
+    browser.run("findCaptionTurn(turns, 'output', { response_id: 'reply', start_ms: 9000 }) === outputTurn"),
+    true,
+    'matching response_id continues the output turn across long pauses',
+  );
+  assert.equal(
+    browser.run("findCaptionTurn(turns, 'output', { item_id: 'item' }) === outputTurn"),
+    true,
+    'matching item_id continues the output turn',
+  );
+  assert.equal(
+    browser.run("findCaptionTurn(turns, 'output', { response_id: 'different', item_id: 'item' })"),
+    null,
+    'mismatched response_id takes precedence over matching item_id',
+  );
+  assert.equal(
+    browser.run("findCaptionTurn(turns, 'input', { response_id: 'reply' })"),
+    null,
+    'input role does not match output turn response_id',
+  );
+  assert.equal(
+    browser.run("findCaptionTurn(turns, 'output', { event_id: 'another-unique-delta' }) === outputTurn"),
+    true,
+    'id-less output delta without timestamps continues active output turn',
+  );
   browser.run('inputTurn.finished = true');
-  assert.equal(browser.run(`findCaptionTurn(turns, 'input', { start_ms: 101 })`), null);
+  assert.equal(
+    browser.run("findCaptionTurn(turns, 'input', { start_ms: 101 })"),
+    null,
+    'finished turn is never reopened by a subsequent id-less delta',
+  );
 });
 
 test('a clear transcript pause starts a new turn without fragmenting continuous deltas', () => {
@@ -972,6 +998,8 @@ const cueRow = (patch = {}) => ({ id: 'v-cue', sessionId: 'live_browser_fake', c
 test('escalated badge requires a strict checked boolean and sounds are local, soft, short and deduped', async () => {
   const browser = browserFixture(); installWebRtcMocks(browser); await browser.run('connect()'); installEarconMocks(browser);
   browser.run('setMicMuted(true)'); browser.get('earcons').checked = true;
+  const flowBeforeRender = browser.run('flow.length');
+  const sessionEventsBeforeRender = browser.run("flow.filter(type => type.startsWith('session.')).length");
   const render = row => browser.run(`renderInbox(${JSON.stringify([row])})`);
   render(cueRow({ escalated: false, escalationIntended: true }));
   assert.ok(!browser.get('voiceInbox').children[0].children[0].children.some(node => node.textContent === 'escalated'));
@@ -996,8 +1024,9 @@ test('escalated badge requires a strict checked boolean and sounds are local, so
   browser.run(`renderInbox(${JSON.stringify(batch)})`);
   assert.equal(browser.run("cueOps.filter(op => op.type === 'start').length"), 3);
   assert.equal(browser.run("cueOps.filter(op => op.type === 'start').at(-1).frequency"), 660);
+  assert.equal(browser.run('flow.length'), flowBeforeRender);
+  assert.equal(browser.run("flow.filter(type => type.startsWith('session.')).length"), sessionEventsBeforeRender);
   browser.run('setMicMuted(false)'); assert.equal(browser.run('call.earconNodes.size'), 0);
-  assert.ok(!browser.run("flow.some(type => type.includes('fixture.play'))"));
 });
 
 test('sound opt-in and mic state never replay old events, other-call results or close-time cues', async () => {

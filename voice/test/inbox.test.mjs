@@ -161,18 +161,18 @@ test('read-only history and verification do not create missing state directories
 
 test('parent and subagent Bash share the same environment and can only read inbox status', async t => {
   const f = fixture(t); f.create();
-  const env = { ...f.env, HC_TERMINAL_ID: identity.terminalId, CLAUDE_CODE_SESSION_ID: identity.sessionId,
+  const parentEnv = { ...f.env, HC_TERMINAL_ID: identity.terminalId, CLAUDE_CODE_SESSION_ID: identity.sessionId,
     CLAUDECODE: '1', AI_AGENT: 'claude-code_fake_agent' };
+  const subagentEnv = { ...parentEnv, CLAUDE_AGENT_ID: 'subagent-1', CLAUDE_CODE_SUBAGENT: '1' };
   const before = readFileSync(f.inbox.file, 'utf8');
-  for (const caller of ['parent', 'subagent']) {
+  for (const [caller, env] of [['parent', parentEnv], ['subagent', subagentEnv]]) {
     assert.deepEqual(await checkInbox(['v-1'], { env, now: () => f.time }),
       { code: 0, output: 'STATUS pending 1 User: fake request' }, caller);
+    assert.deepEqual(await checkInbox(['v-1', '--ack'], { env, now: () => f.time }),
+      { code: 1, output: 'STATUS unavailable' }, caller);
   }
   assert.equal(readFileSync(f.inbox.file, 'utf8'), before);
   assert.equal(f.inbox.oldestPending().id, 'v-1');
-  assert.deepEqual(await checkInbox(['v-1', '--ack'], { env, now: () => f.time }),
-    { code: 1, output: 'STATUS unavailable' });
-  assert.equal(readFileSync(f.inbox.file, 'utf8'), before);
 });
 
 test('a forged next ID or even a known pending ID cannot ack or stall the real queued request', async t => {
@@ -592,4 +592,33 @@ test('delivery sends a short typed preview and preserves the complete authoritat
     assert.equal(readInbox(f.dir).get(id).transcript, transcript);
     f.inbox.answer(id, {});
   }
+});
+
+test('delivery withdraws on unexpected transport rejection while open, and preserves pending entry when closed', async t => {
+  const f = fixture(t);
+  f.create('v-throw', { transcript: 'User: throw test' });
+  const openQueue = new InboxDelivery({
+    inbox: f.inbox,
+    now: () => f.time,
+    transport: { send: async () => { throw new Error('transport exploded'); } },
+  });
+  t.after(() => openQueue.close());
+  const failedResult = await openQueue.send({ requestId: 'v-throw' });
+  assert.equal(failedResult.status, 'error');
+  assert.equal(failedResult.reason, 'delivery_failed');
+  assert.equal(readInbox(f.dir).get('v-throw').state, 'withdrawn');
+  assert.equal(readInbox(f.dir).get('v-throw').reason, 'delivery_failed');
+
+  f.create('v-close-race', { transcript: 'User: close race' });
+  let rejectSend;
+  const racingQueue = new InboxDelivery({
+    inbox: f.inbox,
+    now: () => f.time,
+    transport: { send: () => new Promise((_resolve, reject) => { rejectSend = reject; }) },
+  });
+  const pendingPoll = racingQueue.poll();
+  racingQueue.close();
+  rejectSend(new Error('aborted during close'));
+  await pendingPoll;
+  assert.equal(readInbox(f.dir).get('v-close-race').state, 'pending');
 });

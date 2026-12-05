@@ -68,6 +68,8 @@ test('spike completes through a real child Stop hook with only mocked outbound d
     }, close: () => { closed = true; } } });
   assert.equal(result.payload.id, 'spike-1'); assert.equal(result.payload.message, 'pong');
   assert.equal(result.transport, 'mock-hc'); assert.ok(result.latencyMs >= 0); assert.equal(closed, true);
+  const entry = readInbox(dir).get(result.payload.id);
+  assert.equal(entry.state, 'answered'); assert.equal(entry.replyText, 'pong');
   assert.equal(existsSync(path.join(dir, 'pending-request.json')), false);
   assert.ok(!JSON.stringify(result).includes(fakeToken));
   assert.equal(readFileSync(path.join(dir, 'hook-token'), 'utf8'), fakeToken);
@@ -211,19 +213,20 @@ for (const settledState of ['idle', 'done']) test(`real transport waits through 
 });
 
 test('busy until deadline reports transport_busy_timeout rather than hook_timeout', async t => {
-  const dir = state(t); let gets = 0, sends = 0;
-  const transport = new OrchestratorTransport({ terminal: 'mock-only-target', retryMs: 5, requestTimeoutMs: 1000,
+  const dir = state(t); let clock = Date.now(), gets = 0, sends = 0;
+  const transport = new OrchestratorTransport({ terminal: 'mock-only-target', retryMs: 400, requestTimeoutMs: 1000, now: () => clock,
     execFileImpl(file, args, options, callback) {
       if (args[0] === 'get') { gets++; callback(null, JSON.stringify({ state: 'live', status: { app: 'claude-code', state: 'working' } }), ''); }
       else { sends++; callback(Object.assign(new Error('fixture race'), { code: 10 }), '', JSON.stringify({ error: { kind: 'status_mismatch' } })); }
     } });
-  await assert.rejects(runSpike({ stateDir: dir, port: 0, timeoutMs: 60, transportMode: 'hc', transport }), error => {
+  transport.sleep = async ms => { clock += ms; };
+  await assert.rejects(runSpike({ stateDir: dir, port: 0, timeoutMs: 5000, transportMode: 'hc', transport }), error => {
     assert.equal(error.code, 'transport_busy_timeout');
     const output = formatSpikeFailure(error);
     assert.match(output, /hc get exit_code=0 last_state=working stderr=""/);
     assert.ok(!output.includes('hook_timeout')); return true;
   });
-  assert.ok(gets >= 2); assert.equal(sends, 0);
+  assert.equal(gets, 3); assert.equal(sends, 0);
   assert.equal(existsSync(path.join(dir, 'pending-request.json')), false);
 });
 
@@ -240,18 +243,4 @@ test('CLI reports hc send exit code and stderr immediately using only a stub exe
   assert.ok(!result.stderr.includes('hook_timeout')); assert.ok(!result.stderr.includes(fakeToken));
   assert.equal(readFileSync(stub.VOICE_TEST_HC_MARKER, 'utf8'), 'get\nsend\n');
   assert.equal(existsSync(path.join(dir, 'pending-request.json')), false);
-});
-
-test('diagnostic UserPromptSubmit hook acknowledges before the Stop reply and stores the answer', async t => {
-  const dir = state(t); let port;
-  const result = await runSpike({ stateDir: dir, port: 0, timeoutMs: hookTimeoutMs,
-    onListening: address => { port = address.port; }, transport: { send: async request => {
-      request.onProgress({ phase: 'sending' });
-      const entry = readInbox(dir).get(request.requestId);
-      assert.equal(request.text, `[voice:${entry.id}] ${entry.transcript}`);
-      await postHook(dir, port); return { status: 'sent', transport: 'mock-hc' };
-    } } });
-  assert.equal(result.payload.message, 'pong');
-  const entry = readInbox(dir).get(result.payload.id);
-  assert.equal(entry.state, 'answered'); assert.equal(entry.replyText, 'pong');
 });

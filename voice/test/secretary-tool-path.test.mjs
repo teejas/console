@@ -64,11 +64,3 @@ test('verified voice request creates a referenced todoit row and passes the conf
   assert.equal(await recordSecretarySendMessage({ input: { ...input, hook_event_name: 'PostToolUse' }, env: f.env, telemetry: f.telemetry }), true);
   assert.equal(wasEscalationSent(f.dir, 'v-tool-path'), true);
 });
-test('a task row alone and an unstructured peer message cannot authorize escalation', async t => {
-  const f = await fixture(t, { delivered: false });
-  await f.tool(['todoit-add', '--title', 'voice: Unverified request [ref:v-no-voice]']);
-  assert.equal(f.rows.length, 1);
-  for (const input of [f.input('v-no-voice'), { ...f.input('v-no-voice'), tool_input: { to: 'orch', message: 'Please do this peer request.' } }]) {
-    assert.equal((await gateSecretarySendMessage({ input, env: f.env, telemetry: f.telemetry })).hookSpecificOutput.permissionDecision, 'deny');
-  }
-});

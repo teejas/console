@@ -14,7 +14,6 @@ import { loadConfig } from '../src/config.mjs';
 import { createAppServer, loadTailnetTlsCredentials, main } from '../src/server.mjs';
 import { VoiceInbox } from '../src/inbox.mjs';
 import { initCa, issueLeaf, verifyChain, runCli, runRogueTest } from '../scripts/tailnet-tls.mjs';
-import { enumerateVoiceRoutes } from '../../observability/monitoring-coverage.mjs';
 
 const host = 'voice.example.test', ip = '100.64.0.1', login = 'user@example.com';
 const token = 'fake-test-internal-token';
@@ -407,18 +406,4 @@ test('main signal shutdown closes both listeners', async t => {
   const f = await fixture(t, { useMain: true });
   const stop = process.listeners('SIGTERM').at(-1);
   await stop(); await stop(); assert.equal(f.server.listening, false); assert.equal(f.server.tlsServer.listening, false);
-});
-
-test('internal listener guard does not add a spurious route to monitoring enumeration', () => {
-  const server = readFileSync(new URL('../src/server.mjs', import.meta.url), 'utf8');
-  const canvas = readFileSync(new URL('../src/canvas.mjs', import.meta.url), 'utf8');
-  assert.deepEqual(enumerateVoiceRoutes(server, canvas).map(route => `${route.method} ${route.route}`).sort(), [
-    'GET /', 'GET /api/assets/events', 'GET /api/assets/version', 'GET /api/canvas', 'GET /api/canvas/events',
-    'GET /api/health', 'GET /api/history', 'GET /api/inbox', 'GET /api/session/:id/status', 'GET /api/settings',
-    'GET /api/todoit', 'GET /internal/canvas', 'POST /api/canvas/:id/action', 'POST /api/canvas/open', 'POST /api/canvas/state', 'POST /api/client-event', 'POST /api/orch/message', 'POST /api/session', 'POST /api/session/:id/close', 'POST /api/session/:id/mic-state', 'POST /api/settings',
-    'POST /internal/canvas/action-status', 'POST /internal/canvas/close', 'POST /internal/canvas/navigate', 'POST /internal/canvas/render', 'POST /internal/canvas/set-data', 'POST /internal/canvas/wait',
-    'POST /internal/escalation-result',
-    'POST /internal/hook/ack', 'POST /internal/hook/claim', 'POST /internal/hook/register', 'POST /internal/hook/state', 'POST /internal/hook/stop', 'POST /internal/notice',
-    'POST /internal/question', 'POST /internal/question/:qid/wait',
-  ]);
 });

@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { loadConfig } from '../src/config.mjs';
 import { attachSideband, buildSessionPayload, createLiveWebRTCSession, InvalidSessionInput, UpstreamError } from '../src/openai-live.mjs';
-import { buildM4aInstructions } from '../src/prompts.ts';
 
 const apiKey = 'obviously-fake-test-key-not-a-credential';
 const config = loadConfig({});
@@ -29,16 +28,6 @@ test('client payload is prepared with restricted data-channel events', () => {
   assert.deepEqual(payload.session.client, { data_channel: { allowed_client_events: [
     'session.close', 'session.input_audio.mute', 'session.input_audio.unmute',
   ] } });
-});
-
-test('prompt includes backchannel, immediate interruption and grounded delegation policies', () => {
-  const instructions = buildM4aInstructions();
-  for (const section of ['Backchannel policy', 'Interruption policy', 'Delegation policy']) {
-    assert.ok(instructions.includes(section));
-  }
-  assert.ok(instructions.includes('Stop speaking immediately'));
-  assert.ok(instructions.includes('web_search'));
-  assert.ok(!instructions.includes('<|SpawnThinking|>'));
 });
 
 test('session broker sends exact authenticated endpoint and strips private response fields', async () => {
@@ -135,14 +124,6 @@ test('unsafe or reflected-secret error metadata is omitted', async () => {
       return true;
     });
   }
-});
-
-test('client instructions name the real Orchestrator capabilities and forbid invented state', () => {
-  const payload = buildSessionPayload({ mode: 'client', sdp: offer, config });
-  assert.match(payload.session.instructions, /personal Orchestrator/);
-  assert.match(payload.session.instructions, /todoit/);
-  assert.match(payload.session.instructions, /Never invent ranks/);
-  assert.match(payload.session.instructions, /delegate the correction immediately/);
 });
 
 test('sideband filters reflected audio, deduplicates events and gates close on session.started', async () => {

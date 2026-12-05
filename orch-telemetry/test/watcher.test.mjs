@@ -6,7 +6,7 @@ import path from 'node:path';
 import { TaskStore, readPrivateJson } from '../src/task-store.mjs';
 import { HcWatcher } from '../src/hc-watcher.mjs';
 import { AlertRouter } from '../src/alert-router.mjs';
-import { harnessOf, startupDialog, screenHash } from '../src/screen.mjs';
+import { STARTUP_WINDOW_MAX_MS, harnessOf, startupDialog, screenHash } from '../src/screen.mjs';
 import { checkPinnedStrings } from '../scripts/check-codex-strings.mjs';
 
 const capture = readFileSync(new URL('./fixtures/codex-0.173-trust.txt', import.meta.url), 'utf8');
@@ -115,9 +115,27 @@ test('label arrival begins startup window; restart re-arms an old static launch'
 
 for (const withTask of [true, false]) test(`watcher restart catches already old trust/static launch task=${withTask}`, async t => {
   const f = fixture(t, { startupWithoutTask: ['codex'] });
-  if (withTask) { const task = f.register(); f.store.update(task.id, task => { task.dispatchStartedAtMs -= 3_600_000; }); }
-  f.snapshot(f.row()); f.restart(); await f.watcher.tick(); await f.advance(140_000);
+  if (withTask) { f.register('t1', 'codex'); f.register('t2', 'codex'); }
+  f.snapshot(f.row('t1'), f.row('t2'));
+  const steps = Math.floor(STARTUP_WINDOW_MAX_MS / 100_000) + 1;
+  for (let step = 0; step < steps; step++) {
+    f.screens.set('t1', `boot ${step}`); f.screens.set('t2', `boot ${step}`);
+    await f.advance(100_000);
+  }
+  f.screens.set('t1', capture); f.screens.set('t2', 'static');
+  await f.advance(140_000);
+  assert.equal(f.calls.add.length, 0);
+  f.restart();
+  await f.watcher.tick();
   assert.equal(f.calls.add.length, 1);
+  assert.equal(f.calls.add[0].terminal, 't1');
+  assert.equal(f.calls.add[0].kind, 'worker_blocked');
+  assert.equal(f.calls.voice[0].text, 't1 is stuck on a startup prompt');
+  await f.advance(140_000);
+  assert.equal(f.calls.add.length, 2);
+  assert.equal(f.calls.add[1].terminal, 't2');
+  assert.equal(f.calls.add[1].kind, 'worker_blocked');
+  assert.equal(f.calls.voice[1].text, 't2 has not started after launch');
 });
 
 test('negative fixtures: idle opencode, shell, orchestrator, servers, secretary, known working text', async t => {
@@ -140,11 +158,25 @@ test('opencode quoting trust strings never matches startup; unreported active ta
 });
 
 test('quiet shell active task stalls at 10min; idle/done/finished never stall', async t => {
-  const f = fixture(t); f.register('t1', 'shell');
-  f.snapshot(f.row('t1', null, 'implementation', 'shell')); await f.watcher.tick(); await f.advance(600_000);
-  assert.equal(f.calls.add[0].kind, 'stalled_run_no_output');
-  for (const state of ['idle', 'done', 'finished']) { f.snapshot(f.row('t1', state, 'implementation', 'shell')); await f.advance(600_000); }
-  assert.equal(f.calls.add.length, 1);
+  const quiet = ['idle', 'done', 'finished'];
+  const active = fixture(t);
+  for (let i = 0; i < quiet.length; i++) active.register(`t${i + 1}`, 'shell');
+  active.snapshot(...quiet.map((_, i) => active.row(`t${i + 1}`, null, 'implementation', 'shell')));
+  await active.watcher.tick(); await active.advance(600_000);
+  assert.equal(active.calls.add.length, quiet.length);
+  assert.ok(active.calls.add.every(alert => alert.kind === 'stalled_run_no_output'));
+  assert.equal(active.calls.complete.length, 0);
+  active.snapshot(...quiet.map((state, i) => active.row(`t${i + 1}`, state, 'implementation', 'shell')));
+  await active.watcher.tick();
+  assert.equal(active.calls.complete.length, quiet.length);
+  await active.advance(600_000);
+  assert.equal(active.calls.add.length, quiet.length);
+  const fresh = fixture(t);
+  for (let i = 0; i < quiet.length; i++) fresh.register(`t${i + 1}`, 'shell');
+  fresh.snapshot(...quiet.map((state, i) => fresh.row(`t${i + 1}`, state, 'implementation', 'shell')));
+  await fresh.watcher.tick(); await fresh.advance(620_000);
+  assert.ok(fresh.calls.reads.length >= quiet.length);
+  assert.equal(fresh.calls.add.length, 0);
 });
 
 test('working to blocked permission gets one row at 3min, no voice and no stall at 20min', async t => {

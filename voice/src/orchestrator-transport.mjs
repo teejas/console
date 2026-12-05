@@ -67,9 +67,10 @@ export class OrchestratorTransport {
   constructor({ hcBin = 'hc', terminal = 'orch', execFileImpl = execFile,
     retryMs = 2000, screenStabilityMs = DEFAULT_SETTINGS.stabilityGapMs,
     requestTimeoutMs = DEFAULT_SETTINGS.requestTimeoutMs, sendTimeoutMs = DEFAULT_SETTINGS.sendMs,
-    redactValues = [], isHookIdle = () => false, observeTarget = null, telemetry = null } = {}) {
+    redactValues = [], isHookIdle = () => false, observeTarget = null, telemetry = null, now = Date.now } = {}) {
     Object.assign(this, { hcBin, terminal, execFileImpl, retryMs, screenStabilityMs, requestTimeoutMs, sendTimeoutMs, redactValues, isHookIdle });
     this.observeTarget = observeTarget;
+    this.now = now;
     this.telemetry = telemetry;
     this.pending = new Map();
   }
@@ -81,8 +82,8 @@ export class OrchestratorTransport {
     }
     if (this.pending.has(requestId)) return { status: 'busy', completion: this.pending.get(requestId).completion };
     const controller = new AbortController();
-    const deadline = Math.min(Date.now() + (settings?.requestTimeoutMs ?? this.requestTimeoutMs), deadlineMs ?? Infinity);
-    const combined = AbortSignal.any([controller.signal, AbortSignal.timeout(Math.max(0, deadline - Date.now())), ...(signal ? [signal] : [])]);
+    const deadline = Math.min(this.now() + (settings?.requestTimeoutMs ?? this.requestTimeoutMs), deadlineMs ?? Infinity);
+    const combined = AbortSignal.any([controller.signal, AbortSignal.timeout(Math.max(0, deadline - this.now())), ...(signal ? [signal] : [])]);
     const request = { requestId, text, signal: combined, deadlineMs: deadline, preSendTimeoutMs: preSendTimeoutMs ?? settings?.presendMs ?? DEFAULT_SETTINGS.presendMs, onProgress,
       settings, traceparent, sendTimeoutMs: settings?.sendMs ?? this.sendTimeoutMs,
       screenStabilityMs: settings?.stabilityGapMs ?? this.screenStabilityMs,
@@ -102,7 +103,7 @@ export class OrchestratorTransport {
   sleep(ms, request) {
     return new Promise(resolve => {
       const done = () => { clearTimeout(timer); request.signal.removeEventListener('abort', done); resolve(); };
-      const timer = setTimeout(done, Math.max(0, Math.min(ms, request.deadlineMs - Date.now())));
+      const timer = setTimeout(done, Math.max(0, Math.min(ms, request.deadlineMs - this.now())));
       request.signal.addEventListener('abort', done, { once: true });
       if (request.signal.aborted) done();
     });
@@ -132,7 +133,7 @@ export class OrchestratorTransport {
   }
 
   stopped(request) {
-    const timedOut = request.signal.reason?.name === 'TimeoutError' || Date.now() >= request.deadlineMs;
+    const timedOut = request.signal.reason?.name === 'TimeoutError' || this.now() >= request.deadlineMs;
     return { status: timedOut && request.last?.phase === 'sending' ? 'unconfirmed' : 'error',
       reason: timedOut ? (request.last?.phase === 'sending' ? 'send_timeout'
         : request.last?.phase === 'busy' ? 'busy_timeout' : 'presend_timeout') : 'cancelled_or_timed_out',
@@ -140,33 +141,33 @@ export class OrchestratorTransport {
   }
 
   phaseBudget(request, timeoutMs) {
-    const deadlineMs = Math.min(request.overallDeadlineMs, Date.now() + timeoutMs);
+    const deadlineMs = Math.min(request.overallDeadlineMs, this.now() + timeoutMs);
     return { deadlineMs, signal: AbortSignal.any([request.overallSignal,
-      AbortSignal.timeout(Math.max(0, deadlineMs - Date.now()))]) };
+      AbortSignal.timeout(Math.max(0, deadlineMs - this.now()))]) };
   }
 
   async attempt(request) {
-    if (request.signal.aborted || Date.now() >= request.deadlineMs) return this.stopped(request);
+    if (request.signal.aborted || this.now() >= request.deadlineMs) return this.stopped(request);
     const attempt = { ...request, ...this.phaseBudget(request, request.preSendTimeoutMs ?? this.requestTimeoutMs) };
     try { return await this.sendHc(attempt); }
     finally { request.last = attempt.last; }
   }
 
   async runHc(args, request) {
-    const startedAtMs = Date.now();
+    const startedAtMs = this.now();
     return new Promise(resolve => {
       const finish = (error, stdout, stderr) => {
         let value;
         for (const output of [stdout, stderr]) {
           try { value = JSON.parse(output); break; } catch {}
         }
-        const hc = hcDiagnostics(args[0], error, stderr, request.redactValues, Date.now() - startedAtMs);
+        const hc = hcDiagnostics(args[0], error, stderr, request.redactValues, this.now() - startedAtMs);
         request.last = { ...request.last, hc };
         resolve({ error, stdout: typeof stdout === 'string' ? stdout : '', value, hc });
       };
       try {
         this.execFileImpl(this.hcBin, args, { encoding: 'utf8', shell: false, signal: request.signal,
-          timeout: Math.max(1, request.deadlineMs - Date.now()), maxBuffer: 256 * 1024 }, finish);
+          timeout: Math.max(1, request.deadlineMs - this.now()), maxBuffer: 256 * 1024 }, finish);
       } catch (error) { finish(error, '', ''); }
     });
   }
@@ -175,7 +176,7 @@ export class OrchestratorTransport {
     const controller = new AbortController();
     const combined = AbortSignal.any([controller.signal, AbortSignal.timeout(2000), ...(signal ? [signal] : [])]);
     const response = await this.runHc(['get', this.terminal, '--json'], {
-      signal: combined, deadlineMs: Date.now() + 2000, redactValues: this.redactValues,
+      signal: combined, deadlineMs: this.now() + 2000, redactValues: this.redactValues,
     });
     return response.error ? { state: 'unavailable' } : summarizeOrchestratorStatus(response.value);
   }
@@ -183,7 +184,7 @@ export class OrchestratorTransport {
   async sendHc(request) {
     const { text, signal } = request;
     const get = await this.runHc(['get', this.terminal, '--json'], request);
-    if (signal.aborted || Date.now() >= request.deadlineMs) return this.stopped(request);
+    if (signal.aborted || this.now() >= request.deadlineMs) return this.stopped(request);
     const terminal = get.value;
     if (get.error || terminal?.error || terminal?.state !== 'live' || terminal.status?.app !== 'claude-code') {
       return { status: 'error', reason: 'orchestrator_unavailable', hc: get.hc };
@@ -202,16 +203,16 @@ export class OrchestratorTransport {
     if (!hookIdle && !['idle', 'done'].includes(terminal.status.state)) return { status: 'error', reason: 'orchestrator_not_deliverable', hc: get.hc };
     if (hookIdle) {
       const first = await this.runHc(['read', this.terminal], request);
-      if (signal.aborted || Date.now() >= request.deadlineMs) return this.stopped(request);
+      if (signal.aborted || this.now() >= request.deadlineMs) return this.stopped(request);
       if (first.error) { this.progress(request, 'busy', first.hc, 'screen_read_failed'); return { status: 'busy' }; }
       const snap1 = parseScreen(first.stdout);
       if (snap1.dialog) { this.progress(request, 'busy', first.hc, 'screen_dialog'); return { status: 'busy' }; }
       if (snap1.draft) { this.progress(request, 'busy', first.hc, 'screen_draft'); return { status: 'busy' }; }
       await this.sleep(request.screenStabilityMs, request);
-      if (signal.aborted || Date.now() >= request.deadlineMs) return this.stopped(request);
+      if (signal.aborted || this.now() >= request.deadlineMs) return this.stopped(request);
       if (!this.isHookIdle?.(terminal, request)) { this.progress(request, 'busy', get.hc, 'working'); return { status: 'busy' }; }
       const second = await this.runHc(['read', this.terminal], request);
-      if (signal.aborted || Date.now() >= request.deadlineMs) return this.stopped(request);
+      if (signal.aborted || this.now() >= request.deadlineMs) return this.stopped(request);
       if (second.error) { this.progress(request, 'busy', second.hc, 'screen_read_failed'); return { status: 'busy' }; }
       const snap2 = parseScreen(second.stdout);
       if (snap2.dialog) { this.progress(request, 'busy', second.hc, 'screen_dialog'); return { status: 'busy' }; }
@@ -231,11 +232,11 @@ export class OrchestratorTransport {
     const sent = await this.runHc(['send', this.terminal, ...guard, '--json', text], request);
     if (sent.value?.error?.kind === 'status_mismatch' || sent.hc.exitCode === 10) {
       this.progress(request, 'busy', sent.hc, 'status_mismatch');
-      if (request.signal.aborted || Date.now() >= request.deadlineMs) return this.stopped(request);
+      if (request.signal.aborted || this.now() >= request.deadlineMs) return this.stopped(request);
       return { status: 'busy' };
     }
     this.progress(request, 'sending', sent.hc, effectiveState);
-    if (request.signal.aborted || Date.now() >= request.deadlineMs) return this.stopped(request);
+    if (request.signal.aborted || this.now() >= request.deadlineMs) return this.stopped(request);
     if (sent.error?.killed || sent.error?.code === 'ETIMEDOUT') {
       return { status: 'unconfirmed', reason: 'send_timeout', hc: sent.hc, terminalState: effectiveState };
     }

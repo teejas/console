@@ -124,6 +124,7 @@ async function fixture(t, options = {}) {
     deliverySetTimer: options.deliverySetTimer, deliveryClearTimer: options.deliveryClearTimer,
     alertPollerFactory: options.alertPollerFactory,
     bridgeSetTimer: options.bridgeSetTimer, bridgeClearTimer: options.bridgeClearTimer,
+    sessionSetTimer: options.sessionSetTimer, sessionClearTimer: options.sessionClearTimer,
     readTargetImpl: options.readTargetImpl ?? (async () => ({ state: 'live', address: 'fake-orch', status: { app: 'claude-code', state: 'idle' } })),
     readOrchestratorStatus: options.readOrchestratorStatus, telemetry: options.telemetry,
     log: entry => { logs.push(entry); bus.emit('change'); },
@@ -480,18 +481,81 @@ test('session status uses normal client authorization and exposes no credentials
   const body = await response.text(); assert.ok(!body.includes(apiKey)); assert.ok(!body.includes(hookToken));
 });
 
+async function waitForWsBarrier(url, client, seconds) {
+  client.send({ type: 'session.usage.updated', event_id: `barrier-${seconds}`, usage: { seconds } });
+  const deadline = performance.now() + 5000;
+  for (;;) {
+    const status = await (await fetch(`${url}/api/session/live_test1/status`)).json();
+    if (status.usageSeconds === seconds) return status;
+    assert.ok(performance.now() < deadline, `WebSocket barrier ${seconds} timed out`);
+    await new Promise(resolve => setImmediate(resolve));
+  }
+}
+
 test('unconfirmed close retries stop and are pruned at the configured session deadline', async t => {
-  const f = await fixture(t, { autoClose: false, env: { VOICE_MAX_SESSION_MS: '500' }, closeRetryMs: 20 });
+  let time = 10_000, seq = 0, useRealTimers = false;
+  const timers = new Map();
+  let bus;
+  const f = await fixture(t, {
+    autoClose: false,
+    now: () => time,
+    env: { VOICE_MAX_SESSION_MS: '500' },
+    closeTimeoutMs: 100,
+    closeRetryMs: 200,
+    sessionSetTimer: (fn, ms) => {
+      if (useRealTimers) return setTimeout(fn, ms);
+      const id = ++seq;
+      timers.set(id, { fn, at: time + ms });
+      bus?.emit('change');
+      return id;
+    },
+    sessionClearTimer: id => {
+      if (timers.delete(id)) bus?.emit('change');
+      else clearTimeout(id);
+    },
+  });
+  bus = f.bus;
+  t.after(() => {
+    useRealTimers = true;
+    for (const [, item] of [...timers]) item.fn();
+    timers.clear();
+  });
+  const advance = async ms => {
+    await new Promise(resolve => setImmediate(resolve));
+    const target = time + ms;
+    for (;;) {
+      const next = [...timers].filter(([, item]) => item.at <= target).sort((a, b) => a[1].at - b[1].at || a[0] - b[0])[0];
+      if (!next) break;
+      timers.delete(next[0]);
+      time = next[1].at;
+      next[1].fn();
+    }
+    time = target;
+  };
   assert.equal((await f.create()).status, 201);
   const endpoint = `${f.url}/api/session/live_test1`;
-  assert.equal((await fetch(`${endpoint}/close`, { method: 'POST', headers: { Origin: f.url } })).status, 504);
+  const closeReq = fetch(`${endpoint}/close`, { method: 'POST', headers: { Origin: f.url } });
+  await until(f.bus, () => f.upstream.clients[0].received.some(event => event.type === 'session.close') && timers.size === 1);
+  await advance(100);
+  assert.equal((await closeReq).status, 504);
+  assert.equal(timers.size, 1);
+  assert.equal([...timers.values()][0].at, 10_300);
+  await advance(200);
+  await until(f.bus, () => f.upstream.clients.length === 2 && f.upstream.clients[1].received.some(event => event.type === 'session.close'));
+  await advance(100);
+  await until(f.bus, () => f.logs.filter(event => event.event === 'session.close_unconfirmed' && event.sessionId === 'live_test1').length === 2);
+  assert.equal(timers.size, 1);
+  assert.equal([...timers.values()][0].at, 10_500);
+  await advance(100);
   await until(f.bus, () => f.logs.some(event => event.event === 'session.pruned' && event.sessionId === 'live_test1'));
   const attempts = f.upstream.clients.length;
-  assert.ok(attempts >= 2);
+  assert.equal(attempts, 2);
+  assert.equal(timers.size, 0);
   assert.equal((await fetch(`${endpoint}/status`)).status, 404);
   assert.equal((await fetch(`${endpoint}/close`, { method: 'POST', headers: { Origin: f.url } })).status, 404);
-  await new Promise(resolve => setTimeout(resolve, 80));
+  await advance(10_000);
   assert.equal(f.upstream.clients.length, attempts);
+  assert.equal(timers.size, 0);
 });
 
 test('confirmed finished sessions are pruned after the short browser-status retention window', async t => {
@@ -569,25 +633,83 @@ test('an unconfirmed end with no upstream usage records measured wall time as an
 
 test('blocked voice notices occur once on entry, once per new delegation, and once on clear without instruction appends', async t => {
   let state = { state: 'blocked', kind: 'question', text: 'private dialog text' };
-  const f = await fixture(t, { env: { VOICE_BLOCKED_POLL_MS: '10' }, readOrchestratorStatus: async () => state });
+  let blockedPolls = 0, workingPolls = 0;
+  let time = 10_000, seq = 0, useRealTimers = false;
+  const bridgeTimers = new Map();
+  let bus;
+  const f = await fixture(t, {
+    now: () => time,
+    env: { VOICE_BLOCKED_POLL_MS: '10' },
+    bridgeSetTimer: (fn, ms) => {
+      if (useRealTimers) return setTimeout(fn, ms);
+      const id = ++seq;
+      bridgeTimers.set(id, { fn, at: time + ms });
+      bus?.emit('change');
+      return id;
+    },
+    bridgeClearTimer: id => {
+      if (!bridgeTimers.delete(id)) clearTimeout(id);
+    },
+    readOrchestratorStatus: async () => {
+      const current = state;
+      if (current.state === 'blocked') blockedPolls++;
+      if (current.state === 'working') workingPolls++;
+      bus?.emit('change');
+      return current;
+    },
+  });
+  bus = f.bus;
+  t.after(() => { useRealTimers = true; bridgeTimers.clear(); });
+  const advanceBridge = ms => {
+    const target = time + ms;
+    for (;;) {
+      const next = [...bridgeTimers].filter(([, item]) => item.at <= target).sort((a, b) => a[1].at - b[1].at || a[0] - b[0])[0];
+      if (!next) break;
+      bridgeTimers.delete(next[0]);
+      time = next[1].at;
+      next[1].fn();
+    }
+    time = target;
+  };
   await f.create(); const client = f.upstream.clients[0];
   const notices = () => client.received.filter(event => event.event_id?.startsWith('orch_alert_'));
   await until(f.bus, () => notices().length === 1);
-  await new Promise(resolve => setTimeout(resolve, 80)); assert.equal(notices().length, 1);
+  const blockedAfterEntry = blockedPolls;
+  await until(f.bus, () => blockedPolls >= blockedAfterEntry + 3);
+  advanceBridge(2000);
+  const status = await waitForWsBarrier(f.url, client, 1);
+  assert.equal(notices().length, 1);
   assert.equal(notices()[0].type, 'session.commentary.append'); assert.equal(notices()[0].delegation_id, null);
-  const status = await (await fetch(`${f.url}/api/session/live_test1/status`)).json();
   assert.deepEqual(status.orchestrator, { state: 'blocked', kind: 'question' });
-  await f.delegate(); await until(f.bus, () => notices().length === 2);
+  const delegated = f.delegate();
+  await waitForWsBarrier(f.url, client, 2);
+  advanceBridge(2000);
+  await delegated;
+  await until(f.bus, () => notices().length === 2);
   const event = { type: 'session.delegation.created', event_id: 'delegate-2', offset_ms: 2100,
     delegation: { id: 'delegation-2', target: 'client' } };
-  client.send(event); await until(f.bus, () => notices().length === 3);
-  client.send(event); await new Promise(resolve => setTimeout(resolve, 40)); assert.equal(notices().length, 3);
+  client.send(event);
+  await waitForWsBarrier(f.url, client, 3);
+  advanceBridge(2000);
+  await until(f.bus, () => notices().length === 3);
+  client.send(event);
+  client.send({ ...event, event_id: 'delegate-2-dup' });
+  await waitForWsBarrier(f.url, client, 4);
+  advanceBridge(2000);
+  assert.equal(notices().length, 3);
   assert.deepEqual(notices().slice(1).map(event => event.delegation_id), ['delegation-1', 'delegation-2']);
   assert.ok(notices().slice(1).every(event => event.content === "I'm still waiting on a prompt in my terminal"));
   assert.ok(!JSON.stringify([client.received, f.logs]).includes('private dialog text'));
   assert.ok(!client.received.some(event => event.type === 'session.instructions.append'));
   state = { state: 'working' };
+  await until(f.bus, () => workingPolls >= 2);
+  advanceBridge(2000);
   await until(f.bus, () => client.received.some(event => event.content === "It's clear now."));
+  const workingAfterClear = workingPolls;
+  await until(f.bus, () => workingPolls >= workingAfterClear + 2);
+  advanceBridge(2000);
+  assert.equal((await fetch(`${f.url}/api/session/live_test1/close`, { method: 'POST', headers: { Origin: f.url } })).status, 200);
+  assert.equal(notices().length, 4);
   assert.equal(notices().filter(event => event.content === "It's clear now.").length, 1);
 });
 
@@ -602,7 +724,7 @@ test('history uses client authorization, no-store, bounds, since filtering, and 
   const client = f.upstream.clients[0];
   await until(f.bus, () => client.received.some(event => event.type === 'session.commentary.append' && event.content === 'Spoken summary.'));
   client.send({ type: 'session.output_transcript.delta', event_id: 'unrelated', start_ms: 1500, end_ms: 1600, delta: 'Checking with your orchestrator.' });
-  await new Promise(resolve => setTimeout(resolve, 20));
+  await waitForWsBarrier(f.url, client, 1);
   assert.equal((await (await fetch(`${f.url}/api/history?limit=1&since=0`)).json()).entries[0].replySpoken, false);
   client.send({ type: 'session.output_transcript.delta', event_id: 'matched', start_ms: 2000, end_ms: 2300, delta: 'Spoken summary.' });
   await until(f.bus, () => readInbox(f.stateDir).get(request.requestId).replySpoken === true);
@@ -1252,22 +1374,54 @@ test('SIGTERM flushes exactly one server.stop to a responsive OTLP sink before e
 });
 
 test('SIGTERM exits within ~2.5 s when the OTLP sink hangs', async t => {
-  const hungServer = http.createServer(() => {});
+  let hungRequests = 0;
+  const hungServer = http.createServer(() => { hungRequests++; });
   hungServer.listen(0, '127.0.0.1'); await once(hungServer, 'listening');
   t.after(() => { hungServer.closeAllConnections(); hungServer.close(); });
   const endpoint = `http://127.0.0.1:${hungServer.address().port}`;
-
-  const { child } = await spawnServerForSigterm(t, endpoint);
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'voice-sigterm-hung-'));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const telemetry = createTelemetry({
+    env: { OTEL_EXPORTER_OTLP_ENDPOINT: endpoint },
+    spanScheduleDelayMs: 60_000,
+    logScheduleDelayMs: 60_000,
+    metricExportIntervalMs: 60_000,
+  });
+  const exitCodes = [];
+  const exitBus = new EventEmitter();
+  const prevExitCode = process.exitCode;
+  t.after(() => { process.exitCode = prevExitCode; });
+  const telemetryCloseTimeoutMs = 150;
+  const server = main({
+    config: loadConfig({
+      PORT: '0',
+      VOICE_MODE: 'client',
+      VOICE_STATE_DIR: stateDir,
+      VOICE_SETTINGS_PATH: path.join(stateDir, 'settings.json'),
+    }),
+    apiKey,
+    log: () => {},
+    telemetry,
+    telemetryCloseTimeoutMs,
+    exit: code => { exitCodes.push(code); exitBus.emit('change'); },
+    createServer: opts => createAppServer({
+      readManagedTerminalsImpl: async () => [],
+      ...opts,
+      hookToken,
+      readTargetImpl: async () => ({ state: 'down' }),
+      transport: { send: async () => ({ status: 'sent' }) },
+    }),
+  });
+  await once(server, 'listening');
+  const onSigterm = process.listeners('SIGTERM').at(-1);
+  assert.equal(typeof onSigterm, 'function');
   const started = performance.now();
-  const exited = once(child, 'exit');
-  const guard = setTimeout(() => child.kill('SIGKILL'), 5000);
-  child.kill('SIGTERM');
-  const [code, signal] = await exited;
-  clearTimeout(guard);
+  onSigterm();
+  await until(exitBus, () => exitCodes.length > 0);
   const elapsed = performance.now() - started;
-  assert.equal(code, 0);
-  assert.equal(signal, null);
-  assert.ok(elapsed >= 1800 && elapsed < 3500, `expected bounded ~2 s SIGTERM exit on hung sink, got ${Math.round(elapsed)} ms`);
+  assert.deepEqual(exitCodes, [0]);
+  assert.ok(hungRequests > 0, 'expected OTLP export attempt against hung sink');
+  assert.ok(elapsed >= 120 && elapsed < 1500, `expected bounded SIGTERM exit near ${telemetryCloseTimeoutMs} ms on hung sink, got ${Math.round(elapsed)} ms`);
 });
 
 
@@ -1898,7 +2052,12 @@ test('server.crash flushes both log and counter within the 2 s deadline even whe
   const sink = await mockTelemetry(t, { spanScheduleDelayMs: 60_000, logScheduleDelayMs: 60_000, metricExportIntervalMs: 60_000 });
   const bus = new EventEmitter();
   const upstream = await mockSideband(bus, { autoClose: false });
-  t.after(() => upstream.close());
+  t.after(async () => {
+    for (const client of upstream.clients) {
+      try { client.send({ type: 'session.closed', reason: 'close_requested', usage: { seconds: 1 } }); } catch {}
+    }
+    await upstream.close();
+  });
   const dir = mkdtempSync(path.join(os.tmpdir(), 'voice-hung-crash-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const exitCodes = [];
@@ -1909,11 +2068,13 @@ test('server.crash flushes both log and counter within the 2 s deadline even whe
   t.mock.method(process.stderr, 'write', chunk => { stderrChunks.push(String(chunk)); return true; });
   const prevExitCode = process.exitCode;
   t.after(() => { process.exitCode = prevExitCode; });
+  const crashCloseTimeoutMs = 150;
   const server = main({
     config: loadConfig({ PORT: '0', VOICE_MODE: 'client', VOICE_STATE_DIR: dir, VOICE_SETTINGS_PATH: path.join(dir, 'settings.json') }),
     apiKey,
     log: () => {},
     telemetry: sink.telemetry,
+    crashCloseTimeoutMs,
     exit: code => {
       crashLogAtExit = sink.logs.some(r => spanAttributes(r)['event.name'] === 'server.crash' && spanAttributes(r).error_class === 'uncaught_exception');
       crashMetricAtExit = sink.metrics.some(m => m.name === 'server.crash');
@@ -1946,7 +2107,7 @@ test('server.crash flushes both log and counter within the 2 s deadline even whe
   await until(exitBus, () => exitCodes.length > 0);
   const elapsedMs = performance.now() - started;
   assert.deepEqual(exitCodes, [1]);
-  assert.ok(elapsedMs < 2500, `expected crash shutdown within ~2 s, took ${elapsedMs} ms`);
+  assert.ok(elapsedMs >= 120 && elapsedMs < 800, `expected crash shutdown near ${crashCloseTimeoutMs} ms, took ${Math.round(elapsedMs)} ms`);
   assert.match(stderrChunks.join(''), /hung-call crash/);
   assert.equal(crashLogAtExit, true, 'server.crash log must flush before exit');
   assert.equal(crashMetricAtExit, true, 'server.crash counter must flush before exit');

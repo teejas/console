@@ -525,7 +525,7 @@ test('S-A: queued terminal input with same prompt_id preserves live acked typed 
   const created = await f.postTyped({ text: 'Check PRs', clientNonce: randomUUID() });
   const id = created.body.id;
 
-  await new Promise(resolve => setTimeout(resolve, 20));
+  await f.waitUntil(() => readInbox(f.stateDir).get(id)?.state === 'delivered');
   const ackRes = await f.hook('ack', { ...identity, hookEvent: 'UserPromptSubmit', id, promptId: 'prompt-1' });
   assert.equal(ackRes.status, 200);
 
@@ -548,7 +548,7 @@ test('S-A: queued terminal input with same prompt_id preserves live acked typed 
 
   const created2 = await f.postTyped({ text: 'Long task', clientNonce: randomUUID() });
   const id2 = created2.body.id;
-  await new Promise(resolve => setTimeout(resolve, 20));
+  await f.waitUntil(() => readInbox(f.stateDir).get(id2)?.state === 'delivered');
   assert.equal((await f.hook('ack', { ...identity, hookEvent: 'UserPromptSubmit', id: id2, promptId: 'prompt-2' })).status, 200);
 
   assert.equal((await f.hook('state', { ...identity, hookEvent: 'UserPromptSubmit', promptId: 'prompt-3' })).status, 200);
@@ -561,7 +561,7 @@ test('S-A: queued terminal input with same prompt_id preserves live acked typed 
 
   const created3 = await f.postTyped({ text: 'No promptId task', clientNonce: randomUUID() });
   const id3 = created3.body.id;
-  await new Promise(resolve => setTimeout(resolve, 20));
+  await f.waitUntil(() => readInbox(f.stateDir).get(id3)?.state === 'delivered');
   assert.equal((await f.hook('ack', { ...identity, hookEvent: 'UserPromptSubmit', id: id3 })).status, 200);
   assert.equal((await f.hook('state', { ...identity, hookEvent: 'UserPromptSubmit' })).status, 200);
   assert.equal(readInbox(f.stateDir).get(id3).state, 'withdrawn');
@@ -1044,6 +1044,16 @@ test('dashboard UI renders typedThread, typed badge, cursor polling with reset r
       ],
     },
   ];
+  const findAll = (root, predicate, out = []) => {
+    if (predicate(root)) out.push(root);
+    for (const child of root.children) findAll(child, predicate, out);
+    return out;
+  };
+  const hasClass = (el, cls) => typeof el.className === 'string' && el.className.split(/\s+/).includes(cls);
+  const findOne = (root, predicate) => findAll(root, predicate)[0] ?? null;
+
+  let notifyInitialInbox;
+  const initialInboxDone = new Promise(resolve => { notifyInitialInbox = resolve; });
   let postStatus = 202, postBody = { id: 't-new', state: 'pending', cursor: 'boot2:2' };
 
   const context = vm.createContext({
@@ -1062,7 +1072,18 @@ test('dashboard UI renders typedThread, typed badge, cursor polling with reset r
       }
       if (url.startsWith('/api/inbox')) {
         const next = inboxResponses.shift() ?? { cursor: 'boot2:2', reset: false, entries: [] };
-        return new Response(JSON.stringify(next), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        const res = new Response(JSON.stringify(next), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        if (notifyInitialInbox) {
+          const done = notifyInitialInbox;
+          notifyInitialInbox = null;
+          const origJson = res.json.bind(res);
+          res.json = async () => {
+            const data = await origJson();
+            setImmediate(done);
+            return data;
+          };
+        }
+        return res;
       }
       if (url === '/api/todoit') return new Response(JSON.stringify({ rows: [] }));
       if (url === '/api/settings') return new Response(JSON.stringify({ values: DEFAULT_SETTINGS, defaults: DEFAULT_SETTINGS, ranges: SETTINGS_RANGES }));
@@ -1073,26 +1094,31 @@ test('dashboard UI renders typedThread, typed badge, cursor polling with reset r
     setInterval: (fn, ms) => { intervals.push({ fn, ms }); return intervals.length; }, clearInterval() {},
   });
   vm.runInContext(script, context);
-  await new Promise(resolve => setTimeout(resolve, 10));
+  await initialInboxDone;
 
   assert.equal(fetchCalls.filter(c => c.url.startsWith('/api/inbox'))[0].url, '/api/inbox');
   const thread = get('typedThread');
   assert.equal(thread.hidden, false);
   assert.equal(thread.children.length, 1);
-  assert.equal(thread.children[0].children[0].children[1].children[0].textContent, 'queued');
-  const inboxRowTexts = get('voiceInbox').children.map(r => r.children[0].children.map(c => c.textContent));
-  assert.ok(inboxRowTexts.some(pills => pills.includes('typed')));
+  const turn = findOne(thread, el => hasClass(el, 'typed-turn'));
+  assert.ok(turn);
+  assert.equal(findOne(turn, el => hasClass(el, 'state-pill'))?.textContent, 'queued');
+  const typedInboxRow = get('voiceInbox').children.find(row =>
+    findAll(row, el => hasClass(el, 'state-pill')).some(el => el.textContent === 'typed'));
+  assert.ok(typedInboxRow);
 
   await context.loadInbox();
   assert.equal(fetchCalls.filter(c => c.url.startsWith('/api/inbox'))[1].url, '/api/inbox?since=boot1%3A1');
-  assert.equal(thread.children[0].children[0].children[1].children[0].textContent, 'answered');
-  assert.equal(thread.children[0].children[1].children[0].textContent, '<script>xss</script> reply');
-  const typedInboxRow = get('voiceInbox').children.find(r => r.children[0].children.some(c => c.textContent === 'typed'));
-  assert.ok(!typedInboxRow.children[0].children.some(c => c.textContent === 'unread'));
+  assert.equal(findOne(turn, el => hasClass(el, 'state-pill'))?.textContent, 'answered');
+  assert.equal(findOne(turn, el => hasClass(el, 'typed-reply'))?.textContent, '<script>xss</script> reply');
+  const typedInboxRowAfter = get('voiceInbox').children.find(row =>
+    findAll(row, el => hasClass(el, 'state-pill')).some(el => el.textContent === 'typed'));
+  assert.ok(typedInboxRowAfter);
+  assert.ok(!findAll(typedInboxRowAfter, el => hasClass(el, 'state-pill')).some(el => el.textContent === 'unread'));
 
   await context.loadInbox();
-  assert.equal(thread.children[0].children[0].children[1].children[0].textContent, 'interrupted');
-  assert.equal(thread.children[0].children[0].children[1].children[1].textContent, 'interrupted, resend');
+  assert.equal(findOne(turn, el => hasClass(el, 'state-pill'))?.textContent, 'interrupted');
+  assert.equal(findOne(turn, el => hasClass(el, 'typed-note'))?.textContent, 'interrupted, resend');
 
   get('askInput').value = 'New typed prompt';
   await context.submitAskForm({ preventDefault() {} });
@@ -1141,7 +1167,29 @@ test('live voice call stays completely silent on typed answer and typed delivery
   t.after(() => rmSync(stateDir, { recursive: true, force: true }));
   writeFileSync(path.join(stateDir, 'hook-token'), fakeToken, { mode: 0o600 });
   const sidebandSent = [];
+  const logs = [];
+  const bus = new EventEmitter();
+  const waitUntil = predicate => {
+    if (predicate()) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      const check = () => {
+        if (predicate()) {
+          clearTimeout(timer);
+          bus.off('change', check);
+          resolve();
+        }
+      };
+      const timer = setTimeout(() => {
+        bus.off('change', check);
+        reject(new Error('Condition timed out'));
+      }, 5000);
+      bus.on('change', check);
+      check();
+    });
+  };
   let wsInstance = null;
+  let notifySessionStarted;
+  const sessionStarted = new Promise(resolve => { notifySessionStarted = resolve; });
   class FakeWebSocket extends EventTarget {
     constructor() {
       super();
@@ -1150,6 +1198,7 @@ test('live voice call stays completely silent on typed answer and typed delivery
       queueMicrotask(() => {
         this.dispatchEvent(new Event('open'));
         this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ type: 'session.started' }) }));
+        notifySessionStarted();
       });
     }
     send(data) {
@@ -1168,6 +1217,8 @@ test('live voice call stays completely silent on typed answer and typed delivery
   });
   let clock = 10_000;
   let socketAttempt = 0;
+  let notifySecondWritten;
+  const secondWritten = new Promise(resolve => { notifySecondWritten = resolve; });
   const server = createAppServer({
     config, apiKey: fakeKey, hookToken: fakeToken, now: () => clock, closeTimeoutMs: 50,
     WebSocketImpl: FakeWebSocket,
@@ -1185,10 +1236,11 @@ test('live voice call stays completely silent on typed answer and typed delivery
           return { status: 'post_write', reason: 'connect_failed' };
         }
         req.onWriting?.({ ...identity, socketPath: '/fake/sock' }, 'idle');
+        notifySecondWritten();
         return { status: 'written', terminalState: 'idle' };
       },
     },
-    log: () => {},
+    log: entry => { logs.push(entry); bus.emit('change'); },
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   t.after(async () => {
@@ -1204,7 +1256,8 @@ test('live voice call stays completely silent on typed answer and typed delivery
   });
   assert.equal(sessRes.status, 201);
   assert.ok(wsInstance);
-  await new Promise(resolve => setTimeout(resolve, 20));
+  await sessionStarted;
+  await new Promise(setImmediate);
   sidebandSent.length = 0;
 
   const post1 = await rawRequest(`${origin}/api/orch/message`, {
@@ -1212,7 +1265,10 @@ test('live voice call stays completely silent on typed answer and typed delivery
     body: JSON.stringify({ text: 'Silent typed 1', clientNonce: randomUUID() }),
   });
   assert.equal(post1.status, 202);
-  await new Promise(resolve => setTimeout(resolve, 30));
+  await waitUntil(() => logs.some(entry => entry.event === 'inbox.withdrawn' && entry.requestId === post1.body.id && entry.reason === 'socket_unacked'));
+  assert.equal(socketAttempt, 1);
+  assert.ok(logs.some(entry => entry.event === 'inbox.socket_unacked' && entry.requestId === post1.body.id));
+  assert.equal(readInbox(stateDir).get(post1.body.id).state, 'withdrawn');
   assert.equal(sidebandSent.length, 0);
 
   const post2 = await rawRequest(`${origin}/api/orch/message`, {
@@ -1220,7 +1276,9 @@ test('live voice call stays completely silent on typed answer and typed delivery
     body: JSON.stringify({ text: 'Silent typed 2', clientNonce: randomUUID() }),
   });
   assert.equal(post2.status, 202);
-  await new Promise(resolve => setTimeout(resolve, 20));
+  await secondWritten;
+  assert.equal(socketAttempt, 2);
+  assert.equal(readInbox(stateDir).get(post2.body.id).state, 'delivered');
   const ack2 = await rawRequest(`${origin}/internal/hook/ack`, {
     method: 'POST', headers: { Authorization: `Bearer ${fakeToken}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ ...identity, hookEvent: 'UserPromptSubmit', id: post2.body.id }),
@@ -1231,7 +1289,11 @@ test('live voice call stays completely silent on typed answer and typed delivery
     body: JSON.stringify({ ...identity, hookEvent: 'Stop', id: post2.body.id, message: 'Typed answer never spoken', matchedBy: 'typed-binding' }),
   });
   assert.equal(stop2.status, 200);
-  await new Promise(resolve => setTimeout(resolve, 30));
+  await new Promise(setImmediate);
+  const answered2 = readInbox(stateDir).get(post2.body.id);
+  assert.equal(answered2.state, 'answered');
+  assert.equal(answered2.replyState, 'text_only');
+  assert.equal(answered2.spokenText, null);
   assert.equal(sidebandSent.length, 0);
 });
 
@@ -1254,6 +1316,8 @@ test('secretary mode: typed requests deliver to orch via dedicated InboxDelivery
   }) + '\n', { mode: 0o600 });
 
   const hcCalls = [];
+  let notifyOrchHcSent;
+  const orchHcSent = new Promise(resolve => { notifyOrchHcSent = resolve; });
   const hcExecFileImpl = (bin, args, _options, callback) => {
     hcCalls.push({ bin, args });
     const cmd = args[0];
@@ -1269,7 +1333,11 @@ test('secretary mode: typed requests deliver to orch via dedicated InboxDelivery
       }
     }
     if (cmd === 'read') { callback(null, '❯ \n', ''); return; }
-    if (cmd === 'send') { callback(null, JSON.stringify({ started: true, turn: 1 }), ''); return; }
+    if (cmd === 'send') {
+      callback(null, JSON.stringify({ started: true, turn: 1 }), '');
+      if (args.includes('orch')) setImmediate(notifyOrchHcSent);
+      return;
+    }
     callback(new Error(`unexpected hc call: ${args.join(' ')}`), '', '');
   };
   const readTargetImpl = async ({ terminal }) => {
@@ -1278,10 +1346,13 @@ test('secretary mode: typed requests deliver to orch via dedicated InboxDelivery
     return null;
   };
   const socketWrites = [];
+  let notifyFirstSocketWrite;
+  const firstSocketWrite = new Promise(resolve => { notifyFirstSocketWrite = resolve; });
   const socketTransport = {
     send: async req => {
       socketWrites.push(req.text);
       req.onWriting?.({ ...secIdentity, socketPath: '/fake/sec.sock' }, 'idle');
+      if (socketWrites.length === 1) notifyFirstSocketWrite();
       return { status: 'written', terminalState: 'idle' };
     },
   };
@@ -1312,7 +1383,7 @@ test('secretary mode: typed requests deliver to orch via dedicated InboxDelivery
     body: JSON.stringify(body),
   });
 
-  await new Promise(resolve => setTimeout(resolve, 30));
+  await firstSocketWrite;
   assert.equal(socketWrites.length, 1);
   assert.match(socketWrites[0], /^\[voice:v-sec-1\]/);
   const secAck = await hook('ack', { ...secIdentity, hookEvent: 'UserPromptSubmit', id: 'v-sec-1' });
@@ -1327,7 +1398,7 @@ test('secretary mode: typed requests deliver to orch via dedicated InboxDelivery
   const tid = typedRes.body.id;
   assert.equal(readInbox(stateDir).get(tid).targetName, 'orch');
 
-  await new Promise(resolve => setTimeout(resolve, 40));
+  await orchHcSent;
   const orchSend = hcCalls.find(c => c.args[0] === 'send' && c.args.includes('orch'));
   assert.ok(orchSend, 'expected hc send to orch terminal');
   assert.match(orchSend.args.at(-1), new RegExp(`^\\[typed:${tid}\\] Check prod alerts$`));
@@ -1412,6 +1483,8 @@ test('secretary mode B1: live voice question survives orch UserPromptSubmit, Sto
     }),
   ].join('\n') + '\n', { mode: 0o600 });
 
+  let notifySessionStarted;
+  const sessionStarted = new Promise(resolve => { notifySessionStarted = resolve; });
   class FakeWebSocket extends EventTarget {
     constructor() {
       super();
@@ -1419,6 +1492,7 @@ test('secretary mode B1: live voice question survives orch UserPromptSubmit, Sto
       queueMicrotask(() => {
         this.dispatchEvent(new Event('open'));
         this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ type: 'session.started' }) }));
+        notifySessionStarted();
       });
     }
     send(data) {
@@ -1436,6 +1510,8 @@ test('secretary mode B1: live voice question survives orch UserPromptSubmit, Sto
     return null;
   };
   const typedSends = [];
+  let notifyTypedSent;
+  const typedSent = new Promise(resolve => { notifyTypedSent = resolve; });
   const config = loadConfig({
     PORT: '0', VOICE_MODE: 'client', VOICE_STATE_DIR: stateDir,
     VOICE_SETTINGS_PATH: path.join(stateDir, 'settings.json'),
@@ -1456,10 +1532,28 @@ test('secretary mode B1: live voice question survives orch UserPromptSubmit, Sto
       send: async req => {
         typedSends.push(req.text);
         req.onProgress?.({ phase: 'sending' });
+        notifyTypedSent();
         return { status: 'sent' };
       },
       close: () => {},
     },
+  });
+  let notifyQuestionWaitRegistered = null;
+  const questionWaitRegistered = new Promise(resolve => { notifyQuestionWaitRegistered = resolve; });
+  server.prependListener('request', (req, res) => {
+    const pathname = new URL(req.url, 'http://localhost').pathname;
+    if (/^\/internal\/question\/q-[a-f0-9-]{36}\/wait$/.test(pathname) && notifyQuestionWaitRegistered) {
+      const origOnce = res.once.bind(res);
+      res.once = (event, listener) => {
+        const out = origOnce(event, listener);
+        if (event === 'close' && notifyQuestionWaitRegistered) {
+          const notify = notifyQuestionWaitRegistered;
+          notifyQuestionWaitRegistered = null;
+          notify();
+        }
+        return out;
+      };
+    }
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   t.after(async () => {
@@ -1473,7 +1567,8 @@ test('secretary mode B1: live voice question survives orch UserPromptSubmit, Sto
     method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json' },
     body: JSON.stringify({ sdp: 'v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=fingerprint:sha-256 00\r\n' }),
   })).status, 201);
-  await new Promise(resolve => setTimeout(resolve, 20));
+  await sessionStarted;
+  await new Promise(setImmediate);
   assert.equal((await rawRequest(`${origin}/internal/hook/ack`, {
     method: 'POST', headers: hAuth,
     body: JSON.stringify({ ...secIdentity, hookEvent: 'UserPromptSubmit', id: 'v-q-1' }),
@@ -1491,7 +1586,8 @@ test('secretary mode B1: live voice question survives orch UserPromptSubmit, Sto
   const waitPromise = rawRequest(`${origin}/internal/question/${qid}/wait`, {
     method: 'POST', headers: hAuth, body: JSON.stringify(qBase),
   }).then(res => { waitSettled = res; return res; });
-  await new Promise(resolve => setTimeout(resolve, 20));
+  await questionWaitRegistered;
+  await new Promise(setImmediate);
   assert.equal(waitSettled, null);
 
   assert.equal((await rawRequest(`${origin}/internal/hook/state`, {
@@ -1504,7 +1600,8 @@ test('secretary mode B1: live voice question survives orch UserPromptSubmit, Sto
     method: 'POST', headers: fetchMetaHeaders(origin),
     body: JSON.stringify({ text: 'Concurrent typed msg', clientNonce: randomUUID() }),
   })).status, 202);
-  await new Promise(resolve => setTimeout(resolve, 40));
+  await typedSent;
+  await new Promise(setImmediate);
   assert.equal(typedSends.length, 1);
   assert.equal(waitSettled, null, 'orch activity must not cancel the secretary voice question');
 
@@ -1533,6 +1630,25 @@ test('secretary mode: StopFailure prefers orch acked typed entry over unacked se
   }) + '\n', { mode: 0o600 });
 
   const typedSends = [];
+  const sendBus = new EventEmitter();
+  const waitForTypedSends = count => {
+    if (typedSends.length >= count) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      const check = () => {
+        if (typedSends.length >= count) {
+          clearTimeout(timer);
+          sendBus.off('sent', check);
+          resolve();
+        }
+      };
+      const timer = setTimeout(() => {
+        sendBus.off('sent', check);
+        reject(new Error(`Timed out waiting for ${count} typed sends`));
+      }, 5000);
+      timer.unref?.();
+      sendBus.on('sent', check);
+    });
+  };
   const readTargetImpl = async ({ terminal }) => {
     if (terminal === 'secretary') return { state: 'live', address: secAddr, status: { app: 'claude-code', state: 'idle' } };
     if (terminal === 'orch') return { state: 'live', address: orchAddr, status: { app: 'claude-code', state: 'idle' } };
@@ -1553,6 +1669,7 @@ test('secretary mode: StopFailure prefers orch acked typed entry over unacked se
       send: async req => {
         typedSends.push(req.text);
         req.onProgress?.({ phase: 'sending' });
+        sendBus.emit('sent');
         return { status: 'sent' };
       },
       close: () => {},
@@ -1579,7 +1696,7 @@ test('secretary mode: StopFailure prefers orch acked typed entry over unacked se
     body: JSON.stringify({ text: 'Will hit StopFailure', clientNonce: randomUUID() }),
   });
   const t1 = res1.body.id;
-  await new Promise(resolve => setTimeout(resolve, 25));
+  await waitForTypedSends(1);
   assert.equal((await rawRequest(`${origin}/internal/hook/ack`, {
     method: 'POST', headers: hAuth,
     body: JSON.stringify({ ...orchIdentity, hookEvent: 'UserPromptSubmit', id: t1, promptId: 'p-fail-1' }),
@@ -1610,7 +1727,7 @@ test('secretary mode: StopFailure prefers orch acked typed entry over unacked se
     body: JSON.stringify({ text: 'Queued behind interrupted', clientNonce: randomUUID() }),
   });
   const t2 = res2.body.id, t3 = res3.body.id;
-  await new Promise(resolve => setTimeout(resolve, 25));
+  await waitForTypedSends(2);
   assert.equal((await rawRequest(`${origin}/internal/hook/ack`, {
     method: 'POST', headers: hAuth,
     body: JSON.stringify({ ...orchIdentity, hookEvent: 'UserPromptSubmit', id: t2, promptId: 'p-int-1' }),
@@ -1621,7 +1738,7 @@ test('secretary mode: StopFailure prefers orch acked typed entry over unacked se
     method: 'POST', headers: hAuth,
     body: JSON.stringify({ ...orchIdentity, hookEvent: 'UserPromptSubmit', promptId: 'p-int-2' }),
   })).status, 200);
-  await new Promise(resolve => setTimeout(resolve, 30));
+  await waitForTypedSends(3);
   assert.equal(readInbox(stateDir).get(t2).state, 'withdrawn');
   assert.equal(readInbox(stateDir).get(t2).reason, 'interrupted');
   assert.equal(readInbox(stateDir).get(t3).state, 'delivered');
