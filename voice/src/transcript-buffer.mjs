@@ -1,6 +1,6 @@
 import { DEFAULT_SETTINGS } from './settings-schema.ts';
 import { answerTokens } from './answer-tokens.ts';
-import { isPureCanvasCommand } from './canvas-context.ts';
+import { canonicalCanvasCommand } from './canvas-context.ts';
 
 export const DEFAULT_FUTURE_MARGIN_MS = 120_000;
 
@@ -109,9 +109,11 @@ export class TranscriptBuffer {
       && (Number.isFinite(afterMs) || segment.startMs >= offsetMs - lookbackMs);
     const candidates = turns.filter(turn => turn.role === 'user' && turn.segments.some(isNew));
     const echoed = new Set();
+    const canonicalCommands = new Map();
     if (this.canvasTainted) {
       for (const turn of candidates) {
-        if (isPureCanvasCommand(turn.text)) continue;
+        const command = canonicalCanvasCommand(turn.text);
+        if (command !== null) { canonicalCommands.set(turn, command); continue; }
         const narration = segments.filter(out => out.source === 'narration' && turn.segments.some(input =>
           input.endMs >= out.startMs - 200 && input.startMs <= out.endMs + 3000));
         const tokens = answerTokens(turn.text), outputTokens = new Set(answerTokens(segmentText(narration)));
@@ -123,7 +125,11 @@ export class TranscriptBuffer {
     const firstUser = userTurns[0];
     const selectedUserTurns = new Set(userTurns);
     const dialogue = !firstUser ? [] : turns.flatMap(turn => {
-      if (turn.role === 'user') return selectedUserTurns.has(turn) ? [turn] : [];
+      if (turn.role === 'user') {
+        if (!selectedUserTurns.has(turn)) return [];
+        const command = canonicalCommands.get(turn);
+        return [command !== undefined ? { ...turn, text: command } : turn];
+      }
       if (this.canvasTainted) return [];
       const selected = turn.segments.filter(segment => isNew(segment)
         && (segment.startMs > firstUser.startMs || (segment.startMs === firstUser.startMs && segment.seq > firstUser.seq)));
@@ -133,8 +139,9 @@ export class TranscriptBuffer {
     const promptTurns = dialogue.map(turn => ({ role: turn.role, text: turn.text }));
     // Classification uses only new speech; rewound context must not conceal a
     // withdrawal or turn filler into a repeated request.
-    const newUserTexts = userTurns.map(turn => segmentText(turn.segments.filter(isNew)));
-    const latestUserText = userTurns.at(-1)?.text ?? '';
+    const newUserTexts = userTurns.map(turn => canonicalCommands.get(turn) ?? segmentText(turn.segments.filter(isNew)));
+    const latestUserTurn = userTurns.at(-1);
+    const latestUserText = latestUserTurn ? (canonicalCommands.get(latestUserTurn) ?? latestUserTurn.text) : '';
     return {
       empty: !newUserTexts.at(-1)?.trim(),
       latestUserText,
@@ -146,7 +153,7 @@ export class TranscriptBuffer {
       ...(this.canvasTainted ? { echoOnly: echoed.size > 0 && !newUserTexts.at(-1)?.trim(),
         echoDroppedSeqs: [...echoed].flatMap(turn => turn.segments.map(segment => segment.seq)),
         echoEndMs: echoed.size ? Math.max(...[...echoed].map(turn => turn.endMs)) : null } : {}),
-      ...(includeUserTurns ? { userTexts: userTurns.map(turn => turn.text), newUserTexts, promptTurns } : {}),
+      ...(includeUserTurns ? { userTexts: userTurns.map(turn => canonicalCommands.get(turn) ?? turn.text), newUserTexts, promptTurns } : {}),
     };
   }
 }

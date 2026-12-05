@@ -8,7 +8,7 @@ import { TranscriptBuffer } from '../src/transcript-buffer.mjs';
 import { VoiceInbox, readInbox } from '../src/inbox.mjs';
 import { reminder } from '../hooks/hook-client.mjs';
 import { answerTokens, normalizedWords } from '../src/answer-tokens.ts';
-import { canvasContextMetadata, isPureCanvasCommand, type CanvasContextMetadata } from '../src/canvas-context.ts';
+import { canonicalCanvasCommand, canvasContextMetadata, isPureCanvasCommand, type CanvasContextMetadata } from '../src/canvas-context.ts';
 
 type ListeningMode = 'ptt' | 'latched' | 'hands_free';
 
@@ -160,20 +160,37 @@ for (const mode of ['ptt', 'latched', 'hands_free'] as const) {
     assert.ok(!f.events.some(event => /didn't catch|transcript isn't/.test(event.content ?? '')));
   });
 
-  for (const command of [
-    'next', 'next page', 'next slide', 'Okay, next page.', 'Ok, page 4, please.',
-    'back', 'previous', 'previous page', 'go back', 'back a page', 'Um, go back.',
-    'page 4', 'page twenty',
-    'first', 'first page', 'beginning',
-    'last', 'last page', 'end',
-    'close canvas', 'close the canvas', 'close walkthrough', 'So, close canvas.',
-  ]) {
-    test(`${mode}: pure ${JSON.stringify(command)} survives narration overlap`, () => {
+  for (const [command, expected] of [
+    ['next', 'next'],
+    ['next page', 'next page'],
+    ['next slide', 'next slide'],
+    ['Okay, next page.', 'next page'],
+    ['Ok, page 4, please.', 'page 4'],
+    ['back', 'back'],
+    ['previous', 'previous'],
+    ['previous page', 'previous page'],
+    ['go back', 'go back'],
+    ['back a page', 'back a page'],
+    ['Um, go back.', 'go back'],
+    ['page 4', 'page 4'],
+    ['page twenty', 'page twenty'],
+    ['first', 'first'],
+    ['first page', 'first page'],
+    ['beginning', 'beginning'],
+    ['last', 'last'],
+    ['last page', 'last page'],
+    ['end', 'end'],
+    ['close canvas', 'close canvas'],
+    ['close the canvas', 'close the canvas'],
+    ['close walkthrough', 'close walkthrough'],
+    ['So, close canvas.', 'close canvas'],
+  ] as const) {
+    test(`${mode}: pure ${JSON.stringify(command)} survives narration overlap as canonical ${JSON.stringify(expected)}`, () => {
       const f = fixture(mode);
       f.bridge.onCanvasState({ activeCanvasId: 'safe-id', page: 1 }, { pages: [{ title: 'alerts' }] });
       f.narrate('Okay, the next slide and next page cover retries; go back a page or previous page to the first beginning or last end; page 4 and page twenty show alerts; so close the canvas walkthrough please.');
       f.open(); f.input(command); if (mode === 'ptt') f.mute(); f.delegate();
-      assert.equal(f.stored[0].transcript, `User: ${command}`);
+      assert.equal(f.stored[0].transcript, `User: ${expected}`);
       assert.equal(f.bridge.echoCaption, null);
     });
   }
@@ -343,8 +360,23 @@ test('command exemption is fixed-only, strips leading fillers, and excludes titl
   ]) {
     assert.equal(isPureCanvasCommand(text), true, text);
   }
+  assert.equal(canonicalCanvasCommand('Okay, next page, please!'), 'next page');
+  assert.equal(canonicalCanvasCommand('Ok, go to page 4, thanks.'), 'go to page 4');
+  assert.equal(canonicalCanvasCommand('Okay, yes.'), null);
   assert.equal(isPureCanvasCommand('okay '.repeat(13) + 'next'), false);
   assert.equal(normalizedWords('Hello, World!'), 'hello world');
+});
+
+test('exempted command forwards only the bare canonical command without leading filler or politeness words', () => {
+  const f = fixture('latched');
+  f.narrate('Okay, next page covers retries.', 1000, 1500);
+  f.open();
+  f.input('Okay, next page, please.', 2000, 2100);
+  f.delegate(2100);
+  assert.equal(f.stored[0].transcript, 'User: next page');
+  assert.equal(f.sent[0].text, `[voice:${f.stored[0].id}] User: next page`);
+  assert.ok(!/okay|please/i.test(f.stored[0].transcript));
+  assert.equal(f.bridge.echoCaption, null);
 });
 
 test('turn filtering never forwards an actionable suffix after an echoed prefix', () => {
