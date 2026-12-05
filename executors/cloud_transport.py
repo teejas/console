@@ -61,8 +61,12 @@ class CloudTransport(ExecutorTransport):
         in_git_tree = any((parent / '.git').exists() or (parent / '.git').is_symlink() for parent in (out, *out.parents))
         if in_git_tree or out.is_relative_to(self.repos) or self.script.is_relative_to(self.repos):
             raise ExecutorError('CLOUD_UNSAFE_CWD')
+        labels = {'role': 'executor', 'task': task.run_id, **task.labels,
+                  'exec.run_id': task.run_id, 'exec.transport': 'cloud', 'exec.target': 'cloud',
+                  'executor': 'cloud', 'repo': task.repo, 'branch': task.branch}
         try:
-            self.store.update(task.run_id, 'starting', expected='queued', repo_path=str(repo), out=str(out))
+            self.store.update(task.run_id, 'starting', expected='queued', repo_path=str(repo),
+                              out=str(out), labels=labels)
         except ExecutorError as error:
             if error.code == 'STATE_CONFLICT': return self.handle(task.run_id)
             raise
@@ -80,9 +84,11 @@ class CloudTransport(ExecutorTransport):
             git.run('fetch', 'origin', task.base_sha); git.run('cat-file', '-e', task.base_sha + '^{commit}')
             if self.store.read(task.run_id)['cancel_requested']:
                 self.store.update(task.run_id, 'cancelled'); return self.handle(task.run_id)
-            args = ['run', '--bg', '--json', '--cwd', str(out), '--outlive-parent', '--no-notify']
-            for key, value in {'role': 'executor', 'executor': 'cloud', 'task': task.run_id,
-                               'repo': task.repo, 'branch': task.branch}.items():
+            # Keep the default parent and exit notification; the viewer emits only
+            # the allowlisted JSON projection from cloud_invoke.
+            args = ['run', '--bg', '--json', '--cwd', str(out),
+                    '--name', 'exec-' + task.run_id[:8], '--outlive-parent']
+            for key, value in labels.items():
                 args += ['--label', f'{key}={value}']
             launched = json.loads(self.hc(*args, '--', *self.uv_argv(out), '--task', str(out / 'task.json')).stdout)
             address = self.address(launched['address'])
@@ -111,7 +117,10 @@ class CloudTransport(ExecutorTransport):
         self.require_config(); state = self.store.read(handle.run_id)
         if state['state'] in TERMINAL or state['state'] == 'queued': return RunState(state['state'])
         try:
-            rows = json.loads(self.hc('ls', '--all', '--json', '--label', f'task={handle.run_id}').stdout)['terminals']
+            # Legacy cloud state predates exec.run_id; caller task labels can now
+            # contain human-readable metadata, just as in HcTransport.
+            key = 'exec.run_id' if state.get('labels', {}).get('exec.run_id') == handle.run_id else 'task'
+            rows = json.loads(self.hc('ls', '--all', '--json', '--label', f'{key}={handle.run_id}').stdout)['terminals']
             rows = [row for row in rows if '/' not in row.get('address', '') and row.get('address')]
             if len(rows) != 1: raise ExecutorError('AMBIGUOUS_TERMINAL')
             row = rows[0]; address = self.address(row['address'])
@@ -198,6 +207,8 @@ class CloudTransport(ExecutorTransport):
             raise ExecutorError('PATCH_HASH_MISMATCH')
         summary = summary_reader(report, result)
         review = self.quarantine_factory(state['repo_path']).apply(result, patch) if result.status == 'succeeded' else None
+        if review:
+            summary.update(files_changed=list(review.changed_paths), diff_stat=review.diff_stat)
         atomic_json(out / 'summary.json', summary)
         target = self.handoff / handle.run_id; target.mkdir(parents=True, exist_ok=True, mode=0o700)
         private_write(target / 'report.md', (json.dumps(summary) + '\n').encode())
@@ -208,7 +219,9 @@ class CloudTransport(ExecutorTransport):
     def cleanup(self, handle, *, dismiss_failed=False):
         self.require_config(); state = self.store.read(handle.run_id)
         if state['state'] not in TERMINAL: raise ExecutorError('RUN_NOT_FINISHED')
-        if state['state'] != 'succeeded' or not state.get('collected'): raise ExecutorError('KEEP_FAILED_WORKTREE')
+        if ((state['state'] != 'succeeded' and not dismiss_failed)
+                or (state['state'] == 'succeeded' and not state.get('collected'))):
+            raise ExecutorError('KEEP_FAILED_WORKTREE')
         if state.get('cleaned'): return
         if state['terminal']: self.hc('rm', self.address(state['terminal']))
         # Keep the quarantine for the operator walkthrough; only remove it explicitly

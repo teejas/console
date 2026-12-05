@@ -235,7 +235,11 @@ class FakeLocal:
             if argv[1] == 'run':
                 if self.drop: raise subprocess.TimeoutExpired('hc', 1)
                 return completed(argv, stdout=b'{"address":"t7"}')
-            if argv[1] == 'ls': return completed(argv, stdout=json.dumps({'terminals': self.rows}).encode())
+            if argv[1] == 'ls':
+                key, value = argv[argv.index('--label') + 1].split('=', 1)
+                rows = [row for row in self.rows if not isinstance(row.get('labels'), dict)
+                        or row['labels'].get(key) == value]
+                return completed(argv, stdout=json.dumps({'terminals': rows}).encode())
             if argv[1] == 'read': return completed(argv, stdout=self.snapshot)
         return completed(argv)
 
@@ -244,7 +248,9 @@ class TransportTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup); self.root = Path(self.tmp.name)
         self.command = FakeLocal(); self.stop = Mock(); self.quarantine = Mock()
-        self.quarantine.return_value.apply.return_value = SimpleNamespace(worktree=self.root / 'quarantine', head_sha='b' * 40)
+        self.quarantine.return_value.apply.return_value = SimpleNamespace(
+            worktree=self.root / 'quarantine', head_sha='b' * 40,
+            changed_paths=('src/app.py', 'old.txt'), diff_stat='src/app.py | 2 +-')
         self.transport = CloudTransport(CONFIG, state_root=self.root / 'runs', repo_root=self.root / 'repos',
             handoff_root=self.root / 'handoff', command=self.command, stop=self.stop, quarantine_factory=self.quarantine)
 
@@ -263,6 +269,39 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(argv[argv.index('--cwd') + 1], str(out)); self.assertNotIn('--on', argv)
         self.assertIn('executor=cloud', argv); self.assertIn('task=' + self.task.run_id, argv)
         self.assertTrue(any(argv[0] == 'git' and 'clone' in argv and 'core.hooksPath=/dev/null' in argv for argv, _ in self.command.calls))
+
+    def test_launch_keeps_default_parent_and_exit_notifications(self):
+        self.transport.start(spec())
+        argv = next(argv for argv, _ in self.command.calls if argv[:2] == ['hc', 'run'])
+        self.assertNotIn('--no-notify', argv)
+        self.assertNotIn('--parent', argv)
+        self.assertIn('--outlive-parent', argv)
+
+    def test_launch_names_and_persists_labels_with_authoritative_cloud_identity(self):
+        task = spec(labels={'role': 'implementation', 'task': 'review fixture', 'custom': 'value'})
+        expected = {**dict(task.labels), 'exec.run_id': task.run_id, 'exec.transport': 'cloud',
+                    'exec.target': 'cloud', 'executor': 'cloud', 'repo': task.repo, 'branch': task.branch}
+        current = self.transport.command
+        def observe(argv, **kwargs):
+            if argv[:2] == ['hc', 'run']:
+                self.assertEqual(self.transport.store.read(task.run_id).get('labels'), expected)
+            return current(argv, **kwargs)
+        self.transport.command = observe
+        handle = self.transport.start(task)
+        argv = next(argv for argv, _ in self.command.calls if argv[:2] == ['hc', 'run'])
+        self.assertEqual(argv[argv.index('--name') + 1], 'exec-' + task.run_id[:8])
+        labels = dict(argv[i + 1].split('=', 1) for i, arg in enumerate(argv) if arg == '--label')
+        self.assertEqual(labels, expected)
+        self.command.rows = [{'address': 't7', 'state': 'live', 'labels': labels}]
+        self.assertEqual(self.transport.status(handle), RunState.RUNNING)
+        self.assertIn('exec.run_id=' + task.run_id, self.command.calls[-1][0])
+
+    def test_legacy_state_still_reconciles_by_task_label(self):
+        task = spec(); handle = self.transport.start(task)
+        self.transport.store.update(task.run_id, labels={})
+        self.command.rows = [{'address': 't7', 'state': 'live', 'labels': {'task': task.run_id}}]
+        self.assertEqual(self.transport.status(handle), RunState.RUNNING)
+        self.assertIn('task=' + task.run_id, self.command.calls[-1][0])
 
     def test_cap_and_public_repo_and_model_are_enforced_before_launch(self):
         for value in (spec(timeout_s=3301), spec(model='claude-opus-5-5'), spec(repo='blocked-owner/private-repo'), spec(repo='foreign/poc')):
@@ -325,7 +364,13 @@ class TransportTests(unittest.TestCase):
         self.quarantine.assert_called_once_with(state['repo_path']); self.quarantine.return_value.apply.assert_called_once_with(value, b'test patch\n')
         summary = json.loads((self.root / 'handoff' / task.run_id / 'report.md').read_text())
         self.assertEqual(summary['tests_run'], 'not_verified'); self.assertNotIn('Raw report', json.dumps(summary))
+        review = self.quarantine.return_value.apply.return_value
+        self.assertEqual(summary['files_changed'], list(review.changed_paths))
+        self.assertEqual(summary['diff_stat'], review.diff_stat)
+        self.assertEqual(json.loads((out / 'summary.json').read_text()), summary)
         self.assertTrue(self.transport.store.read(task.run_id)['collected'])
+        self.assertEqual(self.transport.collect(handle), value)
+        self.quarantine.return_value.apply.assert_called_once()
 
     def test_collect_rejects_corrupt_hash_and_oversized_patch_before_quarantine(self):
         task = spec(); handle = self.transport.start(task); state = self.transport.store.read(task.run_id); out = Path(state['out'])
@@ -342,6 +387,37 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(self.transport.collect(handle), value); self.quarantine.assert_not_called()
         summary = json.loads((self.root / 'handoff' / task.run_id / 'report.md').read_text())
         self.assertEqual(summary['blockers'], ['WORKER_NOT_SUCCEEDED'])
+        self.assertEqual(summary['files_changed'], [])
+        self.assertNotIn('diff_stat', summary)
+
+    def test_cleanup_failed_runs_requires_explicit_dismissal_and_is_idempotent(self):
+        for status in ('failed', 'timed_out', 'cancelled', 'rate_limited'):
+            for collected in (False, True):
+                with self.subTest(status=status, collected=collected):
+                    task = spec(); handle = self.transport.start(task)
+                    self.transport.store.update(task.run_id, status, collected=collected)
+                    before = sum(argv[:2] == ['hc', 'rm'] for argv, _ in self.command.calls)
+                    with self.assertRaisesRegex(ExecutorError, 'KEEP_FAILED_WORKTREE'):
+                        self.transport.cleanup(handle)
+                    self.assertEqual(sum(argv[:2] == ['hc', 'rm'] for argv, _ in self.command.calls), before)
+                    self.transport.cleanup(handle, dismiss_failed=True)
+                    self.assertTrue(self.transport.store.read(task.run_id)['cleaned'])
+                    self.transport.cleanup(handle, dismiss_failed=True)
+                    self.assertEqual(sum(argv[:2] == ['hc', 'rm'] for argv, _ in self.command.calls), before + 1)
+                    self.assertTrue((self.root / 'runs' / task.run_id / 'task.json').exists())
+        self.quarantine.assert_not_called()
+
+    def test_cleanup_still_requires_terminal_state_and_successful_collection(self):
+        for dismiss in (False, True):
+            task = spec(); handle = self.transport.start(task)
+            with self.assertRaisesRegex(ExecutorError, 'RUN_NOT_FINISHED'):
+                self.transport.cleanup(handle, dismiss_failed=dismiss)
+            self.transport.store.update(task.run_id, 'succeeded')
+            with self.assertRaisesRegex(ExecutorError, 'KEEP_FAILED_WORKTREE'):
+                self.transport.cleanup(handle, dismiss_failed=dismiss)
+            self.transport.store.update(task.run_id, collected=True)
+            self.transport.cleanup(handle, dismiss_failed=dismiss)
+            self.assertTrue(self.transport.store.read(task.run_id)['cleaned'])
 
     def test_local_timeout_marker_preserves_timed_out_state_without_worker_artifacts(self):
         task = spec(); handle = self.transport.start(task); state = self.transport.store.read(task.run_id)

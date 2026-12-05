@@ -49,6 +49,8 @@ class ApplyReview:
     worktree: Path
     head_sha: str
     warnings: tuple[str, ...]
+    changed_paths: tuple[str, ...]
+    diff_stat: str
 
 
 class QuarantineApply:
@@ -116,7 +118,8 @@ class QuarantineApply:
             if scan.returncode:
                 raise ExecutorError('SECRET_SCAN_FAILED')
             head = git.run('rev-parse', 'HEAD').stdout.decode().strip()
-            return ApplyReview(worktree, head, tuple(warnings))
+            diff_stat = git.run('diff', '--stat', result.base_sha, head).stdout.decode('utf-8', 'replace').strip()
+            return ApplyReview(worktree, head, tuple(warnings), tuple(paths), diff_stat)
         except BaseException:
             if created:
                 Git(worktree, self.command).run('am', '--abort', check=False)

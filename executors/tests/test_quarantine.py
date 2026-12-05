@@ -21,6 +21,7 @@ class FakeQuarantine:
     def __init__(self):
         self.calls = []; self.changed = ['src/app.py']; self.current = {'src/app.py': '100644'}
         self.before = dict(self.current); self.scan_code = 0; self.fail_am = False
+        self.diff_stat = b' src/app.py | 1 +\n 1 file changed, 1 insertion(+)\n'
         self.before_package = b'{"scripts":{}}'; self.after_package = b'{"scripts":{"postinstall":"fake-script"}}'
 
     def __call__(self, argv, **kwargs):
@@ -29,7 +30,9 @@ class FakeQuarantine:
         assert argv[0] == 'git'
         assert 'core.hooksPath=/dev/null' in argv and 'core.fsmonitor=' in argv
         args = argv[argv.index('-C') + 2:]
-        if args[0] == 'diff': return completed(argv, stdout=b''.join(b'M\0' + value.encode() + b'\0' for value in self.changed))
+        if args[0] == 'diff':
+            return completed(argv, stdout=self.diff_stat if '--stat' in args else
+                             b''.join(b'M\0' + value.encode() + b'\0' for value in self.changed))
         if args[0] == 'ls-tree': return completed(argv, stdout=tree(self.current if args[-1] == 'HEAD' else self.before))
         if args[0] == 'show': return completed(argv, stdout=self.after_package if args[-1].startswith('HEAD:') else self.before_package)
         if args[0] == 'rev-parse': return completed(argv, stdout=(HEAD + '\n').encode())
@@ -53,6 +56,13 @@ class QuarantineTests(unittest.TestCase):
         for flag in ('--no-verification', '--no-update', '--fail', '--since-commit'): self.assertIn(flag, scan)
         self.assertEqual(review.head_sha, HEAD); self.apply.cleanup(review)
         self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_review_exposes_verified_changed_paths_and_git_diff_stat(self):
+        review = self.apply.apply(self.result, self.patch)
+        self.assertEqual(review.changed_paths, tuple(self.fake.changed))
+        self.assertEqual(review.diff_stat, self.fake.diff_stat.decode().strip())
+        stat = next(argv for argv, _ in self.fake.calls if 'diff' in argv and '--stat' in argv)
+        self.assertEqual(stat[-2:], [self.result.base_sha, HEAD])
 
     def test_deny_list_is_case_insensitive_and_applies_only_to_changed_paths(self):
         for value in ['.Husky/pre-commit', '.envrc', '.mise.toml', 'mise.toml', '.mise/config.toml', '.config/mise/config.toml', 'nested/.CONFIG/Mise.local.toml', '.git/config', '.gitmodules', '.gitattributes', '.CLAUDE/settings.json', 'nested/.codex/config.toml']:
