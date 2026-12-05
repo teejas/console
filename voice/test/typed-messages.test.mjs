@@ -22,6 +22,7 @@ import { injectVoiceInbox } from '../hooks/inject-voice-inbox.mjs';
 import { stopVoiceReply } from '../hooks/stop-voice-reply.mjs';
 import { initCa, issueLeaf } from '../scripts/tailnet-tls.mjs';
 import { DEFAULT_SETTINGS, SETTINGS_RANGES } from '../src/settings-schema.ts';
+import { questionsHash } from '../src/question-session.ts';
 
 const fakeKey = 'fake-typed-api-key';
 const fakeToken = 'fake-typed-hook-token';
@@ -1283,4 +1284,243 @@ test('secretary mode: typed requests deliver to orch via dedicated InboxDelivery
   const secClaim = await hook('claim', { ...secIdentity, hookEvent: 'PostToolUse' });
   assert.equal(secClaim.status, 200);
   assert.equal(secClaim.body.entry, null);
+});
+
+
+test('secretary mode B1: live voice question survives orch UserPromptSubmit, Stop, and typed hc-send', async t => {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'voice-typed-sec-q-'));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  writeFileSync(path.join(stateDir, 'hook-token'), fakeToken, { mode: 0o600 });
+  writeFileSync(path.join(stateDir, 'settings.json'), JSON.stringify({ voiceAnswersEnabled: true }), { mode: 0o600 });
+
+  const secAddr = 'term-secretary', orchAddr = 'term-orch';
+  const secIdentity = { terminalId: secAddr, sessionId: 'sec-session-q', interactivePid: 6001 };
+  const orchIdentity = { terminalId: orchAddr, sessionId: 'orch-session-q', interactivePid: 6002 };
+  const nowMs = Date.now();
+
+  writeFileSync(path.join(stateDir, 'inbox.jsonl'), [
+    JSON.stringify({
+      op: 'create', id: 't-earlier', kind: 'typed', seq: 1, sessionId: null,
+      createdAtMs: nowMs - 60_000, state: 'answered', targetName: 'orch', updates: [],
+      transcript: 'Earlier typed msg', replyText: 'Done', spokenText: null, replySpoken: false, replyState: 'text_only',
+    }),
+    JSON.stringify({
+      op: 'create', id: 'v-q-1', kind: 'voice', seq: 2, sessionId: 'live_q1',
+      createdAtMs: nowMs, deliveredAtMs: nowMs, state: 'delivered', targetName: 'secretary', updates: [],
+      transcript: 'Ask me which option', replyText: null, spokenText: null, replySpoken: false, replyState: null,
+    }),
+  ].join('\n') + '\n', { mode: 0o600 });
+
+  class FakeWebSocket extends EventTarget {
+    constructor() {
+      super();
+      this.readyState = 1;
+      queueMicrotask(() => {
+        this.dispatchEvent(new Event('open'));
+        this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ type: 'session.started' }) }));
+      });
+    }
+    send(data) {
+      const parsed = JSON.parse(data);
+      if (parsed.type === 'session.close') {
+        queueMicrotask(() => this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ type: 'session.closed', reason: 'close_requested', usage: { seconds: 1 } }) })));
+      }
+    }
+    close() { this.readyState = 3; }
+  }
+
+  const readTargetImpl = async ({ terminal }) => {
+    if (terminal === 'secretary') return { state: 'live', address: secAddr, status: { app: 'claude-code', state: 'idle' } };
+    if (terminal === 'orch') return { state: 'live', address: orchAddr, status: { app: 'claude-code', state: 'idle' } };
+    return null;
+  };
+  const typedSends = [];
+  const config = loadConfig({
+    PORT: '0', VOICE_MODE: 'client', VOICE_STATE_DIR: stateDir,
+    VOICE_SETTINGS_PATH: path.join(stateDir, 'settings.json'),
+    VOICE_ORCH_TERMINAL: 'secretary',
+  });
+  const server = createAppServer({
+    config, apiKey: fakeKey, hookToken: fakeToken, closeTimeoutMs: 50, log: () => {},
+    WebSocketImpl: FakeWebSocket,
+    fetchImpl: async () => new Response(JSON.stringify({
+      session: { id: 'live_q1' },
+      transport: { type: 'webrtc', sdp: 'v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n' },
+    }), { status: 201, headers: { 'Content-Type': 'application/json' } }),
+    readManagedTerminalsImpl: async () => [],
+    readTargetImpl,
+    transport: { send: async () => ({ status: 'busy' }), close: () => {} },
+    typedTransport: {
+      send: async req => {
+        typedSends.push(req.text);
+        req.onProgress?.({ phase: 'sending' });
+        return { status: 'sent' };
+      },
+      close: () => {},
+    },
+  });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  t.after(async () => {
+    await server.shutdown();
+    await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
+  });
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const hAuth = { Authorization: `Bearer ${fakeToken}`, 'Content-Type': 'application/json' };
+
+  assert.equal((await rawRequest(`${origin}/api/session`, {
+    method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sdp: 'v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=fingerprint:sha-256 00\r\n' }),
+  })).status, 201);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal((await rawRequest(`${origin}/internal/hook/ack`, {
+    method: 'POST', headers: hAuth,
+    body: JSON.stringify({ ...secIdentity, hookEvent: 'UserPromptSubmit', id: 'v-q-1' }),
+  })).status, 200);
+
+  const questions = [{ header: 'Ship', question: 'Proceed?', multiSelect: false, options: [{ label: 'Yes', description: 'Go' }, { label: 'No', description: 'Stop' }] }];
+  const qBase = { ...secIdentity, hookEvent: 'PreToolUse', toolName: 'AskUserQuestion', toolUseId: 'tu-q-1', questionsHash: questionsHash(questions) };
+  const openQ = await rawRequest(`${origin}/internal/question`, {
+    method: 'POST', headers: hAuth, body: JSON.stringify({ ...qBase, questions }),
+  });
+  assert.equal(openQ.status, 200);
+  const qid = openQ.body.qid;
+
+  let waitSettled = null;
+  const waitPromise = rawRequest(`${origin}/internal/question/${qid}/wait`, {
+    method: 'POST', headers: hAuth, body: JSON.stringify(qBase),
+  }).then(res => { waitSettled = res; return res; });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(waitSettled, null);
+
+  assert.equal((await rawRequest(`${origin}/internal/hook/state`, {
+    method: 'POST', headers: hAuth, body: JSON.stringify({ ...orchIdentity, hookEvent: 'UserPromptSubmit' }),
+  })).status, 200);
+  assert.equal((await rawRequest(`${origin}/internal/hook/state`, {
+    method: 'POST', headers: hAuth, body: JSON.stringify({ ...orchIdentity, hookEvent: 'Stop' }),
+  })).status, 200);
+  assert.equal((await rawRequest(`${origin}/api/orch/message`, {
+    method: 'POST', headers: fetchMetaHeaders(origin),
+    body: JSON.stringify({ text: 'Concurrent typed msg', clientNonce: randomUUID() }),
+  })).status, 202);
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(typedSends.length, 1);
+  assert.equal(waitSettled, null, 'orch activity must not cancel the secretary voice question');
+
+  assert.equal((await rawRequest(`${origin}/internal/hook/state`, {
+    method: 'POST', headers: hAuth, body: JSON.stringify({ ...secIdentity, hookEvent: 'Stop' }),
+  })).status, 200);
+  const finalWait = await waitPromise;
+  assert.equal(finalWait.status, 409);
+  assert.equal(finalWait.body.error, 'Stale question');
+});
+
+test('secretary mode: StopFailure prefers orch acked typed entry over unacked secretary voice entry, and orch interrupted withdrawal isolates secretary', async t => {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'voice-typed-sec-edge-'));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  writeFileSync(path.join(stateDir, 'hook-token'), fakeToken, { mode: 0o600 });
+
+  const secAddr = 'term-secretary', orchAddr = 'term-orch';
+  const secIdentity = { terminalId: secAddr, sessionId: 'sec-sess-2', interactivePid: 7001 };
+  const orchIdentity = { terminalId: orchAddr, sessionId: 'orch-sess-2', interactivePid: 7002 };
+  const nowMs = Date.now();
+
+  writeFileSync(path.join(stateDir, 'inbox.jsonl'), JSON.stringify({
+    op: 'create', id: 'v-sec-deliv', kind: 'voice', seq: 1, sessionId: 'voice-call-2',
+    createdAtMs: nowMs, deliveredAtMs: nowMs, deliveryMethod: 'hc-send', state: 'delivered', targetName: 'secretary', updates: [],
+    transcript: 'Unacked secretary voice', replyText: null, spokenText: null, replySpoken: false, replyState: null,
+  }) + '\n', { mode: 0o600 });
+
+  const typedSends = [];
+  const readTargetImpl = async ({ terminal }) => {
+    if (terminal === 'secretary') return { state: 'live', address: secAddr, status: { app: 'claude-code', state: 'idle' } };
+    if (terminal === 'orch') return { state: 'live', address: orchAddr, status: { app: 'claude-code', state: 'idle' } };
+    return null;
+  };
+  const config = loadConfig({
+    PORT: '0', VOICE_MODE: 'client', VOICE_STATE_DIR: stateDir,
+    VOICE_SETTINGS_PATH: path.join(stateDir, 'settings.json'),
+    VOICE_ORCH_TERMINAL: 'secretary',
+  });
+  const server = createAppServer({
+    config, apiKey: fakeKey, hookToken: fakeToken, now: () => nowMs, log: () => {},
+    readManagedTerminalsImpl: async () => [],
+    readTargetImpl,
+    transport: { send: async () => ({ status: 'busy' }), close: () => {} },
+    typedTransport: {
+      send: async req => {
+        typedSends.push(req.text);
+        req.onProgress?.({ phase: 'sending' });
+        return { status: 'sent' };
+      },
+      close: () => {},
+    },
+  });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  t.after(async () => {
+    await server.shutdown();
+    await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
+  });
+  const port = server.address().port;
+  const origin = `http://127.0.0.1:${port}`;
+  const hAuth = { Authorization: `Bearer ${fakeToken}`, 'Content-Type': 'application/json' };
+  const execPromise = async (_bin, args) => {
+    const target = args[1];
+    if (target === 'secretary') return { stdout: JSON.stringify({ address: secAddr, state: 'live', status: { app: 'claude-code' } }) };
+    if (target === 'orch') return { stdout: JSON.stringify({ address: orchAddr, state: 'live', status: { app: 'claude-code' } }) };
+    throw new Error(`unknown ${target}`);
+  };
+  const orchHookEnv = { PORT: String(port), VOICE_STATE_DIR: stateDir, VOICE_ORCH_TERMINAL: 'secretary', HC_TERMINAL_ID: orchAddr };
+
+  const res1 = await rawRequest(`${origin}/api/orch/message`, {
+    method: 'POST', headers: fetchMetaHeaders(origin),
+    body: JSON.stringify({ text: 'Will hit StopFailure', clientNonce: randomUUID() }),
+  });
+  const t1 = res1.body.id;
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal((await rawRequest(`${origin}/internal/hook/ack`, {
+    method: 'POST', headers: hAuth,
+    body: JSON.stringify({ ...orchIdentity, hookEvent: 'UserPromptSubmit', id: t1, promptId: 'p-fail-1' }),
+  })).status, 200);
+
+  const failOk = await stopVoiceReply({
+    env: orchHookEnv, now: () => nowMs, execImpl: execPromise, interactiveImpl: async () => orchIdentity.interactivePid,
+    input: { session_id: orchIdentity.sessionId, hook_event_name: 'StopFailure', error: 'rate_limit' },
+  });
+  assert.equal(failOk, true);
+  const failedTyped = readInbox(stateDir).get(t1);
+  assert.equal(failedTyped.state, 'answered');
+  assert.equal(failedTyped.failed, true);
+  assert.equal(failedTyped.replyState, 'text_only');
+  assert.equal(failedTyped.spokenText, null);
+  assert.equal(readInbox(stateDir).get('v-sec-deliv').state, 'delivered');
+
+  assert.equal((await rawRequest(`${origin}/internal/hook/ack`, {
+    method: 'POST', headers: hAuth,
+    body: JSON.stringify({ ...secIdentity, hookEvent: 'UserPromptSubmit', id: 'v-sec-deliv' }),
+  })).status, 200);
+  const res2 = await rawRequest(`${origin}/api/orch/message`, {
+    method: 'POST', headers: fetchMetaHeaders(origin),
+    body: JSON.stringify({ text: 'Will be interrupted', clientNonce: randomUUID() }),
+  });
+  const res3 = await rawRequest(`${origin}/api/orch/message`, {
+    method: 'POST', headers: fetchMetaHeaders(origin),
+    body: JSON.stringify({ text: 'Queued behind interrupted', clientNonce: randomUUID() }),
+  });
+  const t2 = res2.body.id, t3 = res3.body.id;
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal((await rawRequest(`${origin}/internal/hook/ack`, {
+    method: 'POST', headers: hAuth,
+    body: JSON.stringify({ ...orchIdentity, hookEvent: 'UserPromptSubmit', id: t2, promptId: 'p-int-1' }),
+  })).status, 200);
+  assert.equal(readInbox(stateDir).get(t3).state, 'pending');
+
+  assert.equal((await rawRequest(`${origin}/internal/hook/state`, {
+    method: 'POST', headers: hAuth,
+    body: JSON.stringify({ ...orchIdentity, hookEvent: 'UserPromptSubmit', promptId: 'p-int-2' }),
+  })).status, 200);
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(readInbox(stateDir).get(t2).state, 'withdrawn');
+  assert.equal(readInbox(stateDir).get(t2).reason, 'interrupted');
+  assert.equal(readInbox(stateDir).get(t3).state, 'delivered');
+  assert.equal(readInbox(stateDir).get('v-sec-deliv').state, 'acked');
 });

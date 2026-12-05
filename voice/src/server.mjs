@@ -263,7 +263,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
       : hookEvent === 'UserPromptSubmit' || isStop || prev?.sessionId !== sessionId ? null : prev?.voiceRequestId ?? null;
     turnStateByTerminal.set(terminalId, { state, atMs: now(), idleSinceMs, terminalId, sessionId, hookEvent, voiceRequestId });
     const question = active?.bridge?.questions.current;
-    if (question && (question.sessionId !== sessionId || question.terminalId !== terminalId
+    if (isPrimary && question && (question.sessionId !== sessionId || question.terminalId !== terminalId
         || question.voiceRequestId !== voiceRequestId || isStop)) active.bridge.questions.cancel('turn_changed');
     if (isStop) targetDelivery?.onTargetStop(terminalId, stopMs);
     if (isPrimary) syncOrchIdleFlag(isStop);

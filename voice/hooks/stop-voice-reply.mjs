@@ -31,14 +31,16 @@ async function stopVoiceOnly({ input, env = process.env, fetchImpl = fetch, now 
     const updates = [];
     if (failed) {
       const entries = readInbox(voiceStateDir(env));
-      const entry = [...entries.values()].find(entry => {
-        const state = effectiveState(entry, now(), {
-          deliveredTtlMs: Number(env.VOICE_INBOX_DELIVERED_TTL_MS || 1_800_000),
-        });
-        if (entry.kind === 'typed') return state === 'acked' && sameSession(entry, identity);
-        return ['delivered', 'acked'].includes(state) && (!entry.orchSessionId || sameSession(entry, identity));
-      });
-      if (entry) reply = { id: entry.id, message: 'I hit an error. Check chat for details.',
+      const liveEntries = [...entries.values()].map(entry => ({
+        entry,
+        state: effectiveState(entry, now(), { deliveredTtlMs: Number(env.VOICE_INBOX_DELIVERED_TTL_MS || 1_800_000) }),
+      }));
+      const match = liveEntries.find(({ entry, state }) =>
+        (entry.kind === 'typed' ? state === 'acked' : ['delivered', 'acked'].includes(state))
+        && sameSession(entry, identity))
+        ?? liveEntries.find(({ entry, state }) =>
+          entry.kind !== 'typed' && ['delivered', 'acked'].includes(state) && !entry.orchSessionId);
+      if (match) reply = { id: match.entry.id, message: 'I hit an error. Check chat for details.',
         matchedBy: 'inbox', failed: true, error: failureTypes.has(input.error) ? input.error : 'unknown' };
     } else if (typeof input.last_assistant_message === 'string') {
       const lines = input.last_assistant_message.split(/\r?\n/);
