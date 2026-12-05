@@ -49,8 +49,11 @@ class CloudTransport(ExecutorTransport):
                 str(self.script), '--config', str(out / 'cloud.json'), '--out', str(out)]
 
     def start(self, task):
+        if getattr(task, 'no_worktree', False):
+            raise ExecutorError('CLOUD_WORKTREE_REQUIRED')
         self.require_config(); cloud_wire_task(task); task = cloud_task(task.to_dict())
         if task.repo != self.config.public_repo: raise ExecutorError('POC_PUBLIC_REPO_ONLY')
+        assert task.repo is not None and task.base_sha is not None  # cloud_task requires repository fields.
         state = self.store.create(task, transport='cloud', target='cloud')
         if state['state'] != 'queued': return self.handle(task.run_id)
         out = (self.store.root / task.run_id).resolve()

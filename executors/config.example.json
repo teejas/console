@@ -29,5 +29,6 @@
   "git_author_name": "<AUTHOR_NAME>",
   "git_author_email": "user@example.com",
   "default_target": "local",
-  "wt_bin": "/absolute/path/to/wt"
+  "wt_bin": "/absolute/path/to/wt",
+  "allowed_handoff_roots": []
 }

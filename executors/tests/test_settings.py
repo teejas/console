@@ -114,3 +114,12 @@ class SettingsTests(unittest.TestCase):
                 repositories_from_settings({'repository_paths': {'fixture': {**value, 'worktree': policy}}})
         with self.assertRaisesRegex(ExecutorError, 'REPOSITORY_PATHS_INVALID'):
             repositories_from_settings({'repository_paths': {'fixture': {'mini_path': '/srv/repo'}}, 'wt_bin': '~/bin/wt'})
+
+    def test_handoff_roots_default_empty_and_require_absolute_operator_paths(self):
+        from executors.exec_runner import validate_executor_settings
+        self.assertEqual(validate_executor_settings(SETTINGS).get('allowed_handoff_roots', []), [])
+        value = validate_executor_settings({**SETTINGS, 'allowed_handoff_roots': ['/srv/handoff/']})
+        self.assertEqual(value['allowed_handoff_roots'], ['/srv/handoff'])
+        for roots in (None, '/srv/handoff', ['relative'], ['~/handoff'], ['/srv/../outside'], [1], ['/srv/bad\n']):
+            with self.subTest(roots=roots), self.assertRaisesRegex(ExecutorError, 'EXECUTOR_CONFIG_INVALID'):
+                validate_executor_settings({**SETTINGS, 'allowed_handoff_roots': roots})

@@ -5,9 +5,6 @@
   "additionalProperties": false,
   "required": [
     "run_id",
-    "repo",
-    "base_sha",
-    "branch",
     "harness",
     "model",
     "brief"
@@ -84,6 +81,14 @@
         "maxLength": 256,
         "pattern": "^[^\\x00\\r\\n]+(?![\\s\\S])"
       }
+    },
+    "no_worktree": {
+      "type": "boolean",
+      "default": false
+    },
+    "cwd": {
+      "type": "string",
+      "pattern": "^(?!.*(?:^|/)\\.\\.(?:/|$))/[^~\\x00\\r\\n]*(?![\\s\\S])"
     }
   },
   "allOf": [
@@ -155,6 +160,67 @@
           "harness": {
             "const": "opencode"
           }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "no_worktree": {
+            "const": true
+          }
+        },
+        "required": [
+          "no_worktree"
+        ]
+      },
+      "then": {
+        "required": [
+          "cwd",
+          "labels"
+        ],
+        "properties": {
+          "labels": {
+            "required": [
+              "role"
+            ],
+            "properties": {
+              "role": {
+                "const": "planning"
+              }
+            }
+          }
+        },
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "repo"
+              ]
+            },
+            {
+              "required": [
+                "base_sha"
+              ]
+            },
+            {
+              "required": [
+                "branch"
+              ]
+            }
+          ]
+        }
+      },
+      "else": {
+        "required": [
+          "repo",
+          "base_sha",
+          "branch"
+        ],
+        "not": {
+          "required": [
+            "cwd"
+          ]
         }
       }
     }

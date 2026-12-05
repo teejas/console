@@ -57,7 +57,7 @@ TASK_ERROR_CODES = {
     'run_id': 'INVALID_RUN_ID', 'base_sha': 'INVALID_BASE_SHA', 'repo': 'INVALID_REPO',
     'branch': 'INVALID_BRANCH', 'harness': 'HARNESS_NOT_SUPPORTED', 'creds': 'CREDS_NOT_ALLOWED',
     'model': 'INVALID_MODEL', 'brief': 'BRIEF_TOO_LARGE', 'timeout_s': 'INVALID_TIMEOUT',
-    'traceparent': 'INVALID_TRACEPARENT', 'correlation_id': 'INVALID_CORRELATION_ID',
+    'traceparent': 'INVALID_TRACEPARENT', 'correlation_id': 'INVALID_CORRELATION_ID', 'cwd': 'CWD_NOT_ALLOWED',
 }
 
 
@@ -65,6 +65,10 @@ def validate_contract(value, validator, code, field_codes):
     try:
         validator.validate(value)
     except ValidationError as error:
+        if validator is TASK_VALIDATOR and isinstance(value, dict) and value.get('no_worktree') is True:
+            labels = value.get('labels')
+            if not isinstance(labels, dict) or labels.get('role') != 'planning':
+                raise ExecutorError('NO_WORKTREE_PLANNING_ONLY') from None
         field = next(iter(error.path), None)
         raise ExecutorError(field_codes.get(field, code)) from None
 
@@ -124,6 +128,12 @@ def validate_executor_settings(value):
                 raise ExecutorError('EXECUTOR_CONFIG_INVALID')
             if 'agent' in options and (harness != 'opencode' or not isinstance(options['agent'], str) or not AGENT_RE.fullmatch(options['agent'])):
                 raise ExecutorError('EXECUTOR_CONFIG_INVALID')
+    if 'allowed_handoff_roots' in value:
+        roots = value['allowed_handoff_roots']
+        if not isinstance(roots, list) or any(not isinstance(root, str) or not root.startswith('/')
+                or any(char in root for char in '\0\n\r~') or '..' in PurePosixPath(root).parts for root in roots):
+            raise ExecutorError('EXECUTOR_CONFIG_INVALID')
+        result['allowed_handoff_roots'] = [str(PurePosixPath(root)) for root in roots]
     if 'claude_additional_dirs' in value:
         dirs = value['claude_additional_dirs']
         if not isinstance(dirs, list) or any(not isinstance(d, str) or not d or any(ch in d for ch in '\0\n\r~')
@@ -167,9 +177,9 @@ def private_write(path: Path, data: bytes):
 @dataclasses.dataclass(frozen=True)
 class TaskSpec:
     run_id: str
-    repo: str
-    base_sha: str
-    branch: str
+    repo: str | None
+    base_sha: str | None
+    branch: str | None
     harness: str
     model: str
     brief: str
@@ -180,13 +190,15 @@ class TaskSpec:
     agent: str | None = None
     target: str | None = None
     labels: Mapping[str, str] = dataclasses.field(default_factory=dict)
+    no_worktree: bool = False
+    cwd: str | None = None
 
     def __post_init__(self):
         serialized = self.to_dict()
         validate_contract(serialized, TASK_VALIDATOR, 'INVALID_TASK', TASK_ERROR_CODES)
         if str(uuid.UUID(self.run_id)) != self.run_id:
             raise ExecutorError('INVALID_RUN_ID')
-        if self.branch != f'exec/{self.run_id}':
+        if not self.no_worktree and self.branch != f'exec/{self.run_id}':
             raise ExecutorError('INVALID_BRANCH', 'Use exec/<run_id>')
         object.__setattr__(self, 'creds', tuple(self.creds))
         model_re = MODEL_PATTERNS[self.harness]
@@ -209,6 +221,8 @@ class TaskSpec:
     @classmethod
     def from_dict(cls, value):
         validate_contract(value, TASK_VALIDATOR, 'INVALID_TASK', TASK_ERROR_CODES)
+        if value.get('no_worktree') is True:
+            value = {'repo': None, 'base_sha': None, 'branch': None, **value}
         return cls(**value)
 
     def to_dict(self):
@@ -218,8 +232,10 @@ class TaskSpec:
         if isinstance(self.creds, tuple):
             value['creds'] = list(self.creds)
         return {key: item for key, item in value.items()
-                if (key not in ('traceparent', 'correlation_id', 'agent', 'target') or item is not None)
-                and (key != 'labels' or item != {})}
+                if (key not in ('traceparent', 'correlation_id', 'agent', 'target', 'cwd') or item is not None)
+                and (key != 'labels' or item != {})
+                and (key != 'no_worktree' or item is not False)
+                and (not self.no_worktree or key not in ('repo', 'base_sha', 'branch') or item is not None)}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -227,8 +243,8 @@ class RunResult:
     run_id: str
     status: str
     exit_code: int | None
-    base_sha: str
-    head_sha: str
+    base_sha: str | None
+    head_sha: str | None
     patch_sha256: str | None = None
     patch_bytes: int | None = None
     report_path: str = 'report.md'

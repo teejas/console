@@ -196,6 +196,8 @@ class WorktreeManager:
             raise ExecutorError('UNSAFE_WORKTREE_PATH') from None
 
     def create(self, task, repo, home, policy):
+        if task.repo is None or task.base_sha is None or task.branch is None:
+            raise ExecutorError('WORKTREE_REQUIRED')
         planned = self.path(task.repo, task.branch, repo, home, policy)
         if policy.mode == 'wt':
             binary = validate_wt_bin(self.transport.settings.get('wt_bin'))
@@ -222,10 +224,24 @@ class WorktreeManager:
             branch = self.transport.remote_git(path, 'branch', '--show-current').stdout.decode().strip()
             if head != task.base_sha or branch != task.branch:
                 raise ExecutorError('WT_WORKTREE_MISMATCH')
+            self.check_repository(repo, path)
             return path
+        if policy.mode == 'claude-dir':
+            ignored = self.transport.remote_git(repo, 'check-ignore', '-q', '--', '.claude/worktrees/', check=False)
+            if ignored.returncode == 1:
+                raise ExecutorError('WORKTREE_ROOT_NOT_IGNORED')
+            if ignored.returncode:
+                raise ExecutorError('GIT_FAILED')
         path = self.checked_path(planned, repo, home, policy, expected=planned)
         self.transport.remote_git(repo, 'worktree', 'add', '-b', task.branch, path, task.base_sha)
         return path
+
+    def check_repository(self, repo, worktree):
+        top = self.transport.remote_git(worktree, 'rev-parse', '--show-toplevel').stdout.decode().strip()
+        source_common = self.transport.remote_git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.decode().strip()
+        target_common = self.transport.remote_git(worktree, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.decode().strip()
+        if top != worktree or not source_common or source_common != target_common:
+            raise ExecutorError('WT_WORKTREE_MISMATCH')
 
     def ensure_exclude(self, worktree):
         exclude = self.transport.remote_git(worktree, 'rev-parse', '--path-format=absolute', '--git-path', 'info/exclude').stdout.decode().strip()
@@ -242,6 +258,8 @@ class WorktreeManager:
     def copy_includes(self, task, repo, worktree, policy):
         if not policy.copy_includes:
             return
+        if task.base_sha is None:
+            raise ExecutorError('WORKTREE_REQUIRED')
         response = self.transport.remote_git(repo, 'show', task.base_sha + ':.worktreeinclude', check=False)
         if response.returncode or len(response.stdout) > 65536:
             raise ExecutorError('WORKTREE_INCLUDE_INVALID')
@@ -272,6 +290,8 @@ class WorktreeManager:
         current = self.transport.remote_git(worktree, 'branch', '--show-current').stdout.decode().strip()
         if current != branch:
             raise ExecutorError('WORKTREE_BRANCH_MISMATCH')
+        if policy.mode == 'wt':
+            self.check_repository(state['repo_path'], worktree)
 
     def remove(self, repo, worktree, branch):
         self.branch(branch)

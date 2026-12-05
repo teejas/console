@@ -40,11 +40,17 @@
       ]
     },
     "base_sha": {
-      "type": "string",
+      "type": [
+        "string",
+        "null"
+      ],
       "pattern": "^[0-9a-f]{40}(?![\\s\\S])"
     },
     "head_sha": {
-      "type": "string",
+      "type": [
+        "string",
+        "null"
+      ],
       "pattern": "^[0-9a-f]{40}(?![\\s\\S])"
     },
     "patch_sha256": {
@@ -134,5 +140,53 @@
         "null"
       ]
     }
-  }
+  },
+  "allOf": [
+    {
+      "oneOf": [
+        {
+          "properties": {
+            "base_sha": {
+              "type": "null"
+            },
+            "head_sha": {
+              "type": "null"
+            }
+          }
+        },
+        {
+          "properties": {
+            "base_sha": {
+              "type": "string"
+            },
+            "head_sha": {
+              "type": "string"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "if": {
+        "properties": {
+          "patch_sha256": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "patch_sha256"
+        ]
+      },
+      "then": {
+        "properties": {
+          "base_sha": {
+            "type": "string"
+          },
+          "head_sha": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  ]
 }

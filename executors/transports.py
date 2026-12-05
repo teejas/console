@@ -22,6 +22,7 @@ from .exec_runner import (ExecutorError, GIT_FLAGS, Git, MAX_REPORT, RunResult, 
                           validate_executor_settings, validate_harness_bins, verify_trust)
 
 from .worktrees import WorktreeManager, WorktreePolicy, validate_wt_bin
+from .planning import PlanningManager
 
 
 @dataclasses.dataclass(frozen=True)
@@ -213,6 +214,10 @@ def screen_excerpt(text: str) -> str:
 def first_message(task: TaskSpec, run_dir: str, orch_address: str) -> str:
     brief_path = f'{run_dir}/brief.md'
     report_path = f'{run_dir}/report.md'
+    if task.no_worktree:
+        return (f'Read {brief_path} and complete the planning task in this directory. '
+                f'Write your deliverable and summary to {report_path} and report back with: '
+                f'hc send {orch_address} "exec {task.run_id[:8]} done: <summary>"')
     return (
         f'Read {brief_path} and complete the task in this worktree. '
         f'Never commit files under .exec/. '
@@ -292,6 +297,7 @@ class HcTransport(InteractiveTransport):
         self.home = None
         validate_wt_bin(self.settings.get('wt_bin'))
         self.worktrees = WorktreeManager(self)
+        self.planning = PlanningManager(self)
 
     def harness_bin(self, harness: str) -> str:
         return self.harness_bins.get(harness, harness)
@@ -452,31 +458,48 @@ class HcTransport(InteractiveTransport):
         if type(should_prime) is not bool:
             raise ExecutorError('INVALID_AUTO_PRIME')
         timeout_s = self.prime_timeout_s if prime_timeout_s is None else prime_timeout(prime_timeout_s)
+        planner = task.no_worktree
+        if planner and task.target == 'cloud':
+            raise ExecutorError('CLOUD_WORKTREE_REQUIRED')
         if task.target is not None and task.target != self.target:
             raise ExecutorError('RUN_TARGET_MISMATCH')
-        if task.repo not in self.repositories:
-            raise ExecutorError('UNTRUSTED_REF')
-        repository = self.repositories[task.repo]
-        controller_path = repository.mini_path
-        if self.machine == 'local':
-            local_path = repository.path_for('local')
-            controller_path = Path(local_path if PurePosixPath(local_path).is_absolute()
-                                   else absolute_remote(self.resolve_home(), local_path))
-        verify_trust(task, Git(controller_path, self.command), fresh=True, settings=self.settings)
+        repository = None
+        if planner:
+            if not self.settings.get('allowed_handoff_roots'):
+                raise ExecutorError('CWD_NOT_ALLOWED')
+        else:
+            if task.repo not in self.repositories:
+                raise ExecutorError('UNTRUSTED_REF')
+            repository = self.repositories[task.repo]
+            controller_path = repository.mini_path
+            if self.machine == 'local':
+                local_path = repository.path_for('local')
+                controller_path = Path(local_path if PurePosixPath(local_path).is_absolute()
+                                       else absolute_remote(self.resolve_home(), local_path))
+            verify_trust(task, Git(controller_path, self.command), fresh=True, settings=self.settings)
         state = self.store.create(task, transport='hc', target=self.machine)
         self.require_run_target(state)
         if state['state'] != 'queued' or not self.connected():
             return self.store.handle(task.run_id, settings=self.settings)
-        repo, worktree, out = self.paths(task)
-        # Read-only trust check before any remote mutation; never auto-seed trust.
-        self.verify_main_checkout_trusted(task.harness, repo)
+        if planner:
+            approved = self.planning.validate(task.cwd)
+            cwd = approved['cwd']; handoff_root = approved['root']
+            repo = worktree = None
+            out = cwd + '/.exec/' + task.run_id
+            mode = None
+        else:
+            assert repository is not None
+            repo, worktree, out = self.paths(task)
+            self.verify_main_checkout_trusted(task.harness, repo)
+            cwd = worktree; handoff_root = None; mode = repository.worktree.mode
         name = 'exec-' + task.run_id[:8]
         binary = self.harness_bin(task.harness)
         # Persist before any remote mutation, including preparation. A drop must
         # be reconciled, never turned into a second launch.
         try:
             self.store.update(task.run_id, 'starting', expected='queued',
-                              worktree=worktree, repo_path=repo, out=out, name=name, worktree_mode=repository.worktree.mode,
+                              worktree=worktree, repo_path=repo, out=out, name=name, worktree_mode=mode,
+                              cwd=cwd, handoff_root=handoff_root,
                               worktree_unverified=False,
                               harness_bin=binary, started_at=iso_now(), turn_advanced=False,
                               reported=False, worktree_created=False, out_created=False,
@@ -487,28 +510,34 @@ class HcTransport(InteractiveTransport):
                 return self.store.handle(task.run_id, settings=self.settings)
             raise
         try:
-            if self.machine != 'local':
-                self.remote_git(repo, 'fetch', 'origin', '+refs/heads/main:refs/remotes/origin/main', task.base_sha)
-                remote = Git(repo)
-                remote.run = lambda *args, input=None, check=True: self.remote_git(repo, *args, check=check)
-                verify_trust(task, remote, settings=self.settings)
-            worktree = self.worktrees.create(task, repo, self.resolve_home(), repository.worktree)
-            out = worktree + '/.exec'
-            self.store.update(task.run_id, worktree_created=True, worktree=worktree, out=out, worktree_unverified=False)
-            self.ensure_worktree_exclude(worktree)
-            self.worktrees.copy_includes(task, repo, worktree, repository.worktree)
+            if planner:
+                self.planning.directory(self.store.read(task.run_id), task.run_id, 'prepare')
+                self.store.update(task.run_id, out_created=True)
+            else:
+                assert repository is not None
+                if self.machine != 'local':
+                    self.remote_git(repo, 'fetch', 'origin', '+refs/heads/main:refs/remotes/origin/main', task.base_sha)
+                    remote = Git(repo)
+                    remote.run = lambda *args, input=None, check=True: self.remote_git(repo, *args, check=check)
+                    verify_trust(task, remote, settings=self.settings)
+                worktree = self.worktrees.create(task, repo, self.resolve_home(), repository.worktree)
+                cwd = worktree; out = worktree + '/.exec'
+                self.store.update(task.run_id, worktree_created=True, worktree=worktree, out=out, cwd=cwd, worktree_unverified=False)
+                self.ensure_worktree_exclude(worktree)
+                self.worktrees.copy_includes(task, repo, worktree, repository.worktree)
+                self.exec('mkdir', '-p', '-m', '0700', out)
+                self.store.update(task.run_id, out_created=True)
+            assert out is not None and cwd is not None
             brief_path = out + '/brief.md'
-            self.exec('mkdir', '-p', '-m', '0700', out)
-            self.store.update(task.run_id, out_created=True)
             self.hc('file', 'write', *self.on_args, brief_path, input=task.brief.encode('utf-8'))
             self.exec('chmod', '0600', brief_path)
             labels = {'role': 'executor', 'brief': brief_path, 'task': task.run_id, **task.labels,
                       'exec.run_id': task.run_id, 'exec.transport': 'hc', 'exec.target': self.target,
-                      'executor': 'laptop' if self.target == self.settings.get('laptop_machine') else self.target,
-                      'repo': task.repo, 'branch': task.branch, 'worktree': worktree}
+                      'executor': 'laptop' if self.target == self.settings.get('laptop_machine') else self.target}
+            labels.update({'cwd': cwd} if planner else {'repo': task.repo, 'branch': task.branch, 'worktree': worktree})
             # Keep default --parent (orch) and omit --no-notify so the session is
             # visible under orch in Herdr and auto-notifies on blocked/error/exit.
-            args = ['run', '--bg', '--json', *self.on_args, '--cwd', worktree,
+            args = ['run', '--bg', '--json', *self.on_args, '--cwd', cwd,
                     '--name', name, '--outlive-parent']
             for key, value in labels.items():
                 args += ['--label', f'{key}={value}']
@@ -516,7 +545,7 @@ class HcTransport(InteractiveTransport):
                 self.store.update(task.run_id, 'cancelled')
                 return self.store.handle(task.run_id, settings=self.settings)
             if task.harness == 'opencode':
-                disabled, reason = self.opencode_permissions(task, worktree)
+                disabled, reason = self.opencode_permissions(task, cwd)
                 self.store.update(task.run_id, send_disabled=disabled, send_disabled_reason=reason)
             harness_cmd = interactive_harness_argv(task, self.resolve_home(), binary=binary,
                 claude_additional_dirs=self.settings.get('claude_additional_dirs', []))
@@ -552,7 +581,8 @@ class HcTransport(InteractiveTransport):
                 raise
             if error.code in {'UNTRUSTED_REF', 'DIRTY_WORKTREE', 'HARNESS_NOT_SUPPORTED',
                               'OPENCODE_ASK_PERMISSIONS', 'OPENCODE_PERMISSIONS_UNAVAILABLE', 'OPENCODE_AGENT_NOT_FOUND',
-                              'UNSAFE_WORKTREE_PATH', 'WT_WORKTREE_MISMATCH', 'WORKTREE_INCLUDE_INVALID', 'UNSAFE_WORKTREE_INCLUDE'}:
+                              'UNSAFE_WORKTREE_PATH', 'WT_WORKTREE_MISMATCH', 'WORKTREE_INCLUDE_INVALID', 'UNSAFE_WORKTREE_INCLUDE',
+                              'CWD_NOT_ALLOWED', 'UNSAFE_PLANNER_PATH', 'WORKTREE_ROOT_NOT_IGNORED'}:
                 self.store.update(task.run_id, 'failed', error_code=error.code)
                 raise
             self.store.update(task.run_id, 'outcome_unknown', **({'error_code': error.code} if error.code == 'WT_FAILED' else {}))
@@ -1081,14 +1111,19 @@ class HcTransport(InteractiveTransport):
         state = self.store.read(handle.run_id)
         self.require_run_target(state)
         task = state['task']
-        base_sha = task['base_sha']
-        worktree = state['worktree']
-        raw_report = self.read_report(state['out'] + '/report.md')
+        planner = task.get('no_worktree') is True
+        base_sha = task.get('base_sha')
+        if planner:
+            raw_report = self.planning.read_report(state, handle.run_id)
+            head_sha = diff_stat = None
+        else:
+            worktree = state['worktree']
+            raw_report = self.read_report(state['out'] + '/report.md')
+            head_sha = self.remote_git(worktree, 'rev-parse', 'HEAD').stdout.decode().strip()
+            if not hex_value(head_sha, 40):
+                raise ExecutorError('INVALID_HEAD')
+            diff_stat = self.remote_git(worktree, 'diff', '--stat', f'{base_sha}..HEAD').stdout.decode('utf-8', 'replace').strip()
         cleaned = clean_report(raw_report.decode('utf-8', 'replace'))
-        head_sha = self.remote_git(worktree, 'rev-parse', 'HEAD').stdout.decode().strip()
-        if not hex_value(head_sha, 40):
-            raise ExecutorError('INVALID_HEAD')
-        diff_stat = self.remote_git(worktree, 'diff', '--stat', f'{base_sha}..HEAD').stdout.decode('utf-8', 'replace').strip()
         result = RunResult(
             run_id=handle.run_id,
             status=state['state'],
@@ -1148,13 +1183,18 @@ class HcTransport(InteractiveTransport):
         branch = state['task'].get('branch')
         if state.get('worktree_unverified'):
             raise ExecutorError('WORKTREE_UNVERIFIED')
-        if worktree_created:
+        planner = state['task'].get('no_worktree') is True
+        if planner and state.get('out_created'):
+            self.planning.directory(state, handle.run_id, 'check')
+        elif worktree_created:
             self.worktrees.check_cleanup(state)
         terminal = state.get('terminal')
         if not terminal and no_terminal_unknown:
             # If a launch drop actually created a terminal, kill/rm it before
             # removing the worktree; if none exists, proceed cleanly.
             matches = self.find_task_terminals(handle.run_id)
+            if len(matches) > 1:
+                raise ExecutorError('AMBIGUOUS_TERMINAL')
             if len(matches) == 1:
                 terminal = self.address(matches[0]['address'])
         if terminal:
@@ -1178,7 +1218,9 @@ class HcTransport(InteractiveTransport):
                 raise ExecutorError('HC_FAILED')
             if self.hc('rm', terminal, check=False).returncode not in (0, 3):
                 raise ExecutorError('HC_FAILED')
-        if worktree_created:
+        if planner and state.get('out_created'):
+            self.planning.directory(state, handle.run_id, 'remove')
+        elif worktree_created:
             self.worktrees.remove(state['repo_path'], state['worktree'], branch)
         self.store.update(handle.run_id, cleaned=True)
 
@@ -1233,6 +1275,11 @@ class ExecutorRouter:
         parent = self.environ.get('TRACEPARENT')
         if valid_traceparent(parent):
             task = dataclasses.replace(task, traceparent=parent, correlation_id=parent.split('-')[1])
+        if task.no_worktree:
+            target = task.target or self.settings.get('default_target') or self.settings.get('laptop_machine') or 'local'
+            if target == 'cloud':
+                raise ExecutorError('CLOUD_WORKTREE_REQUIRED')
+            return self.hc_transport(target).start(task)
         if task.target == 'cloud':
             return self.cloud.start(task)
         try:

@@ -631,3 +631,48 @@ class LabelImmutabilityTests(unittest.TestCase):
         self.assertEqual(replaced.labels, spec.labels)
         self.assertIsNot(replaced.labels, spec.labels)
         self.assertEqual(TaskSpec.from_dict(json.loads(json.dumps(spec.to_dict()))), spec)
+
+
+class PlannerContractTests(unittest.TestCase):
+    def test_planner_wire_omits_repository_fields_and_preserves_constructor_compatibility(self):
+        from helpers import planner_task
+        from executors.exec_runner import TASK_VALIDATOR
+        spec = planner_task(); wire = spec.to_dict()
+        self.assertIsNone(spec.repo); self.assertIsNone(spec.base_sha); self.assertIsNone(spec.branch)
+        self.assertTrue(TASK_VALIDATOR.is_valid(wire)); self.assertEqual(TaskSpec.from_dict(wire), spec)
+        for field in ('repo', 'base_sha', 'branch'): self.assertNotIn(field, wire)
+        direct = TaskSpec(spec.run_id, None, None, None, spec.harness, spec.model, spec.brief,
+                          no_worktree=True, cwd=spec.cwd, labels={'role': 'planning'})
+        self.assertEqual(direct, spec)
+        self.assertNotIn('no_worktree', task().to_dict()); self.assertNotIn('cwd', task().to_dict())
+        for field in ('repo', 'base_sha', 'branch'):
+            with self.assertRaises(ExecutorError): TaskSpec.from_dict({**wire, field: None})
+
+    def test_planner_role_cwd_and_repo_exclusivity_apply_in_schema_and_runtime(self):
+        from helpers import planner_task
+        from executors.exec_runner import TASK_VALIDATOR
+        wire = planner_task().to_dict()
+        for override in ({'labels': {}}, {'labels': {'role': 'implementation'}}, {'cwd': 'relative'},
+                         {'cwd': '~/handoff/project'}, {'cwd': '/allowed/../outside'}, {'cwd': '/../outside'},
+                         {'cwd': '/allowed/line\n'}, {'no_worktree': False}):
+            with self.subTest(override=override):
+                value = {**wire, **override}
+                self.assertFalse(TASK_VALIDATOR.is_valid(value))
+                with self.assertRaises(ExecutorError): TaskSpec.from_dict(value)
+        missing = dict(wire); missing.pop('labels')
+        with self.assertRaisesRegex(ExecutorError, 'NO_WORKTREE_PLANNING_ONLY'): TaskSpec.from_dict(missing)
+        with self.assertRaises(ExecutorError): TaskSpec.from_dict({**task().to_dict(), 'cwd': '/srv/handoff/project'})
+
+    def test_nullable_result_shas_require_a_pair_and_no_patch(self):
+        value = dataclasses.replace(result(task()), base_sha=None, head_sha=None,
+                                    patch_sha256=None, patch_bytes=None, patch_path=None, usage=None)
+        self.assertEqual(RunResult.from_dict(value.to_dict()), value)
+        from executors.exec_runner import RESULT_VALIDATOR
+        for override in ({'base_sha': BASE}, {'head_sha': HEAD}, {'patch_sha256': 'a' * 64,
+                         'patch_bytes': 0, 'patch_path': 'changes.patch'}):
+            with self.subTest(override=override):
+                wire = {**value.to_dict(), **override}
+                self.assertFalse(RESULT_VALIDATOR.is_valid(wire))
+                with self.assertRaises(ExecutorError): RunResult.from_dict(wire)
+        wire = value.to_dict(); wire.pop('usage')
+        with self.assertRaises(ExecutorError): RunResult.from_dict(wire)

@@ -420,3 +420,11 @@ class CloudWireCompatibilityTests(unittest.TestCase):
             self.assertEqual((handle.transport, handle.target), ('cloud', 'cloud'))
             command.rows = [{'address': 't7', 'state': 'live'}]
             self.assertEqual(transport.status(handle), RunState.RUNNING)
+
+    def test_repository_free_tasks_are_rejected_before_any_cloud_configuration_or_calls(self):
+        from helpers import planner_task
+        value = planner_task()
+        for operation in (CloudTransport().start, cloud_task, cloud_wire_task):
+            argument = value.to_dict() if operation is cloud_task else value
+            with self.assertRaisesRegex(ExecutorError, 'CLOUD_WORKTREE_REQUIRED'):
+                operation(argument)

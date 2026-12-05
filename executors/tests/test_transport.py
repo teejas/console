@@ -41,6 +41,10 @@ class FakeHC:
         self.wt_stdout = None
         self.include_text = b'config/local.env\n'
         self.copy_code = 0
+        self.ignore_code = 0
+        self.wt_toplevel = None
+        self.wt_common_dir = None
+        self.disk_root = None
         self.calls = []
         self.online = True
         self.remote_home = LAPTOP_HOME + '\n'
@@ -95,6 +99,15 @@ class FakeHC:
                         return completed(argv, 1)
                 if command[3].startswith('def copy_worktree_includes('):
                     return completed(argv, self.copy_code)
+                if command[3].startswith('def checked_handoff_cwd(') or command[3].startswith('def planner_run_directory('):
+                    from executors.planning import checked_handoff_cwd, planner_run_directory
+                    function = checked_handoff_cwd if command[3].startswith('def checked_handoff_cwd(') else planner_run_directory
+                    try:
+                        value = function(*json.loads(command[4]))
+                        return completed(argv, stdout=json.dumps(value).encode())
+                    except (OSError, ValueError, RuntimeError):
+                        return completed(argv, 1)
+
             if command and command[0] == '/usr/bin/env' and 'new' in command:
                 branch = command[command.index('new') + 1]
                 path = self.wt_path or self.remote_home.strip() + '/.worktrees/console/exec-' + branch[5:]
@@ -114,6 +127,13 @@ class FakeHC:
                 if 'worktree' in command and 'add' in command:
                     index = command.index('-b')
                     self.worktree_branches[command[index + 2]] = command[index + 1]
+                if 'check-ignore' in command:
+                    return completed(argv, self.ignore_code)
+                if '--show-toplevel' in command:
+                    return completed(argv, stdout=((self.wt_toplevel if cwd in self.wt_heads and self.wt_toplevel else cwd) + '\n').encode())
+                if '--git-common-dir' in command:
+                    common = self.wt_common_dir if cwd in self.wt_heads and self.wt_common_dir else self.main_checkout + '/.git'
+                    return completed(argv, stdout=(common + '\n').encode())
                 if command[-2:] == ['branch', '--show-current']:
                     return completed(argv, stdout=(self.worktree_branches.get(cwd, '') + '\n').encode())
                 if 'show' in command and command[-1].endswith(':.worktreeinclude'):
@@ -143,12 +163,18 @@ class FakeHC:
             path = next(part for i, part in enumerate(args[2:], 2)
                         if not part.startswith('-') and args[i - 1] not in ('--on', '--cwd', '--offset', '--limit'))
             value = self.files.get(path)
+            if value is None and self.disk_root is not None:
+                disk = Path(path)
+                if disk.resolve().is_relative_to(self.disk_root) and disk.is_file():
+                    value = disk.read_bytes()
             if value is None:
                 return completed(argv, 3, stderr=b'{"error":{"kind":"not_found"}}')
             return completed(argv, 0, value)
         if args[:2] == ['file', 'write']:
             path = args[-1]
             self.files[path] = kwargs['input']
+            if self.disk_root is not None and Path(path).resolve().is_relative_to(self.disk_root):
+                Path(path).write_bytes(kwargs['input']); Path(path).chmod(0o600)
             if path.endswith('/brief.md') and self.on_brief_write:
                 self.on_brief_write()
             return completed(argv)

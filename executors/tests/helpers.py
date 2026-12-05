@@ -79,3 +79,12 @@ class FakeProcess:
     def wait(self, timeout=None):
         self.wait_timeouts.append(timeout); self.returncode = self.exit_code
         return self.returncode
+
+
+def planner_task(cwd='/srv/handoff/project', **overrides):
+    run_id = overrides.pop('run_id', str(uuid.uuid4()))
+    value = {'run_id': run_id, 'harness': 'claude', 'model': 'claude-sonnet-5-5',
+             'brief': 'Write a fixture planning report.', 'no_worktree': True, 'cwd': cwd,
+             'labels': {'role': 'planning'}}
+    value.update(overrides)
+    return TaskSpec.from_dict(value)

@@ -174,6 +174,39 @@ class WorktreeTransportTests(HcTransportFixture, unittest.TestCase):
         self.assertEqual(seen, [('starting', True)])
         self.assertFalse(transport.store.read(handle.run_id)['worktree_unverified'])
 
+    def test_claude_directory_root_must_be_ignored_before_creation(self):
+        transport, fake, spec = self.prepare('claude-dir'); fake.ignore_code = 1
+        self.error('WORKTREE_ROOT_NOT_IGNORED', transport.start, spec)
+        state = transport.store.read(spec.run_id)
+        self.assertFalse(state['worktree_created'])
+        self.assertFalse(any('add' in argv or argv[1] == 'run' for argv, _ in fake.calls))
+        probe = next(argv for argv, _ in fake.calls if 'check-ignore' in argv)
+        self.assertEqual(probe[-1], '.claude/worktrees/')
+        before = len(fake.calls)
+        transport.cleanup(transport.store.handle(spec.run_id), dismiss_failed=True)
+        self.assertEqual(len(fake.calls), before)
+
+    def test_wt_subdirectories_and_foreign_repository_worktrees_are_refused(self):
+        for foreign in (False, True):
+            transport, fake, spec = self.prepare('wt')
+            if foreign:
+                fake.wt_common_dir = '/srv/foreign/.git'
+            else:
+                base = LAPTOP_HOME + '/.worktrees/fixture/exec-' + spec.run_id
+                fake.wt_path = base + '/subdir'; fake.wt_toplevel = base
+            self.error('WT_WORKTREE_MISMATCH', transport.start, spec)
+            self.assertFalse(any(argv[1] == 'run' for argv, _ in fake.calls))
+            self.assertTrue(transport.store.read(spec.run_id)['worktree_unverified'])
+
+    def test_wt_cleanup_checks_toplevel_and_repository_before_terminal_actions(self):
+        for field, value in (('wt_toplevel', '/srv/wrong-root'), ('wt_common_dir', '/srv/foreign/.git')):
+            transport, fake, spec = self.prepare('wt'); handle = transport.start(spec)
+            transport.store.update(spec.run_id, 'succeeded', collected=True)
+            setattr(fake, field, value)
+            before = len(fake.calls)
+            self.error('WT_WORKTREE_MISMATCH', transport.cleanup, handle)
+            self.assertFalse(any(argv[1] in ('get', 'kill', 'rm') or 'remove' in argv for argv, _ in fake.calls[before:]))
+
     def test_remove_preserves_errors_and_never_deletes_a_branch_after_failed_removal(self):
         transport = Mock(); manager = WorktreeManager(transport); branch = task().branch
         for stderr, expected in ((b'worktree is dirty', 'DIRTY_WORKTREE'), (b'other failure', 'GIT_FAILED')):
@@ -276,7 +309,7 @@ class IncludeCopyTests(unittest.TestCase):
 
     def test_every_copied_leaf_must_be_gitignored_in_the_destination(self):
         (self.repo / 'config/plain.txt').write_text('not an ignored secret fixture\n')
-        self.git_ignore.side_effect = [completed([], 0), completed([], 1)]
+        self.git_ignore.side_effect = lambda command, **kwargs: completed(command, 1 if command[-1] == 'config/plain.txt' else 0)
         with self.assertRaisesRegex(ValueError, 'not gitignored'):
             copy_worktree_includes(str(self.repo), str(self.worktree), ['config'])
         self.assertEqual(list(self.worktree.iterdir()), [])

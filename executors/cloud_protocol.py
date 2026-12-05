@@ -78,6 +78,8 @@ class CloudConfig:
 
 def cloud_task(value):
     task = TaskSpec.from_dict(value)
+    if task.no_worktree:
+        raise ExecutorError('CLOUD_WORKTREE_REQUIRED')
     if task.timeout_s > MAX_SECONDS:
         raise ExecutorError('CLOUD_TIMEOUT_CAP')
     if task.model != MODEL:
