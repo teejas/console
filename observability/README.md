@@ -231,7 +231,8 @@ docker compose -f compose.yaml down -v
   - **All signals (scope):** drop `scope.attributes` (`set(scope.attributes, nil)`);
     normalize non-identifier or secret-shaped `scope.name` to `"redacted.scope"`
     and clear non-identifier or secret-shaped `scope.version`.
-  - **Logs:** keep string bodies only for `event.name=voice.transcript`, with
+  - **Logs:** keep string bodies only from scope `console.voice` with
+    `event.name=voice.transcript`, with
     string `voice.session_id` and a `voice.turn.role` of `user` or `assistant`.
     Redact the same secret regex set as `blocked_values`, then cap at 8,192 UTF-8
     bytes without splitting a character. All other bodies are blank (`""`).
@@ -521,7 +522,16 @@ future-dated, duplicate, empty, and post-close events are not exported. The sour
 is the spoken transcript, including ordinary assistant speech and question answers,
 rather than unspoken orchestrator reply text. Upstream speech can arrive in deltas,
 so one utterance may span multiple records; filter by session and role to read it.
-The source private JSONL logger still receives metadata only.
+The source private JSONL logger still receives metadata only. The collector also
+requires instrumentation scope `console.voice`; other scopes cannot retain bodies
+by setting the transcript tag and metadata alone.
+
+**Split-secret limit:** redaction runs separately on each accepted delta. A secret
+whose pattern spans adjacent records can escape both producer and collector
+redaction, and phrase search across those boundaries is limited. This change does
+not buffer or join turns: the current log path has no reliable turn-completion
+signal. Do not treat regex redaction as a guarantee that transcript bodies contain
+no secrets.
 
 The producer redacts secrets before enqueuing the OTLP log and truncates to at most
 8,192 UTF-8 bytes. The collector repeats body redaction independently using the

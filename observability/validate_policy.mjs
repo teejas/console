@@ -248,7 +248,7 @@ test('transform/sanitize_surfaces covers scope attributes, log bodies, span link
 
 test('only voice transcript strings keep bodies, with all secret rules before an 8 KiB UTF-8-safe cap', () => {
   const statements = base.processors['transform/sanitize_surfaces'].log_statements.find(g => g.context === 'log').statements;
-  const blank = 'set(log.body, "") where log.attributes["event.name"] != "voice.transcript" or not IsString(log.body) or not IsString(log.attributes["voice.session_id"]) or (log.attributes["voice.turn.role"] != "user" and log.attributes["voice.turn.role"] != "assistant")';
+  const blank = 'set(log.body, "") where scope.name != "console.voice" or log.attributes["event.name"] != "voice.transcript" or not IsString(log.body) or not IsString(log.attributes["voice.session_id"]) or (log.attributes["voice.turn.role"] != "user" and log.attributes["voice.turn.role"] != "assistant")';
   const cap = `set(log.body, Substring(log.body, 0, ${TRANSCRIPT_BODY_MAX_BYTES}, true)) where Len(log.body) > ${TRANSCRIPT_BODY_MAX_BYTES}`;
   const bodyStatements = statements.filter(s => s.includes('log.body'));
   assert.equal(bodyStatements[0], blank);
@@ -263,9 +263,9 @@ test('only voice transcript strings keep bodies, with all secret rules before an
   const attrs = { 'event.name': 'voice.transcript', 'voice.session_id': 'live_fixture', 'voice.turn.role': 'user' };
   // Offline model of these exact guarded OTTL statements; regexes are loaded
   // from YAML, and Substring's pinned implementation slices bytes safely.
-  /** @param {any} body @param {Record<string, any>} [attributes] */
-  function apply(body, attributes = attrs) {
-    if (attributes['event.name'] !== 'voice.transcript' || typeof body !== 'string'
+  /** @param {any} body @param {Record<string, any>} [attributes] @param {any} [scope] */
+  function apply(body, attributes = attrs, scope = 'console.voice') {
+    if (scope !== 'console.voice' || attributes['event.name'] !== 'voice.transcript' || typeof body !== 'string'
         || typeof attributes['voice.session_id'] !== 'string' || !['user', 'assistant'].includes(attributes['voice.turn.role'])) body = '';
     for (const { source, replacement } of replacements) {
       const regex = compileRe2(source);
@@ -280,6 +280,7 @@ test('only voice transcript strings keep bodies, with all secret rules before an
   }
   const plain = 'Synthetic words: the blue square is ready. 界';
   assert.equal(apply(plain), plain);
+  for (const scope of ['foreign.scope', 'com.anthropic.claude_code', '', null]) assert.equal(apply(plain, attrs, scope), '');
   assert.equal(apply(plain, { ...attrs, 'voice.turn.role': 'assistant' }), plain);
   for (const attributes of [{}, { ...attrs, 'event.name': 'session.close' }, { ...attrs, 'voice.turn.role': 'tool' },
     { ...attrs, 'voice.session_id': null }]) assert.equal(apply(plain, attributes), '');

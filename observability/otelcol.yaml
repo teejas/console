@@ -37,7 +37,7 @@ processors:
       - context: log
         statements:
           # Only explicitly tagged voice transcript strings retain a body.
-          - 'set(log.body, "") where log.attributes["event.name"] != "voice.transcript" or not IsString(log.body) or not IsString(log.attributes["voice.session_id"]) or (log.attributes["voice.turn.role"] != "user" and log.attributes["voice.turn.role"] != "assistant")'
+          - 'set(log.body, "") where scope.name != "console.voice" or log.attributes["event.name"] != "voice.transcript" or not IsString(log.body) or not IsString(log.attributes["voice.session_id"]) or (log.attributes["voice.turn.role"] != "user" and log.attributes["voice.turn.role"] != "assistant")'
           # Same secret regex set as blocked_values; JWT first, then a second
           # base64 pass for adjacent tokens sharing a boundary delimiter.
           - 'replace_pattern(log.body, "eyJ[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+", "[redacted]")'
