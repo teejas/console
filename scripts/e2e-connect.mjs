@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 // Real Chrome/CDP probe. Run against an isolated voice server, never the live port:
 // node scripts/e2e-connect.mjs --url http://127.0.0.1:4799 --output /tmp/connect.json
+// --port defaults to 4799; use --port 4797 for another isolated loopback instance.
 // Add --device non-default to exercise a named fake microphone on picker clients.
 // --trace off keeps only error/rejection listeners; --bind-timers yes is a diagnostic runtime repair.
-// Exit 0 proves the POST was sent without page errors/rejections, not that a voice session opened.
+// Exit 0 requires exactly one POST, observed for three more seconds, and no page errors/rejections.
+// A session POST does not prove that a voice session opened.
 // Use a separate VOICE_STATE_DIR/settings file and a synthetic broker key on the test server.
 import { spawn } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -14,8 +16,10 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 const args = new Map();
 for (let i = 2; i < process.argv.length; i += 2) args.set(process.argv[i], process.argv[i + 1]);
-const url = new URL(args.get('--url') || 'http://127.0.0.1:4799/');
-if (url.hostname !== '127.0.0.1' || url.port !== '4799') throw new Error('Use the isolated loopback server on port 4799');
+const serverPort = Number(args.get('--port') ?? 4799);
+if (!Number.isInteger(serverPort) || serverPort < 1 || serverPort > 65535 || serverPort === 4791) throw new Error('Use an isolated port from 1..65535, excluding live port 4791');
+const url = new URL(args.get('--url') || `http://127.0.0.1:${serverPort}/`);
+if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || Number(url.port || 80) !== serverPort || url.username || url.password) throw new Error('Use a loopback URL matching --port (default 4799)');
 const chromePath = args.get('--chrome') || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const duration = Number(args.get('--duration') || 15000);
 if (!Number.isFinite(duration) || duration < 1 || duration > 60000) throw new Error('Duration must be 1..60000 ms');
@@ -142,16 +146,19 @@ try {
   const deadline = Date.now() + duration;
   while (Date.now() < deadline) {
     await delay(250);
-    if (evidence.requests.some(r => r.method === 'POST' && r.path === '/api/session')) break;
+    if (evidence.requests.some(r => r.method === 'POST' && r.path === '/api/session')) {
+      const observedAt = Date.now();
+      await delay(3000);
+      evidence.postObservationMs = Date.now() - observedAt;
+      break;
+    }
   }
-  await delay(500);
   evidence.page = await cdp.evaluate(`({ ...window.__connectEvidence, phase: typeof phase === 'undefined' ? null : phase,
     status: document.querySelector('#status')?.textContent, notice: document.querySelector('#notice')?.textContent,
     mic: typeof call !== 'undefined' && !!call?.mic, pc: typeof call !== 'undefined' && !!call?.pc,
     ice: typeof call !== 'undefined' ? call?.pc?.iceGatheringState : null,
     selectionRevision: typeof microphoneCapture !== 'undefined' ? microphoneCapture.selectionRevision : null,
     refreshRevision: typeof microphoneCapture !== 'undefined' ? microphoneCapture.refreshRevision : null })`);
-  evidence.sessionPost = evidence.requests.some(r => r.method === 'POST' && r.path === '/api/session');
   evidence.chrome = await cdp.send('Browser.getVersion');
 } catch (error) { evidence.errors.push(error.stack || String(error)); process.exitCode = 1; }
 finally {
@@ -163,7 +170,9 @@ finally {
   }
   await rm(profile, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
 }
-if (!evidence.sessionPost || evidence.page?.errors?.length || evidence.page?.rejections?.length) process.exitCode = 1;
+evidence.sessionPostCount = evidence.requests.filter(r => r.method === 'POST' && r.path === '/api/session').length;
+evidence.sessionPost = evidence.sessionPostCount > 0;
+if (evidence.sessionPostCount !== 1 || evidence.page?.errors?.length || evidence.page?.rejections?.length) process.exitCode = 1;
 const output = JSON.stringify(evidence, null, 2) + '\n';
 if (args.get('--output')) await writeFile(args.get('--output'), output, { mode: 0o600 });
 process.stdout.write(output);

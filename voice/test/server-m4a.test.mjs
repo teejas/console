@@ -177,6 +177,7 @@ function browserFixture(desktop) {
   const elements = new Map();
   const get = id => { if (!elements.has(id)) elements.set(id, new Element()); return elements.get(id); };
   const timers = new Map(); let nextTimer = 0;
+  const warnings = [];
   const listeners = {};
   const classes = new Set();
   const styles = new Map();
@@ -192,6 +193,7 @@ function browserFixture(desktop) {
   const context = vm.createContext({
     document: { documentElement, getElementById: get, createElement: () => new Element() },
     window: { consoleVoiceDesktop: desktop, addEventListener: (type, listener) => { listeners[type] = listener; } },
+    console: { warn: (...args) => warnings.push(args) },
     navigator: {}, fetch: () => new Promise(() => {}), AbortSignal, AbortController,
     performance: { now: () => 0 },
     setTimeout(fn, ms) { checkTimerReceiver(this); timers.set(++nextTimer, { fn, ms }); return nextTimer; },
@@ -199,7 +201,7 @@ function browserFixture(desktop) {
   });
   timerGlobal = vm.runInContext('globalThis', context);
   vm.runInContext(clientScript, context);
-  return { context, get, timers, listeners, classes, styles, run: script => vm.runInContext(script, context) };
+  return { context, get, timers, warnings, listeners, classes, styles, run: script => vm.runInContext(script, context) };
 }
 
 function fakeActiveCall(browser) {
@@ -362,6 +364,9 @@ test('failed adoption stops the acquired microphone and resets Connect even if u
   assert.equal(browser.run('stopped.includes("mic")'), true);
   assert.equal(browser.run('stopped.includes("unlock")'), true);
   assert.equal(browser.run('flow.includes("context.closed")'), true);
+  assert.equal(browser.warnings.length, 1);
+  assert.equal(browser.warnings[0][0], 'Microphone watcher cleanup failed');
+  assert.equal(browser.warnings[0][1].message, 'fixture watcher failure');
 });
 
 test('a cleanup exception cannot keep a failed Connect pending or escape its promise', async () => {
@@ -376,6 +381,9 @@ test('a cleanup exception cannot keep a failed Connect pending or escape its pro
   assert.equal(browser.run('call'), null);
   assert.equal(browser.get('connect').disabled, false);
   assert.equal(browser.get('status').textContent, 'Connection failed');
+  assert.equal(browser.warnings.length, 1);
+  assert.equal(browser.warnings[0][0], 'Connection cleanup failed');
+  assert.equal(browser.warnings[0][1].message, 'fixture cleanup failure');
 });
 
 test('closing the page while microphone permission is pending stops any late microphone stream', async () => {

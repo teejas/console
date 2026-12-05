@@ -794,7 +794,7 @@ function cleanup(current) {
   if (current.cleaned) return;
   stopEarcons(current);
   current.cleaned = true; finishCaptionTurn(current);
-  try { microphoneCapture.detach(current); } catch { /* Watcher cleanup must not prevent closing the remaining audio resources. */ }
+  try { microphoneCapture.detach(current); } catch (error) { console.warn('Microphone watcher cleanup failed', error); }
   $('microphoneNotice').textContent = ''; $('microphoneNotice').hidden = true;
   clearInterval(current.statusTimer);
   current.cancelIce?.();
@@ -1170,7 +1170,7 @@ async function connect() {
       $('notice').textContent = 'Connection failed after session creation. Attempting graceful close…';
       await disconnect();
     } else {
-      try { cleanup(current); } catch { /* Always finish the failed connection transition. */ }
+      try { cleanup(current); } catch (error) { console.warn('Connection cleanup failed', error); }
       finally {
         if (call === current) call = null;
         setPhase('idle', 'Connection failed');
