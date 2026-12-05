@@ -3,7 +3,7 @@ import { recordHandback } from '../hooks/record-escalation-handback.mjs';
 import { reserveEscalation, finishEscalation, wasEscalationSent } from '../src/secretary-escalations.mjs';
 import net from 'node:net';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -1965,15 +1965,39 @@ test('orch.hook_state dedupes transitions, orch_session_changed emits request.lo
   assert.ok(sink.metrics.some(m => m.name === 'request.lost'));
 });
 
-test('emitHookError silently no-ops when identity is null and enforces a 60 s per-class rate limit', async t => {
+test('emitHookError silently no-ops when identity is null and persists its 60 s per-class rate limit across processes without loading OTel', async t => {
   const sink = await mockTelemetry(t);
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'voice-hook-rate-'));
+  chmodSync(stateDir, 0o700);
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const env = { VOICE_STATE_DIR: stateDir };
   let clock = 1_000_000;
-  assert.equal(await emitHookError({ errorClass: 'test_null_id', identity: null, telemetry: sink.telemetry, now: () => clock }), false);
-  assert.equal(await emitHookError({ errorClass: 'test_rate_cls', identity: orchIdentity, requestId: 'v-hook-1', telemetry: sink.telemetry, now: () => clock }), true);
+  assert.equal(await emitHookError({ errorClass: 'test_null_id', identity: null, env, telemetry: sink.telemetry, now: () => clock }), false);
+  assert.equal(await emitHookError({ errorClass: 'test_rate_cls', identity: orchIdentity, requestId: 'v-hook-1', env, telemetry: sink.telemetry, now: () => clock }), true);
+  const marker = path.join(stateDir, 'hook-error-test_rate_cls.ts');
+  assert.equal(statSync(marker).mode & 0o777, 0o600);
+  assert.equal(readFileSync(marker, 'utf8').trim(), '1000000');
+
+  // A fresh child process with OTLP configured must hit the persisted disk limit before loading @opentelemetry.
+  const childCode = `import { createRequire } from 'node:module';
+    import { emitHookError } from ${JSON.stringify(new URL('../src/hook-telemetry.mjs', import.meta.url).href)};
+    const emitted = await emitHookError({
+      errorClass: 'test_rate_cls',
+      identity: { sessionId: 'child-orch' },
+      env: { VOICE_STATE_DIR: ${JSON.stringify(stateDir)}, OTEL_EXPORTER_OTLP_ENDPOINT: 'http://127.0.0.1:4318' },
+      now: () => 1030000,
+    });
+    const req = createRequire(import.meta.url);
+    const loaded = Object.keys(req.cache).filter(k => k.includes('@opentelemetry'));
+    process.stdout.write(JSON.stringify({ emitted, loaded }));`;
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', childCode], { encoding: 'utf8', timeout: 5000 });
+  assert.equal(child.status, 0, child.stderr);
+  assert.deepEqual(JSON.parse(child.stdout), { emitted: false, loaded: [] });
+
   clock += 30_000;
-  assert.equal(await emitHookError({ errorClass: 'test_rate_cls', identity: orchIdentity, requestId: 'v-hook-2', telemetry: sink.telemetry, now: () => clock }), false);
+  assert.equal(await emitHookError({ errorClass: 'test_rate_cls', identity: orchIdentity, requestId: 'v-hook-2', env, telemetry: sink.telemetry, now: () => clock }), false);
   clock += 30_000;
-  assert.equal(await emitHookError({ errorClass: 'test_rate_cls', identity: orchIdentity, requestId: 'v-hook-3', telemetry: sink.telemetry, now: () => clock }), true);
+  assert.equal(await emitHookError({ errorClass: 'test_rate_cls', identity: orchIdentity, requestId: 'v-hook-3', env, telemetry: sink.telemetry, now: () => clock }), true);
   await sink.flush();
 
   const errLogs = sink.logs.map(spanAttributes).filter(a => a['event.name'] === 'hook.error' && a.error_class === 'test_rate_cls');
@@ -1981,6 +2005,26 @@ test('emitHookError silently no-ops when identity is null and enforces a 60 s pe
   assert.deepEqual(errLogs.map(a => a['voice.request_id']), ['v-hook-1', 'v-hook-3']);
   assert.equal(sink.logs.map(spanAttributes).some(a => a.error_class === 'test_null_id'), false);
   assert.ok(sink.metrics.some(m => m.name === 'hook.error'));
+});
+
+test('voice.session.create span preserves sideband_ws_error when sideband setup fails', async t => {
+  const sink = await mockTelemetry(t);
+  class FailingSideband extends EventTarget {
+    readyState = 0;
+    constructor() {
+      super();
+      queueMicrotask(() => { this.dispatchEvent(new Event('error')); });
+    }
+    close() { this.readyState = 3; }
+  }
+  const f = await fixture(t, { telemetry: sink.telemetry, WebSocketImpl: FailingSideband });
+  assert.equal((await f.create()).status, 502);
+  await sink.flush();
+  const createSpan = sink.spans.find(s => s.name === 'voice.session.create');
+  assert.ok(createSpan);
+  const attrs = spanAttributes(createSpan);
+  assert.equal(attrs['http.status_code'], 502);
+  assert.equal(attrs.error_class, 'sideband_ws_error');
 });
 
 test('orch.delivery span joins voice.request trace, and settings/canvas OTLP export zero values or HTML', async t => {
@@ -2015,12 +2059,24 @@ test('orch.delivery span joins voice.request trace, and settings/canvas OTLP exp
   const ctx = parseTraceparent(entry.traceparent);
   assert.equal(deliverySpan.traceId, ctx.traceId);
   assert.equal(deliverySpan.parentSpanId, ctx.spanId);
-  assert.ok(sink.logs.map(spanAttributes).some(a => a['event.name'] === 'transport.sent' && a['voice.request_id'] === reqId));
-  assert.ok(sink.logs.map(spanAttributes).some(a => a['event.name'] === 'inbox.delivered' && a['voice.request_id'] === reqId));
-  assert.ok(sink.logs.map(spanAttributes).some(a => a['event.name'] === 'settings.changed' && a['executor.transport'] === 'hc'));
-  assert.ok(sink.logs.map(spanAttributes).some(a => a['event.name'] === 'canvas.render' && a['queue.depth'] === 1));
+  const decodedLogs = sink.logs.map(spanAttributes);
+  const decodedSpans = sink.spans.map(spanAttributes);
+  assert.ok(decodedLogs.some(a => a['event.name'] === 'transport.sent' && a['voice.request_id'] === reqId));
+  assert.ok(decodedLogs.some(a => a['event.name'] === 'inbox.delivered' && a['voice.request_id'] === reqId));
+  const settingsChanged = decodedLogs.find(a => a['event.name'] === 'settings.changed');
+  assert.deepEqual(settingsChanged, { 'event.name': 'settings.changed', 'executor.transport': 'hc' });
+  const canvasRender = decodedLogs.find(a => a['event.name'] === 'canvas.render');
+  assert.deepEqual(canvasRender, { 'event.name': 'canvas.render', 'queue.depth': 1 });
+  // Assert on decoded attributes (never raw timeUnixNano) so numeric values cannot collide with timestamps.
+  for (const attrs of [...decodedLogs, ...decodedSpans]) {
+    assert.equal(Object.hasOwn(attrs, 'answerTimeoutMs'), false);
+    for (const value of Object.values(attrs)) {
+      assert.notEqual(value, 77_000);
+      assert.notEqual(value, '77000');
+    }
+  }
   const wire = JSON.stringify(withoutTranscriptBodies(sink.payloads));
-  for (const forbidden of ['SECRET_CANVAS_HTML', 'SecretCanvasTitle', 'priv-c1', '77000']) {
+  for (const forbidden of ['SECRET_CANVAS_HTML', 'SecretCanvasTitle', 'priv-c1', 'answerTimeoutMs']) {
     assert.equal(wire.includes(forbidden), false, `leaked ${forbidden}`);
   }
 });

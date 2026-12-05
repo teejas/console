@@ -111,7 +111,7 @@ export function attachSideband({ sessionId, apiKey, onEvent = () => {}, onClose 
   function dispose() {
     if (disposed) return;
     disposed = true; clearTimeout(timer);
-    if (!opened) readyReject(failure('sideband_disposed'));
+    if (!opened) readyReject(failure('sideband_ws_error'));
     try { socket.close(); } catch {}
   }
   socket.addEventListener('open', () => { opened = true; clearTimeout(timer); readyResolve(); if (closing && started) requestClose(); });

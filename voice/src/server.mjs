@@ -660,9 +660,10 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     try {
       await openSideband(session);
       if (session.ended) throw new Error('Session closed during attachment');
-    } catch {
+    } catch (error) {
       await closeSession(session, 'setup_failed');
-      throw new UpstreamError(502, 'Voice sideband connection failed');
+      throw new UpstreamError(502, 'Voice sideband connection failed',
+        error?.errorClass ? { errorClass: error.errorClass } : {});
     }
     telemetry.log('session.open', {
       correlation_id: session.id,
