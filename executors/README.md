@@ -199,7 +199,7 @@ check`. Tests mock backend calls and use temporary offline fixtures. Package
 build/import/help checks need no Node/Electron setup, live harness or cloud call.
 The secret scan and pre-push CI hook remain mandatory for publication.
 
-Live smoke is for orch/operator only, outside automated tests: use a disposable
+Live smoke is for the operator only, outside automated tests: use a disposable
 allowlisted repo, verify a blocked trust screen receives no input for each
 harness, then manually resolve it and check priming, reports, collection and
 cleanup on local and named targets. Include a repository-free planner, inspect
