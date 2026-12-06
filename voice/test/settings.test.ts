@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, chmodSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, chmodSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
@@ -9,11 +9,11 @@ import type { NumericSettingKey, VoiceSettingsValues } from '../src/settings-sch
 import type { SettingsLogEntry } from '../src/settings.ts';
 import { VoiceSettings } from '../src/settings.ts';
 
-function fixture(t: TestContext, initial?: string) {
+function fixture(t: TestContext, initial?: string, options: { pollIntervalMs?: number } = { pollIntervalMs: 20 }) {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'voice-settings-'));
   const file = path.join(dir, 'settings.json'), logs: SettingsLogEntry[] = [];
   if (initial !== undefined) writeFileSync(file, initial, { mode: 0o600 });
-  const settings = new VoiceSettings({ file, log: entry => logs.push(entry), debounceMs: 10 });
+  const settings = new VoiceSettings({ file, log: entry => logs.push(entry), debounceMs: 10, ...options });
   t.after(() => { settings.close(); rmSync(dir, { recursive: true, force: true }); });
   return { dir, file, logs, settings };
 }
@@ -24,24 +24,6 @@ async function until(predicate: () => boolean, timeoutMs = 10_000) {
     await pause(Math.min(20, Math.max(0, deadline - performance.now())));
   }
   assert.ok(predicate(), 'Settings did not reload before the deadline');
-}
-async function watcherReady({ dir, settings }: ReturnType<typeof fixture>) {
-  const watcher = settings.watcher!;
-  let ready = false;
-  const changed = () => { ready = true; };
-  watcher.once('change', changed);
-  const probe = path.join(dir, '.watcher-ready');
-  const deadline = performance.now() + 10_000;
-  try {
-    while (!ready && performance.now() < deadline) {
-      writeFileSync(probe, String(performance.now()), { mode: 0o600 });
-      await pause(20);
-    }
-    assert.ok(ready, 'Settings watcher did not become ready before the deadline');
-  } finally {
-    watcher.off('change', changed);
-    rmSync(probe, { force: true });
-  }
 }
 function reloadAfter(settings: VoiceSettings, change: () => void) {
   return new Promise<void>((resolve, reject) => {
@@ -148,7 +130,6 @@ test('debounced reload applies atomic saves and deletions from watcher notificat
 
 test('bad JSON, unsafe mode, symlinks and invalid settings retain defaults or the last valid snapshot', async t => {
   const f = fixture(t, '{bad json');
-  await watcherReady(f);
   assert.deepEqual(f.settings.snapshot(), DEFAULT_SETTINGS);
   replace(f.file, { settleMs: 3000 });
   await until(() => f.settings.snapshot().settleMs === 3000);
@@ -218,4 +199,119 @@ test('idle close is disabled only by zero and otherwise accepts 30 seconds throu
   assert.equal(DEFAULT_SETTINGS.idleCloseMs, 600000);
   for (const value of [0, 30000, 600000, 1800000]) assert.equal(validateSettings({ idleCloseMs: value }).idleCloseMs, value);
   for (const value of [-1, 1, 29999, 1800001, 30000.5, '0', null, true]) assert.throws(() => validateSettings({ idleCloseMs: value }), SettingsValidationError);
+});
+
+test('stat polling recovers a lost native notification after the default two seconds', t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] });
+  const f = fixture(t, undefined, {});
+  f.settings.watcher!.close(); f.settings.watcher = null;
+  replace(f.file, { settleMs: 3000 });
+  t.mock.timers.tick(1999);
+  assert.equal(f.settings.snapshot().settleMs, 2000);
+  t.mock.timers.tick(1); t.mock.timers.tick(9);
+  assert.equal(f.settings.snapshot().settleMs, 2000);
+  t.mock.timers.tick(1);
+  assert.equal(f.settings.snapshot().settleMs, 3000);
+});
+
+
+for (const first of ['native', 'poll']) {
+  test(`${first} first coalesces native and polling notifications into one reload`, t => {
+    t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] });
+    const f = fixture(t), reload = t.mock.method(f.settings, 'reload');
+    replace(f.file, { settleMs: 3000 });
+    if (first === 'native') f.settings.watcher!.emit('change', 'rename', 'settings.json');
+    t.mock.timers.tick(20);
+    f.settings.watcher!.emit('change', 'rename', 'settings.json');
+    t.mock.timers.tick(10); t.mock.timers.tick(40);
+    assert.equal(f.settings.snapshot().settleMs, 3000);
+    assert.equal(reload.mock.callCount(), 1);
+  });
+}
+
+test('a newer file version resets debounce before the pending reload', t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] });
+  const f = fixture(t), reload = t.mock.method(f.settings, 'reload');
+  replace(f.file, { settleMs: 3000 }); f.settings.watcher!.emit('change', 'rename', 'settings.json');
+  t.mock.timers.tick(5);
+  replace(f.file, { settleMs: 4000 }); f.settings.watcher!.emit('change', 'rename', 'settings.json');
+  t.mock.timers.tick(9);
+  assert.equal(reload.mock.callCount(), 0);
+  t.mock.timers.tick(1);
+  assert.equal(f.settings.snapshot().settleMs, 4000);
+  assert.equal(reload.mock.callCount(), 1);
+});
+
+test('an edit made during reload remains visible to the next poll', t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] });
+  const f = fixture(t);
+  f.settings.watcher!.close(); f.settings.watcher = null;
+  f.settings.subscribe(values => { if (values.settleMs === 3000) replace(f.file, { settleMs: 4000 }); });
+  replace(f.file, { settleMs: 3000 });
+  t.mock.timers.tick(20); t.mock.timers.tick(10);
+  assert.equal(f.settings.snapshot().settleMs, 3000);
+  assert.equal(JSON.parse(readFileSync(f.file, 'utf8')).settleMs, 4000);
+  t.mock.timers.tick(20); t.mock.timers.tick(10);
+  assert.equal(f.settings.snapshot().settleMs, 4000);
+});
+
+test('polling retains last-good values on bad JSON, then handles deletion and recreation', t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] });
+  const f = fixture(t, '{"settleMs":3000}');
+  f.settings.watcher!.close(); f.settings.watcher = null;
+  const poll = () => { t.mock.timers.tick(20); t.mock.timers.tick(10); };
+  writeFileSync(f.file, '{bad json'); poll();
+  assert.equal(f.settings.snapshot().settleMs, 3000);
+  assert.equal(f.logs.filter(entry => entry.reason === 'invalid_json').length, 1);
+  poll();
+  assert.equal(f.logs.filter(entry => entry.reason === 'invalid_json').length, 1);
+  unlinkSync(f.file); poll();
+  assert.equal(f.settings.snapshot().settleMs, 2000);
+  replace(f.file, { settleMs: 4000 }); poll();
+  assert.equal(f.settings.snapshot().settleMs, 4000);
+});
+
+test('polling preserves private-file checks and recovers from permission-only repairs', t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] });
+  const f = fixture(t, '{"settleMs":3000}');
+  f.settings.watcher!.close(); f.settings.watcher = null;
+  const poll = () => { t.mock.timers.tick(20); t.mock.timers.tick(10); };
+  replace(f.file, { settleMs: 4000 }); chmodSync(f.file, 0o644); poll();
+  assert.equal(f.settings.snapshot().settleMs, 3000);
+  chmodSync(f.file, 0o600); poll();
+  assert.equal(f.settings.snapshot().settleMs, 4000);
+  chmodSync(f.dir, 0o755); replace(f.file, { settleMs: 5000 }); poll();
+  assert.equal(f.settings.snapshot().settleMs, 4000);
+  chmodSync(f.dir, 0o700); poll();
+  assert.equal(f.settings.snapshot().settleMs, 5000);
+  replace(f.file, { settleMs: 6000 }); chmodSync(f.dir, 0);
+  try { poll(); assert.equal(f.settings.snapshot().settleMs, 5000); }
+  finally { chmodSync(f.dir, 0o700); }
+  unlinkSync(f.file); poll();
+  assert.equal(f.settings.snapshot().settleMs, 2000);
+  assert.ok(f.logs.some(entry => entry.reason === 'unsafe_or_unreadable_file'));
+});
+
+test('ctime catches a same-size edit whose mtime is restored', t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] });
+  const f = fixture(t, '{"settleMs":3000}'), stamp = new Date(1_700_000_000_000);
+  utimesSync(f.file, stamp, stamp); f.settings.reload();
+  const before = statSync(f.file);
+  writeFileSync(f.file, '{"settleMs":4000}'); utimesSync(f.file, stamp, stamp);
+  const after = statSync(f.file);
+  assert.equal(after.ino, before.ino); assert.equal(after.size, before.size); assert.equal(after.mtimeMs, before.mtimeMs);
+  f.settings.watcher!.emit('change', 'change', 'settings.json');
+  t.mock.timers.tick(10);
+  assert.equal(f.settings.snapshot().settleMs, 4000);
+});
+
+test('the polling interval is unreferenced and is cleared on close', t => {
+  const clear = t.mock.method(globalThis, 'clearInterval'), f = fixture(t);
+  const timer = f.settings.pollTimer, watcher = f.settings.watcher!;
+  assert.equal(timer.hasRef(), false);
+  const fingerprint = t.mock.method(f.settings, 'readFingerprint');
+  f.settings.close();
+  assert.ok(clear.mock.calls.some(call => call.arguments[0] === timer));
+  replace(f.file, { settleMs: 3000 }); watcher.emit('change', 'rename', 'settings.json');
+  assert.equal(fingerprint.mock.callCount(), 0);
 });

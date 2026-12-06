@@ -18,6 +18,7 @@ interface SettingsOptions {
   file: string;
   log?: (entry: SettingsLogEntry) => void;
   debounceMs?: number;
+  pollIntervalMs?: number;
   defaults?: Readonly<VoiceSettingsValues>;
   telemetry?: Pick<TelemetryClient, 'log'> | null;
 }
@@ -47,10 +48,14 @@ export class VoiceSettings {
   declare watcher: FSWatcher | null | undefined;
   declare timer: ReturnType<typeof setTimeout> | null | undefined;
   declare retryTimer: ReturnType<typeof setTimeout> | undefined;
-  constructor({ file, log = () => {}, debounceMs = 150, defaults = DEFAULT_SETTINGS, telemetry = null }: SettingsOptions) {
+  declare pollTimer: ReturnType<typeof setInterval>;
+  declare observedFingerprint: string;
+  constructor({ file, log = () => {}, debounceMs = 150, pollIntervalMs = 2000, defaults = DEFAULT_SETTINGS, telemetry = null }: SettingsOptions) {
     this.file = path.resolve(file); this.log = log; this.debounceMs = debounceMs;
     this.defaults = defaults; this.values = defaults; this.telemetry = telemetry; this.closed = false; this.listeners = new Set();
     this.reload(); this.startWatching();
+    this.pollTimer = setInterval(() => this.checkForChanges(), pollIntervalMs);
+    this.pollTimer.unref?.();
   }
 
   snapshot() { return this.values; }
@@ -75,7 +80,27 @@ export class VoiceSettings {
     for (const listener of this.listeners) listener(values);
   }
 
+  readFingerprint() {
+    try {
+      const file = lstatSync(this.file), directory = lstatSync(path.dirname(this.file));
+      return JSON.stringify([file.mtimeMs, file.size, file.ino, file.ctimeMs, directory.mode, directory.uid]);
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'unavailable';
+    }
+  }
+
+  checkForChanges() {
+    if (this.closed) return;
+    const fingerprint = this.readFingerprint();
+    if (fingerprint === this.observedFingerprint) return;
+    this.observedFingerprint = fingerprint;
+    clearTimeout(this.timer!);
+    this.timer = setTimeout(() => { this.timer = null; this.reload(); }, this.debounceMs);
+    this.timer.unref?.();
+  }
+
   reload() {
+    this.observedFingerprint = this.readFingerprint();
     this.swap(readSettingsFile(this.file, { previous: this.values, defaults: this.defaults,
       onRejected: error => this.reportRejected('file', error) }), 'file');
   }
@@ -95,9 +120,7 @@ export class VoiceSettings {
     try {
       this.watcher = watch(path.dirname(this.file), { persistent: false }, (_event, name) => {
         if (name != null && name.toString() !== path.basename(this.file)) return;
-        clearTimeout(this.timer!);
-        this.timer = setTimeout(() => { this.timer = null; this.reload(); }, this.debounceMs);
-        this.timer.unref?.();
+        this.checkForChanges();
       });
       this.watcher.on('error', () => { this.watcher?.close(); this.watcher = null; this.startWatching(); });
       this.reload();
@@ -109,6 +132,6 @@ export class VoiceSettings {
 
   close() {
     this.closed = true; this.listeners.clear(); this.watcher?.close(); this.watcher = null;
-    clearTimeout(this.timer!); clearTimeout(this.retryTimer);
+    clearTimeout(this.timer!); clearTimeout(this.retryTimer); clearInterval(this.pollTimer);
   }
 }
