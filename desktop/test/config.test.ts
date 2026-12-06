@@ -3,6 +3,7 @@ import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { MAX_PANEL_WIDTH, MIN_PANEL_WIDTH } from '../src/canvas-layout.ts';
 import {
   appearanceMetrics,
   CANVAS_GEOMETRY_TTL_MS,
@@ -267,5 +268,89 @@ test('canvas window geometry is bounded to 64 entries and 90-day expiry, rejects
     { [validKey]: { ...validEntry, maximized: 'yes' } },
   ]) {
     assert.throws(() => parseConfig({ allowedOrigin: origin, canvas: { windowGeometry: badGeometry } }));
+  }
+});
+
+test('parseConfig and mergeSettings preserve exact user-facing validation messages without echoing local keys', () => {
+  const origin = 'https://voice.example';
+  const base = parseConfig({ allowedOrigin: origin });
+  const validKey = canvasGeometryKey(origin, 'chess')!;
+  const validEntry = { x: 50, y: 60, width: 640, height: 700, displayId: 1, maximized: false, updatedAtMs: 1_800_000_000_000 };
+
+  const parseCases: ReadonlyArray<[string, unknown, string]> = [
+    ['null root', null, 'Config must contain only allowedOrigin, muteShortcut, ptt, appearance, devReload, canvas and microphone.'],
+    ['array root', [], 'Config must contain only allowedOrigin, muteShortcut, ptt, appearance, devReload, canvas and microphone.'],
+    ['unknown root key', { allowedOrigin: origin, secretToken: 'leak' }, 'Config must contain only allowedOrigin, muteShortcut, ptt, appearance, devReload, canvas and microphone.'],
+    ['unknown root key without origin', { secretToken: 'leak' }, 'Config must contain only allowedOrigin, muteShortcut, ptt, appearance, devReload, canvas and microphone.'],
+    ['missing origin', {}, 'allowedOrigin must be an exact HTTP(S) origin.'],
+    ['malformed origin', { allowedOrigin: 'not a url' }, 'allowedOrigin must be an exact HTTP(S) origin.'],
+    ['insecure remote origin', { allowedOrigin: 'http://voice.example' }, 'allowedOrigin must be an exact HTTPS origin, or HTTP on 127.0.0.1, without a path or trailing slash.'],
+    ['trailing slash origin', { allowedOrigin: 'https://voice.example/' }, 'allowedOrigin must be an exact HTTPS origin, or HTTP on 127.0.0.1, without a path or trailing slash.'],
+    ['numeric muteShortcut', { allowedOrigin: origin, muteShortcut: 3 }, 'muteShortcut must be a modified letter, digit, or function-key Electron accelerator.'],
+    ['repeated muteShortcut modifier', { allowedOrigin: origin, muteShortcut: 'Alt+Option+M' }, 'muteShortcut must not repeat modifiers.'],
+    ['single-modifier letter muteShortcut', { allowedOrigin: origin, muteShortcut: 'Command+Q' }, 'muteShortcut with a letter key must use at least two distinct modifiers.'],
+    ['reserved system muteShortcut', { allowedOrigin: origin, muteShortcut: 'Command+Shift+Q' }, 'muteShortcut conflicts with a reserved system shortcut.'],
+    ['ptt null', { allowedOrigin: origin, ptt: null }, 'Invalid ptt settings.'],
+    ['ptt unknown key', { allowedOrigin: origin, ptt: { secretKey: 1 } }, 'Invalid ptt settings.'],
+    ['ptt invalid modifier', { allowedOrigin: origin, ptt: { modifier: 'all' } }, 'ptt.modifier must be left, right or either.'],
+    ['ptt explicit undefined modifier', { allowedOrigin: origin, ptt: { modifier: undefined } }, 'ptt.modifier must be left, right or either.'],
+    ['ptt holdDelayMs below min', { allowedOrigin: origin, ptt: { holdDelayMs: 0 } }, 'ptt.holdDelayMs must be an integer from 50 to 1000.'],
+    ['ptt holdDelayMs above max', { allowedOrigin: origin, ptt: { holdDelayMs: 5000 } }, 'ptt.holdDelayMs must be an integer from 50 to 1000.'],
+    ['ptt doubleTapMs below min', { allowedOrigin: origin, ptt: { doubleTapMs: 10 } }, 'ptt.doubleTapMs must be an integer from 100 to 1000.'],
+    ['ptt maxHoldMs below min', { allowedOrigin: origin, ptt: { maxHoldMs: 999 } }, 'ptt.maxHoldMs must be an integer from 1000 to 600000.'],
+    ['ptt holdDelayMs >= maxHoldMs', { allowedOrigin: origin, ptt: { holdDelayMs: 1000, maxHoldMs: 1000 } }, 'PTT activation must be shorter than maximum hold.'],
+    ['appearance null', { allowedOrigin: origin, appearance: null }, 'Invalid appearance settings.'],
+    ['appearance unknown key', { allowedOrigin: origin, appearance: { secretKey: 1 } }, 'Invalid appearance settings.'],
+    ['appearance translucency out of range', { allowedOrigin: origin, appearance: { translucency: 1.01 } }, 'appearance.translucency must be a number from 0 to 1.'],
+    ['microphone empty object', { allowedOrigin: origin, microphone: {} }, 'Invalid microphone settings.'],
+    ['microphone unknown key', { allowedOrigin: origin, microphone: { deviceId: 'usb', secretKey: 1 } }, 'Invalid microphone settings.'],
+    ['devReload non-boolean', { allowedOrigin: origin, devReload: 'yes' }, 'devReload must be a boolean.'],
+    ['canvas unknown key', { allowedOrigin: origin, canvas: { secretKey: 1 } }, 'Invalid canvas settings.'],
+    ['canvas panelWidth below legacy min', { allowedOrigin: origin, canvas: { panelWidth: 279 } }, `canvas.panelWidth must be an integer from ${MIN_PANEL_WIDTH} to ${MAX_PANEL_WIDTH}.`],
+    ['canvas restoreWidth invalid', { allowedOrigin: origin, canvas: { restoreWidth: 359 } }, 'Invalid canvas restore width.'],
+    ['canvas fullScreen non-boolean', { allowedOrigin: origin, canvas: { fullScreen: 'true' } }, 'Invalid canvas full-screen mode.'],
+    ['canvas windowGeometry width invalid', { allowedOrigin: origin, canvas: { windowGeometry: { [validKey]: { ...validEntry, width: 100 } } } }, 'Invalid canvas window geometry.'],
+    ['canvas windowGeometry extra key', { allowedOrigin: origin, canvas: { windowGeometry: { [validKey]: { ...validEntry, secretKey: 1 } } } }, 'Invalid canvas window geometry.'],
+  ];
+
+  for (const [label, input, expected] of parseCases) {
+    assert.throws(
+      () => parseConfig(input),
+      error => {
+        assert.ok(error instanceof Error, label);
+        assert.equal(error.message, expected, label);
+        assert.doesNotMatch(error.message, /secretToken|secretKey/, label);
+        return true;
+      },
+      label,
+    );
+  }
+
+  const mergeCases: ReadonlyArray<[string, unknown, string]> = [
+    ['merge null', null, 'Settings update may change only muteShortcut, ptt, appearance and microphone.'],
+    ['merge unknown key', { secretToken: 1 }, 'Settings update may change only muteShortcut, ptt, appearance and microphone.'],
+    ['merge disallowed allowedOrigin', { allowedOrigin: 'https://other.example' }, 'Settings update may change only muteShortcut, ptt, appearance and microphone.'],
+    ['merge ptt disallowed maxHoldMs', { ptt: { maxHoldMs: 120000 } }, 'Invalid ptt settings update.'],
+    ['merge ptt holdDelayMs above max', { ptt: { holdDelayMs: 5000 } }, 'ptt.holdDelayMs must be an integer from 50 to 1000.'],
+    ['merge ptt explicit undefined modifier', { ptt: { modifier: undefined } }, 'ptt.modifier must be left, right or either.'],
+    ['merge ptt explicit undefined holdDelayMs', { ptt: { holdDelayMs: undefined } }, 'ptt.holdDelayMs must be an integer from 50 to 1000.'],
+    ['merge ptt explicit undefined doubleTapMs', { ptt: { doubleTapMs: undefined } }, 'ptt.doubleTapMs must be an integer from 100 to 1000.'],
+    ['merge appearance extra key', { appearance: { translucency: 0.5, secretKey: 1 } }, 'Invalid appearance settings update.'],
+    ['merge appearance bad translucency', { appearance: { translucency: 2 } }, 'appearance.translucency must be a number from 0 to 1.'],
+    ['merge microphone invalid', { microphone: { deviceId: '' } }, 'Invalid microphone settings.'],
+    ['merge muteShortcut invalid', { muteShortcut: 'Command+Q' }, 'muteShortcut with a letter key must use at least two distinct modifiers.'],
+  ];
+
+  for (const [label, patch, expected] of mergeCases) {
+    assert.throws(
+      () => mergeSettings(base, patch),
+      error => {
+        assert.ok(error instanceof Error, label);
+        assert.equal(error.message, expected, label);
+        assert.doesNotMatch(error.message, /secretToken|secretKey/, label);
+        return true;
+      },
+      label,
+    );
   }
 });

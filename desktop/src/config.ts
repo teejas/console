@@ -47,32 +47,48 @@ export function canvasGeometryKey(origin: unknown, canvasId: unknown): string | 
   return `${origin}::${canvasId}`;
 }
 
-const CanvasWindowGeometryEntrySchema = z.strictObject({
-  x: z.number().int().min(MIN_GEOMETRY_COORD).max(MAX_GEOMETRY_COORD),
-  y: z.number().int().min(MIN_GEOMETRY_COORD).max(MAX_GEOMETRY_COORD),
-  width: z.number().int().min(MIN_GEOMETRY_SIZE).max(MAX_GEOMETRY_SIZE),
-  height: z.number().int().min(MIN_GEOMETRY_SIZE).max(MAX_GEOMETRY_SIZE),
-  displayId: z.number().int().refine(Number.isSafeInteger).nullable().optional().default(null),
-  maximized: z.boolean().optional().default(false),
-  updatedAtMs: z.number().int().min(0).refine(Number.isSafeInteger),
-});
+const INVALID_GEOMETRY_ERROR = 'Invalid canvas window geometry.';
+const TRANSLUCENCY_ERROR = 'appearance.translucency must be a number from 0 to 1.';
+const PANEL_WIDTH_ERROR = `canvas.panelWidth must be an integer from ${MIN_PANEL_WIDTH} to ${MAX_PANEL_WIDTH}.`;
 
-const CanvasWindowGeometryMapSchema = z.record(z.string(), CanvasWindowGeometryEntrySchema).superRefine((record, ctx) => {
+function intRangeSchema(min: number, max: number, message: string): z.ZodNumber {
+  return z.number({ error: message }).int({ error: message }).min(min, { error: message }).max(max, { error: message });
+}
+
+const CanvasWindowGeometryEntrySchema = z.strictObject({
+  x: intRangeSchema(MIN_GEOMETRY_COORD, MAX_GEOMETRY_COORD, INVALID_GEOMETRY_ERROR),
+  y: intRangeSchema(MIN_GEOMETRY_COORD, MAX_GEOMETRY_COORD, INVALID_GEOMETRY_ERROR),
+  width: intRangeSchema(MIN_GEOMETRY_SIZE, MAX_GEOMETRY_SIZE, INVALID_GEOMETRY_ERROR),
+  height: intRangeSchema(MIN_GEOMETRY_SIZE, MAX_GEOMETRY_SIZE, INVALID_GEOMETRY_ERROR),
+  displayId: z.number({ error: INVALID_GEOMETRY_ERROR }).int({ error: INVALID_GEOMETRY_ERROR })
+    .refine(Number.isSafeInteger, { error: INVALID_GEOMETRY_ERROR })
+    .nullable()
+    .optional()
+    .default(null),
+  maximized: z.boolean({ error: INVALID_GEOMETRY_ERROR }).optional().default(false),
+  updatedAtMs: z.number({ error: INVALID_GEOMETRY_ERROR }).int({ error: INVALID_GEOMETRY_ERROR })
+    .min(0, { error: INVALID_GEOMETRY_ERROR })
+    .refine(Number.isSafeInteger, { error: INVALID_GEOMETRY_ERROR }),
+}, { error: INVALID_GEOMETRY_ERROR });
+
+const CanvasWindowGeometryMapSchema = z.record(z.string(), CanvasWindowGeometryEntrySchema, {
+  error: INVALID_GEOMETRY_ERROR,
+}).superRefine((record, ctx) => {
   const keys = Object.keys(record);
   if (keys.length > MAX_CANVAS_GEOMETRY_ENTRIES) {
-    ctx.addIssue({ code: 'custom', message: 'Invalid canvas window geometry.' });
+    ctx.addIssue({ code: 'custom', message: INVALID_GEOMETRY_ERROR });
     return;
   }
   for (const key of keys) {
     const sep = key.lastIndexOf('::');
     if (sep <= 0) {
-      ctx.addIssue({ code: 'custom', message: 'Invalid canvas window geometry.' });
+      ctx.addIssue({ code: 'custom', message: INVALID_GEOMETRY_ERROR });
       return;
     }
     const origin = key.slice(0, sep);
     const canvasId = key.slice(sep + 2);
     if (canvasGeometryKey(origin, canvasId) !== key) {
-      ctx.addIssue({ code: 'custom', message: 'Invalid canvas window geometry.' });
+      ctx.addIssue({ code: 'custom', message: INVALID_GEOMETRY_ERROR });
       return;
     }
   }
@@ -198,69 +214,112 @@ const PttModifierSchema = z.enum(['left', 'right', 'either'] as const satisfies 
   error: 'ptt.modifier must be left, right or either.',
 });
 
-const DesktopPttSchema = z.strictObject({
-  modifier: PttModifierSchema.default(DEFAULT_PTT.modifier),
-  holdDelayMs: z.number().int().min(50).max(1000).default(DEFAULT_PTT.holdDelayMs),
-  doubleTapMs: z.number().int().min(100).max(1000).default(DEFAULT_PTT.doubleTapMs),
-  maxHoldMs: z.number().int().min(1000).max(600000).default(DEFAULT_PTT.maxHoldMs),
-}).superRefine((ptt, ctx) => {
+const AllowedOriginSchema = z.unknown().superRefine((value, ctx) => {
+  let url: URL;
+  try { url = new URL(value as string); } catch {
+    ctx.addIssue({ code: 'custom', message: 'allowedOrigin must be an exact HTTP(S) origin.' });
+    return;
+  }
+  if (typeof value !== 'string' || value !== url.origin
+      || url.username || url.password
+      || !(url.protocol === 'https:' || (url.protocol === 'http:' && url.hostname === '127.0.0.1'))) {
+    ctx.addIssue({ code: 'custom', message: 'allowedOrigin must be an exact HTTPS origin, or HTTP on 127.0.0.1, without a path or trailing slash.' });
+  }
+}).transform(value => new URL(value as string).origin);
+
+const MuteShortcutSchema = z.union([z.string(), z.null()], {
+  error: 'muteShortcut must be a modified letter, digit, or function-key Electron accelerator.',
+}).superRefine((value, ctx) => {
+  const shortcutError = validateMuteShortcut(value);
+  if (shortcutError) ctx.addIssue({ code: 'custom', message: shortcutError });
+});
+
+const DesktopPttObjectSchema = z.strictObject({
+  modifier: PttModifierSchema,
+  holdDelayMs: intRangeSchema(50, 1000, 'ptt.holdDelayMs must be an integer from 50 to 1000.'),
+  doubleTapMs: intRangeSchema(100, 1000, 'ptt.doubleTapMs must be an integer from 100 to 1000.'),
+  maxHoldMs: intRangeSchema(1000, 600000, 'ptt.maxHoldMs must be an integer from 1000 to 600000.'),
+}, { error: 'Invalid ptt settings.' }).superRefine((ptt, ctx) => {
   if (ptt.holdDelayMs >= ptt.maxHoldMs) {
     ctx.addIssue({ code: 'custom', message: 'PTT activation must be shorter than maximum hold.' });
   }
 });
 
+const DesktopPttSchema = z.preprocess(
+  raw => (raw && typeof raw === 'object' && !Array.isArray(raw) ? { ...DEFAULT_PTT, ...raw } : raw),
+  DesktopPttObjectSchema,
+);
+
 const DesktopAppearanceSchema = z.strictObject({
-  translucency: z.number().min(0).max(1).default(DEFAULT_APPEARANCE.translucency),
-});
+  translucency: z.number({ error: TRANSLUCENCY_ERROR })
+    .min(0, { error: TRANSLUCENCY_ERROR })
+    .max(1, { error: TRANSLUCENCY_ERROR })
+    .default(DEFAULT_APPEARANCE.translucency),
+}, { error: 'Invalid appearance settings.' });
 
 const DesktopMicrophoneSchema = z.strictObject({
-  deviceId: z.string().refine(validMicrophoneId, { error: 'Invalid microphone settings.' }),
-});
+  deviceId: z.string({ error: 'Invalid microphone settings.' })
+    .refine(validMicrophoneId, { error: 'Invalid microphone settings.' }),
+}, { error: 'Invalid microphone settings.' });
 
 const DesktopCanvasSchema = z.strictObject({
-  panelWidth: z.number().int().min(LEGACY_MIN_PANEL_WIDTH).max(MAX_PANEL_WIDTH)
+  panelWidth: z.number({ error: PANEL_WIDTH_ERROR })
+    .int({ error: PANEL_WIDTH_ERROR })
+    .min(LEGACY_MIN_PANEL_WIDTH, { error: PANEL_WIDTH_ERROR })
+    .max(MAX_PANEL_WIDTH, { error: PANEL_WIDTH_ERROR })
     .transform(width => Math.max(MIN_PANEL_WIDTH, width))
     .optional()
     .default(DEFAULT_PANEL_WIDTH),
-  restoreWidth: z.number().int().min(MIN_PANEL_WIDTH).max(MAX_PANEL_WIDTH).optional(),
-  fullScreen: z.boolean().optional(),
+  restoreWidth: intRangeSchema(MIN_PANEL_WIDTH, MAX_PANEL_WIDTH, 'Invalid canvas restore width.').optional(),
+  fullScreen: z.boolean({ error: 'Invalid canvas full-screen mode.' }).optional(),
   windowGeometry: CanvasWindowGeometryMapSchema.optional(),
-});
+}, { error: 'Invalid canvas settings.' });
 
 export const DesktopConfigSchema = z.strictObject({
-  allowedOrigin: z.string().refine(isCanonicalAllowedOrigin, {
-    error: 'allowedOrigin must be an exact HTTPS origin, or HTTP on 127.0.0.1, without a path or trailing slash.',
-  }),
-  muteShortcut: z.union([z.string(), z.null()]).optional().default(DEFAULT_SHORTCUT),
+  allowedOrigin: AllowedOriginSchema,
+  muteShortcut: MuteShortcutSchema.optional().default(DEFAULT_SHORTCUT),
   ptt: DesktopPttSchema.optional().default(DEFAULT_PTT),
   appearance: DesktopAppearanceSchema.optional().default(DEFAULT_APPEARANCE),
-  devReload: z.boolean().optional().default(false),
-  canvas: DesktopCanvasSchema.optional().default({ panelWidth: DEFAULT_PANEL_WIDTH }),
   microphone: DesktopMicrophoneSchema.optional().default(DEFAULT_MICROPHONE),
-}).superRefine((config, ctx) => {
-  const shortcutError = validateMuteShortcut(config.muteShortcut);
-  if (shortcutError) {
-    ctx.addIssue({ code: 'custom', path: ['muteShortcut'], message: shortcutError });
-  }
+  devReload: z.boolean({ error: 'devReload must be a boolean.' }).optional().default(false),
+  canvas: DesktopCanvasSchema.optional().default({ panelWidth: DEFAULT_PANEL_WIDTH }),
+}, {
+  error: 'Config must contain only allowedOrigin, muteShortcut, ptt, appearance, devReload, canvas and microphone.',
 });
 
 export const DesktopSettingsPatchSchema = z.strictObject({
-  muteShortcut: z.union([z.string(), z.null()]).optional(),
+  muteShortcut: z.unknown().optional(),
   ptt: z.strictObject({
-    modifier: PttModifierSchema.optional(),
-    holdDelayMs: z.number().int().min(50).max(1000).optional(),
-    doubleTapMs: z.number().int().min(100).max(1000).optional(),
-  }).optional(),
+    modifier: z.unknown().optional(),
+    holdDelayMs: z.unknown().optional(),
+    doubleTapMs: z.unknown().optional(),
+  }, { error: 'Invalid ptt settings update.' }).optional(),
   appearance: z.strictObject({
-    translucency: z.number().min(0).max(1).optional(),
-  }).optional(),
-  microphone: DesktopMicrophoneSchema.optional(),
+    translucency: z.unknown().optional(),
+  }, { error: 'Invalid appearance settings update.' }).optional(),
+  microphone: z.unknown().optional(),
+}, {
+  error: 'Settings update may change only muteShortcut, ptt, appearance and microphone.',
 });
+
+function pickPrimaryIssue(issues: readonly z.core.$ZodIssue[]): z.core.$ZodIssue | undefined {
+  const rootUnrecognized = issues.find(issue => issue.code === 'unrecognized_keys' && issue.path.length === 0);
+  if (rootUnrecognized) return rootUnrecognized;
+  const first = issues[0];
+  if (!first) return undefined;
+  if (first.path.length > 1) {
+    const parentUnrecognized = issues.find(
+      issue => issue.code === 'unrecognized_keys' && issue.path.length === 1 && issue.path[0] === first.path[0],
+    );
+    if (parentUnrecognized) return parentUnrecognized;
+  }
+  return first;
+}
 
 export function parseConfig(value: unknown): DesktopConfig {
   const parsed = DesktopConfigSchema.safeParse(value);
   if (!parsed.success) {
-    throw new Error(parsed.error.issues[0]?.message || 'Invalid desktop config.');
+    throw new Error(pickPrimaryIssue(parsed.error.issues)?.message || 'Invalid desktop config.');
   }
   const data = parsed.data;
   const appearance: DesktopAppearanceConfig = Object.freeze({
@@ -290,28 +349,23 @@ export function mergeSettings(current: unknown, patch: unknown): DesktopConfig {
   const base = parseConfig(current);
   const parsedPatch = DesktopSettingsPatchSchema.safeParse(patch);
   if (!parsedPatch.success) {
-    throw new Error(parsedPatch.error.issues[0]?.message || 'Invalid desktop settings update.');
+    throw new Error(pickPrimaryIssue(parsedPatch.error.issues)?.message || 'Invalid desktop settings update.');
   }
-  const update = parsedPatch.data;
-  const nextPtt = update.ptt === undefined
+  const rawPatch = patch as Record<string, unknown>;
+  const nextPtt = rawPatch.ptt === undefined
     ? base.ptt
-    : {
-        modifier: update.ptt.modifier ?? base.ptt.modifier,
-        holdDelayMs: update.ptt.holdDelayMs ?? base.ptt.holdDelayMs,
-        doubleTapMs: update.ptt.doubleTapMs ?? base.ptt.doubleTapMs,
-        maxHoldMs: base.ptt.maxHoldMs,
-      };
-  const nextAppearance = update.appearance === undefined
+    : { ...base.ptt, ...(rawPatch.ptt as Record<string, unknown>), maxHoldMs: base.ptt.maxHoldMs };
+  const nextAppearance = rawPatch.appearance === undefined
     ? base.appearance
-    : { translucency: update.appearance.translucency ?? base.appearance.translucency };
+    : { ...base.appearance, ...(rawPatch.appearance as Record<string, unknown>) };
   return parseConfig({
     allowedOrigin: base.allowedOrigin,
-    muteShortcut: update.muteShortcut === undefined ? base.muteShortcut : update.muteShortcut,
+    muteShortcut: rawPatch.muteShortcut === undefined ? base.muteShortcut : rawPatch.muteShortcut,
     ptt: nextPtt,
     appearance: nextAppearance,
     devReload: base.devReload,
     canvas: base.canvas,
-    microphone: update.microphone === undefined ? base.microphone : update.microphone,
+    microphone: rawPatch.microphone === undefined ? base.microphone : rawPatch.microphone,
   });
 }
 
