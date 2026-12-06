@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import type { CdpPending, CdpValue, CdpTarget, PipedProcess } from './e2e-types.d.ts';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -16,9 +17,9 @@ const DEFAULT_CHROME_CANDIDATES = [
   process.env.CHROME_BIN,
   '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
   '/Applications/Chromium.app/Contents/MacOS/Chromium',
-].filter(Boolean);
+].filter(Boolean) as string[];
 
-function parseArgs(argv) {
+function parseArgs(argv: string[]) {
   let port = Number(process.env.ORCH_CHAT_E2E_PORT || 4799);
   let chrome = DEFAULT_CHROME_CANDIDATES.find(candidate => existsSync(candidate)) || null;
   let outDir = path.join(os.homedir(), 'handoff/orch-chat-box');
@@ -40,7 +41,7 @@ function parseArgs(argv) {
   return { port, chrome, outDir };
 }
 
-async function waitFor(fn, { timeoutMs = 15_000, intervalMs = 50, label = 'condition' } = {}) {
+async function waitFor<T>(fn: () => T | Promise<T>, { timeoutMs = 15_000, intervalMs = 50, label = 'condition' } = {}) {
   const deadline = Date.now() + timeoutMs;
   let lastErr;
   while (Date.now() < deadline) {
@@ -50,22 +51,22 @@ async function waitFor(fn, { timeoutMs = 15_000, intervalMs = 50, label = 'condi
     } catch (err) { lastErr = err; }
     await new Promise(resolve => setTimeout(resolve, intervalMs));
   }
-  throw new Error(`Timed out waiting for ${label}${lastErr ? `: ${lastErr.message}` : ''}`);
+  throw new Error(`Timed out waiting for ${label}${lastErr ? `: ${(lastErr as Error).message}` : ''}`);
 }
 
-async function connectCdp(wsUrl) {
+async function connectCdp(wsUrl: string) {
   const ws = new WebSocket(wsUrl);
-  await new Promise((resolve, reject) => {
+  await new Promise<Event>((resolve, reject) => {
     ws.addEventListener('open', resolve, { once: true });
     ws.addEventListener('error', reject, { once: true });
   });
   let nextId = 1;
-  const pending = new Map();
-  const eventListeners = new Map();
+  const pending = new Map<number, CdpPending>();
+  const eventListeners = new Map<string, ((params: CdpValue) => void)[]>();
   ws.addEventListener('message', event => {
     const msg = JSON.parse(String(event.data));
     if (msg.id && pending.has(msg.id)) {
-      const { resolve, reject } = pending.get(msg.id);
+      const { resolve, reject } = pending.get(msg.id)!;
       pending.delete(msg.id);
       if (msg.error) reject(new Error(msg.error.message));
       else resolve(msg.result);
@@ -74,18 +75,18 @@ async function connectCdp(wsUrl) {
     }
   });
   return {
-    send(method, params = {}) {
+    send(method: string, params: Record<string, unknown> = {}) {
       const id = nextId++;
-      return new Promise((resolve, reject) => {
+      return new Promise<CdpValue>((resolve, reject) => {
         pending.set(id, { resolve, reject });
         ws.send(JSON.stringify({ id, method, params }));
       });
     },
-    on(method, fn) {
+    on(method: string, fn: (params: CdpValue) => void) {
       if (!eventListeners.has(method)) eventListeners.set(method, []);
-      eventListeners.get(method).push(fn);
+      eventListeners.get(method)!.push(fn);
     },
-    async evalJs(expression) {
+    async evalJs(expression: string) {
       const res = await this.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
       if (res.exceptionDetails) throw new Error(res.exceptionDetails.exception?.description || res.exceptionDetails.text);
       return res.result.value;
@@ -94,9 +95,9 @@ async function connectCdp(wsUrl) {
   };
 }
 
-function rawHttp(url, { method = 'POST', headers = {}, body } = {}) {
+function rawHttp(url: string, { method = 'POST', headers = {}, body }: { method?: string; headers?: http.OutgoingHttpHeaders; body?: string } = {}) {
   const parsed = new URL(url);
-  return new Promise((resolve, reject) => {
+  return new Promise<{ status: number | undefined; headers: http.IncomingHttpHeaders; text: string; body: CdpValue }>((resolve, reject) => {
     const req = http.request({
       hostname: parsed.hostname, port: parsed.port,
       path: `${parsed.pathname}${parsed.search}`, method, headers,
@@ -116,7 +117,7 @@ function rawHttp(url, { method = 'POST', headers = {}, body } = {}) {
   });
 }
 
-function writeStubHc(binPath, logPath, terminalAddress) {
+function writeStubHc(binPath: string, logPath: string, terminalAddress: string) {
   const script = `#!/usr/bin/env node
 import { appendFileSync } from 'node:fs';
 const args = process.argv.slice(2);
@@ -200,10 +201,10 @@ async function main() {
 
   const readHcSends = () => readFileSync(hcLogPath, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
 
-  let serverProc = null;
-  let chromeProc = null;
-  let cdp = null;
-  const results = { port, startedAt: new Date().toISOString(), checks: {} };
+  let serverProc: PipedProcess | null = null;
+  let chromeProc: PipedProcess | null = null;
+  let cdp = null as Awaited<ReturnType<typeof connectCdp>> | null;
+  const results: { port: number; startedAt: string; checks: Record<string, unknown>; ok?: boolean; finishedAt?: string } = { port, startedAt: new Date().toISOString(), checks: {} };
 
   async function startServer() {
     let stderr = '';
@@ -215,15 +216,15 @@ async function main() {
     await waitFor(async () => {
       if (!existsSync(path.join(stateDir, 'hook-token'))) return false;
       const res = await fetch(`${origin}/api/health`);
-      return res.ok && (await res.json()).ok === true;
+      return res.ok && ((await res.json()) as { ok: boolean }).ok === true;
     }, { label: `voice server on ${port}${stderr ? ` (${stderr.trim()})` : ''}` });
     return proc;
   }
 
-  async function stopServer(proc) {
+  async function stopServer(proc: PipedProcess | null) {
     if (!proc || proc.exitCode !== null) return;
     proc.kill('SIGTERM');
-    await new Promise(resolve => {
+    await new Promise<void>(resolve => {
       const t = setTimeout(() => { try { proc.kill('SIGKILL'); } catch {} resolve(); }, 3000);
       proc.once('exit', () => { clearTimeout(t); resolve(); });
     });
@@ -244,21 +245,21 @@ async function main() {
       'about:blank',
     ], { stdio: ['ignore', 'pipe', 'pipe'] });
 
-    let cdpPort = null;
+    let cdpPort: number | null = null;
     chromeProc.stderr.on('data', chunk => {
       const m = String(chunk).match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//);
       if (m) cdpPort = Number(m[1]);
     });
     await waitFor(() => cdpPort !== null, { label: 'Chrome CDP port' });
-    const targets = await (await fetch(`http://127.0.0.1:${cdpPort}/json/list`)).json();
-    const pageTarget = targets.find(target => target.type === 'page');
+    const targets = await (await fetch(`http://127.0.0.1:${cdpPort}/json/list`)).json() as CdpTarget[];
+    const pageTarget = targets.find(target => target.type === 'page')!;
     cdp = await connectCdp(pageTarget.webSocketDebuggerUrl);
-    await cdp.send('Page.enable');
-    await cdp.send('Runtime.enable');
-    await cdp.send('Network.enable');
+    await cdp!.send('Page.enable');
+    await cdp!.send('Runtime.enable');
+    await cdp!.send('Network.enable');
 
-    const observedRequests = [];
-    const extraHeadersById = new Map();
+    const observedRequests: { requestId: string; url: string; method: string; headers: Record<string, string> }[] = [];
+    const extraHeadersById = new Map<string, Record<string, string>>();
     cdp.on('Network.requestWillBeSent', params => {
       if (params.request.url.startsWith(origin)) {
         observedRequests.push({
@@ -273,17 +274,17 @@ async function main() {
       extraHeadersById.set(params.requestId, params.headers || {});
     });
 
-    await cdp.send('Page.navigate', { url: `${origin}/` });
-    await waitFor(() => cdp.evalJs('document.readyState === "complete" && Boolean(document.getElementById("askInput"))'), { label: 'dashboard load' });
+    await cdp!.send('Page.navigate', { url: `${origin}/` });
+    await waitFor(() => cdp!.evalJs('document.readyState === "complete" && Boolean(document.getElementById("askInput"))'), { label: 'dashboard load' });
 
     const multiLine = 'Check staging status\nSummarize open PRs';
-    await cdp.evalJs('document.getElementById("askInput").focus()');
-    await cdp.send('Input.insertText', { text: 'Check staging status' });
-    await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', text: '\r', unmodifiedText: '\r', modifiers: 8, windowsVirtualKeyCode: 13 });
-    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', modifiers: 8, windowsVirtualKeyCode: 13 });
-    await cdp.send('Input.insertText', { text: 'Summarize open PRs' });
-    await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
-    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+    await cdp!.evalJs('document.getElementById("askInput").focus()');
+    await cdp!.send('Input.insertText', { text: 'Check staging status' });
+    await cdp!.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', text: '\r', unmodifiedText: '\r', modifiers: 8, windowsVirtualKeyCode: 13 });
+    await cdp!.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', modifiers: 8, windowsVirtualKeyCode: 13 });
+    await cdp!.send('Input.insertText', { text: 'Summarize open PRs' });
+    await cdp!.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+    await cdp!.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
 
     await waitFor(() => readHcSends().length >= 1, { label: 'stub hc send for typed message 1' });
     const messagePosts = observedRequests.filter(r => r.method === 'POST' && r.url === `${origin}/api/orch/message`);
@@ -297,10 +298,10 @@ async function main() {
     const firstSend = readHcSends()[0].text;
     assert.match(firstSend, /^\[typed:t-[a-f0-9-]+\] Check staging status Summarize open PRs$/);
     assert.ok(!firstSend.includes('\n'), 'hc preview must be single-line');
-    const id1 = firstSend.match(/^\[typed:(t-[a-f0-9-]+)\]/)[1];
+    const id1 = firstSend.match(/^\[typed:(t-[a-f0-9-]+)\]/)![1];
 
     await waitFor(async () => {
-      const pill = await cdp.evalJs(`document.querySelector('#typedThread .typed-turn[data-id="${id1}"] .state-pill')?.textContent || ''`);
+      const pill = await cdp!.evalJs(`document.querySelector('#typedThread .typed-turn[data-id="${id1}"] .state-pill')?.textContent || ''`);
       return pill === 'sent';
     }, { label: 'sent pill in #typedThread' });
 
@@ -334,7 +335,7 @@ async function main() {
     assert.ok(!reminderCtx.includes('(typed, unconfirmed)'));
 
     await waitFor(async () => {
-      const pill = await cdp.evalJs(`document.querySelector('#typedThread .typed-turn[data-id="${id1}"] .state-pill')?.textContent || ''`);
+      const pill = await cdp!.evalJs(`document.querySelector('#typedThread .typed-turn[data-id="${id1}"] .state-pill')?.textContent || ''`);
       return pill === 'working';
     }, { label: 'working pill after ack' });
 
@@ -367,7 +368,7 @@ async function main() {
     assert.equal(stopOk, true);
 
     await waitFor(async () => {
-      const reply = await cdp.evalJs(`document.querySelector('#typedThread .typed-turn[data-id="${id1}"] .typed-reply')?.textContent || ''`);
+      const reply = await cdp!.evalJs(`document.querySelector('#typedThread .typed-turn[data-id="${id1}"] .typed-reply')?.textContent || ''`);
       return reply === reply1;
     }, { label: 'reply bubble in #typedThread' });
 
@@ -375,17 +376,17 @@ async function main() {
     assert.ok(sincePolls.length >= 1, 'dashboard must poll /api/inbox?since=');
 
     mkdirSync(outDir, { recursive: true });
-    const shot = await cdp.send('Page.captureScreenshot', { format: 'png' });
+    const shot = await cdp!.send('Page.captureScreenshot', { format: 'png' });
     const screenshotPath = path.join(outDir, 'e2e-screenshot.png');
     writeFileSync(screenshotPath, Buffer.from(shot.data, 'base64'));
 
-    await cdp.send('Page.reload', { ignoreCache: true });
+    await cdp!.send('Page.reload', { ignoreCache: true });
     await waitFor(async () => {
-      const reply = await cdp.evalJs(`document.querySelector('#typedThread .typed-turn[data-id="${id1}"] .typed-reply')?.textContent || ''`);
+      const reply = await cdp!.evalJs(`document.querySelector('#typedThread .typed-turn[data-id="${id1}"] .typed-reply')?.textContent || ''`);
       return reply === reply1;
     }, { label: 'reply survives reload' });
 
-    const pageTokenBeforeRestart = await cdp.evalJs('window.__e2eNoReloadMarker = "alive"');
+    const pageTokenBeforeRestart = await cdp!.evalJs('window.__e2eNoReloadMarker = "alive"');
     assert.equal(pageTokenBeforeRestart, 'alive');
     const preRestartInboxCalls = observedRequests.filter(r => r.url.startsWith(`${origin}/api/inbox?since=`)).length;
     await stopServer(serverProc);
@@ -407,10 +408,10 @@ async function main() {
     const id2 = afterRestartRes.body.id;
 
     await waitFor(async () => {
-      const exists = await cdp.evalJs(`Boolean(document.querySelector('#typedThread .typed-turn[data-id="${id2}"]'))`);
+      const exists = await cdp!.evalJs(`Boolean(document.querySelector('#typedThread .typed-turn[data-id="${id2}"]'))`);
       return exists === true;
     }, { label: 'open page recovers across server restart without reload' });
-    assert.equal(await cdp.evalJs('window.__e2eNoReloadMarker'), 'alive');
+    assert.equal(await cdp!.evalJs('window.__e2eNoReloadMarker'), 'alive');
     const postRestartInboxCalls = observedRequests.filter(r => r.url.startsWith(`${origin}/api/inbox?since=`)).length;
     assert.ok(postRestartInboxCalls > preRestartInboxCalls);
 
@@ -469,7 +470,7 @@ async function main() {
     assert.equal(readInbox(stateDir).get(id2).state, 'withdrawn');
 
     await waitFor(async () => {
-      const note = await cdp.evalJs(`document.querySelector('#typedThread .typed-turn[data-id="${id2}"] .typed-note')?.textContent || ''`);
+      const note = await cdp!.evalJs(`document.querySelector('#typedThread .typed-turn[data-id="${id2}"] .typed-note')?.textContent || ''`);
       return note === 'interrupted, resend';
     }, { label: 'interrupted, resend in dashboard' });
 
@@ -589,9 +590,9 @@ async function main() {
     cdp?.close();
     if (chromeProc && chromeProc.exitCode === null) {
       chromeProc.kill('SIGTERM');
-      await new Promise(resolve => {
-        const t = setTimeout(() => { try { chromeProc.kill('SIGKILL'); } catch {} resolve(); }, 2000);
-        chromeProc.once('exit', () => { clearTimeout(t); resolve(); });
+      await new Promise<void>(resolve => {
+        const t = setTimeout(() => { try { chromeProc!.kill('SIGKILL'); } catch {} resolve(); }, 2000);
+        chromeProc!.once('exit', () => { clearTimeout(t); resolve(); });
       });
     }
     await stopServer(serverProc);

@@ -1,11 +1,14 @@
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 
+interface GitHubEvent { pull_request?: { base: { sha: string }; head: { sha: string } }; before?: string; after?: string }
+
+
 const components = ['voice', 'desktop', 'desktop_canvas', 'python', 'observability', 'ci', 'typecheck', 'monitoring', 'actionlint'];
 const all = () => Object.fromEntries(components.map(name => [name, true]));
-const git = args => execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+const git = (args: string[]) => execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
 
-function detect(event, eventName) {
+function detect(event: GitHubEvent, eventName: string | undefined) {
   if (eventName !== 'pull_request') return all();
   const base = event.pull_request?.base.sha;
   const head = event.pull_request?.head.sha;
@@ -13,8 +16,8 @@ function detect(event, eventName) {
     if (typeof sha !== 'string' || !/^[0-9a-f]{40}$/.test(sha)) throw new Error('Missing or invalid commit SHA');
     git(['cat-file', '-e', `${sha}^{commit}`]);
   }
-  const mergeBase = git(['merge-base', base, head]).trim();
-  const files = git(['diff', '--name-only', '-z', '--no-renames', mergeBase, head, '--']).split('\0').filter(Boolean);
+  const mergeBase = git(['merge-base', base!, head!]).trim();
+  const files = git(['diff', '--name-only', '-z', '--no-renames', mergeBase, head!, '--']).split('\0').filter(Boolean);
   const changed = Object.fromEntries(components.map(name => [name, false]));
   for (const file of files) {
     if (/^(?:Makefile|package\.json|[^/]*lock[^/]*|requirements-ci\.(?:txt|in)|\.python-version)$/.test(file)
@@ -40,7 +43,7 @@ function detect(event, eventName) {
 
 let changed;
 try {
-  changed = detect(JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8')), process.env.GITHUB_EVENT_NAME);
+  changed = detect(JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH!, 'utf8')), process.env.GITHUB_EVENT_NAME);
 } catch (error) {
   console.error(`Change detection unavailable; running everything: ${error instanceof Error ? error.message : String(error)}`);
   changed = all();

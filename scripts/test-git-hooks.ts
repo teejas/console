@@ -5,9 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
+import type { TestContext } from 'node:test';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-function fixture(t) {
+function fixture(t: TestContext) {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'console-git-hooks-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   for (const name of ['.githooks', 'scripts', 'bin']) mkdirSync(path.join(dir, name));
@@ -15,9 +16,9 @@ function fixture(t) {
     copyFileSync(path.join(root, file), path.join(dir, file));
   }
   const env = { ...process.env, PATH: `${dir}/bin:${process.env.PATH}`, HOOK_FIXTURE: dir };
-  const git = args => execFileSync('git', args, { cwd: dir, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  const git = (args: string[]) => execFileSync('git', args, { cwd: dir, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
   git(['init', '-q']);
-  const stub = (name, source) => writeFileSync(path.join(dir, 'bin', name), source, { mode: 0o755 });
+  const stub = (name: string, source: string) => writeFileSync(path.join(dir, 'bin', name), source, { mode: 0o755 });
   stub('trufflehog', `#!/usr/bin/env node
 const fs = require('node:fs');
 const path = require('node:path');
@@ -33,11 +34,11 @@ if (process.env.SCAN_FAIL) {
   process.exit(183);
 }
 `);
-  const write = (file, body) => {
+  const write = (file: string, body: string) => {
     mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
     writeFileSync(path.join(dir, file), body);
   };
-  const hook = (name, extraEnv = {}) => spawnSync(path.join(dir, '.githooks', name), [], { cwd: dir, env: { ...env, ...extraEnv }, encoding: 'utf8' });
+  const hook = (name: string, extraEnv: NodeJS.ProcessEnv = {}) => spawnSync(path.join(dir, '.githooks', name), [], { cwd: dir, env: { ...env, ...extraEnv }, encoding: 'utf8' });
   return { dir, env, git, stub, write, hook };
 }
 
@@ -56,7 +57,7 @@ test('make setup preserves dependency setup and configures the hooks path', t =>
   const log = readFileSync(path.join(f.dir, 'setup.log'), 'utf8');
   assert.match(log, /npm\nci\n--ignore-scripts/);
   assert.match(log, /python\n-m\npip\ninstall\n-r\nrequirements-ci.txt/);
-  assert.match(log, /node\nscripts\/desktop.mjs\nsetup/);
+  assert.match(log, /node\nscripts\/desktop.ts\nsetup/);
 });
 
 test('pre-push runs make ci and blocks on failure with an actionable message', t => {

@@ -1,4 +1,5 @@
 import ts from 'typescript';
+import type { Diagnostic, DiagnosticCount } from './diagnostic-ratchet.ts';
 import { newDiagnostics } from './diagnostic-ratchet.ts';
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
@@ -11,7 +12,7 @@ const baselinePath = 'scripts/typecheck-baseline.json';
 const desktopBaselinePath = 'scripts/typecheck-desktop-baseline.json';
 const tscBin = path.join(root, 'node_modules/.bin/tsc');
 
-function parseConfig(configPath) {
+function parseConfig(configPath: string) {
   const config = ts.getParsedCommandLineOfConfigFile(configPath, {}, {
     ...ts.sys,
     onUnRecoverableConfigFileDiagnostic(diagnostic) { throw new Error(ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n')); },
@@ -20,7 +21,7 @@ function parseConfig(configPath) {
   return config;
 }
 
-function runStrictTsconfigs(configPaths) {
+function runStrictTsconfigs(configPaths: string[]) {
   let failures = 0;
   for (const configPath of configPaths) {
     if (!existsSync(configPath)) continue;
@@ -51,8 +52,8 @@ function runStrictTsconfigs(configPaths) {
   return failures;
 }
 
-function typescriptDiagnostics(configPaths) {
-  const found = [];
+function typescriptDiagnostics(configPaths: string[]) {
+  const found: Diagnostic[] = [];
   const seenTypes = new Set();
   for (const configPath of configPaths) {
     if (!existsSync(configPath)) continue;
@@ -80,7 +81,7 @@ if (!existsSync(interpreter)) throw new Error('Create the pinned .venv and run m
 const environment = spawnSync(interpreter, ['-c',
   'import json,sys,importlib.metadata as m; print(json.dumps({"python":sys.version.split()[0],"boto3":m.version("boto3"),"botocore":m.version("botocore")}))'], { encoding: 'utf8' });
 if (environment.status !== 0) throw new Error('Install the pinned requirements-ci.txt into .venv before typecheck');
-const versions = JSON.parse(environment.stdout);
+const versions: Record<string, string> = JSON.parse(environment.stdout);
 const pinnedPython = readFileSync('.python-version', 'utf8').trim();
 if (versions.python !== pinnedPython) throw new Error(`Typecheck requires Python ${pinnedPython}; .venv uses ${versions.python}`);
 const pinnedPackages = new Map([...readFileSync('requirements-ci.txt', 'utf8').matchAll(/^([a-z0-9-]+)==([^\s;]+)/gm)].map(match => [match[1], match[2]]));
@@ -97,24 +98,24 @@ for (const diagnostic of report.generalDiagnostics) {
   diagnostics.push({ file: path.relative(root, diagnostic.file), rule: diagnostic.rule ?? 'pyright', message: diagnostic.message });
 }
 
-function summarize(found) {
-  const counts = new Map();
+function summarize(found: Diagnostic[]) {
+  const counts = new Map<string, number>();
   for (const diagnostic of found) {
     const key = JSON.stringify(diagnostic);
     counts.set(key, (counts.get(key) ?? 0) + 1);
   }
-  const entries = [...counts].sort(([a], [b]) => a.localeCompare(b)).map(([key, count]) => ({ ...JSON.parse(key), count }));
+  const entries = [...counts].sort(([a], [b]) => a.localeCompare(b)).map(([key, count]) => ({ ...JSON.parse(key) as Diagnostic, count }));
   return { version: 1, total: found.length, diagnostics: entries };
 }
 
-function ratchet(name, found, file, prefixes, update) {
+function ratchet(name: string, found: Diagnostic[], file: string, prefixes: string[], update: boolean) {
   const current = summarize(found);
   if (update) {
     writeFileSync(file, `${JSON.stringify(current, null, 2)}\n`);
     console.log(`Recorded ${current.total} existing ${name} type errors. Review baseline changes before committing.`);
     return 0;
   }
-  const baseline = JSON.parse(readFileSync(file, 'utf8'));
+  const baseline: { total: number; diagnostics: DiagnosticCount[] } = JSON.parse(readFileSync(file, 'utf8'));
   const added = newDiagnostics(current.diagnostics, baseline.diagnostics);
   const regressions = added.reduce((count, entry) => count + entry.extra, 0);
   for (const diagnostic of added) {

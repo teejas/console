@@ -11,15 +11,15 @@ const script = fileURLToPath(new URL('./ci-range.ts', import.meta.url));
 test('event range uses PR head rather than synthetic merge; push and initial push are explicit', t => {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'console-ci-range-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const git = args => execFileSync('git', args, { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  const git = (args: string[]) => execFileSync('git', args, { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
   git(['init', '-q']);
-  const commit = message => {
+  const commit = (message: string) => {
     git(['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-qm', message]);
     return git(['rev-parse', 'HEAD']);
   };
   const base = commit('base');
   const head = commit('head');
-  const run = (event, eventName = 'pull_request') => {
+  const run = (event: unknown, eventName = 'pull_request') => {
     const eventFile = path.join(dir, 'event.json');
     writeFileSync(eventFile, JSON.stringify(event));
     return spawnSync(process.execPath, [script], { cwd: dir, encoding: 'utf8', env: { ...process.env, GITHUB_EVENT_NAME: eventName, GITHUB_EVENT_PATH: eventFile } });

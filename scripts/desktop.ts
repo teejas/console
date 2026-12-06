@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import type { SpawnSyncOptions } from 'node:child_process';
 import { existsSync, mkdirSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,7 +8,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const desktop = path.join(root, 'desktop');
 const VOICE_CANVAS_SUITES = ['voice/test/canvas.test.ts', 'voice/test/canvas.test.mjs'];
 
-function run(command, args, options = {}) {
+function run(command: string, args: string[], options: SpawnSyncOptions = {}) {
   console.log(`$ ${[command, ...args].join(' ')}`);
   const result = spawnSync(command, args, { cwd: desktop, stdio: 'inherit', ...options });
   if (result.error) throw result.error;
@@ -15,7 +16,7 @@ function run(command, args, options = {}) {
 }
 
 const step = process.argv[2];
-const steps = {
+const steps: Record<string, () => void> = {
   setup() {
     run('npm', ['ci', '--ignore-scripts'], { env: { ...process.env, ELECTRON_SKIP_BINARY_DOWNLOAD: '1' } });
   },

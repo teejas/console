@@ -880,7 +880,7 @@ PTT shortens finalization on `session.input_audio.muted` to
 `max(mutedAt + 300 ms, lastDeltaAt + 800 ms)`.
 
 Run the isolated headless check with
-`node scripts/e2e-canvas-commands.mjs --output=/tmp/canvas-commands.json`.
+`node scripts/e2e-canvas-commands.ts --output=/tmp/canvas-commands.json`.
 Add `--live` for the B4 live gate (115 total utterances, capped at 120):
 54 fresh-session positives across PTT (24), latched (24), and browser
 hands-free (6), 30 fresh-session negative trials with an open manifest (10 per

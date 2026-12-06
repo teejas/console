@@ -5,15 +5,16 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
+import type { TestContext } from 'node:test';
 
 const script = fileURLToPath(new URL('./desktop.ts', import.meta.url));
 
-function fixture(t, { desktop = true, packages = true, voiceCanvas = false, makeTest = 'exit 0' } = {}) {
+function fixture(t: TestContext, { desktop = true, packages = true, voiceCanvas = false as boolean | string, makeTest = 'exit 0' } = {}) {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'console-desktop-gate-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   mkdirSync(path.join(dir, 'scripts'));
   copyFileSync(script, path.join(dir, 'scripts/desktop.ts'));
-  const write = (file, text) => {
+  const write = (file: string, text: string) => {
     mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
     writeFileSync(path.join(dir, file), text);
   };
@@ -24,7 +25,7 @@ function fixture(t, { desktop = true, packages = true, voiceCanvas = false, make
   }
   if (voiceCanvas) write(voiceCanvas === true ? 'voice/test/canvas.test.mjs' : voiceCanvas, '');
   const { NODE_TEST_CONTEXT, ...env } = process.env;
-  return step => spawnSync(process.execPath, [path.join(dir, 'scripts/desktop.ts'), step], { encoding: 'utf8', env });
+  return (step: string) => spawnSync(process.execPath, [path.join(dir, 'scripts/desktop.ts'), step], { encoding: 'utf8', env });
 }
 
 test('every step skips with exit 0 only when desktop/ is absent', t => {

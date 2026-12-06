@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+import type { AddressInfo } from 'node:net';
+import type { PttMicState } from '../desktop/src/types.d.ts';
+import type { CanvasClientFactory, CdpConnection, CdpTarget, CommandEvidence, CommandLog, PipedProcess, ProviderEvent, ResponseStream, WireEvent } from './e2e-types.d.ts';
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -18,6 +21,8 @@ import { createCanvasClient } from '../desktop/src/canvas-view.mjs';
 import { wrapCanvasFrameHtml } from '../desktop/src/canvas-security.ts';
 import { connectCdp, makeHarnessController, waitFor } from './e2e-canvas-on-demand.ts';
 
+type PttFactory = (options: { settings: { holdDelayMs: number; doubleTapMs: number; maxHoldMs: number }; isConnected: () => boolean; applyMicState: (target: PttMicState) => void }) => ReturnType<typeof createPttController>;
+
 const live = process.argv.includes('--live');
 const phraseFilter = process.argv.find(a => a.startsWith('--phrase='))?.slice(9);
 const waitMs = Number(process.argv.find(a => a.startsWith('--wait-ms='))?.slice(10) || 6000);
@@ -28,7 +33,7 @@ const output = process.argv.find(a => a.startsWith('--output='))?.slice(9);
 const chrome = process.env.CHROME_BIN || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const run = promisify(execFile);
 const dir = mkdtempSync(path.join(tmpdir(), 'canvas-command-e2e-'));
-const evidence = {
+const evidence: CommandEvidence = {
   live,
   freshSessionPerTrial: true,
   harnessSha256: createHash('sha256').update(readFileSync(new URL(import.meta.url))).digest('hex'),
@@ -50,21 +55,26 @@ const evidence = {
   chirps: 0,
   passed: false,
 };
-const logs = [], upstream = [], sideband = [], wire = [];
+const logs: CommandLog[] = [], upstream: ProviderEvent[] = [], sideband: ProviderEvent[] = [], wire: WireEvent[] = [];
 let firstOutputSeen = false;
 let currentPhase = 'positive';
 let autoReplyHook = false;
-let pendingHookReplies = [];
-const timestamp = (direction, event) => ({ at: new Date().toISOString(), atMs: Date.now(), direction, ...event });
-const streams = new Set();
-let server, harnessServer, client, controller, cdp, voiceCdp, browserVoiceCdp, chromeProc;
-let activeSocket, sessionNumber = 0;
+let pendingHookReplies: Promise<unknown>[] = [];
+const timestamp = (direction: string, event: ProviderEvent) => ({ at: new Date().toISOString(), atMs: Date.now(), direction, ...event });
+const streams = new Set<ResponseStream>();
+let server: ReturnType<typeof createAppServer> | undefined,
+  harnessServer: http.Server | undefined,
+  client: ReturnType<typeof createCanvasClient> | undefined,
+  controller!: ReturnType<typeof makeHarnessController>['controller'],
+  cdp!: CdpConnection, voiceCdp!: CdpConnection, browserVoiceCdp!: CdpConnection,
+  chromeProc: PipedProcess | undefined;
+let activeSocket!: FakeSocket, sessionNumber = 0;
 
 class FakeSocket extends EventTarget {
   readyState = 1;
   constructor() { super(); activeSocket = this; queueMicrotask(() => this.dispatchEvent(new Event('open'))); }
-  receive(event) { this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(event) })); }
-  send(text) {
+  receive(event: ProviderEvent) { this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(event) })); }
+  send(text: string) {
     const event = JSON.parse(text); sideband.push(event); wire.push(timestamp('sideband_send', event));
     if (event.type === 'session.close') queueMicrotask(() => this.receive({ type: 'session.closed', reason: 'close_requested' }));
   }
@@ -72,7 +82,7 @@ class FakeSocket extends EventTarget {
 }
 
 class ObservedSocket extends WebSocket {
-  constructor(...args) {
+  constructor(...args: ConstructorParameters<typeof WebSocket>) {
     super(...args);
     this.addEventListener('message', event => {
       const value = JSON.parse(event.data);
@@ -87,29 +97,29 @@ class ObservedSocket extends WebSocket {
       }
     });
   }
-  send(text) { const event = JSON.parse(text); sideband.push(event); wire.push(timestamp('sideband_send', event)); super.send(text); }
+  send(text: string) { const event = JSON.parse(text); sideband.push(event); wire.push(timestamp('sideband_send', event)); super.send(text); }
 }
 
-const post = async (route, body, headers = {}) => {
+const post = async (route: string, body: unknown, headers: Record<string, string> = {}) => {
   const response = await fetch(origin + route, { method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body) });
-  const value = await response.json();
+  const value = await response.json() as { session: { id: string } };
   assert.ok(response.ok, `${route}: HTTP ${response.status}`);
   return value;
 };
-const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
-const source = file => readFileSync(new URL(file, import.meta.url), 'utf8');
+const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+const source = (file: string) => readFileSync(new URL(file, import.meta.url), 'utf8');
 const pages = Array.from({ length: 4 }, (_, i) => ({ index: i + 1, slug: `p-${i + 1}`, title: `Page ${i + 1}`, narration: '', facts: [] }));
 const html = `<html><body>${pages.map(p => `<input class="pg-r" type="radio" name="page" ${p.index === 1 ? 'checked' : ''}><label>Page ${p.index}</label>`).join('')}</body></html>`;
-let store;
+let store: CanvasStore;
 
-function percentile(values, p) {
+function percentile(values: number[], p: number) {
   if (!values.length) return null;
   const sorted = [...values].sort((a, b) => a - b);
   const index = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1));
   return sorted[index];
 }
 
-function summarizeLatency(values) {
+function summarizeLatency(values: number[]) {
   if (!values.length) return { count: 0, min: null, p50: null, p95: null, max: null };
   const sorted = [...values].sort((a, b) => a - b);
   return { count: sorted.length, min: sorted[0], p50: percentile(sorted, 50), p95: percentile(sorted, 95), max: sorted.at(-1) };
@@ -123,7 +133,7 @@ async function render() {
 async function iframePage() {
   const expression = '[...document.querySelectorAll("input.pg-r")].findIndex(r => r.checked) + 1';
   const { targetInfos } = await cdp.send('Target.getTargets');
-  const target = targetInfos.find(t => t.type === 'iframe' && t.url.includes('/frame/deck'));
+  const target = (targetInfos as CdpTarget[]).find(t => t.type === 'iframe' && t.url.includes('/frame/deck'));
   if (target) {
     const frame = await connectCdp(`ws://127.0.0.1:${debugPort}/devtools/page/${target.targetId}`);
     try { return await frame.evalJs(expression); } finally { frame.close(); }
@@ -144,14 +154,14 @@ async function resetPage() {
 }
 
 async function newTab() {
-  const tab = await (await fetch('http://127.0.0.1:' + debugPort + '/json/new', { method: 'PUT' })).json();
+  const tab = await (await fetch('http://127.0.0.1:' + debugPort + '/json/new', { method: 'PUT' })).json() as CdpTarget;
   const connection = await connectCdp(tab.webSocketDebuggerUrl);
   await connection.send('Page.enable');
   await connection.send('Runtime.enable');
   return connection;
 }
 
-function pageInitScript(withDesktop) {
+function pageInitScript(withDesktop: boolean) {
   return `
     ${withDesktop ? 'window.consoleVoiceDesktop = { onCommand(fn) { window.__command = fn; }, reportState() {}, getCapabilities: async () => ({}) };' : ''}
     window.__tones = []; window.__wireEvents = [];
@@ -171,7 +181,7 @@ function pageInitScript(withDesktop) {
   `;
 }
 
-function nextExpectedPage(current, phrase) {
+function nextExpectedPage(current: number, phrase: string) {
   const cmd = parseCanvasCommand(phrase);
   if (!cmd) return current;
   if (cmd.kind === 'dismiss') return null;
@@ -181,7 +191,7 @@ function nextExpectedPage(current, phrase) {
   return Math.max(1, Math.min(4, current + (cmd.kind === 'next' ? 1 : -1)));
 }
 
-let debugPort;
+let debugPort: string;
 try {
   evidence.startedAt = new Date().toISOString();
   evidence.revision = (await run('git', ['rev-parse', 'HEAD'])).stdout.trim();
@@ -196,7 +206,7 @@ try {
     readOrchestratorStatus: async () => ({ state: 'idle' }),
     readTargetImpl: async () => ({ state: 'live', address: 'isolated-e2e', status: { app: 'claude-code', state: 'idle' } }),
     transport: {
-      send: async request => {
+      send: async (request: { requestId?: string }) => {
         evidence.orchRequests++;
         if (currentPhase === 'positive') evidence.positiveOrchRequests++;
         else if (currentPhase === 'negative') evidence.negativeOrchRequests++;
@@ -216,7 +226,7 @@ try {
       close() {},
     },
     ...(live ? { WebSocketImpl: ObservedSocket } : {
-      WebSocketImpl: FakeSocket,
+      WebSocketImpl: FakeSocket as unknown as typeof WebSocket,
       fetchImpl: async () => new Response(JSON.stringify({ session: { id: `live_e2e_${++sessionNumber}` }, transport: { sdp: 'v=0\r\ns=synthetic\r\n' } }), { status: 200 }),
     }),
   });
@@ -239,14 +249,14 @@ try {
     };
     </script><script src="canvas-host.js" defer></script>`);
   harnessServer = http.createServer(async (req, res) => {
-    const url = new URL(req.url, 'http://localhost');
+    const url = new URL(req.url!, 'http://localhost');
     if (url.pathname === '/updates') {
       res.writeHead(200, { 'Content-Type': 'text/event-stream' }); res.flushHeaders();
       streams.add(res); req.once('close', () => streams.delete(res)); return;
     }
     if (url.pathname === '/state') {
       let data = ''; for await (const chunk of req) data += chunk;
-      const wc = harness.getView().webContents;
+      const wc = harness.getView()!.webContents;
       harness.ipcMain.emit('canvas:state', { sender: wc, senderFrame: wc.mainFrame }, JSON.parse(data));
       res.end('{}'); return;
     }
@@ -255,7 +265,7 @@ try {
     else if (url.pathname === '/snapshot') { body = JSON.stringify(controller.getSnapshot()); type = 'application/json'; }
     else if (url.pathname === '/canvas-host.js') { body = source('../desktop/dist/canvas-host.js').replace('app://canvas-frame/', '/frame/'); type = 'text/javascript'; }
     else if (url.pathname === '/canvas-host.css') { body = source('../desktop/src/canvas-host.css'); type = 'text/css'; }
-    else if (url.pathname === '/frame/deck') body = wrapCanvasFrameHtml(store.get('deck').html);
+    else if (url.pathname === '/frame/deck') body = wrapCanvasFrameHtml(store.get('deck')!.html);
     else { res.writeHead(404); res.end(); return; }
     res.writeHead(200, { 'Content-Type': type }); res.end(body);
   });
@@ -269,13 +279,13 @@ try {
   try {
     await waitFor(() => /DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)/.exec(chromeError), { label: 'headless Chrome CDP', timeoutMs: 30_000 });
   } catch (error) {
-    throw new Error(`${error.message}; Chrome exit ${chromeProc.exitCode}; ${chromeError.slice(-2000)}`);
+    throw new Error(`${(error as Error).message}; Chrome exit ${chromeProc.exitCode}; ${chromeError.slice(-2000)}`);
   }
-  debugPort = /DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)/.exec(chromeError)[1];
+  debugPort = /DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)/.exec(chromeError)![1];
   cdp = await newTab();
   voiceCdp = await newTab();
   browserVoiceCdp = await newTab();
-  await cdp.send('Page.navigate', { url: `http://127.0.0.1:${harnessServer.address().port}/` });
+  await cdp.send('Page.navigate', { url: `http://127.0.0.1:${(harnessServer.address() as AddressInfo).port}/` });
   await waitFor(() => streams.size, { label: 'canvas-host subscription' });
   await voiceCdp.send('Page.addScriptToEvaluateOnNewDocument', { source: pageInitScript(true) });
   await voiceCdp.send('Page.navigate', { url: origin });
@@ -283,7 +293,7 @@ try {
   await browserVoiceCdp.send('Page.addScriptToEvaluateOnNewDocument', { source: pageInitScript(false) });
   await browserVoiceCdp.send('Page.navigate', { url: origin });
   await waitFor(() => browserVoiceCdp.evalJs('typeof window.consoleVoiceDesktop === "undefined" && !document.getElementById("connect").disabled'), { label: 'browser hands-free dashboard ready' });
-  client = createCanvasClient({ origin,
+  client = (createCanvasClient as CanvasClientFactory)({ origin,
     onSnapshot: list => controller.applySnapshot(list), getOpenCanvases: () => controller.getOpenCanvases(),
     onRender: (record, evicted) => controller.applyRender(record, evicted),
     onNavigate: payload => controller.applyNavigate(payload), onDismiss: payload => controller.applyDismiss(payload),
@@ -294,11 +304,11 @@ try {
 
   if (!live) {
     await voiceCdp.evalJs('phase = "connected"; call = { context: new AudioContext(), muted: true }; call.context.resume()');
-    const phrases = [
+    const phrases: [string, number | null][] = [
       ['next', 3], ['okay, next please', 3], ['next page', 3], ['next slide', 3], ['back', 1], ['prev', 1], ['prev page', 1],
       ['previous', 1], ['previous page', 1], ['go back', 1], ['back a page', 1], ['first', 1], ['first page', 1],
       ['beginning', 1], ['last', 4], ['last page', 4], ['end', 4], ['go to page 3', 3],
-      ...'one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty'.split(' ').map((word, i) => [`page ${word}`, Math.min(i + 1, 4)]),
+      ...'one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty'.split(' ').map((word, i): [string, number] => [`page ${word}`, Math.min(i + 1, 4)]),
       ['page 2', 2], ['page 200', 4], ['close canvas', null], ['close the canvas', null], ['close walkthrough', null],
     ];
     for (const mode of ['ptt', 'latched', 'hands_free']) {
@@ -377,7 +387,7 @@ try {
       audio.set(phrase, readFileSync(wav).toString('base64'));
     }
 
-    async function connectSession(mode) {
+    async function connectSession(mode: string) {
       const tab = mode === 'hands_free' ? browserVoiceCdp : voiceCdp;
       await tab.evalJs(`
         window.__audio = new AudioContext(); window.__input = __audio.createMediaStreamDestination();
@@ -389,7 +399,7 @@ try {
       return { tab, sessionId };
     }
 
-    async function disconnectSession(tab) {
+    async function disconnectSession(tab: CdpConnection) {
       const closed = await tab.evalJs('disconnect()');
       await waitFor(() => tab.evalJs('phase === "idle"'), { label: 'fresh trial session close' });
       assert.equal(closed.closed, true, 'Live trial session closure must be confirmed');
@@ -397,7 +407,7 @@ try {
       return closed;
     }
 
-    async function speakPhrase({ tab, mode, releasePath, phrase, ptt, micSyncRef, unmuteFirst }) {
+    async function speakPhrase({ tab, mode, releasePath, phrase, ptt, micSyncRef, unmuteFirst }: { tab: CdpConnection; mode: string; releasePath: string; phrase: string; ptt: ReturnType<typeof createPttController>; micSyncRef: { promise: Promise<unknown> }; unmuteFirst: boolean }) {
       const unmuteWireStart = wire.length;
       const browserUnmuteStart = await tab.evalJs('window.__wireEvents.length');
       let unmuteAckAt = null;
@@ -449,8 +459,8 @@ try {
           const chirpsBefore = evidence.chirps, orchBefore = evidence.positiveOrchRequests;
           const { tab, sessionId } = await connectSession(mode);
           const browserWireStart = await tab.evalJs('window.__wireEvents.length');
-          const micSyncRef = { promise: Promise.resolve() };
-          const ptt = createPttController({
+          const micSyncRef: { promise: Promise<unknown> } = { promise: Promise.resolve() };
+          const ptt = (createPttController as PttFactory)({
             settings: { holdDelayMs: 0, doubleTapMs: 300, maxHoldMs: 60_000 },
             isConnected: () => true,
             applyMicState: target => {
@@ -459,7 +469,7 @@ try {
           });
           const releasePath = mode === 'ptt' ? (trial % 2 === 0 ? 'browser' : 'desktop') : mode;
           const { unmuteAckAt } = await speakPhrase({ tab, mode, releasePath, phrase, ptt, micSyncRef, unmuteFirst: true });
-          const expected = { next: 3, back: 1, 'page 2': 2, first: 1, last: 4, 'close canvas': null }[phrase];
+          const expected = ({ next: 3, back: 1, 'page 2': 2, first: 1, last: 4, 'close canvas': null } as Record<string, number | null>)[phrase];
           const isNoOp = expected === 2;
           let ackAtMs = null;
           const deadline = Date.now() + waitMs;
@@ -522,8 +532,8 @@ try {
           const wireStart = wire.length, upstreamStart = upstream.length, logStart = logs.length;
           const chirpsBefore = evidence.chirps, orchBefore = evidence.negativeOrchRequests;
           const { tab, sessionId } = await connectSession(mode);
-          const micSyncRef = { promise: Promise.resolve() };
-          const ptt = createPttController({
+          const micSyncRef: { promise: Promise<unknown> } = { promise: Promise.resolve() };
+          const ptt = (createPttController as PttFactory)({
             settings: { holdDelayMs: 0, doubleTapMs: 300, maxHoldMs: 60_000 },
             isConnected: () => true,
             applyMicState: target => {
@@ -535,7 +545,7 @@ try {
           const deadline = Date.now() + Math.min(waitMs, 4800);
           while (Date.now() < deadline) {
             const deltas = wire.slice(wireStart).filter(e => e.direction === 'received' && e.type === 'session.input_transcript.delta');
-            if (deltas.length && Date.now() - deltas.at(-1).atMs >= 2000) break;
+            if (deltas.length && Date.now() - deltas.at(-1)!.atMs >= 2000) break;
             await delay(50);
           }
           if (pendingHookReplies.length) {
@@ -577,7 +587,7 @@ try {
       await resetPage();
       const { tab: longTab, sessionId: longSessionId } = await connectSession('latched');
       const longMicSync = { promise: Promise.resolve() };
-      const longPtt = createPttController({ settings: { holdDelayMs: 0, doubleTapMs: 300, maxHoldMs: 60_000 }, isConnected: () => true, applyMicState: () => {} });
+      const longPtt = (createPttController as PttFactory)({ settings: { holdDelayMs: 0, doubleTapMs: 300, maxHoldMs: 60_000 }, isConnected: () => true, applyMicState: () => {} });
       const longCommands = [];
       let currentPage = 2;
       for (const [step, phrase] of longSequence.entries()) {
@@ -607,7 +617,7 @@ try {
         const doubleApplied = appliedLogs.length > 1 || chirpsDelta > 1;
         const inputDeltas = wire.slice(wireStart).filter(e => e.direction === 'received' && e.type === 'session.input_transcript.delta');
         const lastDeltaAtMs = inputDeltas.at(-1)?.atMs ?? null;
-        currentPage = actual;
+        currentPage = actual!;
         const row = {
           step: step + 1, phrase, expected, actual, actualIframe, parsed, applied, doubleApplied,
           chirpsDelta, orchDelta: evidence.longSessionCommandOrchRequests - orchBefore,
@@ -665,17 +675,17 @@ try {
           remoteAudioMuted: qAudioMuted,
         },
       };
-      console.log(JSON.stringify({ kind: 'long_question', ...evidence.longSession.trailingQuestion }));
+      console.log(JSON.stringify({ kind: 'long_question', ...evidence.longSession!.trailingQuestion }));
     }
 
     const totalUtterances = evidence.trials.length + evidence.negativeTrials.length
-      + (evidence.longSession ? evidence.longSession.commandCount + 1 : 0);
+      + (evidence.longSession ? evidence.longSession!.commandCount + 1 : 0);
     evidence.totalUtterances = totalUtterances;
     assert.ok(totalUtterances <= 120, `Live gate exceeded 120-trial cap (${totalUtterances})`);
 
     const usageLogs = logs.filter(e => e.event === 'session.usage');
-    const totalUsageSeconds = usageLogs.reduce((sum, e) => sum + (Number.isFinite(e.usageSeconds) ? e.usageSeconds : 0), 0);
-    const totalEstUsd = usageLogs.reduce((sum, e) => sum + (Number.isFinite(e.estUsd) ? e.estUsd : 0), 0);
+    const totalUsageSeconds = usageLogs.reduce((sum, e) => sum + (Number.isFinite(e.usageSeconds) ? e.usageSeconds! : 0), 0);
+    const totalEstUsd = usageLogs.reduce((sum, e) => sum + (Number.isFinite(e.estUsd) ? e.estUsd! : 0), 0);
     evidence.cost = {
       sessionsWithUsage: usageLogs.length,
       usageSeconds: Math.round(totalUsageSeconds * 100) / 100,
@@ -696,12 +706,12 @@ try {
         asrMisses: rows.length - parsed.length,
         applied: rows.filter(t => t.applied).length,
         appliedOfParsed: parsed.filter(t => t.applied).length,
-        delegated: rows.filter(t => t.delegations > 0).length,
+        delegated: rows.filter(t => t.delegations! > 0).length,
         doubleApplied: rows.filter(t => t.doubleApplied).length,
         receipts: rows.filter(t => t.receipt).length,
-        transcriptToApplyMs: summarizeLatency(changed.map(t => t.transcriptToApplyMs).filter(Number.isFinite)),
-        transcriptToAckMs: summarizeLatency(changed.map(t => t.transcriptToAckMs).filter(Number.isFinite)),
-        audioEndToAckMs: summarizeLatency(changed.map(t => t.audioEndToAckMs).filter(Number.isFinite)),
+        transcriptToApplyMs: summarizeLatency(changed.map(t => t.transcriptToApplyMs).filter(Number.isFinite) as number[]),
+        transcriptToAckMs: summarizeLatency(changed.map(t => t.transcriptToAckMs).filter(Number.isFinite) as number[]),
+        audioEndToAckMs: summarizeLatency(changed.map(t => t.audioEndToAckMs).filter(Number.isFinite) as number[]),
       };
     });
     evidence.latency = Object.fromEntries(evidence.groups.map(g => [g.mode, {
@@ -726,22 +736,22 @@ try {
       assert.ok(evidence.negativeTrials.length >= 30, 'Must run at least 30 negative trials');
       assert.equal(evidence.negativeTrials.filter(t => t.navigated).length, 0, 'Negative trials must cause zero navigations');
       assert.equal(evidence.negativeTrials.filter(t => t.remoteAudioMuted).length, 0, 'Remote audio must never be muted');
-      assert.equal(evidence.longSession.commandCount, 30, 'Long session must run 30 commands');
-      assert.equal(evidence.longSession.doubleApplied, 0, 'Long session had double-applied commands');
-      assert.equal(evidence.longSession.commandOrchRequests, 0, 'Long session commands must emit zero orch requests');
-      assert.equal(evidence.longSession.appliedCommands, evidence.longSession.parsedCommands, 'Long session failed 100% of parsed commands');
-      assert.ok(evidence.longSession.appliedCommands >= 27, 'Long session overall applied < 90%');
-      assert.ok(evidence.longSession.trailingQuestion.orchRequests >= 1, 'Long session trailing question must reach orch');
-      assert.equal(evidence.longSession.trailingQuestion.navigated, false, 'Long session trailing question must not navigate');
-      assert.equal(evidence.longSession.trailingQuestion.stalePendingPhrase, false, 'Long session trailing question hit stale pending phrase');
-      assert.ok(evidence.longSession.trailingQuestion.outputText.trim().length > 0, 'Long session trailing question must be answered audibly');
+      assert.equal(evidence.longSession!.commandCount, 30, 'Long session must run 30 commands');
+      assert.equal(evidence.longSession!.doubleApplied, 0, 'Long session had double-applied commands');
+      assert.equal(evidence.longSession!.commandOrchRequests, 0, 'Long session commands must emit zero orch requests');
+      assert.equal(evidence.longSession!.appliedCommands, evidence.longSession!.parsedCommands, 'Long session failed 100% of parsed commands');
+      assert.ok(evidence.longSession!.appliedCommands >= 27, 'Long session overall applied < 90%');
+      assert.ok(evidence.longSession!.trailingQuestion.orchRequests >= 1, 'Long session trailing question must reach orch');
+      assert.equal(evidence.longSession!.trailingQuestion.navigated, false, 'Long session trailing question must not navigate');
+      assert.equal(evidence.longSession!.trailingQuestion.stalePendingPhrase, false, 'Long session trailing question hit stale pending phrase');
+      assert.ok(evidence.longSession!.trailingQuestion.outputText.trim().length > 0, 'Long session trailing question must be answered audibly');
     }
   }
   evidence.passed = true;
   evidence.completed = true;
 } catch (error) {
-  console.error(error.stack);
-  evidence.errors.push(error.message);
+  console.error((error as Error).stack);
+  evidence.errors.push((error as Error).message);
   process.exitCode = 1;
 } finally {
   client?.stop();
@@ -756,7 +766,7 @@ try {
   if (chromeProc) await Promise.race([once(chromeProc, 'exit'), delay(2000)]);
   evidence.sidebandSends = wire.filter(e => e.direction === 'sideband_send');
   evidence.finishedAt = new Date().toISOString();
-  evidence.summary = `${evidence.trials.length} positive; ${evidence.negativeTrials.length} negative; ${evidence.longSession ? `${evidence.longSession.commandCount}+1 long` : '0 long'}; ${evidence.chirps} chirps; ${evidence.positiveOrchRequests} positive orch requests`;
+  evidence.summary = `${evidence.trials.length} positive; ${evidence.negativeTrials.length} negative; ${evidence.longSession ? `${evidence.longSession!.commandCount}+1 long` : '0 long'}; ${evidence.chirps} chirps; ${evidence.positiveOrchRequests} positive orch requests`;
   if (output) writeFileSync(output, JSON.stringify(evidence, null, 2) + '\n');
   console.log(JSON.stringify({ passed: evidence.passed, summary: evidence.summary, totalUtterances: evidence.totalUtterances, cost: evidence.cost, errors: evidence.errors, groups: evidence.groups }, null, 2));
   rmSync(dir, { recursive: true, force: true });

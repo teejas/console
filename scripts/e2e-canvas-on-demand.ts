@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import type { Bounds, CanvasAssetLoader, CanvasClientFactory, CanvasController, CdpPending, CdpValue, CdpTarget, HarnessOptions, PipedProcess, ResponseStream, UpdateListener } from './e2e-types.d.ts';
+import type { AddressInfo } from 'node:net';
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
@@ -18,9 +20,9 @@ const DEFAULT_CHROME_CANDIDATES = [
   process.env.CHROME_BIN,
   '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
   '/Applications/Chromium.app/Contents/MacOS/Chromium',
-].filter(Boolean);
+].filter(Boolean) as string[];
 
-function parseArgs(argv) {
+function parseArgs(argv: string[]) {
   let port = Number(process.env.CANVAS_E2E_PORT || 4799);
   let chrome = DEFAULT_CHROME_CANDIDATES.find(candidate => existsSync(candidate)) || null;
   for (let i = 0; i < argv.length; i++) {
@@ -44,7 +46,7 @@ function parseArgs(argv) {
   return { port, chrome };
 }
 
-export async function waitFor(fn, { timeoutMs = 10_000, intervalMs = 50, label = 'condition' } = {}) {
+export async function waitFor<T>(fn: () => T | Promise<T>, { timeoutMs = 10_000, intervalMs = 50, label = 'condition' } = {}) {
   const deadline = Date.now() + timeoutMs;
   let lastErr;
   while (Date.now() < deadline) {
@@ -56,35 +58,35 @@ export async function waitFor(fn, { timeoutMs = 10_000, intervalMs = 50, label =
     }
     await new Promise(resolve => setTimeout(resolve, intervalMs));
   }
-  throw new Error(`Timed out waiting for ${label}${lastErr ? `: ${lastErr.message}` : ''}`);
+  throw new Error(`Timed out waiting for ${label}${lastErr ? `: ${(lastErr as Error).message}` : ''}`);
 }
 
-export async function connectCdp(wsUrl) {
+export async function connectCdp(wsUrl: string) {
   const ws = new WebSocket(wsUrl);
-  await new Promise((resolve, reject) => {
+  await new Promise<Event>((resolve, reject) => {
     ws.addEventListener('open', resolve, { once: true });
     ws.addEventListener('error', reject, { once: true });
   });
   let nextId = 1;
-  const pending = new Map();
+  const pending = new Map<number, CdpPending>();
   ws.addEventListener('message', event => {
     const msg = JSON.parse(String(event.data));
     if (msg.id && pending.has(msg.id)) {
-      const { resolve, reject } = pending.get(msg.id);
+      const { resolve, reject } = pending.get(msg.id)!;
       pending.delete(msg.id);
       if (msg.error) reject(new Error(msg.error.message));
       else resolve(msg.result);
     }
   });
   return {
-    send(method, params = {}) {
+    send(method: string, params: Record<string, unknown> = {}) {
       const id = nextId++;
-      return new Promise((resolve, reject) => {
+      return new Promise<CdpValue>((resolve, reject) => {
         pending.set(id, { resolve, reject });
         ws.send(JSON.stringify({ id, method, params }));
       });
     },
-    async evalJs(expression) {
+    async evalJs(expression: string) {
       const res = await this.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
       if (res.exceptionDetails) throw new Error(res.exceptionDetails.text);
       return res.result.value;
@@ -93,11 +95,11 @@ export async function connectCdp(wsUrl) {
   };
 }
 
-export function makeHarnessController(onUpdate, options = {}) {
+export function makeHarnessController(onUpdate: UpdateListener, options: HarnessOptions = {}) {
   const ipcMain = Object.assign(new EventEmitter(), {
-    handlers: new Map(),
-    handle(ch, fn) { this.handlers.set(ch, fn); },
-    removeHandler(ch) { this.handlers.delete(ch); },
+    handlers: new Map<string, (...args: unknown[]) => unknown>(),
+    handle(ch: string, fn: (...args: unknown[]) => unknown) { this.handlers.set(ch, fn); },
+    removeHandler(ch: string) { this.handlers.delete(ch); },
   });
   const canvasSession = {
     setPermissionCheckHandler() {},
@@ -109,7 +111,7 @@ export function makeHarnessController(onUpdate, options = {}) {
     setProxy: async () => {},
     protocol: { handle() {} },
   };
-  let canvasView = null;
+  let canvasView: FakeView | null = null;
   class FakeView {
     bounds = { x: 0, y: 0, width: 0, height: 0 };
     visible = false;
@@ -121,16 +123,16 @@ export function makeHarnessController(onUpdate, options = {}) {
       setWindowOpenHandler() {},
       setWebRTCIPHandlingPolicy() {},
       loadURL: async () => {},
-      send: (_ch, payload) => { onUpdate(payload); },
+      send: (_ch: string, payload: Parameters<UpdateListener>[0]) => { onUpdate(payload); },
       close() {},
     });
-    setBounds(b) { this.bounds = b; }
-    setVisible(v) { this.visible = v; }
+    setBounds(b: Bounds) { this.bounds = b; }
+    setVisible(v: boolean) { this.visible = v; }
     setBackgroundColor() {}
   }
   const voiceView = {
     bounds: { x: 0, y: 0, width: 1100, height: 800 },
-    setBounds(b) { this.bounds = b; },
+    setBounds(b: Bounds) { this.bounds = b; },
     webContents: Object.assign(new EventEmitter(), {
       isDestroyed: () => false,
       insertCSS: async () => 'k',
@@ -144,7 +146,7 @@ export function makeHarnessController(onUpdate, options = {}) {
     isMaximized: () => false,
     isFullScreen: () => false,
     isSimpleFullScreen: () => false,
-    contentView: { addChildView(v) { canvasView = v; }, removeChildView() {} },
+    contentView: { addChildView(v: FakeView) { canvasView = v; }, removeChildView() {} },
   });
   const screen = Object.assign(new EventEmitter(), {
     getDisplayMatching: () => ({ workArea: { x: 0, y: 0, width: 1440, height: 900 } }),
@@ -157,10 +159,10 @@ export function makeHarnessController(onUpdate, options = {}) {
     screen,
     preloadPath: '/fake/preload-canvas.cjs',
     ipcMain,
-    loadHostAssets: () => loadCanvasHostAssets(new URL('../desktop/dist/', import.meta.url)),
+    loadHostAssets: () => (loadCanvasHostAssets as CanvasAssetLoader)(new URL('../desktop/dist/', import.meta.url)),
     subframePollMs: 0,
     ...options,
-  });
+  }) as CanvasController;
   return { controller, ipcMain, getView: () => canvasView };
 }
 
@@ -186,7 +188,7 @@ async function main() {
     VOICE_TAILNET_TLS: '0',
   };
 
-  async function renderViaCli(id, title, html, extraArgs = []) {
+  async function renderViaCli(id: string, title: string, html: string, extraArgs: string[] = []) {
     const file = path.join(tempDir, `${id}.html`);
     writeFileSync(file, html, 'utf8');
     const { stdout } = await execFileAsync(
@@ -197,12 +199,12 @@ async function main() {
     return JSON.parse(stdout);
   }
 
-  let voiceProc = null;
-  let chromeProc = null;
-  let harnessServer = null;
-  let activeClient = null;
-  let activeController = null;
-  let cdp = null;
+  let voiceProc: PipedProcess | null = null;
+  let chromeProc: PipedProcess | null = null;
+  let harnessServer: http.Server | null = null;
+  let activeClient = null as ReturnType<typeof createCanvasClient> | null;
+  let activeController = null as ReturnType<typeof makeHarnessController>['controller'] | null;
+  let cdp = null as Awaited<ReturnType<typeof connectCdp>> | null;
 
   try {
     voiceProc = spawn(process.execPath, [path.join(REPO, 'voice/src/server.mjs')], {
@@ -214,12 +216,12 @@ async function main() {
     await waitFor(async () => {
       if (!existsSync(path.join(stateDir, 'canvas-token'))) return false;
       const res = await fetch(`${voiceOrigin}/api/health`);
-      return res.ok && (await res.json()).ok === true;
+      return res.ok && ((await res.json()) as { ok: boolean }).ok === true;
     }, { label: `voice server on ${voicePort}${voiceErr ? ` (${voiceErr.trim()})` : ''}` });
 
     await renderViaCli('pre-one', 'Pre One', '<html><body><h1>Pre One</h1></body></html>', ['--pin']);
     await renderViaCli('pre-two', 'Pre Two', '<html><body><h1>Pre Two</h1></body></html>');
-    const stored = await (await fetch(`${voiceOrigin}/api/canvas`)).json();
+    const stored = await (await fetch(`${voiceOrigin}/api/canvas`)).json() as { canvases: { id: string }[] };
     assert.deepEqual(stored.canvases.map(c => c.id).sort(), ['pre-one', 'pre-two']);
     console.log(`STEP 1 OK: 2 pre-existing canvases stored on PORT ${voicePort}:`, stored.canvases.map(c => c.id));
 
@@ -233,34 +235,34 @@ async function main() {
       'about:blank',
     ], { stdio: ['ignore', 'pipe', 'pipe'] });
 
-    let cdpPort = null;
+    let cdpPort: number | null = null;
     chromeProc.stderr.on('data', chunk => {
       const m = String(chunk).match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//);
       if (m) cdpPort = Number(m[1]);
     });
     await waitFor(() => cdpPort !== null, { label: 'Chrome CDP port' });
-    const targets = await (await fetch(`http://127.0.0.1:${cdpPort}/json/list`)).json();
-    const pageTarget = targets.find(target => target.type === 'page');
+    const targets = await (await fetch(`http://127.0.0.1:${cdpPort}/json/list`)).json() as CdpTarget[];
+    const pageTarget = targets.find(target => target.type === 'page')!;
     cdp = await connectCdp(pageTarget.webSocketDebuggerUrl);
-    await cdp.send('Page.enable');
-    await cdp.send('Runtime.enable');
+    await cdp!.send('Page.enable');
+    await cdp!.send('Runtime.enable');
 
-    await cdp.send('Page.navigate', { url: `${voiceOrigin}/` });
-    await waitFor(() => cdp.evalJs('document.readyState === "complete" && document.title.length > 0'), { label: 'dashboard load' });
-    const dashState = await cdp.evalJs(`({
+    await cdp!.send('Page.navigate', { url: `${voiceOrigin}/` });
+    await waitFor(() => cdp!.evalJs('document.readyState === "complete" && document.title.length > 0'), { label: 'dashboard load' });
+    const dashState = await cdp!.evalJs(`({
       title: document.title,
       canvasTabs: document.querySelectorAll('#tabBar .tab, .canvas-frame').length,
     })`);
     assert.equal(dashState.canvasTabs, 0);
     console.log(`STEP 2 OK: Dashboard loaded on ${voicePort} in headless Chrome via CDP with 0 canvas tabs:`, dashState.title);
 
-    const hostAssets = await loadCanvasHostAssets(new URL('../desktop/dist/', import.meta.url));
-    const hostHtmlRaw = hostAssets.get(CANVAS_HOST_URL).body;
-    const hostCss = hostAssets.get(`${CANVAS_HOST_URL}canvas-host.css`).body;
-    const hostJs = hostAssets.get(`${CANVAS_HOST_URL}canvas-host.js`).body;
+    const hostAssets = await (loadCanvasHostAssets as CanvasAssetLoader)(new URL('../desktop/dist/', import.meta.url));
+    const hostHtmlRaw = hostAssets.get(CANVAS_HOST_URL)!.body;
+    const hostCss = hostAssets.get(`${CANVAS_HOST_URL}canvas-host.css`)!.body;
+    const hostJs = hostAssets.get(`${CANVAS_HOST_URL}canvas-host.js`)!.body;
 
-    const sseStreams = new Set();
-    const broadcastUpdate = payload => {
+    const sseStreams = new Set<ResponseStream>();
+    const broadcastUpdate: UpdateListener = payload => {
       for (const res of [...sseStreams]) {
         try { res.write(`data: ${JSON.stringify(payload)}\n\n`); } catch { sseStreams.delete(res); }
       }
@@ -274,13 +276,13 @@ async function main() {
       const harness = makeHarnessController(broadcastUpdate);
       activeController = harness.controller;
       await activeController.init();
-      activeClient = createCanvasClient({
+      activeClient = (createCanvasClient as CanvasClientFactory)({
         origin: voiceOrigin,
-        onSnapshot: list => { snapshotReceivedCount++; activeController.applySnapshot(list); },
-        onRender: (canvas, evicted) => activeController.applyRender(canvas, evicted),
-        onSetData: payload => activeController.applySetData(payload),
-        onClose: id => activeController.applyClose(id),
-        onMissing: () => activeController.applyMissing(),
+        onSnapshot: list => { snapshotReceivedCount++; activeController!.applySnapshot(list); },
+        onRender: (canvas, evicted) => activeController!.applyRender(canvas, evicted),
+        onSetData: payload => activeController!.applySetData(payload),
+        onClose: id => activeController!.applyClose(id),
+        onMissing: () => activeController!.applyMissing(),
       });
       activeClient.start();
       await waitFor(() => snapshotReceivedCount >= 2, { label: 'initial GET /api/canvas + SSE snapshot' });
@@ -308,7 +310,7 @@ async function main() {
     assert.ok(harnessHtml.includes('window.consoleCanvasHost'), 'bridge injection must match script tag');
 
     harnessServer = http.createServer((req, res) => {
-      const pathname = new URL(req.url, 'http://127.0.0.1').pathname;
+      const pathname = new URL(req.url!, 'http://127.0.0.1').pathname;
       if (pathname === '/') {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
         res.end(harnessHtml);
@@ -320,7 +322,7 @@ async function main() {
         res.end(hostJs);
       } else if (pathname === '/bridge/snapshot') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify(activeController.getSnapshot()));
+        res.end(JSON.stringify(activeController!.getSnapshot()));
       } else if (pathname === '/bridge/updates') {
         res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store' });
         res.flushHeaders();
@@ -331,38 +333,38 @@ async function main() {
         res.end();
       }
     });
-    await new Promise(resolve => harnessServer.listen(0, '127.0.0.1', resolve));
-    const harnessOrigin = `http://127.0.0.1:${harnessServer.address().port}`;
+    await new Promise<void>(resolve => harnessServer!.listen(0, '127.0.0.1', resolve));
+    const harnessOrigin = `http://127.0.0.1:${(harnessServer.address() as AddressInfo).port}`;
 
     await mountFreshDesktopSession();
-    await cdp.send('Page.navigate', { url: `${harnessOrigin}/` });
-    await waitFor(() => cdp.evalJs('document.readyState === "complete" && !!window.consoleCanvasHost'), { label: 'canvas-host load' });
+    await cdp!.send('Page.navigate', { url: `${harnessOrigin}/` });
+    await waitFor(() => cdp!.evalJs('document.readyState === "complete" && !!window.consoleCanvasHost'), { label: 'canvas-host load' });
     await waitFor(() => sseStreams.size >= 1, { label: 'bridge SSE subscription' });
     await new Promise(resolve => setTimeout(resolve, 150));
 
-    const onLoadDom = await cdp.evalJs(`({
+    const onLoadDom = await cdp!.evalJs(`({
       tabs: [...document.querySelectorAll('#tabBar .tab-select')].map(el => el.textContent),
       iframes: [...document.querySelectorAll('#stage iframe')].map(el => el.getAttribute('src')),
     })`);
     assert.deepEqual(onLoadDom.tabs, []);
     assert.deepEqual(onLoadDom.iframes, []);
-    assert.equal(activeController.getView().visible, false);
+    assert.equal(activeController!.getView().visible, false);
     console.log(`STEP 3 OK: On load with 2 pre-existing canvases on ${voicePort} -> 0 tabs, 0 iframes, panel hidden`);
 
     await renderViaCli('live-three', 'Live Three', '<html><body><h1>Live Three</h1></body></html>');
-    await waitFor(async () => (await cdp.evalJs('document.querySelectorAll("#tabBar .tab-select").length')) === 1, { label: 'live-three tab open' });
-    const afterLiveDom = await cdp.evalJs(`({
+    await waitFor(async () => (await cdp!.evalJs('document.querySelectorAll("#tabBar .tab-select").length')) === 1, { label: 'live-three tab open' });
+    const afterLiveDom = await cdp!.evalJs(`({
       tabs: [...document.querySelectorAll('#tabBar .tab-select')].map(el => el.textContent),
       iframes: [...document.querySelectorAll('#stage iframe')].map(el => el.getAttribute('src')),
     })`);
     assert.deepEqual(afterLiveDom.tabs, ['Live Three']);
     assert.deepEqual(afterLiveDom.iframes, ['app://canvas-frame/live-three?rev=1']);
-    assert.equal(activeController.getView().visible, true);
+    assert.equal(activeController!.getView().visible, true);
     console.log('STEP 4 OK: Newly rendered live-three opened immediately (pre-one/pre-two stayed closed):', afterLiveDom);
 
     await renderViaCli('pre-one', 'Pre One', '<html><body><h1>Pre One Reopened</h1></body></html>', ['--pin']);
-    await waitFor(async () => (await cdp.evalJs('document.querySelectorAll("#tabBar .tab-select").length')) === 2, { label: 'pre-one on-demand reopen' });
-    const afterDemandDom = await cdp.evalJs(`({
+    await waitFor(async () => (await cdp!.evalJs('document.querySelectorAll("#tabBar .tab-select").length')) === 2, { label: 'pre-one on-demand reopen' });
+    const afterDemandDom = await cdp!.evalJs(`({
       tabs: [...document.querySelectorAll('#tabBar .tab-select')].map(el => el.textContent),
       iframes: [...document.querySelectorAll('#stage iframe')].map(el => el.getAttribute('src')),
     })`);
@@ -370,16 +372,16 @@ async function main() {
     console.log('STEP 5 OK: Explicit re-render of pre-one opened on demand:', afterDemandDom);
 
     await mountFreshDesktopSession();
-    await cdp.send('Page.navigate', { url: `${harnessOrigin}/?reload=1` });
-    await waitFor(() => cdp.evalJs('document.readyState === "complete" && !!window.consoleCanvasHost'), { label: 'canvas-host reload' });
+    await cdp!.send('Page.navigate', { url: `${harnessOrigin}/?reload=1` });
+    await waitFor(() => cdp!.evalJs('document.readyState === "complete" && !!window.consoleCanvasHost'), { label: 'canvas-host reload' });
     await new Promise(resolve => setTimeout(resolve, 150));
-    const afterReloadDom = await cdp.evalJs(`({
+    const afterReloadDom = await cdp!.evalJs(`({
       tabs: [...document.querySelectorAll('#tabBar .tab-select')].map(el => el.textContent),
       iframes: [...document.querySelectorAll('#stage iframe')].map(el => el.getAttribute('src')),
     })`);
     assert.deepEqual(afterReloadDom.tabs, []);
     assert.deepEqual(afterReloadDom.iframes, []);
-    assert.equal(activeController.getView().visible, false);
+    assert.equal(activeController!.getView().visible, false);
     console.log(`STEP 6 OK: Fresh reload with 3 stored canvases on ${voicePort} -> 0 tabs, 0 iframes, panel hidden`);
     console.log('ALL E2E CHECKS PASSED');
   } finally {

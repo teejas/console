@@ -5,18 +5,19 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
+import type { TestContext } from 'node:test';
 
 const script = fileURLToPath(new URL('./check-ci-baselines.ts', import.meta.url));
 const debt = { file: 'source.mjs', rule: 'TS2339', message: 'Missing field', count: 2 };
 const root = 'scripts/typecheck-baseline.json';
 const desktop = 'scripts/typecheck-desktop-baseline.json';
 const coverage = 'scripts/coverage-thresholds.json';
-function fixture(t) {
+function fixture(t: TestContext) {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'console-ci-baselines-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   mkdirSync(path.join(dir, 'scripts'));
-  const write = (file, value) => writeFileSync(path.join(dir, file), JSON.stringify(value));
-  const git = args => execFileSync('git', args, { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  const write = (file: string, value: unknown) => writeFileSync(path.join(dir, file), JSON.stringify(value));
+  const git = (args: string[]) => execFileSync('git', args, { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
   git(['init', '-q']);
   for (const file of [root, desktop]) write(file, { diagnostics: [debt] });
   write(coverage, { voice: { lines: 97 }, desktop: { branches: 81 } });

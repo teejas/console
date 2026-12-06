@@ -5,13 +5,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
+import type { TestContext } from 'node:test';
 
 const script = fileURLToPath(new URL('./ci-changes.ts', import.meta.url));
 const components = ['voice', 'desktop', 'desktop_canvas', 'python', 'observability', 'ci', 'typecheck', 'monitoring', 'actionlint'];
-function fixture(t) {
+function fixture(t: TestContext) {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'console-ci-changes-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const git = args => execFileSync('git', args, { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  const git = (args: string[]) => execFileSync('git', args, { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
   git(['init', '-q']);
   const commit = () => {
     git(['add', '.']);
@@ -19,19 +20,19 @@ function fixture(t) {
     return git(['rev-parse', 'HEAD']);
   };
   const base = commit();
-  const write = file => {
+  const write = (file: string) => {
     mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
     writeFileSync(path.join(dir, file), 'fixture\n');
   };
-  const run = (event = { pull_request: { base: { sha: base }, head: { sha: git(['rev-parse', 'HEAD']) } } }, eventName = 'pull_request') => {
+  const run = (event: unknown = { pull_request: { base: { sha: base }, head: { sha: git(['rev-parse', 'HEAD']) } } }, eventName = 'pull_request') => {
     const eventFile = path.join(os.tmpdir(), `${path.basename(dir)}.json`);
     t.after(() => rmSync(eventFile, { force: true }));
-    writeFileSync(eventFile, typeof event === 'string' ? event : JSON.stringify(event));
+    writeFileSync(eventFile, typeof event === 'string' ? event : JSON.stringify(event)!);
     const result = spawnSync(process.execPath, [script], { cwd: dir, encoding: 'utf8', env: { ...process.env, GITHUB_EVENT_NAME: eventName, GITHUB_EVENT_PATH: eventFile } });
     assert.equal(result.status, 0, result.stderr);
     const outputs = Object.fromEntries(result.stdout.trim().split('\n').map(line => line.split('=')));
     assert.deepEqual(Object.keys(outputs).sort(), [...components].sort());
-    assert.ok(Object.values(outputs).every(value => ['true', 'false'].includes(value)));
+    assert.ok(Object.values(outputs).every(value => ['true', 'false'].includes(value as string)));
     return components.filter(name => outputs[name] === 'true');
   };
   return { git, write, commit, base, run };
@@ -50,7 +51,7 @@ for (const [name, file, expected] of [
   ['observability', 'observability/otelcol.yaml', ['observability', 'typecheck', 'monitoring']],
   ['unknown path', 'new-component/source.js', components],
   ...['Makefile', 'package.json', 'package-lock.json', 'requirements-ci.txt', 'requirements-ci.in', '.python-version', '.github/workflows/tests.yml', 'scripts/helper.mjs', 'voice/jsconfig.json', 'nested/tsconfig.build.json'].map(file => [`shared ${file}`, file, components]),
-]) {
+] as [string, string, string[]][]) {
   test(`change detection: ${name}`, t => {
     const f = fixture(t);
     f.write(file);

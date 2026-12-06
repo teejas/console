@@ -5,15 +5,16 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
+import type { TestContext } from 'node:test';
 
 const script = fileURLToPath(new URL('./check-coverage.ts', import.meta.url));
 const thresholds = JSON.parse(readFileSync(new URL('./coverage-thresholds.json', import.meta.url), 'utf8'));
-function fixture(t) {
+function fixture(t: TestContext) {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'console-coverage-gate-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   mkdirSync(path.join(dir, 'coverage/voice'), { recursive: true });
-  const write = (file, value) => writeFileSync(path.join(dir, 'coverage', file), JSON.stringify(value));
-  const run = name => spawnSync(process.execPath, [script, name], { cwd: dir, encoding: 'utf8' });
+  const write = (file: string, value: unknown) => writeFileSync(path.join(dir, 'coverage', file), JSON.stringify(value));
+  const run = (name: string) => spawnSync(process.execPath, [script, name], { cwd: dir, encoding: 'utf8' });
   return { write, run };
 }
 
@@ -30,8 +31,8 @@ test('voice coverage gate accepts sufficient coverage and fails on drops or miss
 
 test('Python component floors are independent and empty components fail closed', t => {
   const { write, run } = fixture(t);
-  const summary = (covered_lines, covered_branches) => ({ covered_lines, num_statements: 100, covered_branches, num_branches: 100 });
-  const pass = name => summary(Math.min(100, thresholds[name].lines + 1), Math.min(100, thresholds[name].branches + 1));
+  const summary = (covered_lines: number, covered_branches: number) => ({ covered_lines, num_statements: 100, covered_branches, num_branches: 100 });
+  const pass = (name: string) => summary(Math.min(100, thresholds[name].lines + 1), Math.min(100, thresholds[name].branches + 1));
   const files = {
     'executors/module.py': { summary: pass('executors') },
     'cloud-worker/server.py': { summary: pass('cloud-worker') },
@@ -60,7 +61,7 @@ test('desktop floors apply independently to statements, lines, functions and bra
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   mkdirSync(path.join(dir, 'coverage/desktop'), { recursive: true });
   const total = Object.fromEntries(['lines', 'statements', 'functions', 'branches'].map(metric => [metric, { pct: 100 }]));
-  const check = value => {
+  const check = (value: unknown) => {
     writeFileSync(path.join(dir, 'coverage', dirReport), JSON.stringify({ total: value }));
     return spawnSync(process.execPath, [script, 'desktop'], { cwd: dir, encoding: 'utf8' });
   };

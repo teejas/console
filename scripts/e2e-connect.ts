@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import type { CdpPending, CdpValue, CdpTarget, ConnectEvidence } from './e2e-types.d.ts';
 import { spawn } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -6,7 +7,7 @@ import path from 'node:path';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 
-const args = new Map();
+const args = new Map<string, string>();
 for (let i = 2; i < process.argv.length; i += 2) args.set(process.argv[i], process.argv[i + 1]);
 const serverPort = Number(args.get('--port') ?? 4799);
 if (!Number.isInteger(serverPort) || serverPort < 1 || serverPort > 65535 || serverPort === 4791) throw new Error('Use an isolated port from 1..65535, excluding live port 4791');
@@ -16,10 +17,11 @@ const chromePath = args.get('--chrome') || '/Applications/Google Chrome.app/Cont
 const duration = Number(args.get('--duration') || 15000);
 if (!Number.isFinite(duration) || duration < 1 || duration > 60000) throw new Error('Duration must be 1..60000 ms');
 const profile = await mkdtemp(path.join(tmpdir(), 'voice-connect-chrome-'));
-const evidence = { url: url.href, device: args.get('--device') || 'default', browser: [], requests: [], responses: [], errors: [] };
+const evidence: ConnectEvidence = { url: url.href, device: args.get('--device') || 'default', browser: [], requests: [], responses: [], errors: [] };
 class CDP {
-  next = 0; pending = new Map(); listeners = new Map();
-  constructor(socket) {
+  declare socket: WebSocket;
+  next = 0; pending = new Map<number, CdpPending>(); listeners = new Map<string, ((params: CdpValue) => void)[]>();
+  constructor(socket: WebSocket) {
     this.socket = socket;
     socket.addEventListener('message', event => {
       const message = JSON.parse(event.data);
@@ -32,16 +34,16 @@ class CDP {
       } else for (const listener of this.listeners.get(message.method) || []) listener(message.params);
     });
   }
-  on(method, listener) { if (!this.listeners.has(method)) this.listeners.set(method, []); this.listeners.get(method).push(listener); }
-  send(method, params = {}, timeout = 10000) {
-    return new Promise((resolve, reject) => {
+  on(method: string, listener: (params: CdpValue) => void) { if (!this.listeners.has(method)) this.listeners.set(method, []); this.listeners.get(method)!.push(listener); }
+  send(method: string, params: Record<string, unknown> = {}, timeout = 10000) {
+    return new Promise<CdpValue>((resolve, reject) => {
       const id = ++this.next;
       const timer = setTimeout(() => { this.pending.delete(id); reject(new Error(`CDP timeout: ${method}`)); }, timeout);
       this.pending.set(id, { resolve, reject, timer });
       this.socket.send(JSON.stringify({ id, method, params }));
     });
   }
-  async evaluate(expression) {
+  async evaluate(expression: string) {
     const result = await this.send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true, userGesture: true });
     if (result.exceptionDetails) throw new Error(JSON.stringify(result.exceptionDetails));
     return result.result.value;
@@ -68,7 +70,7 @@ const preload = `(() => {
   };
   if (${args.get('--trace') !== 'off'} && navigator.mediaDevices) for (const name of ['getUserMedia', 'enumerateDevices']) window.__traceConnectMethod(navigator.mediaDevices, name);
 })();`;
-let cdp;
+let cdp: CDP | undefined;
 let chrome;
 try {
   chrome = spawn(chromePath, ['--headless=new', '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0',
@@ -83,12 +85,12 @@ try {
     try { port = (await readFile(path.join(profile, 'DevToolsActivePort'), 'utf8')).split('\n')[0]; } catch { await delay(100); }
   }
   if (!port) throw new Error(`Chrome CDP did not start: ${stderr}`);
-  const target = await (await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: 'PUT' })).json();
+  const target = await (await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: 'PUT' })).json() as CdpTarget;
   const socket = new WebSocket(target.webSocketDebuggerUrl);
   await once(socket, 'open', { signal: AbortSignal.timeout(10000) }); cdp = new CDP(socket);
   cdp.on('Runtime.exceptionThrown', value => evidence.browser.push({ event: 'exception', ...value }));
   cdp.on('Runtime.consoleAPICalled', value => evidence.browser.push({ event: 'console', type: value.type,
-    args: value.args.map(arg => arg.value ?? arg.description), stackTrace: value.stackTrace }));
+    args: value.args.map((arg: CdpValue) => arg.value ?? arg.description), stackTrace: value.stackTrace }));
   cdp.on('Log.entryAdded', value => evidence.browser.push({ event: 'log', ...value }));
   cdp.on('Network.requestWillBeSent', value => {
     const request = new URL(value.request.url);
@@ -98,7 +100,7 @@ try {
     const response = new URL(value.response.url);
     if (response.origin === url.origin) evidence.responses.push({ path: response.pathname, status: value.response.status });
   });
-  await Promise.all(['Runtime.enable', 'Page.enable', 'Network.enable', 'Log.enable'].map(method => cdp.send(method)));
+  await Promise.all(['Runtime.enable', 'Page.enable', 'Network.enable', 'Log.enable'].map(method => cdp!.send(method)));
   await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: preload });
   await cdp.send('Page.navigate', { url: url.href });
   const pageDeadline = Date.now() + 10000;
@@ -152,7 +154,7 @@ try {
     selectionRevision: typeof microphoneCapture !== 'undefined' ? microphoneCapture.selectionRevision : null,
     refreshRevision: typeof microphoneCapture !== 'undefined' ? microphoneCapture.refreshRevision : null })`);
   evidence.chrome = await cdp.send('Browser.getVersion');
-} catch (error) { evidence.errors.push(error.stack || String(error)); process.exitCode = 1; }
+} catch (error) { evidence.errors.push((error as Error).stack || String(error)); process.exitCode = 1; }
 finally {
   if (cdp) { await cdp.send('Browser.close', {}, 1000).catch(() => {}); cdp.close(); }
   if (chrome && chrome.exitCode === null) {
@@ -166,5 +168,5 @@ evidence.sessionPostCount = evidence.requests.filter(r => r.method === 'POST' &&
 evidence.sessionPost = evidence.sessionPostCount > 0;
 if (evidence.sessionPostCount !== 1 || evidence.page?.errors?.length || evidence.page?.rejections?.length) process.exitCode = 1;
 const output = JSON.stringify(evidence, null, 2) + '\n';
-if (args.get('--output')) await writeFile(args.get('--output'), output, { mode: 0o600 });
+if (args.get('--output')) await writeFile(args.get('--output')!, output, { mode: 0o600 });
 process.stdout.write(output);

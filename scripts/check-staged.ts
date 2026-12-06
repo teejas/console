@@ -1,19 +1,22 @@
 import { spawnSync } from 'node:child_process';
+import type { SpawnSyncOptions, SpawnSyncOptionsWithBufferEncoding, SpawnSyncOptionsWithStringEncoding, SpawnSyncReturns } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-function run(command, args, options = {}) {
+function run(command: string, args: string[], options: SpawnSyncOptionsWithBufferEncoding): SpawnSyncReturns<Buffer>;
+function run(command: string, args: string[], options?: Omit<SpawnSyncOptionsWithStringEncoding, 'encoding'> & { encoding?: BufferEncoding }): SpawnSyncReturns<string>;
+function run(command: string, args: string[], options: SpawnSyncOptions = {}): SpawnSyncReturns<string | Buffer> {
   return spawnSync(command, args, { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, ...options });
 }
 
-function git(args) {
+function git(args: string[]) {
   const result = run('git', args);
   if (result.status !== 0) throw new Error('Cannot read the Git index.');
   return result.stdout;
 }
 
-function check(command, args, file, options = {}) {
+function check(command: string, args: string[], file: string, options: Omit<SpawnSyncOptionsWithStringEncoding, 'encoding'> & { encoding?: BufferEncoding } = {}) {
   const result = run(command, args, options);
   if (result.status !== 0) throw new Error(`${file}: syntax/lint check failed (${command}).`);
 }
@@ -68,7 +71,7 @@ async function main() {
           if (finding?.file) console.error(`${path.relative(snapshot, finding.file)}:${finding.line ?? '?'}: possible secret`);
         } catch {}
       }
-      throw new Error(scan.error?.code === 'ENOENT'
+      throw new Error((scan.error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT'
         ? 'TruffleHog is required on PATH for staged secret scanning.'
         : 'Staged secret scan failed. Resolve findings or scanner errors before committing.');
     }
