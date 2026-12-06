@@ -27,7 +27,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createTelemetry } from '../voice/src/telemetry.ts';
 import { VoiceBridge } from '../voice/src/bridge.ts';
 import { BlockedAlerts } from '../voice/src/blocked-alerts.ts';
-import { createAppServer } from '../voice/src/server.mjs';
+import { createAppServer } from '../voice/src/server.ts';
 import { loadConfig } from '../voice/src/config.ts';
 import { DEFAULT_SETTINGS } from '../voice/src/settings-schema.ts';
 import { VoiceInbox, readInbox } from '../voice/src/inbox.ts';

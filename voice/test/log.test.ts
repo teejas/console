@@ -7,7 +7,7 @@ import type { AddressInfo } from 'node:net';
 import http from 'node:http';
 import { once } from 'node:events';
 import { createTelemetry } from '../src/telemetry.ts';
-import { createAppServer, main } from '../src/server.mjs';
+import { createAppServer, main } from '../src/server.ts';
 import { loadConfig } from '../src/config.ts';
 import { createJsonlLogger } from '../src/log.ts';
 

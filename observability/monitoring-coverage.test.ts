@@ -11,7 +11,7 @@ import {
 } from './monitoring-coverage.ts';
 
 const manifest: Manifest = JSON.parse(readFileSync(path.join(repoRoot, manifestPath), 'utf8'));
-const serverSrc = readFileSync(path.join(repoRoot, 'voice/src/server.mjs'), 'utf8');
+const serverSrc = readFileSync(path.join(repoRoot, 'voice/src/server.ts'), 'utf8');
 const executor = enumerateExecutor();
 
 test('full run passes: schema, completeness, downgrade ratchet and covered emission', async () => {
@@ -24,8 +24,8 @@ test('full run passes: schema, completeness, downgrade ratchet and covered emiss
 test('a new voice route without a manifest entry fails completeness', () => {
   const changed = serverSrc.replace("'/api/health': 'GET',", "'/api/health': 'GET', '/api/debug': 'GET',");
   assert.notEqual(changed, serverSrc);
-  const errors = checkCompleteness(enumerateAll({ executor, sources: { 'voice/src/server.mjs': changed } }), manifest);
-  assert.deepEqual(errors, ['missing manifest entry: voice.http.GET /api/debug (voice/src/server.mjs)']);
+  const errors = checkCompleteness(enumerateAll({ executor, sources: { 'voice/src/server.ts': changed } }), manifest);
+  assert.deepEqual(errors, ['missing manifest entry: voice.http.GET /api/debug (voice/src/server.ts)']);
 });
 
 test('new delivery transitions, executor states and stale entries fail completeness', () => {
@@ -154,11 +154,11 @@ test('new hook and delegated canvas routes must be declared', () => {
   const canvasRoutes = [...enumerateCanvasRoutes(), { method: 'POST', route: '/internal/canvas/debug' }];
   assert.notEqual(server, serverSrc);
   const errors = checkCompleteness(enumerateAll({ executor, canvasRoutes, sources: {
-    'voice/src/server.mjs': server,
+    'voice/src/server.ts': server,
   } }), manifest);
   assert.deepEqual(errors.sort(), [
     'missing manifest entry: voice.http.POST /internal/canvas/debug (voice/src/canvas.ts)',
-    'missing manifest entry: voice.http.POST /internal/hook/debug (voice/src/server.mjs)',
+    'missing manifest entry: voice.http.POST /internal/hook/debug (voice/src/server.ts)',
   ]);
 });
 
@@ -325,9 +325,9 @@ test('poller alerts reject every notification destination, including the old pla
 test('Hono canvas routes preserve the complete pre-migration voice route snapshot', () => {
   const before: { method: string; route: string; source: string }[] = JSON.parse(
     readFileSync(path.join(repoRoot, 'voice/test/fixtures/voice-routes-before.json'), 'utf8'));
-  const expected = before.map(route => ({ ...route, source: route.source.replace('canvas.mjs', 'canvas.ts') }));
+  const expected = before.map(route => ({ ...route, source: route.source.replace('canvas.mjs', 'canvas.ts').replace('server.mjs', 'server.ts') }));
   const actual = enumerateVoiceRoutes(serverSrc).map(route => ({ ...route,
-    source: /^\/(?:api|internal)\/canvas(?:\/|$)/.test(route.route) ? 'voice/src/canvas.ts' : 'voice/src/server.mjs' }));
+    source: /^\/(?:api|internal)\/canvas(?:\/|$)/.test(route.route) ? 'voice/src/canvas.ts' : 'voice/src/server.ts' }));
   const sorted = (routes: typeof before) => routes.sort((a, b) => `${a.method} ${a.route}`.localeCompare(`${b.method} ${b.route}`));
   assert.deepEqual(sorted(actual), sorted(expected));
 });

@@ -1,3 +1,6 @@
+import type { AddressInfo } from 'node:net';
+import type { TestContext } from 'node:test';
+import type { CanvasManifest, CanvasUiState, JsonValue } from '../src/canvas.ts';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -8,7 +11,7 @@ import { Readable } from 'node:stream';
 import { test } from 'node:test';
 import { authorizeClientRequest } from '../src/auth.ts';
 import { loadConfig } from '../src/config.ts';
-import { createAppServer } from '../src/server.mjs';
+import { createAppServer } from '../src/server.ts';
 import {
   authorizeInternalCanvas,
   CANVAS_TTL_MS,
@@ -29,14 +32,48 @@ import {
 } from '../src/canvas.ts';
 import { candidateClaudeSettingsPaths, extractCommandEnvVar, parseCanvasArgs, runCanvasCli, verifyCanvasWaitDeliveryPath } from '../bin/canvas.ts';
 
-function makeTempStateDir(t) {
+interface CanvasRecordView {
+  id: string;
+  instanceId: string;
+  revision: number;
+  htmlRevision: number;
+  dataRevision: number;
+  data: JsonValue | null;
+  pinned: boolean;
+  hasManifest: boolean;
+  pageCount: number;
+  [key: string]: unknown;
+}
+
+interface CanvasListResponse {
+  canvases: CanvasRecordView[];
+}
+
+interface CanvasStateResponse {
+  ignored?: boolean;
+  acknowledged?: boolean;
+  state: CanvasUiState;
+}
+
+interface CanvasNavigation {
+  id: string;
+  htmlRevision: number;
+  page: number;
+  navSeq: number;
+}
+
+function makeTempStateDir(t: TestContext) {
   const dir = mkdtempSync(path.join(tmpdir(), 'console-canvas-test-'));
   chmodSync(dir, 0o700);
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
 
-async function startTestCanvasServer(t, { stateDir, now = Date.now, rateLimit } = {}) {
+async function startTestCanvasServer(t: TestContext, { stateDir, now = Date.now, rateLimit }: {
+  stateDir: string;
+  now?: () => number;
+  rateLimit?: { burst?: number; opsPerWindow?: number; windowMs?: number };
+}) {
   const token = ensureCanvasToken(stateDir);
   const store = new CanvasStore({ stateDir, now, rateLimit });
   let port = 0;
@@ -47,13 +84,13 @@ async function startTestCanvasServer(t, { stateDir, now = Date.now, rateLimit } 
     heartbeatMs: 0,
   });
   const server = http.createServer(async (req, res) => {
-    const pathname = new URL(req.url, 'http://localhost').pathname;
+    const pathname = new URL(req.url ?? '/', 'http://localhost').pathname;
     if (await handler.handleRequest(req, res, pathname)) return;
     res.writeHead(404, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ error: 'Not found' }));
   });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  port = server.address().port;
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()));
+  port = (server.address() as AddressInfo).port;
   t.after(() => {
     handler.closeAllStreams();
     server.close();
@@ -62,9 +99,9 @@ async function startTestCanvasServer(t, { stateDir, now = Date.now, rateLimit } 
   return { server, port, baseUrl: `http://127.0.0.1:${port}`, token, store, handler };
 }
 
-function openFixtureCanvases(store, ids) {
+function openFixtureCanvases(store: CanvasStore, ids: string[]) {
   const viewId = store.registerView();
-  store.updateOpenCanvases({ viewId, canvases: ids.map(id => ({ id, htmlRevision: store.get(id).htmlRevision })) });
+  store.updateOpenCanvases({ viewId, canvases: ids.map(id => ({ id, htmlRevision: store.get(id)!.htmlRevision })) });
   return viewId;
 }
 
@@ -77,7 +114,7 @@ test('canvas-token is created with 0600 mode and rejects insecure permissions or
   assert.equal(ensureCanvasToken(stateDir), token, 'subsequent call reuses existing token');
 
   chmodSync(tokenFile, 0o644);
-  assert.throws(() => loadCanvasToken(tokenFile), err => !err.message.includes(token));
+  assert.throws(() => loadCanvasToken(tokenFile), err => err instanceof Error && !err.message.includes(token));
 
   const linkPath = path.join(stateDir, 'token-link');
   chmodSync(tokenFile, 0o600);
@@ -122,23 +159,23 @@ test('canvas store enforces id, HTML size (256 KiB), data size (64 KiB), depth (
   const store = new CanvasStore({ stateDir, now, rateLimit: { burst: 100, opsPerWindow: 100, windowMs: 1000 } });
 
   for (const badId of ['', '-bad', 'BadUpper', 'a/b', 'a'.repeat(49)]) {
-    assert.throws(() => store.render({ id: badId, html: '<p>x</p>' }), err => err.status === 400);
+    assert.throws(() => store.render({ id: badId, html: '<p>x</p>' }), err => err instanceof CanvasError && err.status === 400);
   }
 
   const exactHtml = 'a'.repeat(MAX_RENDER_HTML_BYTES);
   const okRender = store.render({ id: 'size-ok', html: exactHtml, title: 'Exact' });
   assert.equal(okRender.canvas.id, 'size-ok');
-  assert.throws(() => store.render({ id: 'size-too-big', html: `${exactHtml}b` }), err => err.status === 413);
+  assert.throws(() => store.render({ id: 'size-too-big', html: `${exactHtml}b` }), err => err instanceof CanvasError && err.status === 413);
 
-  const makeNested = depth => {
-    let val = 'leaf';
+  const makeNested = (depth: number): JsonValue => {
+    let val: JsonValue = 'leaf';
     for (let i = 0; i < depth; i++) val = { n: val };
     return val;
   };
   assert.equal(store.setData({ id: 'size-ok', data: makeNested(10) }).canvas.dataRevision, 1);
-  assert.throws(() => store.setData({ id: 'size-ok', data: makeNested(11) }), err => err.status === 400);
+  assert.throws(() => store.setData({ id: 'size-ok', data: makeNested(11) }), err => err instanceof CanvasError && err.status === 400);
 
-  assert.throws(() => store.setData({ id: 'size-ok', data: { big: 'x'.repeat(MAX_SET_DATA_BYTES) } }), err => err.status === 413);
+  assert.throws(() => store.setData({ id: 'size-ok', data: { big: 'x'.repeat(MAX_SET_DATA_BYTES) } }), err => err instanceof CanvasError && err.status === 413);
 
   store.close({ id: 'size-ok' });
   clock += 100;
@@ -160,14 +197,14 @@ test('canvas store enforces id, HTML size (256 KiB), data size (64 KiB), depth (
   assert.equal(statSync(stateFile).mode & 0o777, 0o600);
   const reloaded = new CanvasStore({ stateDir, now });
   assert.equal(reloaded.list().length, 8);
-  assert.equal(reloaded.get('pinned-oldest').pinned, true);
+  assert.equal(reloaded.get('pinned-oldest')!.pinned, true);
 
   const allPinnedDir = makeTempStateDir(t);
   const pinnedStore = new CanvasStore({ stateDir: allPinnedDir, now, rateLimit: { burst: 50, opsPerWindow: 50, windowMs: 1000 } });
   for (let i = 0; i < MAX_OPEN_CANVASES; i++) {
     pinnedStore.render({ id: `p-${i}`, html: '<p>p</p>', pinned: true });
   }
-  assert.throws(() => pinnedStore.render({ id: 'p-overflow', html: '<p>x</p>' }), err => err.status === 409);
+  assert.throws(() => pinnedStore.render({ id: 'p-overflow', html: '<p>x</p>' }), err => err instanceof CanvasError && err.status === 409);
 
   clock += CANVAS_TTL_MS + 1;
   assert.equal(reloaded.list().length, 0);
@@ -217,13 +254,13 @@ test('GET /api/canvas and SSE /api/canvas/events stream snapshot, render, set-da
     signal: ac.signal,
   });
   assert.equal(sseRes.status, 200);
-  assert.match(sseRes.headers.get('content-type'), /text\/event-stream/);
+  assert.match(sseRes.headers.get('content-type')!, /text\/event-stream/);
 
-  const reader = sseRes.body.getReader();
+  const reader = sseRes.body!.getReader();
   const decoder = new TextDecoder();
   let buf = '';
-  async function readNextEvents(expectedCount) {
-    const parsed = [];
+  async function readNextEvents(expectedCount: number) {
+    const parsed: { event: string; data: Record<string, unknown> & { canvases?: unknown[]; canvas?: CanvasRecordView; instanceId?: string; revision?: number; data?: JsonValue; id?: string } }[] = [];
     while (parsed.length < expectedCount) {
       let sep;
       while ((sep = buf.indexOf('\n\n')) !== -1) {
@@ -258,7 +295,7 @@ test('GET /api/canvas and SSE /api/canvas/events stream snapshot, render, set-da
     body: JSON.stringify({ id: 'todos', data: { n: 5 } }),
   });
 
-  const apiList = await (await fetch(`${baseUrl}/api/canvas`)).json();
+  const apiList = await (await fetch(`${baseUrl}/api/canvas`)).json() as CanvasListResponse;
   assert.equal(apiList.canvases.length, 1);
   assert.deepEqual(apiList.canvases[0].data, { n: 5 });
 
@@ -270,8 +307,8 @@ test('GET /api/canvas and SSE /api/canvas/events stream snapshot, render, set-da
 
   const liveEvents = await readNextEvents(3);
   assert.equal(liveEvents[0].event, 'render');
-  assert.equal(liveEvents[0].data.canvas.id, 'todos');
-  assert.equal(liveEvents[0].data.canvas.instanceId, apiList.canvases[0].instanceId);
+  assert.equal(liveEvents[0].data.canvas!.id, 'todos');
+  assert.equal(liveEvents[0].data.canvas!.instanceId, apiList.canvases[0].instanceId);
   assert.equal(liveEvents[1].data.instanceId, apiList.canvases[0].instanceId);
   assert.equal(liveEvents[1].data.revision, apiList.canvases[0].revision);
   assert.equal(liveEvents[1].event, 'set-data');
@@ -290,7 +327,7 @@ test('CLI voice/bin/canvas.ts supports render, set-data, list and close and reje
   const htmlFile = path.join(stateDir, 'sample.html');
   writeFileSync(htmlFile, '<html><body><span data-bind="count">0</span></body></html>', 'utf8');
 
-  const run = async (argv, stdinText = '') => {
+  const run = async (argv: string[], stdinText = '') => {
     let out = '';
     let err = '';
     const code = await runCanvasCli({
@@ -335,7 +372,7 @@ test('createAppServer wires canvas routes in client mode, persists across restar
   const server = createAppServer({ readManagedTerminalsImpl: async () => [], config, apiKey: 'obviously-fake-api-key', stateDir, log: () => {} });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
-  const port = server.address().port;
+  const port = (server.address() as AddressInfo).port;
   const baseUrl = `http://127.0.0.1:${port}`;
   const token = loadCanvasToken(canvasTokenPath(stateDir));
   assert.equal(statSync(canvasTokenPath(stateDir)).mode & 0o777, 0o600);
@@ -346,7 +383,7 @@ test('createAppServer wires canvas routes in client mode, persists across restar
     signal: ac.signal,
   });
   assert.equal(sseRes.status, 200);
-  const reader = sseRes.body.getReader();
+  const reader = sseRes.body!.getReader();
   const decoder = new TextDecoder();
   const firstChunk = decoder.decode((await reader.read()).value);
   assert.match(firstChunk, /event: snapshot/);
@@ -367,7 +404,7 @@ test('createAppServer wires canvas routes in client mode, persists across restar
 
   const apiRes = await fetch(`${baseUrl}/api/canvas`);
   assert.equal(apiRes.status, 200);
-  const apiJson = await apiRes.json();
+  const apiJson = await apiRes.json() as CanvasListResponse;
   assert.equal(apiJson.canvases.length, 1);
   assert.deepEqual(apiJson.canvases[0].data, { n: 5 });
 
@@ -383,7 +420,7 @@ test('createAppServer wires canvas routes in client mode, persists across restar
     body: JSON.stringify({ id: 'todos', htmlRevision: 1, page: null }),
   });
   assert.equal(okStateRes.status, 200);
-  assert.equal((await okStateRes.json()).state.activeCanvasId, 'todos');
+  assert.equal(((await okStateRes.json()) as CanvasStateResponse).state.activeCanvasId, 'todos');
 
   ac.abort();
   await server.shutdown();
@@ -396,8 +433,8 @@ test('createAppServer wires canvas routes in client mode, persists across restar
     await server2.shutdown();
     await new Promise(resolve => { server2.close(resolve); server2.closeAllConnections(); });
   });
-  const baseUrl2 = `http://127.0.0.1:${server2.address().port}`;
-  const restored = await (await fetch(`${baseUrl2}/api/canvas`)).json();
+  const baseUrl2 = `http://127.0.0.1:${(server2.address() as AddressInfo).port}`;
+  const restored = await (await fetch(`${baseUrl2}/api/canvas`)).json() as CanvasListResponse;
   assert.equal(restored.canvases.length, 1);
   assert.equal(restored.canvases[0].id, 'todos');
   assert.equal(restored.canvases[0].pinned, true);
@@ -410,7 +447,7 @@ test('createAppServer wires canvas routes in client mode, persists across restar
     await respServer.shutdown();
     await new Promise(resolve => { respServer.close(resolve); respServer.closeAllConnections(); });
   });
-  const respBase = `http://127.0.0.1:${respServer.address().port}`;
+  const respBase = `http://127.0.0.1:${(respServer.address() as AddressInfo).port}`;
   assert.equal((await fetch(`${respBase}/internal/canvas/render`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } })).status, 403);
   assert.equal((await fetch(`${respBase}/api/canvas`)).status, 404);
   assert.equal((await fetch(`${respBase}/api/canvas/state`, {
@@ -420,7 +457,7 @@ test('createAppServer wires canvas routes in client mode, persists across restar
   })).status, 404);
 });
 
-function makeManifest(pageCount = 2, overrides = {}) {
+function makeManifest(pageCount = 2, overrides: Record<string, unknown> = {}) {
   const pages = Array.from({ length: pageCount }, (_, i) => ({
     index: i + 1,
     slug: `0${i + 1}-page-${i + 1}`,
@@ -436,7 +473,7 @@ function makeManifest(pageCount = 2, overrides = {}) {
   };
 }
 
-function makePaginatedHtml(pageCount) {
+function makePaginatedHtml(pageCount: number) {
   const radios = Array.from({ length: pageCount }, (_, i) => (
     `<input class="pg-r" type="radio" name="p" id="p${i + 1}" data-title="Page ${i + 1}" aria-label="Page ${i + 1}"${i === 0 ? ' checked' : ''}>`
   )).join('\n');
@@ -459,7 +496,7 @@ test('validateManifest and countWalkthroughRadios enforce schema, size, and radi
   assert.equal(countWalkthroughRadios('<p>no radios</p>'), 0);
 
   const smallBytes = 32 * 1024;
-  const repeatToBytes = (unit, bytes) => unit.repeat(Math.ceil(bytes / unit.length)).slice(0, bytes);
+  const repeatToBytes = (unit: string, bytes: number) => unit.repeat(Math.ceil(bytes / unit.length)).slice(0, bytes);
   countWalkthroughRadios('<input '.repeat(32));
   for (const [label, build] of [
     ['<input ', bytes => repeatToBytes('<input ', bytes)],
@@ -467,7 +504,7 @@ test('validateManifest and countWalkthroughRadios enforce schema, size, and radi
     ['<!--', bytes => repeatToBytes('<!--', bytes)],
     ['<script>', bytes => repeatToBytes('<script>', bytes)],
     ['<style>', bytes => repeatToBytes('<style>', bytes)],
-  ]) {
+  ] as [string, (bytes: number) => string][]) {
     const smallStart = performance.now();
     assert.equal(countWalkthroughRadios(build(smallBytes)), 0);
     const smallMs = performance.now() - smallStart;
@@ -501,16 +538,16 @@ test('validateManifest and countWalkthroughRadios enforce schema, size, and radi
 
   assert.throws(
     () => validateManifest(makeManifest(2), makePaginatedHtml(3)),
-    err => err.status === 400 && /does not match HTML radio count/.test(err.message),
+    err => err instanceof CanvasError && err.status === 400 && /does not match HTML radio count/.test(err.message),
   );
   assert.throws(
     () => validateManifest(makeManifest(3), makePaginatedHtml(2)),
-    err => err.status === 400 && /does not match HTML radio count/.test(err.message),
+    err => err instanceof CanvasError && err.status === 400 && /does not match HTML radio count/.test(err.message),
   );
 
   const oversized = makeManifest(1);
   oversized.pages[0].narration = 'x'.repeat(MAX_MANIFEST_BYTES);
-  assert.throws(() => validateManifest(oversized), err => err.status === 413);
+  assert.throws(() => validateManifest(oversized), err => err instanceof CanvasError && err.status === 413);
 
   const malformedCases = [
     undefined,
@@ -554,7 +591,7 @@ test('validateManifest and countWalkthroughRadios enforce schema, size, and radi
     { version: 1, kind: 'walkthrough', pages: [{ index: 1, slug: 'a', title: 'A', narration: '', facts: ['bad\x07fact'] }] },
   ];
   for (const bad of malformedCases) {
-    assert.throws(() => validateManifest(bad), err => err.status === 400, `expected 400 for ${JSON.stringify(bad)}`);
+    assert.throws(() => validateManifest(bad), err => err instanceof CanvasError && err.status === 400, `expected 400 for ${JSON.stringify(bad)}`);
   }
 });
 
@@ -571,7 +608,7 @@ test('CanvasStore binds manifest to htmlRevision, clears on re-render, persists 
     headers: { Accept: 'text/event-stream' },
     signal: ac.signal,
   });
-  const reader = sseRes.body.getReader();
+  const reader = sseRes.body!.getReader();
   const decoder = new TextDecoder();
   let buf = '';
   async function nextEvent() {
@@ -582,7 +619,7 @@ test('CanvasStore binds manifest to htmlRevision, clears on re-render, persists 
         buf = buf.slice(sep + 2);
         const ev = block.split('\n').find(l => l.startsWith('event: '));
         const da = block.split('\n').find(l => l.startsWith('data: '));
-        if (ev && da) return { event: ev.slice(7), data: JSON.parse(da.slice(6)) };
+        if (ev && da) return { event: ev.slice(7), data: JSON.parse(da.slice(6)) as { canvas: CanvasRecordView } };
         continue;
       }
       const { done, value } = await reader.read();
@@ -599,7 +636,7 @@ test('CanvasStore binds manifest to htmlRevision, clears on re-render, persists 
     body: JSON.stringify({ id: 'wt', title: 'Walkthrough', html: makePaginatedHtml(3), manifest: manifest3 }),
   });
   assert.equal(renderRes.status, 200);
-  const renderBody = await renderRes.json();
+  const renderBody = await renderRes.json() as { canvas: CanvasRecordView };
   assert.equal(renderBody.canvas.hasManifest, true);
   assert.equal(renderBody.canvas.pageCount, 3);
   assert.equal('manifest' in renderBody.canvas, false, 'render response must not expose manifest');
@@ -611,32 +648,32 @@ test('CanvasStore binds manifest to htmlRevision, clears on re-render, persists 
   assert.equal(sseRender.data.canvas.pageCount, 3);
   assert.equal('manifest' in sseRender.data.canvas, false, 'SSE render must not leak manifest');
 
-  const apiList = await (await fetch(`${baseUrl}/api/canvas`)).json();
+  const apiList = await (await fetch(`${baseUrl}/api/canvas`)).json() as CanvasListResponse;
   assert.equal(apiList.canvases[0].hasManifest, true);
   assert.equal(apiList.canvases[0].pageCount, 3);
   assert.equal('manifest' in apiList.canvases[0], false, '/api/canvas must not leak manifest');
 
   const internalList = await (await fetch(`${baseUrl}/internal/canvas`, {
     headers: { Authorization: `Bearer ${token}` },
-  })).json();
+  })).json() as CanvasListResponse;
   assert.equal(internalList.canvases[0].hasManifest, true);
   assert.equal(internalList.canvases[0].pageCount, 3);
   assert.equal('manifest' in internalList.canvases[0], false);
 
-  const fetched = store.getManifest('wt');
+  const fetched = store.getManifest('wt')!;
   assert.equal(fetched.htmlRevision, 1);
   assert.equal(fetched.manifest.pages.length, 3);
   fetched.manifest.pages[0].title = 'MUTATED';
-  assert.equal(store.getManifest('wt').manifest.pages[0].title, 'Page 1 Title');
-  assert.equal(store.getManifest('wt', { htmlRevision: 1 }).htmlRevision, 1);
+  assert.equal(store.getManifest('wt')!.manifest.pages[0].title, 'Page 1 Title');
+  assert.equal(store.getManifest('wt', { htmlRevision: 1 })!.htmlRevision, 1);
   assert.equal(store.getManifest('wt', { htmlRevision: 2 }), null);
   assert.equal(store.getManifest('invalid id'), null);
   assert.equal(store.getManifest('missing'), null);
 
   store.setData({ id: 'wt', data: { step: 1 } });
-  assert.equal(store.get('wt').hasManifest, true);
-  assert.equal(store.get('wt').pageCount, 3);
-  assert.equal(store.getManifest('wt', { htmlRevision: 1 }).manifest.pages.length, 3);
+  assert.equal(store.get('wt')!.hasManifest, true);
+  assert.equal(store.get('wt')!.pageCount, 3);
+  assert.equal(store.getManifest('wt', { htmlRevision: 1 })!.manifest.pages.length, 3);
 
   const badRes = await fetch(`${baseUrl}/internal/canvas/render`, {
     method: 'POST',
@@ -644,8 +681,8 @@ test('CanvasStore binds manifest to htmlRevision, clears on re-render, persists 
     body: JSON.stringify({ id: 'wt', html: makePaginatedHtml(4), manifest: manifest3 }),
   });
   assert.equal(badRes.status, 400);
-  assert.equal(store.get('wt').htmlRevision, 1);
-  assert.equal(store.getManifest('wt', { htmlRevision: 1 }).manifest.pages.length, 3);
+  assert.equal(store.get('wt')!.htmlRevision, 1);
+  assert.equal(store.getManifest('wt', { htmlRevision: 1 })!.manifest.pages.length, 3);
 
   const bigManifest = makeManifest(1);
   bigManifest.pages[0].narration = 'z'.repeat(MAX_MANIFEST_BYTES);
@@ -657,25 +694,25 @@ test('CanvasStore binds manifest to htmlRevision, clears on re-render, persists 
   assert.equal(bigRes.status, 413);
 
   const manifest2 = makeManifest(2, { title: 'Walkthrough 2' });
-  const r2 = store.render({ id: 'wt', html: makePaginatedHtml(2), manifest: manifest2 });
+  const r2 = store.render({ id: 'wt', html: makePaginatedHtml(2), manifest: manifest2 as CanvasManifest });
   assert.equal(r2.canvas.htmlRevision, 2);
   assert.equal(r2.canvas.hasManifest, true);
   assert.equal(r2.canvas.pageCount, 2);
   assert.equal(store.getManifest('wt', { htmlRevision: 1 }), null, 'stale revision must not return manifest');
-  assert.equal(store.getManifest('wt', { htmlRevision: 2 }).manifest.title, 'Walkthrough 2');
+  assert.equal(store.getManifest('wt', { htmlRevision: 2 })!.manifest.title, 'Walkthrough 2');
 
   const reloaded = new CanvasStore({ stateDir });
-  assert.equal(reloaded.get('wt').hasManifest, true);
-  assert.equal(reloaded.get('wt').pageCount, 2);
-  assert.equal(reloaded.getManifest('wt', { htmlRevision: 2 }).manifest.title, 'Walkthrough 2');
+  assert.equal(reloaded.get('wt')!.hasManifest, true);
+  assert.equal(reloaded.get('wt')!.pageCount, 2);
+  assert.equal(reloaded.getManifest('wt', { htmlRevision: 2 })!.manifest.title, 'Walkthrough 2');
 
   const stateFile = canvasStatePath(stateDir);
   const persisted = JSON.parse(readFileSync(stateFile, 'utf8'));
   persisted.canvases[0].manifestHtmlRevision = 1;
   writeFileSync(stateFile, JSON.stringify(persisted), { mode: 0o600 });
   const reloadedStale = new CanvasStore({ stateDir });
-  assert.equal(reloadedStale.get('wt').hasManifest, false);
-  assert.equal(reloadedStale.get('wt').pageCount, 0);
+  assert.equal(reloadedStale.get('wt')!.hasManifest, false);
+  assert.equal(reloadedStale.get('wt')!.pageCount, 0);
   assert.equal(reloadedStale.getManifest('wt'), null);
 
   const persistedCorrupt = JSON.parse(readFileSync(stateFile, 'utf8'));
@@ -683,7 +720,7 @@ test('CanvasStore binds manifest to htmlRevision, clears on re-render, persists 
   persistedCorrupt.canvases[0].manifestHtmlRevision = 2;
   writeFileSync(stateFile, JSON.stringify(persistedCorrupt), { mode: 0o600 });
   const reloadedCorrupt = new CanvasStore({ stateDir });
-  assert.equal(reloadedCorrupt.get('wt').hasManifest, false);
+  assert.equal(reloadedCorrupt.get('wt')!.hasManifest, false);
   assert.equal(reloadedCorrupt.getManifest('wt'), null);
 
   const persistedLegacy = JSON.parse(readFileSync(stateFile, 'utf8'));
@@ -691,8 +728,8 @@ test('CanvasStore binds manifest to htmlRevision, clears on re-render, persists 
   delete persistedLegacy.canvases[0].manifestHtmlRevision;
   writeFileSync(stateFile, JSON.stringify(persistedLegacy), { mode: 0o600 });
   const reloadedLegacy = new CanvasStore({ stateDir });
-  assert.equal(reloadedLegacy.get('wt').hasManifest, false);
-  assert.equal(reloadedLegacy.get('wt').pageCount, 0);
+  assert.equal(reloadedLegacy.get('wt')!.hasManifest, false);
+  assert.equal(reloadedLegacy.get('wt')!.pageCount, 0);
   assert.equal(reloadedLegacy.getManifest('wt'), null);
 
   const r3 = store.render({ id: 'wt', html: '<p>plain canvas now</p>' });
@@ -728,7 +765,7 @@ test('CLI voice/bin/canvas.ts supports --manifest on render and rejects bad mani
     pages: [{ index: 1, slug: 'p1', title: 'Big', narration: 'x'.repeat(MAX_MANIFEST_BYTES), facts: [] }],
   }), 'utf8');
 
-  const run = async (argv, stdinText = '') => {
+  const run = async (argv: string[], stdinText = '') => {
     let out = '';
     let err = '';
     const code = await runCanvasCli({
@@ -747,7 +784,7 @@ test('CLI voice/bin/canvas.ts supports --manifest on render and rejects bad mani
   assert.equal(body1.canvas.hasManifest, true);
   assert.equal(body1.canvas.pageCount, 2);
   assert.equal('manifest' in body1.canvas, false);
-  assert.equal(store.getManifest('deck').manifest.title, 'CLI Deck');
+  assert.equal(store.getManifest('deck')!.manifest.title, 'CLI Deck');
 
   const r2 = await run(['render', 'deck', htmlFile, `--manifest=${manifestFile}`]);
   assert.equal(r2.code, 0, r2.err);
@@ -795,14 +832,14 @@ test('POST /api/canvas/state enforces Origin, bounds, stale revisions, dedicated
     rateLimit: { burst: 20, opsPerWindow: 10, windowMs: 10_000 },
   });
 
-  const observed = [];
+  const observed: CanvasUiState[] = [];
   const unsubscribe = store.subscribeState(state => observed.push(state));
   t.after(unsubscribe);
 
-  store.render({ id: 'wt', html: makePaginatedHtml(4), manifest: makeManifest(4) });
+  store.render({ id: 'wt', html: makePaginatedHtml(4), manifest: makeManifest(4) as CanvasManifest });
   store.render({ id: 'plain', html: '<p>plain</p>' });
 
-  const postState = (body, headers = {}) => fetch(`${baseUrl}/api/canvas/state`, {
+  const postState = (body: unknown, headers: Record<string, string> = {}) => fetch(`${baseUrl}/api/canvas/state`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Origin: baseUrl, ...headers },
     body: JSON.stringify(body),
@@ -842,7 +879,7 @@ test('POST /api/canvas/state enforces Origin, bounds, stale revisions, dedicated
   const { navigation } = store.navigate({ id: 'wt', page: 3 });
   const ok1 = await postState({ id: 'wt', htmlRevision: 1, page: 3, navSeq: navigation.navSeq, autoNarrate: false });
   assert.equal(ok1.status, 200);
-  const body1 = await ok1.json();
+  const body1 = await ok1.json() as CanvasStateResponse;
   assert.equal(body1.ignored, false);
   assert.deepEqual(body1.state, {
     activeCanvasId: 'wt',
@@ -852,11 +889,11 @@ test('POST /api/canvas/state enforces Origin, bounds, stale revisions, dedicated
     autoNarrate: false,
     updatedAtMs: clock,
   });
-  assert.equal(observed.at(-1).page, 3);
+  assert.equal(observed.at(-1)!.page, 3);
 
   const stale = await postState({ id: 'wt', htmlRevision: 99, page: 1 });
   assert.equal(stale.status, 200);
-  const staleBody = await stale.json();
+  const staleBody = await stale.json() as CanvasStateResponse;
   assert.equal(staleBody.ignored, true);
   assert.equal(store.getUiState().page, 3);
 
@@ -871,7 +908,7 @@ test('POST /api/canvas/state enforces Origin, bounds, stale revisions, dedicated
 
   await postState({ id: 'wt', htmlRevision: 1, page: 2 });
   clock += 10_000;
-  store.render({ id: 'wt', html: makePaginatedHtml(4), manifest: makeManifest(4) });
+  store.render({ id: 'wt', html: makePaginatedHtml(4), manifest: makeManifest(4) as CanvasManifest });
   assert.equal(store.getUiState().activeCanvasId, 'wt');
   assert.equal(store.getUiState().htmlRevision, 2);
   assert.equal(store.getUiState().page, null);
@@ -879,7 +916,7 @@ test('POST /api/canvas/state enforces Origin, bounds, stale revisions, dedicated
   assert.equal(store.getUiState().activeCanvasId, null);
 
   clock += 10_000;
-  store.render({ id: 'exp', html: makePaginatedHtml(2), manifest: makeManifest(2) });
+  store.render({ id: 'exp', html: makePaginatedHtml(2), manifest: makeManifest(2) as CanvasManifest });
   await postState({ id: 'exp', htmlRevision: 1, page: 1 });
   assert.equal(store.getUiState().activeCanvasId, 'exp');
   clock += CANVAS_TTL_MS + 1;
@@ -887,8 +924,8 @@ test('POST /api/canvas/state enforces Origin, bounds, stale revisions, dedicated
   assert.equal(store.getUiState().activeCanvasId, null);
 
   clock += 60_000;
-  store.render({ id: 'rl', html: makePaginatedHtml(2), manifest: makeManifest(2) });
-  let limited = null;
+  store.render({ id: 'rl', html: makePaginatedHtml(2), manifest: makeManifest(2) as CanvasManifest });
+  let limited: Response | null = null;
   for (let i = 0; i < 25; i++) {
     const res = await postState({ id: 'rl', htmlRevision: 1, page: (i % 2) + 1 });
     if (res.status === 429) {
@@ -904,7 +941,7 @@ test('POST /api/canvas/state enforces Origin, bounds, stale revisions, dedicated
 
   clock += 60_000;
   for (let i = 0; i < 20; i++) store.setData({ id: 'rl', data: { i } });
-  assert.throws(() => store.setData({ id: 'rl', data: { overflow: true } }), err => err.status === 429);
+  assert.throws(() => store.setData({ id: 'rl', data: { overflow: true } }), err => err instanceof CanvasError && err.status === 429);
   const stateStillOk = await postState({ id: 'rl', htmlRevision: 1, page: 2 });
   assert.equal(stateStillOk.status, 200);
 });
@@ -913,10 +950,10 @@ test('POST /api/canvas/state enforces Origin, bounds, stale revisions, dedicated
 test('canvas navigate CLI and token route deliver bounded sequenced SSE commands with frame acknowledgments', async t => {
   const stateDir = makeTempStateDir(t);
   const { store, baseUrl, token, port } = await startTestCanvasServer(t, { stateDir, rateLimit: { burst: 100 } });
-  store.render({ id: 'deck', html: makePaginatedHtml(3), manifest: makeManifest(3) });
+  store.render({ id: 'deck', html: makePaginatedHtml(3), manifest: makeManifest(3) as CanvasManifest });
   store.render({ id: 'plain', html: '<p>Plain</p>' });
   openFixtureCanvases(store, ['deck']);
-  const post = (body, headers = {}) => fetch(`${baseUrl}/internal/canvas/navigate`, {
+  const post = (body: unknown, headers: Record<string, string> = {}) => fetch(`${baseUrl}/internal/canvas/navigate`, {
     method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}`, ...headers }, body: JSON.stringify(body),
   });
   assert.equal((await post({ id: 'deck', page: 2 }, { Authorization: 'Bearer wrong' })).status, 403);
@@ -931,47 +968,47 @@ test('canvas navigate CLI and token route deliver bounded sequenced SSE commands
   const controller = new AbortController();
   t.after(() => controller.abort());
   const response = await fetch(`${baseUrl}/api/canvas/events`, { signal: controller.signal });
-  const reader = response.body.getReader();
+  const reader = response.body!.getReader();
   let buffer = '';
   async function event() {
     while (!buffer.includes('\n\n')) buffer += new TextDecoder().decode((await reader.read()).value);
     const end = buffer.indexOf('\n\n'), raw = buffer.slice(0, end); buffer = buffer.slice(end + 2);
-    return { type: /^event: (.+)$/m.exec(raw)[1], data: JSON.parse(/^data: (.+)$/m.exec(raw)[1]) };
+    return { type: /^event: (.+)$/m.exec(raw)![1], data: JSON.parse(/^data: (.+)$/m.exec(raw)![1]) };
   }
   assert.equal((await event()).type, 'snapshot');
   let stdout = '', stderr = '';
   const code = await runCanvasCli({ argv: ['navigate', 'deck', '2'], env: { PORT: String(port), VOICE_STATE_DIR: stateDir },
     stdout: { write: text => { stdout += text; } }, stderr: { write: text => { stderr += text; } } });
   assert.equal(code, 0, stderr);
-  const first = JSON.parse(stdout).navigation;
+  const first = JSON.parse(stdout).navigation as CanvasNavigation;
   assert.deepEqual(first, { id: 'deck', htmlRevision: 1, page: 2, navSeq: 1 });
   assert.deepEqual(await event(), { type: 'navigate', data: first });
   assert.equal(store.getUiState().page, null, 'command acceptance does not claim a frame painted');
-  const second = (await (await post({ id: 'deck', page: 3 })).json()).navigation;
+  const second = ((await (await post({ id: 'deck', page: 3 })).json()) as { navigation: CanvasNavigation }).navigation;
   assert.equal(second.navSeq, 2);
   assert.deepEqual(await event(), { type: 'navigate', data: second });
   assert.deepEqual(store.getPendingNavigations(), [second]);
-  const observed = []; store.subscribeState(state => observed.push(state));
-  const state = body => fetch(`${baseUrl}/api/canvas/state`, { method: 'POST', headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ...body, autoNarrate: false }) }).then(res => res.json());
-  assert.equal((await state(first)).ignored, true, 'older sequence cannot roll back a newer command');
+  const observed: CanvasUiState[] = []; store.subscribeState(state => observed.push(state));
+  const state = (body: Record<string, unknown>) => fetch(`${baseUrl}/api/canvas/state`, { method: 'POST', headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...body, autoNarrate: false }) }).then(res => res.json() as Promise<CanvasStateResponse>);
+  assert.equal((await state(first as unknown as Record<string, unknown>)).ignored, true, 'older sequence cannot roll back a newer command');
   assert.equal((await state({ ...second, page: 1 })).ignored, true, 'sequence and target page must both match');
-  const ack = await state(second);
+  const ack = await state(second as unknown as Record<string, unknown>);
   assert.equal(ack.acknowledged, true);
   assert.equal(ack.state.page, 3);
-  assert.equal((await state(second)).ignored, true, 'repeated delivery ack is idempotent');
+  assert.equal((await state(second as unknown as Record<string, unknown>)).ignored, true, 'repeated delivery ack is idempotent');
   assert.equal(observed.length, 1);
   assert.deepEqual(store.getPendingNavigations(), []);
   await state({ id: 'deck', htmlRevision: 1, page: 1, navSeq: null });
-  await state(second);
+  await state(second as unknown as Record<string, unknown>);
   assert.equal(store.getUiState().page, 1, 'a late duplicate ack cannot undo a manual page change');
-  const next = (await (await post({ id: 'deck', page: 2 })).json()).navigation;
+  const next = ((await (await post({ id: 'deck', page: 2 })).json()) as { navigation: CanvasNavigation }).navigation;
   await event();
   const reconnect = await fetch(`${baseUrl}/api/canvas/events`, { signal: controller.signal });
-  const snapshot = await reconnect.body.getReader().read();
+  const snapshot = await reconnect.body!.getReader().read();
   assert.match(new TextDecoder().decode(snapshot.value), /"navigations":\[\{"id":"deck"/);
-  store.render({ id: 'deck', html: makePaginatedHtml(3), manifest: makeManifest(3) });
-  assert.equal((await state(next)).ignored, true);
+  store.render({ id: 'deck', html: makePaginatedHtml(3), manifest: makeManifest(3) as CanvasManifest });
+  assert.equal((await state(next as unknown as Record<string, unknown>)).ignored, true);
   assert.deepEqual(store.getPendingNavigations(), [], 're-render invalidates pending navigation');
 });
 
@@ -979,7 +1016,7 @@ test('navigation sequence survives restart and pending commands clear on close, 
   const stateDir = makeTempStateDir(t);
   let clock = 1000;
   const store = new CanvasStore({ stateDir, now: () => clock, rateLimit: { burst: 100 } });
-  store.render({ id: 'deck', html: makePaginatedHtml(2), manifest: makeManifest(2) });
+  store.render({ id: 'deck', html: makePaginatedHtml(2), manifest: makeManifest(2) as CanvasManifest });
   openFixtureCanvases(store, ['deck']);
   assert.equal(store.navigate({ id: 'deck', page: 1 }).navigation.navSeq, 1);
   const restarted = new CanvasStore({ stateDir, now: () => clock, rateLimit: { burst: 100 } });
@@ -988,15 +1025,15 @@ test('navigation sequence survives restart and pending commands clear on close, 
   assert.equal(restarted.navigate({ id: 'deck', page: 2 }).navigation.navSeq, 2);
   restarted.close({ id: 'deck' });
   assert.deepEqual(restarted.getPendingNavigations(), []);
-  restarted.render({ id: 'deck', html: makePaginatedHtml(2), manifest: makeManifest(2) });
+  restarted.render({ id: 'deck', html: makePaginatedHtml(2), manifest: makeManifest(2) as CanvasManifest });
   openFixtureCanvases(restarted, ['deck']);
   restarted.navigate({ id: 'deck', page: 2 });
   clock += CANVAS_TTL_MS + 1;
   assert.deepEqual(restarted.list(), []);
   assert.deepEqual(restarted.getPendingNavigations(), []);
-  restarted.render({ id: 'deck', html: makePaginatedHtml(2), manifest: makeManifest(2) });
+  restarted.render({ id: 'deck', html: makePaginatedHtml(2), manifest: makeManifest(2) as CanvasManifest });
   restarted.rateLimiter.tokens = 0;
-  assert.throws(() => restarted.navigate({ id: 'deck', page: 1 }), error => error.status === 429);
+  assert.throws(() => restarted.navigate({ id: 'deck', page: 1 }), error => error instanceof CanvasError && error.status === 429);
 });
 
 test('canvas navigate CLI rejects malformed page numbers and extra arguments', () => {
@@ -1012,7 +1049,7 @@ test('canvas navigate CLI rejects malformed page numbers and extra arguments', (
 
 test('navigation to another tab supersedes older pending delivery even across an SSE reconnect', t => {
   const store = new CanvasStore({ stateDir: makeTempStateDir(t) });
-  for (const id of ['a', 'b']) store.render({ id, html: makePaginatedHtml(2), manifest: makeManifest(2) });
+  for (const id of ['a', 'b']) store.render({ id, html: makePaginatedHtml(2), manifest: makeManifest(2) as CanvasManifest });
   openFixtureCanvases(store, ['a', 'b']);
   const older = store.navigate({ id: 'a', page: 2 }).navigation;
   const newer = store.navigate({ id: 'b', page: 1 }).navigation;
@@ -1027,7 +1064,7 @@ test('navigation to another tab supersedes older pending delivery even across an
 test('manual page/tab reports and a short delivery TTL retire abandoned commands before SSE reconnect', async t => {
   let clock = 1000;
   const { store, baseUrl } = await startTestCanvasServer(t, { stateDir: makeTempStateDir(t), now: () => clock });
-  for (const id of ['a', 'b']) store.render({ id, html: makePaginatedHtml(3), manifest: makeManifest(3) });
+  for (const id of ['a', 'b']) store.render({ id, html: makePaginatedHtml(3), manifest: makeManifest(3) as CanvasManifest });
   openFixtureCanvases(store, ['a', 'b']);
   const ackCoalescedAway = store.navigate({ id: 'a', page: 3 }).navigation;
   store.updateState({ id: 'a', htmlRevision: 1, page: 2, navSeq: null });
@@ -1046,7 +1083,7 @@ test('manual page/tab reports and a short delivery TTL retire abandoned commands
   clock += 1;
   const abort = new AbortController(); t.after(() => abort.abort());
   const response = await fetch(`${baseUrl}/api/canvas/events`, { signal: abort.signal });
-  const chunk = await response.body.getReader().read();
+  const chunk = await response.body!.getReader().read();
   assert.match(new TextDecoder().decode(chunk.value), /"navigations":\[\]/, 'new desktop must not receive expired navigation');
   assert.equal(store.updateState(expired).ignored, true, 'expired ack cannot change page state');
 });
@@ -1055,13 +1092,13 @@ test('manual page/tab reports and a short delivery TTL retire abandoned commands
 test('server and CLI reject never-opened or user-closed canvases until live re-render and connected view confirmation', async t => {
   const stateDir = makeTempStateDir(t);
   const { store, baseUrl, port, token } = await startTestCanvasServer(t, { stateDir, rateLimit: { burst: 100 } });
-  for (const id of ['a', 'b']) store.render({ id, html: makePaginatedHtml(3), manifest: makeManifest(3) });
-  const navigate = id => fetch(`${baseUrl}/internal/canvas/navigate`, { method: 'POST',
+  for (const id of ['a', 'b']) store.render({ id, html: makePaginatedHtml(3), manifest: makeManifest(3) as CanvasManifest });
+  const navigate = (id: string) => fetch(`${baseUrl}/internal/canvas/navigate`, { method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }, body: JSON.stringify({ id, page: 2 }) });
-  async function rejected(id) {
+  async function rejected(id: string) {
     const response = await navigate(id);
     assert.equal(response.status, id === 'missing' ? 404 : 409);
-    assert.match((await response.json()).error, /Re-render/);
+    assert.match(((await response.json()) as { error: string }).error, /Re-render/);
     let out = '', err = '';
     const code = await runCanvasCli({ argv: ['navigate', id, '2'], env: { PORT: String(port), VOICE_STATE_DIR: stateDir },
       stdout: { write: text => { out += text; } }, stderr: { write: text => { err += text; } } });
@@ -1070,12 +1107,12 @@ test('server and CLI reject never-opened or user-closed canvases until live re-r
   await rejected('a'); await rejected('missing');
   const abort = new AbortController(); t.after(() => abort.abort());
   const events = await fetch(`${baseUrl}/api/canvas/events`, { signal: abort.signal });
-  const chunk = await events.body.getReader().read();
-  const snapshot = JSON.parse(/^data: (.+)$/m.exec(new TextDecoder().decode(chunk.value))[1]);
+  const chunk = await events.body!.getReader().read();
+  const snapshot = JSON.parse(/^data: (.+)$/m.exec(new TextDecoder().decode(chunk.value))![1]) as { viewId: string };
   const viewId = snapshot.viewId;
   assert.match(viewId, /^[a-f0-9]{32}$/);
   await rejected('a');
-  const report = (canvases, headers = {}, extra = {}) => fetch(`${baseUrl}/api/canvas/open`, { method: 'POST',
+  const report = (canvases: unknown, headers: Record<string, string> = {}, extra: Record<string, unknown> = {}) => fetch(`${baseUrl}/api/canvas/open`, { method: 'POST',
     headers: { 'Content-Type': 'application/json', Origin: baseUrl, ...headers }, body: JSON.stringify({ viewId, canvases, ...extra }) });
   const opened = [{ id: 'a', htmlRevision: 1 }];
   assert.equal((await report(opened, { Origin: 'https://wrong.example' })).status, 403);
@@ -1091,9 +1128,9 @@ test('server and CLI reject never-opened or user-closed canvases until live re-r
   await rejected('b');
   assert.equal((await report([])).status, 200);
   await rejected('a');
-  assert.equal(store.get('a').id, 'a', 'rejection keeps the stored canvas; navigation never reopens it');
+  assert.equal(store.get('a')!.id, 'a', 'rejection keeps the stored canvas; navigation never reopens it');
   assert.deepEqual(store.getPendingNavigations(), []);
-  store.render({ id: 'a', html: makePaginatedHtml(3), manifest: makeManifest(3) });
+  store.render({ id: 'a', html: makePaginatedHtml(3), manifest: makeManifest(3) as CanvasManifest });
   assert.equal((await report(opened)).status, 200);
   await rejected('a');
   store.stateRateLimiter.tokens = 20;
@@ -1113,7 +1150,7 @@ test('instance identity persists, migrates legacy records silently, and changes 
   const first = store.render({ id: 'board', html: '<p>One</p>' }).canvas;
   assert.match(first.instanceId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
   assert.equal(store.render({ id: 'board', html: '<p>Two</p>' }).canvas.instanceId, first.instanceId);
-  const events = [];
+  const events: { event: string; data: Record<string, unknown> }[] = [];
   store.subscribe(event => events.push(event));
   store.setData({ id: 'board', data: { n: 1 } });
   assert.equal(events[0].data.instanceId, first.instanceId);
@@ -1124,13 +1161,13 @@ test('instance identity persists, migrates legacy records silently, and changes 
   delete persisted.canvases[0].instanceId;
   writeFileSync(canvasStatePath(stateDir), JSON.stringify(persisted), { mode: 0o600 });
   store = new CanvasStore({ stateDir, now: () => now, initialize: false, ttlMs: 100, maxCanvases: 1 });
-  const migrationEvents = [];
+  const migrationEvents: unknown[] = [];
   store.subscribe(event => migrationEvents.push(event));
   store.initialize();
   assert.deepEqual(migrationEvents, []);
-  const migrated = store.get('board').instanceId;
+  const migrated = store.get('board')!.instanceId;
   assert.notEqual(migrated, first.instanceId);
-  assert.equal(new CanvasStore({ stateDir, now: () => now }).get('board').instanceId, migrated);
+  assert.equal(new CanvasStore({ stateDir, now: () => now }).get('board')!.instanceId, migrated);
   store.close({ id: 'board' });
   const recreated = store.render({ id: 'board', html: '<p>New</p>' }).canvas;
   assert.notEqual(recreated.instanceId, migrated);
@@ -1190,13 +1227,13 @@ test('canvas CLI supports wait with delivery-path checks, CAS set-data flags, an
     authorizeClient: () => ({ ok: true }),
   });
   const server = http.createServer(async (req, res) => {
-    if (!await handler.handleRequest(req, res, new URL(req.url, 'http://localhost').pathname)) {
+    if (!await handler.handleRequest(req, res, new URL(req.url ?? '/', 'http://localhost').pathname)) {
       res.writeHead(404); res.end();
     }
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   t.after(() => { handler.closeAllStreams(); server.close(); server.closeAllConnections(); });
-  const port = server.address().port;
+  const port = (server.address() as AddressInfo).port;
 
   const htmlFile = path.join(watcherDir, 'board.html');
   const dataFile = path.join(watcherDir, 'data.json');
@@ -1205,7 +1242,7 @@ test('canvas CLI supports wait with delivery-path checks, CAS set-data flags, an
   writeFileSync(dataFile, JSON.stringify({ gameId: 'g-cli', ply: 0, turn: 'w', playerSide: 'w' }));
   writeFileSync(interFile, JSON.stringify({ enabled: true, allowedTypes: ['chess.move'], mode: 'single_pending' }));
 
-  const run = async (argv, extra = {}) => {
+  const run = async (argv: string[], extra: { env?: NodeJS.ProcessEnv } = {}) => {
     let out = '', err = '';
     const code = await runCanvasCli({
       argv,
@@ -1343,7 +1380,7 @@ test('canvas CLI supports wait with delivery-path checks, CAS set-data flags, an
 test('CanvasStore dismiss keeps server canvas record while clearing open state and chirp emits SSE', async t => {
   const stateDir = makeTempStateDir(t);
   const store = new CanvasStore({ stateDir, rateLimit: { burst: 1000 } });
-  const events = [];
+  const events: { event: string; data: Record<string, unknown> }[] = [];
   store.subscribe(ev => events.push(ev));
   store.render({
     id: 'deck',
@@ -1368,7 +1405,7 @@ test('CanvasStore dismiss keeps server canvas record while clearing open state a
   assert.equal(store.list().length, 1);
   assert.equal(store.getPendingNavigations().length, 0);
   assert.equal(store.isCanvasOpen('deck', 1), false);
-  assert.equal(events.find(e => e.event === 'dismiss').data.htmlRevision, 1);
+  assert.equal(events.find(e => e.event === 'dismiss')!.data.htmlRevision, 1);
   store.chirp();
   assert.equal(events.some(e => e.event === 'chirp'), true);
 });

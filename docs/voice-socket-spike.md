@@ -263,7 +263,7 @@ support this reuse. The implementation would: [E1, R1; recommendation]
 once those integration changes are made. The spike proves the transport and
 hook entry points; it does not prove a production voice round trip, stable wire
 API, exactly-once delivery, or distinct trust for voice versus other same-user
-processes. `server.mjs` and the live service remain unchanged. [E1, R1;
+processes. `server.ts` and the live service remain unchanged. [E1, R1;
 recommendation]
 
 ## Prototype use and verification

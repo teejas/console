@@ -14,7 +14,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { loadApiKey, loadConfig } from '../voice/src/config.ts';
-import { createAppServer } from '../voice/src/server.mjs';
+import { createAppServer } from '../voice/src/server.ts';
 import { CanvasStore } from '../voice/src/canvas.ts';
 import { createPttController } from '../desktop/src/ptt-controller.ts';
 import { createCanvasClient } from '../desktop/src/canvas-view.ts';

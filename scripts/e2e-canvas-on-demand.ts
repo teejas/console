@@ -208,7 +208,7 @@ async function main() {
   let cdp = null as Awaited<ReturnType<typeof connectCdp>> | null;
 
   try {
-    voiceProc = spawn(process.execPath, [path.join(REPO, 'voice/src/server.mjs')], {
+    voiceProc = spawn(process.execPath, [path.join(REPO, 'voice/src/server.ts')], {
       env: voiceEnv,
       stdio: ['ignore', 'pipe', 'pipe'],
     });

@@ -19,7 +19,7 @@ import { test } from 'node:test';
 import { normalizeIp, isTailscaleIpv4, isTailscaleIp, formatAddrPort, createTailnetWhois } from '../src/tailnet-whois.ts';
 import { authorizeTailnetRequest } from '../src/auth.ts';
 import { loadConfig } from '../src/config.ts';
-import { createAppServer, loadTailnetTlsCredentials, main } from '../src/server.mjs';
+import { createAppServer, loadTailnetTlsCredentials, main } from '../src/server.ts';
 import { VoiceInbox } from '../src/inbox.ts';
 import { initCa, issueLeaf, verifyChain, runCli, runRogueTest } from '../scripts/tailnet-tls.ts';
 
@@ -280,7 +280,7 @@ async function fixture(t: TestContext, extra: FixtureExtras = {}) {
     VOICE_TAILNET_TLS_CERT: path.join(dir, 'leaf.pem'), VOICE_TAILNET_TLS_KEY: path.join(dir, 'leaf.key') });
   config.tailnetTls.bindHost = '127.0.0.1';
   let calls = 0, cleared = 0;
-  const logs: { event?: string; errorClass?: string; daysRemaining: number }[] = [], events: [string, Record<string, unknown>][] = [];
+  const logs: { event?: string; errorClass?: string; daysRemaining?: number }[] = [], events: [string, Record<string, unknown>][] = [];
   const options = { config, apiKey: 'fake-offline-api-key', hookToken: token, canvasToken: token, allowLoopbackTlsForTest: true,
     tailnetWhois: { lookup: async () => { calls++; if (extra.throwWhois) throw new Error('private whois failure'); return extra.result ?? { ok: true, via: 'tailnet_whois' }; }, clearCache: () => { cleared++; } },
     telemetry: { log: (...args: [string, Record<string, unknown>]) => events.push(args), counter: () => {}, close: () => {}, ...extra.telemetry } as unknown as import('../src/telemetry.ts').TelemetryClient,
@@ -377,7 +377,7 @@ test('expiry warning runs at startup and daily, including expired certificates w
   const f = await fixture(t, { leafDays: 5, options: { now: () => clock ?? Date.now() } });
   clock = Date.now();
   assert.deepEqual(f.events[0], ['tls.cert_expiring', { error_class: 'cert_expiring_soon' }]);
-  assert.ok(f.logs.some(row => row.daysRemaining <= 5));
+  assert.ok(f.logs.some(row => row.daysRemaining !== undefined && row.daysRemaining <= 5));
   clock += 6 * 86400000; t.mock.timers.tick(86400000);
   assert.ok(f.events.some(([event, attrs]) => event === 'tls.cert_expiring' && attrs.error_class === 'cert_expired'));
   assert.ok(f.logs.some(row => row.errorClass === 'cert_expired' && row.daysRemaining === 0));

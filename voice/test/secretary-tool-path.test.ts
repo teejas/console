@@ -12,7 +12,7 @@ import { injectVoiceInbox } from '../hooks/inject-voice-inbox.ts';
 import { gateSecretarySendMessage, recordSecretarySendMessage } from '../hooks/gate-secretary-send-message.ts';
 import { loadConfig } from '../src/config.ts';
 import { VoiceInbox, readInbox } from '../src/inbox.ts';
-import { createAppServer } from '../src/server.mjs';
+import { createAppServer } from '../src/server.ts';
 import { createTelemetry } from '../src/telemetry.ts';
 import { wasEscalationSent } from '../src/secretary-escalations.ts';
 

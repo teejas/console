@@ -1,3 +1,6 @@
+import type { AddressInfo } from 'node:net';
+import type { TestContext } from 'node:test';
+import type { ServerLogEntry } from '../src/server.ts';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import http from 'node:http';
@@ -8,15 +11,47 @@ import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 import vm from 'node:vm';
 import { loadConfig } from '../src/config.ts';
-import { createAppServer } from '../src/server.mjs';
+import { createAppServer } from '../src/server.ts';
+
+interface MockElement {
+  textContent: string;
+  children: MockElement[];
+  listeners: Record<string, () => void>;
+  value: string;
+  paused: boolean;
+  parentNode: MockElement | null;
+  className?: string;
+  disabled?: boolean;
+  hidden?: boolean;
+  checked?: boolean;
+  srcObject?: unknown;
+  append(...children: MockElement[]): void;
+  insertBefore(node: MockElement, ref: MockElement | null): void;
+  remove(): void;
+  replaceChildren(...children: MockElement[]): void;
+  addEventListener(type: string, listener: () => void): void;
+  readonly childElementCount: number;
+  play(): Promise<void>;
+  pause(): void;
+}
+
+interface DesktopBridgeStub {
+  onCommand(callback: (name: string, payload?: unknown) => Promise<{ closed: boolean }> | void): void;
+  onAppearance?(callback: (appearance: { translucency: number }) => void): void;
+  reportState(value: { phase?: string; muted?: boolean; pttActive?: boolean; userAction?: string }): void;
+  reportClientEvent?(errorClass: string, sessionId: string): void;
+  getCapabilities(): Promise<{ pushToTalk?: boolean; warning?: string }>;
+  getAppearance?(): Promise<{ translucency: number }>;
+  getMicrophone?(): Promise<{ deviceId: string }>;
+}
 
 const apiKey = 'obviously-fake-test-key-not-a-credential';
 const offer = 'v=0\r\ns=fake-offer\r\n';
 const answer = 'v=0\r\ns=fake-answer\r\n';
 
-async function fixture(t, fetchImpl, env = {}) {
-  const logs = [];
-  const calls = [];
+async function fixture(t: TestContext, fetchImpl?: typeof fetch, env: NodeJS.ProcessEnv = {}) {
+  const logs: (ServerLogEntry & { upstreamStatus?: number; upstreamCode?: string; type?: string; requestId?: string })[] = [];
+  const calls: Parameters<typeof fetch>[] = [];
   const settingsDir = mkdtempSync(path.join(os.tmpdir(), 'voice-m4a-settings-'));
   t.after(() => rmSync(settingsDir, { recursive: true, force: true }));
   const config = loadConfig({ VOICE_SETTINGS_PATH: path.join(settingsDir, 'settings.json'), ...env, PORT: '0' });
@@ -28,12 +63,12 @@ async function fixture(t, fetchImpl, env = {}) {
     } });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
-  t.after(() => new Promise((resolve, reject) => {
+  t.after(() => new Promise<void>((resolve, reject) => {
     server.close(error => error ? reject(error) : resolve());
     server.closeAllConnections();
   }));
-  const url = `http://127.0.0.1:${server.address().port}`;
-  const post = (body, options = {}) => fetch(`${url}/api/session`, { method: 'POST', body,
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const post = (body: string, options: { headers?: Record<string, string> } = {}) => fetch(`${url}/api/session`, { method: 'POST', body,
     headers: { Origin: url, 'Content-Type': 'application/json', ...options.headers } });
   return { url, post, logs, calls };
 }
@@ -42,10 +77,10 @@ test('GET / serves uncached HTML with a WebRTC-compatible CSP', async t => {
   const { url } = await fixture(t);
   const response = await fetch(url);
   assert.equal(response.status, 200);
-  assert.match(response.headers.get('content-type'), /text\/html; charset=utf-8/);
+  assert.match(response.headers.get('content-type')!, /text\/html; charset=utf-8/);
   assert.equal(response.headers.get('cache-control'), 'no-store');
-  assert.ok(response.headers.get('content-security-policy').includes("connect-src 'self'"));
-  assert.ok(response.headers.get('content-security-policy').includes("media-src 'self' blob:"));
+  assert.ok(response.headers.get('content-security-policy')!.includes("connect-src 'self'"));
+  assert.ok(response.headers.get('content-security-policy')!.includes("media-src 'self' blob:"));
   assert.match(await response.text(), /<!doctype html>/i);
 });
 
@@ -126,7 +161,7 @@ test('CLI rejects an insecure fake key before starting a listener', t => {
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const keyPath = path.join(dir, 'fake-key');
   writeFileSync(keyPath, apiKey, { mode: 0o644 });
-  const result = spawnSync(process.execPath, ['src/server.mjs'], { cwd: new URL('..', import.meta.url),
+  const result = spawnSync(process.execPath, ['src/server.ts'], { cwd: new URL('..', import.meta.url),
     env: { ...process.env, OPENAI_KEY_FILE: keyPath, HOST: '127.0.0.1', PORT: '0' }, encoding: 'utf8' });
   assert.equal(result.status, 1);
   assert.match(result.stderr, /mode 0644/);
@@ -135,19 +170,19 @@ test('CLI rejects an insecure fake key before starting a listener', t => {
 });
 
 const clientHtml = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
-const clientScript = clientHtml.match(/<script>([\s\S]*?)<\/script>/)?.[1];
+const clientScript = clientHtml.match(/<script>([\s\S]*?)<\/script>/)![1];
 
-function browserFixture(desktop) {
-  class Element {
-    textContent = ''; children = []; listeners = {}; value = ''; paused = true;
-    parentNode = null;
-    set innerHTML(value) { throw new Error('HTML interpolation is forbidden'); }
-    append(...children) {
+function browserFixture(desktop?: DesktopBridgeStub) {
+  class Element implements MockElement {
+    textContent = ''; children: MockElement[] = []; listeners: Record<string, () => void> = {}; value = ''; paused = true;
+    parentNode: MockElement | null = null;
+    set innerHTML(_value: string) { throw new Error('HTML interpolation is forbidden'); }
+    append(...children: MockElement[]) {
       for (const child of children) {
         child.remove(); child.parentNode = this; this.children.push(child);
       }
     }
-    insertBefore(node, ref) {
+    insertBefore(node: MockElement, ref: MockElement | null) {
       node.remove(); node.parentNode = this;
       const index = ref ? this.children.indexOf(ref) : -1;
       if (index < 0) this.children.push(node);
@@ -155,49 +190,49 @@ function browserFixture(desktop) {
     }
     remove() {
       const index = this.parentNode?.children.indexOf(this) ?? -1;
-      if (index >= 0) this.parentNode.children.splice(index, 1);
+      if (index >= 0) this.parentNode!.children.splice(index, 1);
       this.parentNode = null;
     }
-    replaceChildren(...children) {
+    replaceChildren(...children: MockElement[]) {
       for (const child of [...this.children]) child.remove();
       this.append(...children);
     }
-    addEventListener(type, listener) { this.listeners[type] = listener; }
+    addEventListener(type: string, listener: () => void) { this.listeners[type] = listener; }
     get childElementCount() { return this.children.length; }
     play() { this.paused = false; return Promise.resolve(); }
     pause() { this.paused = true; }
   }
-  const elements = new Map();
-  const get = id => { if (!elements.has(id)) elements.set(id, new Element()); return elements.get(id); };
-  const timers = new Map(); let nextTimer = 0;
-  const warnings = [];
-  const listeners = {};
-  const classes = new Set();
-  const styles = new Map();
+  const elements = new Map<string, MockElement>();
+  const get = (id: string) => { if (!elements.has(id)) elements.set(id, new Element()); return elements.get(id)!; };
+  const timers = new Map<number, { fn: () => void; ms: number }>(); let nextTimer = 0;
+  const warnings: unknown[][] = [];
+  const listeners: Record<string, () => void> = {};
+  const classes = new Set<string>();
+  const styles = new Map<string, string>();
   const documentElement = {
     dataset: {},
-    classList: { add: name => classes.add(name), contains: name => classes.has(name) },
-    style: { setProperty: (name, value) => styles.set(name, value), getPropertyValue: name => styles.get(name) || '' },
+    classList: { add: (name: string) => classes.add(name), contains: (name: string) => classes.has(name) },
+    style: { setProperty: (name: string, value: string) => styles.set(name, value), getPropertyValue: (name: string) => styles.get(name) || '' },
   };
-  let timerGlobal;
-  const checkTimerReceiver = receiver => {
+  let timerGlobal: unknown;
+  const checkTimerReceiver = (receiver: unknown) => {
     if (receiver !== undefined && receiver !== timerGlobal) throw new TypeError('Illegal invocation');
   };
   const context = vm.createContext({
     document: { documentElement, getElementById: get, createElement: () => new Element() },
-    window: { consoleVoiceDesktop: desktop, addEventListener: (type, listener) => { listeners[type] = listener; } },
-    console: { warn: (...args) => warnings.push(args) },
+    window: { consoleVoiceDesktop: desktop, addEventListener: (type: string, listener: () => void) => { listeners[type] = listener; } },
+    console: { warn: (...args: unknown[]) => warnings.push(args) },
     navigator: {}, fetch: () => new Promise(() => {}), AbortSignal, AbortController,
     performance: { now: () => 0 },
-    setTimeout(fn, ms) { checkTimerReceiver(this); timers.set(++nextTimer, { fn, ms }); return nextTimer; },
-    clearTimeout(id) { checkTimerReceiver(this); timers.delete(id); }, setInterval: () => 0, clearInterval: () => {},
+    setTimeout(this: unknown, fn: () => void, ms: number) { checkTimerReceiver(this); timers.set(++nextTimer, { fn, ms }); return nextTimer; },
+    clearTimeout(this: unknown, id: number) { checkTimerReceiver(this); timers.delete(id); }, setInterval: () => 0, clearInterval: () => {},
   });
   timerGlobal = vm.runInContext('globalThis', context);
   vm.runInContext(clientScript, context);
-  return { context, get, timers, warnings, listeners, classes, styles, run: script => vm.runInContext(script, context) };
+  return { context, get, timers, warnings, listeners, classes, styles, run: (script: string) => vm.runInContext(script, context) };
 }
 
-function fakeActiveCall(browser) {
+function fakeActiveCall(browser: ReturnType<typeof browserFixture>) {
   browser.run(`
     var operations = [];
     healthReady = true;
@@ -266,7 +301,7 @@ test('consecutive transcript deltas append verbatim into one bubble per speaker 
   assert.equal(rows[1].children[1].textContent, 'Assistant · speaking…');
 });
 
-function installWebRtcMocks(browser) {
+function installWebRtcMocks(browser: ReturnType<typeof browserFixture>) {
   browser.run(`
     var flow = [];
     var autoStartSession = true;
@@ -359,7 +394,7 @@ test('failed adoption stops the acquired microphone and resets Connect even if u
   assert.equal(browser.run('flow.includes("context.closed")'), true);
   assert.equal(browser.warnings.length, 1);
   assert.equal(browser.warnings[0][0], 'Microphone watcher cleanup failed');
-  assert.equal(browser.warnings[0][1].message, 'fixture watcher failure');
+  assert.equal((browser.warnings[0][1] as Error).message, 'fixture watcher failure');
 });
 
 test('a cleanup exception cannot keep a failed Connect pending or escape its promise', async () => {
@@ -376,7 +411,7 @@ test('a cleanup exception cannot keep a failed Connect pending or escape its pro
   assert.equal(browser.get('status').textContent, 'Connection failed');
   assert.equal(browser.warnings.length, 1);
   assert.equal(browser.warnings[0][0], 'Connection cleanup failed');
-  assert.equal(browser.warnings[0][1].message, 'fixture cleanup failure');
+  assert.equal((browser.warnings[0][1] as Error).message, 'fixture cleanup failure');
 });
 
 test('closing the page while microphone permission is pending stops any late microphone stream', async () => {
@@ -397,7 +432,7 @@ test('upstream 401 diagnosis reaches logs and response without the echoed fake k
   } }), { status: 401, headers: { 'x-request-id': 'req_fake_401' } }));
   const response = await post(JSON.stringify({ sdp: offer }));
   assert.equal(response.status, 502);
-  const body = await response.json();
+  const body = await response.json() as { upstreamStatus: number; upstreamCode: string };
   assert.equal(body.upstreamStatus, 401);
   assert.equal(body.upstreamCode, 'invalid_api_key');
   assert.equal(logs[0].upstreamStatus, 401);
@@ -423,7 +458,7 @@ test('broker rejection displays upstream status and code without copying error t
   assert.ok(!browser.get('notice').textContent.includes('do-not-copy-this-message'));
 });
 
-async function browserUntil(condition) {
+async function browserUntil(condition: () => boolean) {
   for (let i = 0; i < 30 && !condition(); i++) await Promise.resolve();
   assert.ok(condition(), 'Browser did not reach the expected asynchronous state');
 }
@@ -832,9 +867,9 @@ test('blocked banner uses only fixed kind text and clears when the session ends'
 
 test('desktop starts muted and PTT commands immediately gate tracks and provider events', async () => {
   assert.equal(browserFixture().classes.has('desktop-shell'), false);
-  let command;
-  let onAppearance;
-  const states = [];
+  let command!: (name: string, payload?: unknown) => Promise<{ closed: boolean }> | void;
+  let onAppearance!: (appearance: { translucency: number }) => void;
+  const states: { phase?: string; muted?: boolean; pttActive?: boolean; userAction?: string }[] = [];
   const browser = browserFixture({
     onCommand(callback) { command = callback; },
     onAppearance(callback) { onAppearance = callback; },
@@ -851,32 +886,32 @@ test('desktop starts muted and PTT commands immediately gate tracks and provider
   assert.equal(browser.styles.get('--backdrop-alpha'), '0');
   installWebRtcMocks(browser);
   await browser.run('connect()');
-  assert.equal(states.at(-1).phase, 'connected');
-  assert.equal(states.at(-1).muted, true);
+  assert.equal(states.at(-1)!.phase, 'connected');
+  assert.equal(states.at(-1)!.muted, true);
   assert.equal(browser.run('call.mic.getAudioTracks()[0].enabled'), false);
   assert.ok(browser.run('flow.includes("session.input_audio.mute")'));
   command('set-mic', { muted: false, pttActive: true, latched: false });
   assert.equal(browser.run('call.mic.getAudioTracks()[0].enabled'), true);
-  assert.equal(states.at(-1).pttActive, true);
+  assert.equal(states.at(-1)!.pttActive, true);
   assert.ok(browser.run('flow.includes("session.input_audio.unmute")'));
   command('set-mic', { muted: true, pttActive: false, latched: false });
   assert.equal(browser.run('call.mic.getAudioTracks()[0].enabled'), false);
   command('set-mic', { muted: false, pttActive: false, latched: true });
   assert.match(browser.get('mute').textContent, /latched/);
   browser.get('mute').listeners.click();
-  assert.equal(states.at(-1).userAction, 'toggle-mute');
+  assert.equal(states.at(-1)!.userAction, 'toggle-mute');
   command('capabilities', { pushToTalk: false, warning: 'Fake monitoring denial' });
   assert.equal(browser.get('desktopNotice').textContent, 'Fake monitoring denial');
   browser.run('call.dc.send = () => onEvent(call, { type: "session.closed", reason: "close_requested" })');
-  assert.equal((await command('disconnect')).closed, true);
-  assert.equal(states.at(-1).phase, 'idle');
-  assert.equal(states.at(-1).muted, true);
+  assert.equal((await command('disconnect'))!.closed, true);
+  assert.equal(states.at(-1)!.phase, 'idle');
+  assert.equal(states.at(-1)!.muted, true);
   command('set-mic', { muted: false, pttActive: true, latched: false });
   assert.equal(browser.run('call'), null);
 });
 
 test('desktop quit joins an in-progress disconnect and only confirms acknowledged closure', async () => {
-  let command;
+  let command!: (name: string, payload?: unknown) => Promise<{ closed: boolean }> | void;
   const browser = browserFixture({ onCommand(callback) { command = callback; }, reportState() {}, getCapabilities: async () => ({}) });
   fakeActiveCall(browser);
   const first = browser.run('disconnect()');
@@ -884,13 +919,13 @@ test('desktop quit joins an in-progress disconnect and only confirms acknowledge
   assert.deepEqual(JSON.parse(browser.run('JSON.stringify(operations)')), ['session.close']);
   browser.run('onEvent(active, { type: "session.closed", reason: "close_requested" })');
   assert.equal((await first).closed, true);
-  assert.equal((await second).closed, true);
-  assert.equal((await command('disconnect')).closed, true);
+  assert.equal((await second)!.closed, true);
+  assert.equal((await command('disconnect'))!.closed, true);
 
   fakeActiveCall(browser);
   const unconfirmed = command('disconnect');
   for (const timer of [...browser.timers.values()]) timer.fn();
-  assert.equal((await unconfirmed).closed, false);
+  assert.equal((await unconfirmed)!.closed, false);
 });
 
 test('session input mode accepts only safe enums before creating an upstream session', async t => {
@@ -902,8 +937,8 @@ test('session input mode accepts only safe enums before creating an upstream ses
 
 
 for (const reason of ['session_limit', 'expired', 'server_shutdown']) test(`desktop disconnects on server close without reconnecting (${reason})`, async () => {
-  const states = [];
-  let command;
+  const states: { phase?: string; muted?: boolean; pttActive?: boolean }[] = [];
+  let command!: (name: string, payload?: unknown) => Promise<{ closed: boolean }> | void;
   const browser = browserFixture({ onCommand(callback) { command = callback; }, reportState(value) { states.push(value); },
     getCapabilities: async () => ({ pushToTalk: true, warning: '' }) });
   installWebRtcMocks(browser);
@@ -914,15 +949,15 @@ for (const reason of ['session_limit', 'expired', 'server_shutdown']) test(`desk
     json: async () => ({ state: 'closing', closed: false, reason: '${reason}' }) });`);
   await browser.run('pollServerStatus(endedCall)');
   assert.match(browser.get('status').textContent, /Disconnected/);
-  assert.equal(states.at(-1).phase, 'closing');
-  assert.equal(states.at(-1).muted, true); assert.equal(states.at(-1).pttActive, false);
+  assert.equal(states.at(-1)!.phase, 'closing');
+  assert.equal(states.at(-1)!.muted, true); assert.equal(states.at(-1)!.pttActive, false);
   assert.equal(browser.run('micTrack.enabled'), false);
   command('set-mic', { muted: false, pttActive: true, latched: false });
   assert.equal(browser.run('micTrack.enabled'), false);
   browser.run(`fetch = async () => ({ ok: true,
     json: async () => ({ state: 'ended', closed: true, reason: '${reason}' }) });`);
   await browser.run('pollServerStatus(endedCall)');
-  assert.equal(states.at(-1).phase, 'idle'); assert.equal(states.at(-1).muted, true);
+  assert.equal(states.at(-1)!.phase, 'idle'); assert.equal(states.at(-1)!.muted, true);
   assert.equal(browser.run('call'), null); assert.equal(browser.get('connect').disabled, false);
   browser.run("onEvent(endedCall, { type: 'session.started' })");
   assert.equal(browser.run('call'), null);
@@ -930,19 +965,19 @@ for (const reason of ['session_limit', 'expired', 'server_shutdown']) test(`desk
 });
 
 test('upstream closure immediately reports desktop disconnected without a status poll', async () => {
-  const states = [];
+  const states: { phase?: string; muted?: boolean }[] = [];
   const browser = browserFixture({ onCommand() {}, reportState(value) { states.push(value); },
     getCapabilities: async () => ({ pushToTalk: true, warning: '' }) });
   installWebRtcMocks(browser); await browser.run('connect()');
   browser.run("onEvent(call, { type: 'session.closed', reason: 'expired', usage: { seconds: 5 } })");
   assert.match(browser.get('status').textContent, /Disconnected/);
-  assert.equal(states.at(-1).phase, 'idle'); assert.equal(states.at(-1).muted, true);
+  assert.equal(states.at(-1)!.phase, 'idle'); assert.equal(states.at(-1)!.muted, true);
   assert.equal(browser.run('call'), null);
   assert.equal(browser.run("flow.filter(x => x === 'broker:/api/session').length"), 1);
 });
 
 test('desktop microphone preference reaches getUserMedia and a live selection replaces its sender without reconnecting', async () => {
-  let command;
+  let command!: (name: string, payload?: unknown) => Promise<{ closed: boolean }> | void;
   const browser = browserFixture({ onCommand: fn => { command = fn; }, reportState() {},
     getCapabilities: async () => ({ pushToTalk: true, warning: '' }), getMicrophone: async () => ({ deviceId: 'usb' }) });
   installWebRtcMocks(browser);
@@ -984,7 +1019,7 @@ test('live status activity renders fixed phase text and elapsed seconds without 
   assert.equal(browser.get('delegation').textContent, 'Waiting for pause…');
 });
 
-function installEarconMocks(browser) {
+function installEarconMocks(browser: ReturnType<typeof browserFixture>) {
   browser.run(`var cueOps = []; call.context.state = 'running'; call.context.currentTime = 10; call.context.destination = {};
     call.context.createOscillator = () => ({ frequency: { value: 0 }, connect() {}, disconnect() {},
       start(at) { cueOps.push({ type: 'start', frequency: this.frequency.value, at }); },
@@ -992,7 +1027,7 @@ function installEarconMocks(browser) {
     call.context.createGain = () => ({ gain: { value: 0, setValueAtTime() {}, cancelScheduledValues() {},
       linearRampToValueAtTime(value) { cueOps.push({ type: 'gain', value }); } }, connect() {}, disconnect() {} });`);
 }
-const cueRow = (patch = {}) => ({ id: 'v-cue', sessionId: 'live_browser_fake', createdAtMs: 1, state: 'answered',
+const cueRow = (patch: Record<string, unknown> = {}) => ({ id: 'v-cue', sessionId: 'live_browser_fake', createdAtMs: 1, state: 'answered',
   transcript: 'Synthetic work.', replyText: 'Sent.', replySpoken: true, escalated: true, escalationSentAtMs: 1000, ...patch });
 
 test('escalated badge requires a strict checked boolean and sounds are local, soft, short and deduped', async () => {
@@ -1000,7 +1035,7 @@ test('escalated badge requires a strict checked boolean and sounds are local, so
   browser.run('setMicMuted(true)'); browser.get('earcons').checked = true;
   const flowBeforeRender = browser.run('flow.length');
   const sessionEventsBeforeRender = browser.run("flow.filter(type => type.startsWith('session.')).length");
-  const render = row => browser.run(`renderInbox(${JSON.stringify([row])})`);
+  const render = (row: Record<string, unknown>) => browser.run(`renderInbox(${JSON.stringify([row])})`);
   render(cueRow({ escalated: false, escalationIntended: true }));
   assert.ok(!browser.get('voiceInbox').children[0].children[0].children.some(node => node.textContent === 'escalated'));
   assert.equal(browser.run("cueOps.filter(op => op.type === 'start').length"), 0);
@@ -1031,7 +1066,7 @@ test('escalated badge requires a strict checked boolean and sounds are local, so
 
 test('sound opt-in and mic state never replay old events, other-call results or close-time cues', async () => {
   const browser = browserFixture(); installWebRtcMocks(browser); await browser.run('connect()'); installEarconMocks(browser);
-  const render = row => browser.run(`renderInbox(${JSON.stringify([row])})`);
+  const render = (row: Record<string, unknown>) => browser.run(`renderInbox(${JSON.stringify([row])})`);
   render(cueRow()); assert.equal(browser.run("cueOps.filter(op => op.type === 'start').length"), 0);
   browser.get('earcons').checked = true; browser.run('setMicMuted(true)');
   render(cueRow()); assert.equal(browser.run("cueOps.filter(op => op.type === 'start').length"), 0);
@@ -1046,8 +1081,8 @@ test('sound opt-in and mic state never replay old events, other-call results or 
 });
 
 test('renderer reports WebRTC, audio, and 5 s outbound-rtp silence errors via desktop IPC or browser fetch', async () => {
-  const ipcEvents = [];
-  let command;
+  const ipcEvents: { errorClass: string; sessionId: string }[] = [];
+  let command!: (name: string, payload?: unknown) => Promise<{ closed: boolean }> | void;
   const desktopBrowser = browserFixture({
     onCommand(cb) { command = cb; },
     reportState() {},
@@ -1121,7 +1156,7 @@ test('renderer reports WebRTC, audio, and 5 s outbound-rtp silence errors via de
   for (const timer of [...browser.timers.values()]) timer.fn();
   await Promise.resolve();
   await Promise.resolve();
-  const posted = JSON.parse(browser.run('JSON.stringify(globalThis.clientPosted)'));
+  const posted = JSON.parse(browser.run('JSON.stringify(globalThis.clientPosted)')) as { init: { method: string; keepalive: boolean }; body: { source: string; errorClass: string } }[];
   assert.ok(posted.length >= 4);
   assert.ok(posted.every(p => p.init.method === 'POST' && p.init.keepalive === true && p.body.source === 'browser'));
   const classes = posted.map(p => p.body.errorClass);

@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "total": 12,
+  "total": 10,
   "diagnostics": [
     {
       "file": "executors/cloud_invoke.py",
@@ -61,12 +61,6 @@
       "rule": "reportOptionalMemberAccess",
       "message": "\"split\" is not a known attribute of \"None\"",
       "count": 1
-    },
-    {
-      "file": "voice/src/server.mjs",
-      "rule": "TS2339",
-      "message": "Property 'port' does not exist on type 'string | AddressInfo'.\n  Property 'port' does not exist on type 'string'.",
-      "count": 2
     }
   ]
 }

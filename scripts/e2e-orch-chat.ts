@@ -209,7 +209,7 @@ async function main() {
 
   async function startServer() {
     let stderr = '';
-    const proc = spawn(process.execPath, [path.join(REPO, 'voice/src/server.mjs')], {
+    const proc = spawn(process.execPath, [path.join(REPO, 'voice/src/server.ts')], {
       env: serverEnv,
       stdio: ['ignore', 'pipe', 'pipe'],
     });

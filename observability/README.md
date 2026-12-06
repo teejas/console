@@ -391,7 +391,7 @@ Export and queue-full drops are tracked in-process and exported as a cumulative
 and `telemetry.dropped` as **CUMULATIVE** (`aggregationTemporality: 2`), drop
 totals survive multi-interval collector outages without losing counts; query
 `telemetry.dropped` with `max` or `last` per `error_class` (never `sum(value)`
-across time buckets). `server.mjs` also writes a rate-limited local JSONL
+across time buckets). `server.ts` also writes a rate-limited local JSONL
 summary (`telemetry.dropped`, at most once per 60 s per `error_class`).
 
 Log bodies are blank except for the explicit `voice.transcript` event described

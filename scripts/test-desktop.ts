@@ -23,7 +23,7 @@ function fixture(t: TestContext, { desktop = true, packages = true, voiceCanvas 
     write('desktop/test/canvas.test.ts', "import { test } from 'node:test';\ntest('desktop canvas', () => {});\n");
     if (packages) mkdirSync(path.join(dir, 'desktop/node_modules'));
   }
-  if (voiceCanvas) write(voiceCanvas === true ? 'voice/test/canvas.test.mjs' : voiceCanvas, '');
+  if (voiceCanvas) write(voiceCanvas === true ? 'voice/test/canvas.test.ts' : voiceCanvas, '');
   const { NODE_TEST_CONTEXT, ...env } = process.env;
   return (step: string) => spawnSync(process.execPath, [path.join(dir, 'scripts/desktop.ts'), step], { encoding: 'utf8', env });
 }
@@ -54,18 +54,16 @@ test('desktop test failures propagate their exit status', t => {
 test('canvas runs the desktop suite alone and reports the skipped voice suite', t => {
   const result = fixture(t)('test-canvas');
   assert.equal(result.status, 0);
-  assert.match(result.stdout, /SKIP voice\/test\/canvas\.test\.mjs: file absent/);
+  assert.match(result.stdout, /SKIP voice\/test\/canvas\.test\.ts: file absent/);
   assert.match(result.stdout, /^(?:#|ℹ) pass 1$/m);
   assert.doesNotMatch(result.stdout, /MAKE-TEST-CANVAS/);
 });
 
 test('canvas uses the desktop make target when the voice suite exists', t => {
-  for (const voiceCanvas of ['voice/test/canvas.test.mjs', 'voice/test/canvas.test.ts']) {
-    const result = fixture(t, { voiceCanvas })('test-canvas');
-    assert.equal(result.status, 0);
-    assert.match(result.stdout, /MAKE-TEST-CANVAS/);
-    assert.doesNotMatch(result.stdout, /SKIP/);
-  }
+  const result = fixture(t, { voiceCanvas: 'voice/test/canvas.test.ts' })('test-canvas');
+  assert.equal(result.status, 0);
+  assert.match(result.stdout, /MAKE-TEST-CANVAS/);
+  assert.doesNotMatch(result.stdout, /SKIP/);
 });
 
 test('unknown steps fail', t => {

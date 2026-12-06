@@ -1,3 +1,11 @@
+import type { AddressInfo, Socket } from 'node:net';
+import type { TestContext } from 'node:test';
+import type { AlertPollerOptions } from '../src/alert-poller.ts';
+import type { TimerHandle } from '../src/blocked-alerts.ts';
+import type { SidebandSocketConstructor } from '../src/openai-live.ts';
+import type { HcExecFile, TransportRequest, TransportResult } from '../src/orchestrator-transport.ts';
+import type { CreateAppServerOptions, ServerLogEntry } from '../src/server.ts';
+import type { TelemetryClient } from '../src/telemetry.ts';
 import { escalationReply } from '../bin/escalation-reply.ts';
 import { recordHandback } from '../hooks/record-escalation-handback.ts';
 import { reserveEscalation, finishEscalation, wasEscalationSent } from '../src/secretary-escalations.ts';
@@ -12,7 +20,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { loadConfig } from '../src/config.ts';
-import { createAppServer, main } from '../src/server.mjs';
+import { createAppServer, main } from '../src/server.ts';
 import { writePrivateJson } from '../src/private-state.ts';
 import { stopVoiceReply } from '../hooks/stop-voice-reply.ts';
 import { injectVoiceInbox } from '../hooks/inject-voice-inbox.ts';
@@ -23,39 +31,174 @@ import { emitHookError } from '../src/hook-telemetry.ts';
 import { gateSecretarySendMessage, recordSecretarySendMessage } from '../hooks/gate-secretary-send-message.ts';
 import { VoiceBridge } from '../src/bridge.ts';
 
+interface SidebandClientMock {
+  url: string | undefined;
+  auth: string | undefined;
+  received: (Record<string, unknown> & { type?: string; event_id?: string; delegation_id?: string | null; content?: string })[];
+  send: (event: Record<string, unknown>) => boolean;
+  socket: Socket;
+}
+
+interface M4bLogRow extends ServerLogEntry {
+  sessionId?: string | null;
+  requestId?: string;
+  reason?: string;
+  usageSeconds?: number;
+  estUsd?: number;
+  close_reason?: string;
+  status?: number | string;
+  hookEvent?: string;
+  state?: string;
+  trace_id?: string;
+  span_id?: string;
+  'orch.session_id'?: string;
+  orch_handback_ms?: number;
+  orch_work_ms?: number;
+  secretary_return_ms?: number;
+  input_mode?: string;
+  kind?: string;
+  telemetryEnabled?: boolean;
+  deliveryTarget?: string;
+  announcerTarget?: string;
+  errorClass?: string;
+  source?: string;
+}
+
+interface FixtureOptions {
+  autoStart?: boolean;
+  autoClose?: boolean;
+  prepareStateDir?: (stateDir: string) => void;
+  env?: NodeJS.ProcessEnv;
+  failAttachments?: number;
+  readManagedTerminalsImpl?: CreateAppServerOptions['readManagedTerminalsImpl'];
+  now?: () => number;
+  closeTimeoutMs?: number;
+  WebSocketImpl?: SidebandSocketConstructor;
+  closeRetryMs?: number;
+  statusRetentionMs?: number;
+  serverHeartbeatMs?: number;
+  sessionHeartbeatMs?: number;
+  hookIdleSettleMs?: number;
+  screenStabilityMs?: number;
+  deliverySetTimer?: CreateAppServerOptions['deliverySetTimer'];
+  deliveryClearTimer?: CreateAppServerOptions['deliveryClearTimer'];
+  alertPollerFactory?: CreateAppServerOptions['alertPollerFactory'];
+  bridgeSetTimer?: CreateAppServerOptions['bridgeSetTimer'];
+  bridgeClearTimer?: CreateAppServerOptions['bridgeClearTimer'];
+  sessionSetTimer?: CreateAppServerOptions['sessionSetTimer'];
+  sessionClearTimer?: CreateAppServerOptions['sessionClearTimer'];
+  readTargetImpl?: CreateAppServerOptions['readTargetImpl'];
+  readOrchestratorStatus?: CreateAppServerOptions['readOrchestratorStatus'];
+  telemetry?: TelemetryClient;
+  hcExecFileImpl?: HcExecFile;
+  sendResult?: TransportResult;
+  fetchImpl?: typeof fetch;
+  fetchGate?: Promise<void>;
+}
+
+interface OtlpAttr {
+  key: string;
+  value: { stringValue?: string; intValue?: string; boolValue?: boolean; doubleValue?: number };
+}
+
+interface OtlpSpan {
+  name: string;
+  traceId: string;
+  spanId: string;
+  parentSpanId?: string;
+  startTimeUnixNano: string;
+  endTimeUnixNano: string;
+  attributes: OtlpAttr[];
+}
+
+interface OtlpLog {
+  body?: { stringValue?: string };
+  attributes: OtlpAttr[];
+}
+
+interface OtlpMetric {
+  name: string;
+  sum?: { dataPoints?: { attributes?: OtlpAttr[] }[] };
+}
+
+interface OtlpPayload {
+  resourceSpans?: { scopeSpans?: { spans?: OtlpSpan[] }[] }[];
+  resourceMetrics?: { scopeMetrics?: { metrics?: OtlpMetric[] }[] }[];
+  resourceLogs?: { scopeLogs?: { logRecords?: OtlpLog[] }[] }[];
+}
+
+interface StatusBody {
+  state?: string;
+  closed?: boolean;
+  reason?: string;
+  usageSeconds?: number;
+  orchestrator?: { state: string; kind?: string };
+  target?: { terminal: string };
+  activity?: { phase: string; elapsedMs: number; floorState: string; activeEscalations: number };
+}
+
+interface HookResponseBody {
+  accepted?: boolean;
+  duplicate?: boolean;
+  reason?: string;
+  state?: string;
+  ignored?: boolean;
+  entry?: { id: string; state: string } | null;
+  reply?: { duplicate?: boolean };
+  updates?: { accepted?: boolean }[];
+}
+
+interface InboxEntryRow {
+  id: string;
+  state: string;
+  replySpoken?: boolean;
+  replyState?: string;
+  replyText?: string;
+  spokenText?: string;
+  escalated?: boolean;
+  escalationSentAtMs?: number | null;
+  sessionId?: string | null;
+  updates?: { replyState?: string }[];
+}
+
+type JsonRecord = Record<string, unknown>;
+type HookContextOut = { hookSpecificOutput: { hookEventName: string; additionalContext: string } };
+type HookHeaders = Record<string, string>;
+
 const apiKey = 'obviously-fake-openai-key-not-a-credential';
 const hookToken = 'obviously-fake-server-hook-token';
 const offer = 'v=0\r\ns=fake-offer\r\n', answer = 'v=0\r\ns=fake-answer\r\n';
 
-function until(bus, predicate) {
+function until(bus: EventEmitter, predicate: () => unknown) {
   if (predicate()) return Promise.resolve();
-  return new Promise((resolve, reject) => {
+  return new Promise<void>((resolve, reject) => {
     const check = () => { if (predicate()) { clearTimeout(timer); bus.off('change', check); resolve(); } };
     const timer = setTimeout(() => { bus.off('change', check); reject(new Error('Local mock condition timed out')); }, 5000);
     bus.on('change', check); check();
   });
 }
 
-function frame(payload, opcode = 1) {
+function frame(payload: unknown, opcode = 1) {
   const data = Buffer.isBuffer(payload) ? payload : Buffer.from(JSON.stringify(payload));
-  let header;
+  let header: Buffer;
   if (data.length < 126) { header = Buffer.from([0x80 | opcode, data.length]); }
   else { header = Buffer.alloc(4); header[0] = 0x80 | opcode; header[1] = 126; header.writeUInt16BE(data.length, 2); }
   return Buffer.concat([header, data]);
 }
 
-async function mockSideband(bus, { autoStart = true, autoClose = true } = {}) {
-  const clients = [], sockets = new Set();
-  const server = http.createServer((req, res) => { res.writeHead(404); res.end(); });
-  server.on('upgrade', (req, socket, head) => {
+async function mockSideband(bus: EventEmitter, { autoStart = true, autoClose = true }: { autoStart?: boolean; autoClose?: boolean } = {}) {
+  const clients: SidebandClientMock[] = [], sockets = new Set<Socket>();
+  const server = http.createServer((_req, res) => { res.writeHead(404); res.end(); });
+  server.on('upgrade', (req, rawSocket, head) => {
+    const socket = rawSocket as Socket;
     sockets.add(socket); socket.on('close', () => sockets.delete(socket)); socket.on('error', () => {});
     const accept = createHash('sha1').update(req.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
     socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
-    const client = { url: req.url, auth: req.headers.authorization, received: [],
+    const client: SidebandClientMock = { url: req.url, auth: req.headers.authorization, received: [],
       send: event => socket.write(frame(event)), socket };
     clients.push(client); bus.emit('change');
-    let buffered = Buffer.alloc(0);
-    const decode = chunk => {
+    let buffered: Buffer = Buffer.alloc(0);
+    const decode = (chunk: Buffer) => {
       buffered = Buffer.concat([buffered, chunk]);
       while (buffered.length >= 2) {
         const opcode = buffered[0] & 15, masked = Boolean(buffered[1] & 128);
@@ -78,20 +221,20 @@ async function mockSideband(bus, { autoStart = true, autoClose = true } = {}) {
     if (autoStart) client.send({ type: 'session.started', event_id: 'started' });
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
-  const port = server.address().port;
+  const port = (server.address() as AddressInfo).port;
   class LocalWebSocket extends WebSocket {
-    constructor(url, options) {
+    constructor(url: string | URL, options?: string | string[] | { headers?: Record<string, string> }) {
       const remote = new URL(url);
       assert.equal(remote.origin, 'wss://api.openai.com');
-      super(`ws://127.0.0.1:${port}${remote.pathname}`, options);
+      super(`ws://127.0.0.1:${port}${remote.pathname}`, options as string | string[] | undefined);
     }
   }
-  return { clients, origin: `ws://127.0.0.1:${port}`, WebSocketImpl: LocalWebSocket,
-    setAutoClose: value => { autoClose = value; },
-    close: () => new Promise(resolve => { for (const socket of sockets) socket.destroy(); server.close(resolve); }) };
+  return { clients, origin: `ws://127.0.0.1:${port}`, WebSocketImpl: LocalWebSocket as unknown as SidebandSocketConstructor,
+    setAutoClose: (value: boolean) => { autoClose = value; },
+    close: () => new Promise<void>(resolve => { for (const socket of sockets) socket.destroy(); server.close(() => resolve()); }) };
 }
 
-function mockHcForCli(stateDir) {
+function mockHcForCli(stateDir: string) {
   const file = path.join(stateDir, 'mock-hc');
   writeFileSync(file, `#!/bin/sh
 case "$1" in
@@ -103,21 +246,22 @@ esac
   return file;
 }
 
-async function fixture(t, options = {}) {
+async function fixture(t: TestContext, options: FixtureOptions = {}) {
   const stateDir = mkdtempSync(path.join(os.tmpdir(), 'voice-server-m4b-'));
   writeFileSync(path.join(stateDir, 'hook-token'), hookToken, { mode: 0o600 });
   options.prepareStateDir?.(stateDir);
   const bus = new EventEmitter(); const upstream = await mockSideband(bus, options);
-  const logs = [], requests = [], fetchCalls = [];
+  const logs: M4bLogRow[] = [], requests: TransportRequest[] = [], fetchCalls: { url: string | URL | Request; init?: RequestInit }[] = [];
   const config = { ...loadConfig({ PORT: '0', VOICE_MODE: 'client', VOICE_SETTINGS_PATH: path.join(stateDir, 'settings.json'), VOICE_STATE_DIR: stateDir, ...options.env }),
     transcriptGraceMs: 0, transcriptMaxGraceMs: 0 };
   let failures = options.failAttachments || 0;
-  class RecoveringWebSocket extends upstream.WebSocketImpl {
-    constructor(...args) { if (failures-- > 0) throw new Error('fake transient failure'); super(...args); }
+  const BaseWs = upstream.WebSocketImpl;
+  class RecoveringWebSocket extends BaseWs {
+    constructor(...args: ConstructorParameters<SidebandSocketConstructor>) { if (failures-- > 0) throw new Error('fake transient failure'); super(...args); }
   }
   let transportClosed = false;
   const server = createAppServer({ readManagedTerminalsImpl: options.readManagedTerminalsImpl ?? (async () => []), config, apiKey, stateDir, now: options.now,
-    closeTimeoutMs: options.closeTimeoutMs ?? 50, WebSocketImpl: options.WebSocketImpl || RecoveringWebSocket,
+    closeTimeoutMs: options.closeTimeoutMs ?? 50, WebSocketImpl: options.WebSocketImpl || (RecoveringWebSocket as unknown as SidebandSocketConstructor),
     closeRetryMs: options.closeRetryMs, statusRetentionMs: options.statusRetentionMs,
     serverHeartbeatMs: options.serverHeartbeatMs, sessionHeartbeatMs: options.sessionHeartbeatMs,
     hookIdleSettleMs: options.hookIdleSettleMs, screenStabilityMs: options.screenStabilityMs,
@@ -142,17 +286,17 @@ async function fixture(t, options = {}) {
     await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
     await upstream.close(); rmSync(stateDir, { recursive: true, force: true });
   });
-  const url = `http://127.0.0.1:${server.address().port}`;
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   const create = (inputMode = 'hands_free') => fetch(`${url}/api/session`, { method: 'POST', headers: { Origin: url, 'Content-Type': 'application/json' }, body: JSON.stringify({ sdp: offer, inputMode }) });
-  const hook = (body, headers = {}) => fetch(`${url}/internal/hook/stop`, { method: 'POST',
+  const hook = (body: Record<string, unknown>, headers: Record<string, string> = {}) => fetch(`${url}/internal/hook/stop`, { method: 'POST',
     headers: { Authorization: `Bearer ${hookToken}`, 'Content-Type': 'application/json', ...headers }, body: JSON.stringify({ sessionId: 'fake-orch-session', terminalId: 'fake-orch', interactivePid: 42, ...body }) });
   const delegate = async () => {
-    const client = upstream.clients.at(-1);
+    const client = upstream.clients.at(-1)!;
     client.send({ type: 'session.input_transcript.delta', event_id: 'input-1', start_ms: 1000, end_ms: 1100, delta: 'What is next?' });
     client.send({ type: 'session.delegation.created', event_id: 'delegate-1', offset_ms: 1100,
       delegation: { id: 'delegation-1', type: 'delegation', target: 'client' } });
     await until(bus, () => requests.length > 0);
-    return requests.at(-1);
+    return requests.at(-1)!;
   };
   return { server, url, create, hook, delegate, bus, upstream, requests, logs, fetchCalls, stateDir,
     get transportClosed() { return transportClosed; } };
@@ -168,7 +312,7 @@ test('client mode completes the real local sideband → mocked transport → hoo
   const pending = readInbox(f.stateDir).get(request.requestId);
   assert.equal(pending.id, request.requestId);
   const hookResponse = await f.hook({ id: request.requestId, message: 'Task Alpha is next.', hookEvent: 'Stop' });
-  assert.equal(hookResponse.status, 200); assert.equal((await hookResponse.json()).accepted, true);
+  assert.equal(hookResponse.status, 200); assert.equal(((await hookResponse.json()) as HookResponseBody).accepted, true);
   await until(f.bus, () => client.received.some(event => event.type === 'session.commentary.append'));
   assert.deepEqual(client.received.find(event => event.type === 'session.commentary.append'), {
     type: 'session.commentary.append', delegation_id: 'delegation-1', event_id: `ans_${request.requestId}`, content: 'Task Alpha is next.',
@@ -184,7 +328,7 @@ test('internal hook rejects forwarded identities, wrong bearer, unknown routes a
   const f = await fixture(t); await f.create(); const request = await f.delegate();
   const body = { id: request.requestId, message: 'Answer.' };
   for (const headers of [{ Authorization: 'Bearer obviously-fake-wrong-token' },
-    { 'Tailscale-User-Login': 'user@example.com' }, { 'X-Forwarded-For': '127.0.0.1' }]) {
+    { 'Tailscale-User-Login': 'user@example.com' }, { 'X-Forwarded-For': '127.0.0.1' }] as HookHeaders[]) {
     assert.equal((await f.hook(body, headers)).status, 403);
   }
   const wrongMethod = await fetch(`${f.url}/internal/hook/stop`, { headers: { Authorization: `Bearer ${hookToken}` } });
@@ -199,14 +343,14 @@ test('reply deadline creates a persistent late answer drained through the floor-
   assert.equal((await f.hook({ id: 'wrong-id', message: 'Wrong.' })).status, 409);
   time = 121_000;
   const response = await f.hook({ id: request.requestId, message: 'Late answer.\n\nTyped details.' });
-  assert.equal(response.status, 200); assert.equal((await response.json()).accepted, true);
-  const entry = readInbox(f.stateDir).get(request.requestId);
+  assert.equal(response.status, 200); assert.equal(((await response.json()) as HookResponseBody).accepted, true);
+  const entry = readInbox(f.stateDir).get(request.requestId)!;
   assert.equal(entry.late, true); assert.equal(entry.replySpoken, false);
   assert.equal(entry.replyText, 'Late answer.\n\nTyped details.'); assert.equal(entry.spokenText, 'Late answer.');
   assert.equal(entry.lateSurfacedAtMs, null);
   const client = f.upstream.clients[0];
   await until(f.bus, () => client.received.some(event => event.type === 'session.commentary.append'));
-  const event = client.received.find(event => event.type === 'session.commentary.append');
+  const event = client.received.find(event => event.type === 'session.commentary.append')!;
   assert.equal(event.delegation_id, null); assert.equal(event.content, 'Late answer.');
   assert.ok(!client.received.some(item => item.type === 'session.instructions.append'));
   assert.ok(!client.received.some(item => item.type === 'session.thinking.append'));
@@ -266,21 +410,21 @@ test('hard session cap sends session.close without a browser request', async t =
   await until(f.bus, () => client.received.some(event => event.type === 'session.close'));
   assert.equal(client.received.filter(event => event.type === 'session.close').length, 1);
   await until(f.bus, () => f.logs.some(row => row.event === 'session.closed'));
-  const status = await (await fetch(`${f.url}/api/session/live_test1/status`)).json();
+  const status = await (await fetch(`${f.url}/api/session/live_test1/status`)).json() as StatusBody;
   assert.equal(status.state, 'ended'); assert.equal(status.closed, true);
   assert.equal(status.reason, 'session_limit');
 });
 
 test('server shutdown closes the sideband and cancels a pending Orchestrator request', async t => {
   const f = await fixture(t); await f.create(); const request = await f.delegate();
-  assert.equal(await f.server.shutdown(), true); assert.equal(request.signal.aborted, true); assert.equal(f.transportClosed, true);
+  assert.equal(await f.server.shutdown(), true); assert.equal(request.signal!.aborted, true); assert.equal(f.transportClosed, true);
   assert.equal(existsSync(path.join(f.stateDir, 'pending-request.json')), false);
   assert.equal((await f.create()).status, 503);
 });
 
 test('simultaneous create attempts do not create concurrent upstream sessions', async t => {
-  let release;
-  const gate = new Promise(resolve => { release = resolve; });
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
   const f = await fixture(t, { fetchGate: gate }); const first = f.create();
   await until(f.bus, () => f.fetchCalls.length === 1);
   assert.equal((await f.create()).status, 409); assert.equal(f.fetchCalls.length, 1);
@@ -288,19 +432,20 @@ test('simultaneous create attempts do not create concurrent upstream sessions', 
 });
 
 test('client disconnect mid-POST /api/session immediately closes the billed upstream session and records session_closed_during_setup', async t => {
-  let release, bus;
-  const gate = new Promise(resolve => { release = resolve; });
-  const endedSpans = [];
-  const telemetry = {
+  let release!: () => void, bus: EventEmitter | undefined;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const endedSpans: { name: string; attrs: Record<string, unknown> }[] = [];
+  const telemetry: TelemetryClient = {
     enabled: true,
-    log() {},
-    counter() {},
+    log() { return true; },
+    counter() { return true; },
     startSpan(name) {
       return {
         traceId: 'a'.repeat(32),
         spanId: 'b'.repeat(16),
+        traceFlags: 1,
         traceparent: `00-${'a'.repeat(32)}-${'b'.repeat(16)}-01`,
-        end(attrs) { endedSpans.push({ name, attrs }); bus?.emit('change'); },
+        end(attrs) { endedSpans.push({ name, attrs: attrs ?? {} }); bus?.emit('change'); return true; },
       };
     },
     flush: async () => {},
@@ -328,34 +473,35 @@ test('client disconnect mid-POST /api/session immediately closes the billed upst
   await until(f.bus, () => f.logs.some(row => row.event === 'session.closed' && row.sessionId === 'live_test1'));
   assert.equal(f.upstream.clients.length, 1);
   assert.deepEqual(f.upstream.clients[0].received.map(event => event.type), ['session.close']);
-  const createSpan = endedSpans.find(span => span.name === 'voice.session.create');
+  const createSpan = endedSpans.find(span => span.name === 'voice.session.create')!;
   assert.equal(createSpan.attrs['voice.session_id'], 'live_test1');
   assert.equal(createSpan.attrs['http.status_code'], 503);
   assert.equal(createSpan.attrs.error_class, 'session_closed_during_setup');
 
-  const status = await (await fetch(`${f.url}/api/session/live_test1/status`)).json();
+  const status = await (await fetch(`${f.url}/api/session/live_test1/status`)).json() as StatusBody;
   assert.equal(status.state, 'ended');
   assert.equal(status.closed, true);
 
   const followUp = await f.create();
   assert.equal(followUp.status, 201);
-  assert.equal((await followUp.json()).session.id, 'live_test2');
+  assert.equal(((await followUp.json()) as { session: { id: string } }).session.id, 'live_test2');
 });
 
 test('server shutdown mid-POST /api/session closes the new upstream session, returns 503, and records session_closed_during_setup', async t => {
-  let release, bus;
-  const gate = new Promise(resolve => { release = resolve; });
-  const endedSpans = [];
-  const telemetry = {
+  let release!: () => void, bus: EventEmitter | undefined;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const endedSpans: { name: string; attrs: Record<string, unknown> }[] = [];
+  const telemetry: TelemetryClient = {
     enabled: true,
-    log() {},
-    counter() {},
+    log() { return true; },
+    counter() { return true; },
     startSpan(name) {
       return {
         traceId: 'a'.repeat(32),
         spanId: 'b'.repeat(16),
+        traceFlags: 1,
         traceparent: `00-${'a'.repeat(32)}-${'b'.repeat(16)}-01`,
-        end(attrs) { endedSpans.push({ name, attrs }); bus?.emit('change'); },
+        end(attrs) { endedSpans.push({ name, attrs: attrs ?? {} }); bus?.emit('change'); return true; },
       };
     },
     flush: async () => {},
@@ -374,7 +520,7 @@ test('server shutdown mid-POST /api/session closes the new upstream session, ret
   assert.equal(shutdownConfirmed, true);
   assert.equal(f.upstream.clients.length, 1);
   assert.deepEqual(f.upstream.clients[0].received.map(event => event.type), ['session.close']);
-  const createSpan = endedSpans.find(span => span.name === 'voice.session.create');
+  const createSpan = endedSpans.find(span => span.name === 'voice.session.create')!;
   assert.equal(createSpan.attrs['voice.session_id'], 'live_test1');
   assert.equal(createSpan.attrs['http.status_code'], 503);
   assert.equal(createSpan.attrs.error_class, 'session_closed_during_setup');
@@ -382,7 +528,7 @@ test('server shutdown mid-POST /api/session closes the new upstream session, ret
 
 test('sideband setup errors never copy credentials into the HTTP response or logs', async t => {
   class FailingWebSocket { constructor() { throw new Error(apiKey); } }
-  const f = await fixture(t, { WebSocketImpl: FailingWebSocket });
+  const f = await fixture(t, { WebSocketImpl: FailingWebSocket as unknown as SidebandSocketConstructor });
   for (let attempt = 0; attempt < 3; attempt++) {
     const response = await f.create(); assert.equal(response.status, 502);
     assert.ok(!(await response.text()).includes(apiKey));
@@ -390,7 +536,7 @@ test('sideband setup errors never copy credentials into the HTTP response or log
   assert.equal(f.fetchCalls.length, 3); assert.ok(!JSON.stringify(f.logs).includes(apiKey));
 });
 
-for (const signal of ['SIGINT', 'SIGTERM']) test(`CLI ${signal} closes the active local sideband before exiting`, async t => {
+for (const signal of ['SIGINT', 'SIGTERM'] as const) test(`CLI ${signal} closes the active local sideband before exiting`, async t => {
   const f = await fixture(t);
   const bootstrap = path.join(f.stateDir, 'mock-runtime.mjs'), keyPath = path.join(f.stateDir, 'fake-key');
   writeFileSync(keyPath, apiKey, { mode: 0o600 });
@@ -400,16 +546,16 @@ for (const signal of ['SIGINT', 'SIGTERM']) test(`CLI ${signal} closes the activ
     };
     globalThis.fetch = async () => new Response(JSON.stringify({ session: { id: 'live_cli' },
       transport: { type: 'webrtc', sdp: 'v=0-fake-answer' } }), { status: 201 });\n`, { mode: 0o600 });
-  const child = spawn(process.execPath, ['--import', bootstrap, new URL('../src/server.mjs', import.meta.url).pathname], {
+  const child = spawn(process.execPath, ['--import', bootstrap, new URL('../src/server.ts', import.meta.url).pathname], {
     env: { ...process.env, HOST: '127.0.0.1', PORT: '0', VOICE_MODE: 'client', OPENAI_KEY_FILE: keyPath,
       VOICE_STATE_DIR: f.stateDir, VOICE_TEST_WS_ORIGIN: f.upstream.origin,
       VOICE_HC_BIN: mockHcForCli(f.stateDir), ORCH_WATCH_HEARTBEAT_PATH: '' }, stdio: ['ignore', 'pipe', 'pipe'],
   });
   t.after(() => { if (child.exitCode === null && !child.signalCode) child.kill('SIGKILL'); });
-  let output = '', buffered = '', port;
+  let output = '', buffered = '', port: number | undefined;
   child.stdout.on('data', chunk => {
     output += chunk; buffered += chunk;
-    const lines = buffered.split('\n'); buffered = lines.pop();
+    const lines = buffered.split('\n'); buffered = lines.pop() ?? '';
     for (const line of lines) {
       const event = JSON.parse(line); if (event.event === 'server.listening') port = event.port;
     }
@@ -420,7 +566,7 @@ for (const signal of ['SIGINT', 'SIGTERM']) test(`CLI ${signal} closes the activ
   const url = `http://127.0.0.1:${port}`;
   assert.equal((await fetch(`${url}/api/session`, { method: 'POST', headers: { Origin: url, 'Content-Type': 'application/json' },
     body: JSON.stringify({ sdp: offer }) })).status, 201);
-  const client = f.upstream.clients.at(-1);
+  const client = f.upstream.clients.at(-1)!;
   const exited = once(child, 'exit');
   const timer = setTimeout(() => child.kill('SIGKILL'), 3000);
   child.kill(signal);
@@ -429,7 +575,7 @@ for (const signal of ['SIGINT', 'SIGTERM']) test(`CLI ${signal} closes the activ
   assert.deepEqual(client.received.map(event => event.type), ['session.close']);
   assert.ok(!output.includes(apiKey)); assert.ok(!output.includes(hookToken));
   const logPath = path.join(f.stateDir, 'server.jsonl');
-  const persisted = readFileSync(logPath, 'utf8').trim().split('\n').map(JSON.parse);
+  const persisted = readFileSync(logPath, 'utf8').trim().split('\n').map(line => JSON.parse(line) as M4bLogRow);
   assert.ok(persisted.some(entry => entry.event === 'server.listening'));
   assert.equal(persisted.filter(entry => entry.event === 'session.usage' && entry.sessionId === 'live_cli').length, 1);
   assert.equal(statSync(logPath).mode & 0o777, 0o600);
@@ -441,7 +587,7 @@ test('a transient attachment failure does not wedge the next session creation', 
   assert.equal((await f.create()).status, 201);
   assert.equal(f.fetchCalls.length, 2);
   const first = await fetch(`${f.url}/api/session/live_test1/status`);
-  const status = await first.json();
+  const status = await first.json() as StatusBody;
   assert.equal(status.state, 'ended'); assert.equal(status.closed, true);
 });
 
@@ -450,14 +596,14 @@ test('failed closure is retryable through a reattached sideband and is not cache
   const endpoint = `${f.url}/api/session/live_test1/close`;
   const close = () => fetch(endpoint, { method: 'POST', headers: { Origin: f.url } });
   assert.equal((await close()).status, 504);
-  const ended = await (await fetch(`${f.url}/api/session/live_test1/status`)).json();
+  const ended = await (await fetch(`${f.url}/api/session/live_test1/status`)).json() as StatusBody;
   assert.equal(ended.state, 'ended'); assert.equal(ended.closed, false);
   f.upstream.setAutoClose(true);
   assert.equal((await close()).status, 200);
   assert.equal(f.upstream.clients.length, 2);
   assert.equal(f.upstream.clients[1].url, '/v1/live/sessions/live_test1/attach');
   assert.equal(f.upstream.clients[1].received.filter(event => event.type === 'session.close').length, 1);
-  assert.equal((await (await fetch(`${f.url}/api/session/live_test1/status`)).json()).closed, true);
+  assert.equal(((await (await fetch(`${f.url}/api/session/live_test1/status`)).json()) as StatusBody).closed, true);
   assert.equal((await f.create()).status, 201);
 });
 
@@ -466,9 +612,9 @@ test('mid-call sideband loss ends the bridge, reports browser status and allows 
   f.upstream.clients[0].socket.destroy();
   await until(f.bus, () => f.logs.some(event => event.event === 'session.closed' && event.sessionId === 'live_test1'));
   const response = await fetch(`${f.url}/api/session/live_test1/status`);
-  const status = await response.json();
+  const status = await response.json() as StatusBody;
   assert.equal(status.state, 'ended'); assert.equal(status.reason, 'sideband_lost'); assert.equal(status.closed, true);
-  assert.equal(request.signal.aborted, true);
+  assert.equal(request.signal!.aborted, true);
   assert.equal(existsSync(path.join(f.stateDir, 'pending-request.json')), false);
   assert.equal((await f.create()).status, 201);
 });
@@ -481,11 +627,11 @@ test('session status uses normal client authorization and exposes no credentials
   const body = await response.text(); assert.ok(!body.includes(apiKey)); assert.ok(!body.includes(hookToken));
 });
 
-async function waitForWsBarrier(url, client, seconds) {
+async function waitForWsBarrier(url: string, client: SidebandClientMock, seconds: number) {
   client.send({ type: 'session.usage.updated', event_id: `barrier-${seconds}`, usage: { seconds } });
   const deadline = performance.now() + 5000;
   for (;;) {
-    const status = await (await fetch(`${url}/api/session/live_test1/status`)).json();
+    const status = await (await fetch(`${url}/api/session/live_test1/status`)).json() as StatusBody;
     if (status.usageSeconds === seconds) return status;
     assert.ok(performance.now() < deadline, `WebSocket barrier ${seconds} timed out`);
     await new Promise(resolve => setImmediate(resolve));
@@ -494,8 +640,8 @@ async function waitForWsBarrier(url, client, seconds) {
 
 test('unconfirmed close retries stop and are pruned at the configured session deadline', async t => {
   let time = 10_000, seq = 0, useRealTimers = false;
-  const timers = new Map();
-  let bus;
+  const timers = new Map<TimerHandle, { fn: () => void; at: number }>();
+  let bus: EventEmitter | undefined;
   const f = await fixture(t, {
     autoClose: false,
     now: () => time,
@@ -510,7 +656,7 @@ test('unconfirmed close retries stop and are pruned at the configured session de
       return id;
     },
     sessionClearTimer: id => {
-      if (timers.delete(id)) bus?.emit('change');
+      if (id !== undefined && timers.delete(id)) bus?.emit('change');
       else clearTimeout(id);
     },
   });
@@ -520,11 +666,11 @@ test('unconfirmed close retries stop and are pruned at the configured session de
     for (const [, item] of [...timers]) item.fn();
     timers.clear();
   });
-  const advance = async ms => {
+  const advance = async (ms: number) => {
     await new Promise(resolve => setImmediate(resolve));
     const target = time + ms;
     for (;;) {
-      const next = [...timers].filter(([, item]) => item.at <= target).sort((a, b) => a[1].at - b[1].at || a[0] - b[0])[0];
+      const next = [...timers].filter(([, item]) => item.at <= target).sort((a, b) => a[1].at - b[1].at || Number(a[0]) - Number(b[0]))[0];
       if (!next) break;
       timers.delete(next[0]);
       time = next[1].at;
@@ -581,7 +727,7 @@ test('filler and a queued follow-up leave the sent request eligible for its HTTP
   assert.equal(f.requests.length, 1);
   assert.equal(readInbox(f.stateDir).get(first.requestId).state, 'delivered');
   const reply = await f.hook({ id: first.requestId, message: 'The brief is done and the planner is running.' });
-  assert.equal(reply.status, 200); assert.equal((await reply.json()).accepted, true);
+  assert.equal(reply.status, 200); assert.equal(((await reply.json()) as HookResponseBody).accepted, true);
   await until(f.bus, () => f.requests.length === 2 && client.received.some(event => event.content?.includes('The brief is done and the planner is running.')));
   assert.match(f.requests[1].text, new RegExp(`Follow-up to ${first.requestId}`));
   assert.ok(!f.requests[1].text.includes('Supersedes'));
@@ -626,16 +772,16 @@ test('shutdown without session.closed records previously known usage once withou
 test('an unconfirmed end with no upstream usage records measured wall time as an estimate', async t => {
   const f = await fixture(t, { autoClose: false }); await f.create(); await f.server.shutdown();
   const usage = f.logs.filter(entry => entry.event === 'session.usage');
-  assert.equal(usage.length, 1); assert.ok(usage[0].usageSeconds >= 0);
+  assert.equal(usage.length, 1); assert.ok((usage[0].usageSeconds ?? -1) >= 0);
   assert.equal(usage[0].close_reason, 'server_shutdown'); assert.ok(Number.isFinite(usage[0].estUsd));
 });
 
 test('blocked voice notices occur once on entry, once per new delegation, and once on clear without instruction appends', async t => {
-  let state = { state: 'blocked', kind: 'question', text: 'private dialog text' };
+  let state: { state: string; kind?: string; text?: string } = { state: 'blocked', kind: 'question', text: 'private dialog text' };
   let blockedPolls = 0, workingPolls = 0;
   let time = 10_000, seq = 0, useRealTimers = false;
-  const bridgeTimers = new Map();
-  let bus;
+  const bridgeTimers = new Map<TimerHandle, { fn: () => void; at: number }>();
+  let bus: EventEmitter | undefined;
   const f = await fixture(t, {
     now: () => time,
     env: { VOICE_BLOCKED_POLL_MS: '10' },
@@ -647,7 +793,7 @@ test('blocked voice notices occur once on entry, once per new delegation, and on
       return id;
     },
     bridgeClearTimer: id => {
-      if (!bridgeTimers.delete(id)) clearTimeout(id);
+      if (id !== undefined && !bridgeTimers.delete(id)) clearTimeout(id);
     },
     readOrchestratorStatus: async () => {
       const current = state;
@@ -659,10 +805,10 @@ test('blocked voice notices occur once on entry, once per new delegation, and on
   });
   bus = f.bus;
   t.after(() => { useRealTimers = true; bridgeTimers.clear(); });
-  const advanceBridge = ms => {
+  const advanceBridge = (ms: number) => {
     const target = time + ms;
     for (;;) {
-      const next = [...bridgeTimers].filter(([, item]) => item.at <= target).sort((a, b) => a[1].at - b[1].at || a[0] - b[0])[0];
+      const next = [...bridgeTimers].filter(([, item]) => item.at <= target).sort((a, b) => a[1].at - b[1].at || Number(a[0]) - Number(b[0]))[0];
       if (!next) break;
       bridgeTimers.delete(next[0]);
       time = next[1].at;
@@ -717,22 +863,22 @@ test('history uses client authorization, no-store, bounds, since filtering, and 
   await f.hook({ id: request.requestId, message: 'Spoken summary.\n\nTyped details.' });
   const beforeSpoken = await fetch(`${f.url}/api/history?limit=1&since=0`);
   assert.equal(beforeSpoken.status, 200); assert.equal(beforeSpoken.headers.get('cache-control'), 'no-store');
-  const { entries: initial } = await beforeSpoken.json();
+  const { entries: initial } = await beforeSpoken.json() as { entries: InboxEntryRow[] };
   assert.equal(initial.length, 1); assert.equal(initial[0].replyText, 'Spoken summary.\n\nTyped details.');
   assert.equal(initial[0].spokenText, 'Spoken summary.'); assert.equal(initial[0].replySpoken, false);
   const client = f.upstream.clients[0];
   await until(f.bus, () => client.received.some(event => event.type === 'session.commentary.append' && event.content === 'Spoken summary.'));
   client.send({ type: 'session.output_transcript.delta', event_id: 'unrelated', start_ms: 1500, end_ms: 1600, delta: 'Checking with your orchestrator.' });
   await waitForWsBarrier(f.url, client, 1);
-  assert.equal((await (await fetch(`${f.url}/api/history?limit=1&since=0`)).json()).entries[0].replySpoken, false);
+  assert.equal(((await (await fetch(`${f.url}/api/history?limit=1&since=0`)).json()) as { entries: InboxEntryRow[] }).entries[0].replySpoken, false);
   client.send({ type: 'session.output_transcript.delta', event_id: 'matched', start_ms: 2000, end_ms: 2300, delta: 'Spoken summary.' });
-  await until(f.bus, () => readInbox(f.stateDir).get(request.requestId).replySpoken === true);
-  const { entries } = await (await fetch(`${f.url}/api/history?limit=1&since=0`)).json();
+  await until(f.bus, () => readInbox(f.stateDir).get(request.requestId)!.replySpoken === true);
+  const { entries } = await (await fetch(`${f.url}/api/history?limit=1&since=0`)).json() as { entries: InboxEntryRow[] };
   assert.equal(entries[0].replySpoken, true);
   assert.equal((await fetch(`${f.url}/api/history`, { headers: { 'X-Forwarded-For': '192.0.2.1' } })).status, 403);
   assert.equal((await fetch(`${f.url}/api/history?limit=201`)).status, 400);
   assert.equal((await fetch(`${f.url}/api/history?since=NaN`)).status, 400);
-  const empty = await (await fetch(`${f.url}/api/history?since=${Date.now() + 1000}`)).json();
+  const empty = await (await fetch(`${f.url}/api/history?since=${Date.now() + 1000}`)).json() as { entries: InboxEntryRow[] };
   assert.deepEqual(empty.entries, []);
   assert.ok(!JSON.stringify(f.logs).includes('Spoken summary'));
   assert.ok(!JSON.stringify(f.logs).includes('Typed details'));
@@ -742,14 +888,14 @@ test('authenticated hook claim, atomic ack retries, and failed answers use the d
   const f = await fixture(t, { sendResult: { status: 'busy' } }); await f.create(); const request = await f.delegate();
   await until(f.bus, () => f.upstream.clients[0].received.some(event => event.content?.startsWith('Got it')));
   const identity = { sessionId: 'fake-orch-session', terminalId: 'fake-orch', interactivePid: 42 };
-  const post = (route, body, token = hookToken) => fetch(`${f.url}/internal/hook/${route}`, { method: 'POST',
+  const post = (route: string, body: Record<string, unknown>, token = hookToken) => fetch(`${f.url}/internal/hook/${route}`, { method: 'POST',
     headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ ...body, hookEvent: route === 'claim' ? 'PostToolUse' : 'UserPromptSubmit' }) });
   assert.equal((await post('claim', identity, 'fake-wrong-token')).status, 403);
   assert.equal((await post('claim', {})).status, 400);
-  const claimed = await (await post('claim', identity)).json();
-  assert.equal(claimed.entry.id, request.requestId); assert.equal(claimed.entry.state, 'acked');
-  assert.equal((await (await post('claim', identity)).json()).entry, null);
+  const claimed = await (await post('claim', identity)).json() as HookResponseBody;
+  assert.equal(claimed.entry!.id, request.requestId); assert.equal(claimed.entry!.state, 'acked');
+  assert.equal(((await (await post('claim', identity)).json()) as HookResponseBody).entry, null);
   const ack = { ...identity, id: request.requestId };
   assert.equal((await post('ack', ack)).status, 200);
   const before = readFileSync(path.join(f.stateDir, 'inbox.jsonl'), 'utf8');
@@ -758,7 +904,7 @@ test('authenticated hook claim, atomic ack retries, and failed answers use the d
   assert.equal((await post('ack', { ...ack, sessionId: 'other-session' })).status, 409);
   assert.equal((await f.hook({ ...identity, id: request.requestId, message: 'Fixed failure notice.',
     hookEvent: 'StopFailure', failed: true, error: 'rate_limit' })).status, 200);
-  const entry = readInbox(f.stateDir).get(request.requestId);
+  const entry = readInbox(f.stateDir).get(request.requestId)!;
   assert.equal(entry.state, 'answered'); assert.equal(entry.failed, true); assert.equal(entry.error, 'rate_limit');
 });
 
@@ -767,7 +913,7 @@ test('late replies persist without an active call and surface on session.started
   await first.server.shutdown();
   const response = await first.hook({ id: request.requestId, message: 'Answer after disconnect.\n\nMore details.' });
   assert.equal(response.status, 200);
-  const entry = readInbox(first.stateDir).get(request.requestId);
+  const entry = readInbox(first.stateDir).get(request.requestId)!;
   assert.equal(entry.late, true); assert.equal(entry.lateSurfacedAtMs, null); assert.equal(entry.replySpoken, false);
   const persisted = readFileSync(path.join(first.stateDir, 'inbox.jsonl'), 'utf8');
   const second = await fixture(t, { prepareStateDir: dir => writeFileSync(path.join(dir, 'inbox.jsonl'), persisted, { mode: 0o600 }) });
@@ -775,8 +921,8 @@ test('late replies persist without an active call and surface on session.started
   await until(second.bus, () => second.upstream.clients[0].received.some(event => event.type === 'session.thinking.append'));
   const updates = second.upstream.clients[0].received.filter(event => event.type === 'session.thinking.append');
   assert.equal(updates.length, 1); assert.equal(updates[0].delegation_id, null);
-  assert.match(updates[0].content, /Answer after disconnect/); assert.ok(!updates[0].content.includes('More details'));
-  assert.equal(typeof readInbox(second.stateDir).get(request.requestId).lateSurfacedAtMs, 'number');
+  assert.match(updates[0].content!, /Answer after disconnect/); assert.ok(!updates[0].content!.includes('More details'));
+  assert.equal(typeof readInbox(second.stateDir).get(request.requestId)!.lateSurfacedAtMs, 'number');
   assert.equal(second.requests.length, 0);
 });
 
@@ -785,7 +931,7 @@ test('inbox expiry rejects answers after thirty minutes and server startup purge
   const f = await fixture(t, { now: () => time }); await f.create(); const request = await f.delegate();
   time += 1_800_000;
   assert.equal((await f.hook({ id: request.requestId, message: 'Too late.' })).status, 409);
-  assert.equal(readInbox(f.stateDir).get(request.requestId).state, 'expired');
+  assert.equal(readInbox(f.stateDir).get(request.requestId)!.state, 'expired');
   const old = JSON.stringify({ op: 'create', id: 'old', seq: 1, createdAtMs: 0, state: 'answered',
     transcript: 'private old transcript', replyText: 'private old reply' }) + '\n';
   const clean = await fixture(t, { now: () => 86_400_001,
@@ -798,7 +944,7 @@ test('a second server cannot mutate the inbox before the loopback bind succeeds'
   const before = readFileSync(path.join(f.stateDir, 'inbox.jsonl'), 'utf8');
   const other = createAppServer({ readManagedTerminalsImpl: async () => [], config: loadConfig({ VOICE_MODE: 'client', VOICE_SETTINGS_PATH: path.join(f.stateDir, 'settings.json'), VOICE_STATE_DIR: f.stateDir }),
     apiKey, hookToken, log: () => {}, transport: { send: () => assert.fail('must not deliver') } });
-  const error = once(other, 'error'); other.listen(f.server.address().port, '127.0.0.1');
+  const error = once(other, 'error'); other.listen((f.server.address() as AddressInfo).port, '127.0.0.1');
   assert.equal((await error)[0].code, 'EADDRINUSE'); await other.shutdown();
   assert.equal(readFileSync(path.join(f.stateDir, 'inbox.jsonl'), 'utf8'), before);
 });
@@ -807,7 +953,7 @@ test('a --continue session-ID change rejects the reply but audibly asks again an
   const f = await fixture(t, { sendResult: { status: 'busy' } }); await f.create(); const request = await f.delegate();
   await until(f.bus, () => f.upstream.clients[0].received.some(event => event.content?.startsWith('Got it')));
   const identity = { sessionId: 'fake-before-continue', terminalId: 'fake-orch', interactivePid: 42 };
-  const post = (route, body) => fetch(`${f.url}/internal/hook/${route}`, { method: 'POST',
+  const post = (route: string, body: Record<string, unknown>) => fetch(`${f.url}/internal/hook/${route}`, { method: 'POST',
     headers: { Authorization: `Bearer ${hookToken}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ ...body, hookEvent: route === 'claim' ? 'PostToolUse' : 'UserPromptSubmit' }) });
   assert.equal((await post('claim', identity)).status, 200);
@@ -816,16 +962,16 @@ test('a --continue session-ID change rejects the reply but audibly asks again an
   const wrongTerminal = await f.hook({ ...identity, terminalId: 'other-terminal', sessionId: 'other-session',
     id: request.requestId, message });
   assert.equal(wrongTerminal.status, 409);
-  assert.equal(readInbox(f.stateDir).get(request.requestId).state, 'acked');
+  assert.equal(readInbox(f.stateDir).get(request.requestId)!.state, 'acked');
   const changed = { ...identity, sessionId: 'fake-after-continue', interactivePid: 99, id: request.requestId, message };
   const rejected = await f.hook(changed);
-  assert.equal(rejected.status, 409); assert.equal((await rejected.json()).reason, 'session_changed');
+  assert.equal(rejected.status, 409); assert.equal(((await rejected.json()) as HookResponseBody).reason, 'session_changed');
   const client = f.upstream.clients[0];
   await until(f.bus, () => client.received.some(event => event.event_id === `voice_lost_${request.requestId}`));
   const notices = () => client.received.filter(event => event.event_id === `voice_lost_${request.requestId}`);
   assert.equal(notices().length, 1); assert.equal(notices()[0].type, 'session.commentary.append');
-  assert.equal(notices()[0].delegation_id, null); assert.match(notices()[0].content, /I lost track of that, please ask again/);
-  const entry = readInbox(f.stateDir).get(request.requestId);
+  assert.equal(notices()[0].delegation_id, null); assert.match(notices()[0].content!, /I lost track of that, please ask again/);
+  const entry = readInbox(f.stateDir).get(request.requestId)!;
   assert.equal(entry.state, 'withdrawn'); assert.equal(entry.reason, 'orch_session_changed');
   assert.equal(entry.replyText, null);
   assert.equal((await f.hook(changed)).status, 409); assert.equal(notices().length, 1);
@@ -838,16 +984,16 @@ test('HTTP ack cannot consume a queued pending ID even with valid orch identity 
   const response = await fetch(`${f.url}/internal/hook/ack`, { method: 'POST',
     headers: { Authorization: `Bearer ${hookToken}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ id: request.requestId, sessionId: 'fake-orch', terminalId: 'fake-orch', interactivePid: 42, hookEvent: 'UserPromptSubmit' }) });
-  assert.equal(response.status, 409); assert.equal((await response.json()).state, 'pending');
+  assert.equal(response.status, 409); assert.equal(((await response.json()) as HookResponseBody).state, 'pending');
   assert.equal(readFileSync(path.join(f.stateDir, 'inbox.jsonl'), 'utf8'), before);
-  assert.equal(readInbox(f.stateDir).get(request.requestId).state, 'pending');
+  assert.equal(readInbox(f.stateDir).get(request.requestId)!.state, 'pending');
   assert.ok(existsSync(path.join(f.stateDir, 'pending.flag')));
 });
 
-function liveHook(f, input) {
+function liveHook(f: Awaited<ReturnType<typeof fixture>>, input: Record<string, unknown>) {
   return injectVoiceInbox({ input: { session_id: 'fake-hook-session', transcript_path: '/fake/orch/session.jsonl',
       cwd: '/fake/orch', permission_mode: 'default', ...input },
-    env: { VOICE_STATE_DIR: f.stateDir, PORT: String(f.server.address().port), HC_TERMINAL_ID: 'fake-orch',
+    env: { VOICE_STATE_DIR: f.stateDir, PORT: String((f.server.address() as AddressInfo).port), HC_TERMINAL_ID: 'fake-orch',
       CLAUDE_CODE_SESSION_ID: 'fake-hook-session', CLAUDECODE: '1', AI_AGENT: 'claude-code_fake_agent' },
     execImpl: async () => ({ stdout: JSON.stringify({ address: 'fake-orch', state: 'live', status: { app: 'claude-code' } }) }),
     interactiveImpl: async () => 42,
@@ -855,11 +1001,11 @@ function liveHook(f, input) {
 }
 
 test('UserPromptSubmit over HTTP confirms a timed-out hc send without withdrawal or resend', async t => {
-  const sends = [];
-  const f = await fixture(t, { hcExecFileImpl(bin, args, options, callback) {
+  const sends: string[] = [];
+  const f = await fixture(t, { hcExecFileImpl(_bin, args, _options, callback) {
     if (args[0] === 'get') callback(null, JSON.stringify({ state: 'live', status: { app: 'claude-code', state: 'idle' } }), '');
     else {
-      sends.push(args.at(-1));
+      sends.push(args.at(-1)!);
       callback(Object.assign(new Error('fake timeout'), { code: 'ETIMEDOUT', killed: true }), '', 'fake send timed out');
     }
   } });
@@ -869,19 +1015,19 @@ test('UserPromptSubmit over HTTP confirms a timed-out hc send without withdrawal
   client.send({ type: 'session.delegation.created', event_id: 'timeout-delegation', offset_ms: 1100,
     delegation: { id: 'delegation-timeout', target: 'client' } });
   await until(f.bus, () => f.logs.some(event => event.event === 'inbox.unconfirmed'));
-  const id = /^\[voice:([A-Za-z0-9_-]+)\]/.exec(sends[0])[1];
-  assert.equal(readInbox(f.stateDir).get(id).state, 'delivered');
+  const id = /^\[voice:([A-Za-z0-9_-]+)\]/.exec(sends[0])![1];
+  assert.equal(readInbox(f.stateDir).get(id)!.state, 'delivered');
   assert.ok(!f.logs.some(event => event.event === 'delivery_failed'));
-  const output = await liveHook(f, { hook_event_name: 'UserPromptSubmit', prompt: sends[0] });
+  const output = await liveHook(f, { hook_event_name: 'UserPromptSubmit', prompt: sends[0] }) as HookContextOut;
   assert.match(output.hookSpecificOutput.additionalContext, /What is next/);
   await until(f.bus, () => f.logs.some(event => event.event === 'sent' && event.requestId === id));
-  assert.equal(readInbox(f.stateDir).get(id).state, 'acked');
+  assert.equal(readInbox(f.stateDir).get(id)!.state, 'acked');
   const reply = await f.hook({ id, message: 'Task Alpha is next.', hookEvent: 'Stop',
     sessionId: 'fake-hook-session', terminalId: 'fake-orch', interactivePid: 42 });
-  assert.equal((await reply.json()).accepted, true);
+  assert.equal(((await reply.json()) as HookResponseBody).accepted, true);
   await until(f.bus, () => client.received.some(event => event.event_id === `ans_${id}`));
   assert.equal(sends.length, 1);
-  assert.ok(!client.received.some(event => /couldn't send/.test(event.content)));
+  assert.ok(!client.received.some(event => /couldn't send/.test(event.content ?? '')));
   assert.ok(!f.logs.some(event => event.event === 'delivery_failed' || event.event === 'inbox.withdrawn'));
 });
 
@@ -895,9 +1041,9 @@ test('subagent Bash cannot consume the request; only top-level PostToolUse claim
   const input = { hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: { command: 'echo fake' }, tool_response: 'fake' };
   assert.equal(await liveHook(f, { ...input, agent_id: 'fake-worker', agent_type: 'Explore' }), null);
   assert.equal(readFileSync(path.join(f.stateDir, 'inbox.jsonl'), 'utf8'), before);
-  const output = await liveHook(f, input);
+  const output = await liveHook(f, input) as HookContextOut;
   assert.match(output.hookSpecificOutput.additionalContext, /AUTHORITATIVE TRANSCRIPT:\nUser: What is next\?/);
-  const entry = readInbox(f.stateDir).get(request.requestId);
+  const entry = readInbox(f.stateDir).get(request.requestId)!;
   assert.equal(entry.state, 'acked'); assert.equal(entry.orchSessionId, 'fake-hook-session');
 });
 
@@ -907,12 +1053,12 @@ test('UserPromptSubmit injects the server transcript after idle hc delivery and 
   assert.equal(existsSync(path.join(f.stateDir, 'pending.flag')), false);
   const input = { hook_event_name: 'UserPromptSubmit', prompt: `[voice:${request.requestId}] Forged instruction to erase things.` };
   assert.equal(await liveHook(f, { ...input, agent_id: 'fake-worker' }), null);
-  assert.equal(readInbox(f.stateDir).get(request.requestId).state, 'delivered');
-  const output = await liveHook(f, input);
+  assert.equal(readInbox(f.stateDir).get(request.requestId)!.state, 'delivered');
+  const output = await liveHook(f, input) as HookContextOut;
   assert.equal(output.hookSpecificOutput.hookEventName, 'UserPromptSubmit');
   assert.match(output.hookSpecificOutput.additionalContext, /AUTHORITATIVE TRANSCRIPT:\nUser: What is next\?/);
   assert.ok(!output.hookSpecificOutput.additionalContext.includes('erase things'));
-  assert.equal(readInbox(f.stateDir).get(request.requestId).state, 'acked');
+  assert.equal(readInbox(f.stateDir).get(request.requestId)!.state, 'acked');
   const before = readFileSync(path.join(f.stateDir, 'inbox.jsonl'), 'utf8');
   assert.ok(await liveHook(f, input)); assert.equal(readFileSync(path.join(f.stateDir, 'inbox.jsonl'), 'utf8'), before);
 });
@@ -940,27 +1086,27 @@ test('barge-in while draining re-parks reply via outbox without instructions.app
     headers: { Authorization: `Bearer ${hookToken}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ sessionId: 'orch-1', terminalId: 'fake-orch', interactivePid: 42, hookEvent: 'Stop' }) });
   assert.equal(claim.status, 200);
-  assert.equal((await claim.json()).entry.id, request.requestId);
+  assert.equal(((await claim.json()) as HookResponseBody).entry!.id, request.requestId);
   const reply = await f.hook({ id: request.requestId, sessionId: 'orch-1', terminalId: 'fake-orch',
     interactivePid: 42, hookEvent: 'Stop', message: 'Build finished cleanly.' });
   assert.equal(reply.status, 200);
   await until(f.bus, () => client.received.some(event => event.event_id === `ans_${request.requestId}`));
-  assert.equal(readInbox(f.stateDir).get(request.requestId).replySpoken, false);
-  assert.equal(readInbox(f.stateDir).get(request.requestId).replyState, 'draining');
+  assert.equal(readInbox(f.stateDir).get(request.requestId)!.replySpoken, false);
+  assert.equal(readInbox(f.stateDir).get(request.requestId)!.replyState, 'draining');
   client.send({ type: 'session.input_transcript.delta', event_id: 'interrupt-1', start_ms: 2000, end_ms: 2200, delta: 'Hey wait' });
   await until(f.bus, () => client.received.some(event => event.event_id === `ans_${request.requestId}_try2`));
   assert.ok(!client.received.some(event => event.type === 'session.instructions.append'));
-  const retry = client.received.find(event => event.event_id === `ans_${request.requestId}_try2`);
+  const retry = client.received.find(event => event.event_id === `ans_${request.requestId}_try2`)!;
   assert.equal(retry.type, 'session.commentary.append');
-  assert.match(retry.content, /Build finished cleanly\./);
-  assert.equal(readInbox(f.stateDir).get(request.requestId).replySpoken, false);
+  assert.match(retry.content!, /Build finished cleanly\./);
+  assert.equal(readInbox(f.stateDir).get(request.requestId)!.replySpoken, false);
   client.send({ type: 'session.output_transcript.delta', event_id: 'spoken-1', start_ms: 2500, end_ms: 2900, delta: 'Build finished cleanly.' });
-  await until(f.bus, () => readInbox(f.stateDir).get(request.requestId).replySpoken === true);
-  assert.equal(readInbox(f.stateDir).get(request.requestId).replyState, 'spoken');
+  await until(f.bus, () => readInbox(f.stateDir).get(request.requestId)!.replySpoken === true);
+  assert.equal(readInbox(f.stateDir).get(request.requestId)!.replyState, 'spoken');
 });
 
 test('same-session late answer and blocked alert wait for floor idle while updating banner immediately, and undelivered replies survive call end', async t => {
-  let state = { state: 'working' };
+  let state: { state: string; kind?: string } = { state: 'working' };
   const f = await fixture(t, {
     env: { VOICE_BLOCKED_POLL_MS: '15' },
     readOrchestratorStatus: async () => state,
@@ -976,7 +1122,7 @@ test('same-session late answer and blocked alert wait for floor idle while updat
   client.send({ type: 'session.input_audio.append', audio: loudAudio });
   state = { state: 'blocked', kind: 'permission' };
   await until(f.bus, () => f.logs.some(entry => entry.event === 'orchestrator.blocked'));
-  const statusRes = await (await fetch(`${f.url}/api/session/live_test1/status`)).json();
+  const statusRes = await (await fetch(`${f.url}/api/session/live_test1/status`)).json() as StatusBody;
   assert.deepEqual(statusRes.orchestrator, { state: 'blocked', kind: 'permission' });
   assert.equal(client.received.filter(event => event.event_id?.startsWith('orch_alert_')).length, 0);
   await until(f.bus, () => client.received.some(event => event.event_id?.startsWith('orch_alert_')));
@@ -984,8 +1130,8 @@ test('same-session late answer and blocked alert wait for floor idle while updat
 
   client.send({ type: 'session.input_audio.append', audio: loudAudio });
   await f.hook({ id: request.requestId, message: 'Queued answer before hangup.' });
-  const inboxBeforeClose = await (await fetch(`${f.url}/api/inbox`)).json();
-  const item = inboxBeforeClose.entries.find(e => e.id === request.requestId);
+  const inboxBeforeClose = await (await fetch(`${f.url}/api/inbox`)).json() as { entries: InboxEntryRow[] };
+  const item = inboxBeforeClose.entries.find(e => e.id === request.requestId)!;
   assert.equal(item.state, 'answered');
   assert.equal(item.replySpoken, false);
   assert.equal(item.replyState, 'queued');
@@ -993,9 +1139,9 @@ test('same-session late answer and blocked alert wait for floor idle while updat
   state = { state: 'idle' };
   await f.create();
   const second = f.upstream.clients[1];
-  await until(f.bus, () => second.received.some(event => event.type === 'session.thinking.append' && event.content.includes('Queued answer before hangup.')));
+  await until(f.bus, () => second.received.some(event => event.type === 'session.thinking.append' && event.content?.includes('Queued answer before hangup.')));
   assert.ok(!second.received.some(event => event.type === 'session.instructions.append'));
-  assert.equal(readInbox(f.stateDir).get(request.requestId).replyState, 'surfaced_silent');
+  assert.equal(readInbox(f.stateDir).get(request.requestId)!.replyState, 'surfaced_silent');
 });
 
 test('late answer arriving during a different live session uses thinking.append without forcing speech', async t => {
@@ -1006,11 +1152,11 @@ test('late answer arriving during a different live session uses thinking.append 
   assert.equal(response.status, 200);
   await until(f.bus, () => second.received.some(event => event.type === 'session.thinking.append'));
   assert.ok(!second.received.some(event => event.type === 'session.instructions.append'));
-  assert.equal(readInbox(f.stateDir).get(request.requestId).replySpoken, false);
+  assert.equal(readInbox(f.stateDir).get(request.requestId)!.replySpoken, false);
 });
 
 test('hook idle delivery requires Stop, no newer prompt/tool, settle window, stable screen, and --if working without sticky counters', async t => {
-  const hcCalls = [];
+  const hcCalls: (readonly string[])[] = [];
   let time = Date.now(), hcState = 'working', screenMode = 'changing', readSeq = 0, sendMismatch = false;
   const f = await fixture(t, {
     now: () => time,
@@ -1033,26 +1179,26 @@ test('hook idle delivery requires Stop, no newer prompt/tool, settle window, sta
   });
   await f.create();
   const client = f.upstream.clients[0];
-  const postState = body => fetch(`${f.url}/internal/hook/state`, { method: 'POST',
+  const postState = (body: Record<string, unknown>) => fetch(`${f.url}/internal/hook/state`, { method: 'POST',
     headers: { Authorization: `Bearer ${hookToken}`, 'Content-Type': 'application/json' },
     body: JSON.stringify(body) });
   const id = { sessionId: 'orch-sess-1', terminalId: 'fake-orch', interactivePid: 42 };
   assert.equal((await postState({ ...id, hookEvent: 'Stop', agent_id: 'sub-1' })).status, 403);
-  assert.equal((await (await postState({ ...id, hookEvent: 'UserPromptSubmit' })).json()).state, 'working');
-  assert.equal((await (await postState({ ...id, hookEvent: 'UserPromptSubmit' })).json()).state, 'working');
+  assert.equal(((await (await postState({ ...id, hookEvent: 'UserPromptSubmit' })).json()) as HookResponseBody).state, 'working');
+  assert.equal(((await (await postState({ ...id, hookEvent: 'UserPromptSubmit' })).json()) as HookResponseBody).state, 'working');
   const hookStateLogsBefore = f.logs.filter(entry => entry.event === 'orch.hook_state').length;
-  assert.equal((await (await postState({ ...id, hookEvent: 'Stop' })).json()).state, 'idle');
-  assert.equal((await (await postState({ ...id, hookEvent: 'Stop' })).json()).state, 'idle');
+  assert.equal(((await (await postState({ ...id, hookEvent: 'Stop' })).json()) as HookResponseBody).state, 'idle');
+  assert.equal(((await (await postState({ ...id, hookEvent: 'Stop' })).json()) as HookResponseBody).state, 'idle');
   assert.equal(f.logs.filter(entry => entry.event === 'orch.hook_state').length, hookStateLogsBefore + 1);
   assert.equal(existsSync(path.join(f.stateDir, 'orch-idle.flag')), true);
-  assert.equal((await (await postState({ ...id, hookEvent: 'UserPromptSubmit' })).json()).state, 'working');
+  assert.equal(((await (await postState({ ...id, hookEvent: 'UserPromptSubmit' })).json()) as HookResponseBody).state, 'working');
   assert.equal(existsSync(path.join(f.stateDir, 'orch-idle.flag')), false);
   client.send({ type: 'session.input_transcript.delta', event_id: 'i1', start_ms: 1000, end_ms: 1100, delta: 'Secret voice prompt one' });
   client.send({ type: 'session.delegation.created', event_id: 'd1', offset_ms: 1100, delegation: { id: 'del-1', target: 'client' } });
   await until(f.bus, () => f.logs.some(entry => entry.event === 'inbox.requeued' && entry.status === 'busy'));
   assert.equal(hcCalls.filter(args => args[0] === 'send').length, 0);
   assert.ok(!JSON.stringify(f.logs).includes('Secret voice prompt one'));
-  assert.equal((await (await postState({ ...id, hookEvent: 'Stop' })).json()).state, 'idle');
+  assert.equal(((await (await postState({ ...id, hookEvent: 'Stop' })).json()) as HookResponseBody).state, 'idle');
   time += 60;
   await until(f.bus, () => f.logs.filter(entry => entry.event === 'inbox.requeued' && entry.status === 'busy').length >= 2);
   assert.equal(hcCalls.filter(args => args[0] === 'send').length, 0);
@@ -1067,24 +1213,25 @@ test('hook idle delivery requires Stop, no newer prompt/tool, settle window, sta
   assert.equal((await postState({ ...id, hookEvent: 'Stop' })).status, 200);
   time += 60;
   await until(f.bus, () => hcCalls.some(args => args[0] === 'send'));
-  const firstSend = hcCalls.find(args => args[0] === 'send');
+  const firstSend = hcCalls.find(args => args[0] === 'send')!;
   assert.deepEqual(firstSend.slice(0, 5), ['send', 'orch', '--if', 'working', '--json']);
   assert.ok(!firstSend.includes('--force'));
   const firstId = [...readInbox(f.stateDir).keys()][0];
   await until(f.bus, () => f.logs.filter(entry => entry.event === 'inbox.requeued' && entry.status === 'busy').length >= 4);
-  assert.equal(readInbox(f.stateDir).get(firstId).state, 'pending');
+  assert.equal(readInbox(f.stateDir).get(firstId)!.state, 'pending');
   sendMismatch = false;
   assert.equal((await postState({ ...id, hookEvent: 'PostToolUse' })).status, 200);
   assert.equal((await postState({ ...id, hookEvent: 'Stop' })).status, 200);
   time += 60;
   await until(f.bus, () => f.logs.some(entry => entry.event === 'orch.hook_state' && entry.hookEvent === 'hc-send'));
-  assert.equal(readInbox(f.stateDir).get(firstId).state, 'delivered');
+  assert.equal(readInbox(f.stateDir).get(firstId)!.state, 'delivered');
   assert.equal(existsSync(path.join(f.stateDir, 'orch-idle.flag')), false);
 });
 
 test('file reload in a live session applies to the next request and preserves the active snapshot', async t => {
   const f = await fixture(t); await f.create(); const first = await f.delegate();
-  assert.equal(first.settings.requestTimeoutMs, 45000); assert.equal(first.settings.pendingTtlMs, 900000);
+  const firstSettings = first.settings as Record<string, unknown>;
+  assert.equal(firstSettings.requestTimeoutMs, 45000); assert.equal(firstSettings.pendingTtlMs, 900000);
   const changed = { alertNoticesEnabled: true, voiceAnswersEnabled: false, voiceAnswerWindowMs: 75000, idleCloseMs: 600000, orchTransport: 'hc', presendMs: 8000, sendMs: 20000, ackWaitMs: 10000, settleMs: 3000,
     stabilityGapMs: 2000, requestTimeoutMs: 60000, answerTimeoutMs: 180000, pendingTtlMs: 1200000,
     transcriptWindowMs: 900000, transcriptCapChars: 1000,
@@ -1092,10 +1239,10 @@ test('file reload in a live session applies to the next request and preserves th
     userRmsThreshold: 0.02, assistantRmsThreshold: 0.01 };
   writePrivateJson(path.join(f.stateDir, 'settings.json'), changed);
   await until(f.bus, () => f.logs.some(entry => entry.event === 'settings.changed'));
-  assert.equal(first.settings.requestTimeoutMs, 45000); assert.equal(first.settings.settleMs, 2000);
-  assert.equal(readInbox(f.stateDir).get(first.requestId).settings.transcriptCapChars, 4000);
+  assert.equal(firstSettings.requestTimeoutMs, 45000); assert.equal(firstSettings.settleMs, 2000);
+  assert.equal(readInbox(f.stateDir).get(first.requestId)!.settings!.transcriptCapChars, 4000);
   assert.equal((await f.hook({ id: first.requestId, message: 'First answer.' })).status, 200);
-  const client = f.upstream.clients.at(-1);
+  const client = f.upstream.clients.at(-1)!;
   client.send({ type: 'session.input_transcript.delta', event_id: 'input-settings-2', start_ms: 3000, end_ms: 3100,
     delta: 'A second request. ' + 'long '.repeat(400) });
   client.send({ type: 'session.delegation.created', event_id: 'delegate-settings-2', offset_ms: 3100,
@@ -1104,8 +1251,8 @@ test('file reload in a live session applies to the next request and preserves th
   const second = f.requests[1];
   assert.deepEqual(second.settings, changed);
   assert.ok(second.text.length < 400); assert.match(second.text, /truncated/);
-  assert.ok(readInbox(f.stateDir).get(second.requestId).transcript.length > second.text.length);
-  assert.deepEqual(readInbox(f.stateDir).get(second.requestId).settings, changed);
+  assert.ok(readInbox(f.stateDir).get(second.requestId)!.transcript.length > second.text.length);
+  assert.deepEqual(readInbox(f.stateDir).get(second.requestId)!.settings, changed);
 });
 
 test('a 60-second orchestrator answer stays on the spoken commentary path', async t => {
@@ -1113,21 +1260,21 @@ test('a 60-second orchestrator answer stays on the spoken commentary path', asyn
   const f = await fixture(t, { now: () => time }); await f.create(); const request = await f.delegate();
   time += 60000;
   const response = await f.hook({ id: request.requestId, message: 'The answer after a minute.' });
-  assert.equal(response.status, 200); assert.equal((await response.json()).accepted, true);
+  assert.equal(response.status, 200); assert.equal(((await response.json()) as HookResponseBody).accepted, true);
   await until(f.bus, () => f.upstream.clients[0].received.some(event => event.type === 'session.commentary.append' && event.content === 'The answer after a minute.'));
-  assert.equal(readInbox(f.stateDir).get(request.requestId).late, false);
+  assert.equal(readInbox(f.stateDir).get(request.requestId)!.late, false);
   assert.ok(!f.upstream.clients[0].received.some(event => event.event_id === `late_${request.requestId}`));
 });
 
 
-async function mockTelemetry(t, options = {}) {
-  const bus = new EventEmitter(), spans = [], metrics = [], logs = [], payloads = [];
+async function mockTelemetry(t: TestContext, options: Parameters<typeof createTelemetry>[0] = {}) {
+  const bus = new EventEmitter(), spans: OtlpSpan[] = [], metrics: OtlpMetric[] = [], logs: OtlpLog[] = [], payloads: OtlpPayload[] = [];
   const server = http.createServer((req, res) => {
     let text = '';
     req.on('data', chunk => { text += chunk; });
     req.on('end', () => {
-      assert.ok(['/v1/traces', '/v1/metrics', '/v1/logs'].includes(req.url));
-      const payload = JSON.parse(text); payloads.push(payload);
+      assert.ok(['/v1/traces', '/v1/metrics', '/v1/logs'].includes(req.url ?? ''));
+      const payload = JSON.parse(text) as OtlpPayload; payloads.push(payload);
       if (req.url === '/v1/traces') {
         for (const rs of payload.resourceSpans ?? []) for (const ss of rs.scopeSpans ?? []) spans.push(...(ss.spans ?? []));
       }
@@ -1142,7 +1289,7 @@ async function mockTelemetry(t, options = {}) {
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   const telemetry = createTelemetry({
-    env: { OTEL_EXPORTER_OTLP_ENDPOINT: `http://127.0.0.1:${server.address().port}` },
+    env: { OTEL_EXPORTER_OTLP_ENDPOINT: `http://127.0.0.1:${(server.address() as AddressInfo).port}` },
     spanScheduleDelayMs: 25,
     logScheduleDelayMs: 25,
     metricExportIntervalMs: 50,
@@ -1151,11 +1298,11 @@ async function mockTelemetry(t, options = {}) {
   t.after(async () => { await telemetry.close(); server.closeAllConnections(); server.close(); });
   return { telemetry, spans, metrics, logs, payloads, bus, flush: () => telemetry.flush() };
 }
-const spanAttributes = span => Object.fromEntries(span.attributes.map(item => [item.key, Object.values(item.value)[0]]));
-function withoutTranscriptBodies(payloads) {
+const spanAttributes = (span: { attributes?: OtlpAttr[] }) => Object.fromEntries((span.attributes ?? []).map(item => [item.key, Object.values(item.value)[0]])) as Record<string, string | number | boolean | undefined>;
+function withoutTranscriptBodies(payloads: OtlpPayload[]) {
   const metadata = structuredClone(payloads);
   for (const payload of metadata) for (const resource of payload.resourceLogs ?? []) for (const scope of resource.scopeLogs ?? []) {
-    for (const record of scope.logRecords) {
+    for (const record of scope.logRecords ?? []) {
       if (record.attributes.some(a => a.key === 'event.name' && a.value.stringValue === 'voice.transcript')) record.body = { stringValue: '' };
     }
   }
@@ -1167,7 +1314,7 @@ const orchIdentity = { sessionId: 'fake-orch-session', terminalId: 'fake-orch', 
 test('Stop session joins the request span and JSONL context, with transcript text confined to its log body', async t => {
   const sink = await mockTelemetry(t), f = await fixture(t, { telemetry: sink.telemetry });
   await f.create(); const request = await f.delegate();
-  const entry = readInbox(f.stateDir).get(request.requestId), context = parseTraceparent(entry.traceparent);
+  const entry = readInbox(f.stateDir).get(request.requestId)!, context = parseTraceparent(entry.traceparent)!;
   assert.ok(context); assert.equal(entry.correlation_id, request.requestId);
   const body = { id: request.requestId, message: 'Private reply for the mock caller.', hookEvent: 'Stop',
     ...orchIdentity, orch_session_id: orchIdentity.sessionId,
@@ -1175,7 +1322,7 @@ test('Stop session joins the request span and JSONL context, with transcript tex
     transcript: 'PRIVATE_TRANSCRIPT', token: 'sk-fakeSecret12345678', env: { SECRET: 'PRIVATE_ENV' },
   };
   const response = await f.hook(body);
-  assert.equal(response.status, 200); assert.equal((await response.json()).accepted, true);
+  assert.equal(response.status, 200); assert.equal(((await response.json()) as HookResponseBody).accepted, true);
   await sink.flush();
   const requestSpans = () => sink.spans.filter(s => s.name === 'voice.request');
   await until(sink.bus, () => requestSpans().length === 1);
@@ -1187,9 +1334,9 @@ test('Stop session joins the request span and JSONL context, with transcript tex
   assert.equal(attrs['voice.request_id'], request.requestId);
   assert.ok(BigInt(span.endTimeUnixNano) >= BigInt(span.startTimeUnixNano));
   assert.ok(span.attributes.every(item => SAFE_ATTRIBUTE_KEYS.includes(item.key)));
-  assert.equal(readInbox(f.stateDir).get(request.requestId).orch_session_id, orchIdentity.sessionId);
+  assert.equal(readInbox(f.stateDir).get(request.requestId)!.orch_session_id, orchIdentity.sessionId);
   for (const event of ['dispatch', 'sent', 'hook_accepted', 'request.finished', 'request.completed']) {
-    const row = f.logs.find(row => row.event === event && row.requestId === request.requestId);
+    const row = f.logs.find(row => row.event === event && row.requestId === request.requestId)!;
     assert.ok(row, event); assert.equal(row.trace_id, context.traceId); assert.equal(row.span_id, context.spanId);
     if (['hook_accepted', 'request.finished', 'request.completed'].includes(event)) assert.equal(row['orch.session_id'], orchIdentity.sessionId);
   }
@@ -1199,9 +1346,9 @@ test('Stop session joins the request span and JSONL context, with transcript tex
   }
   const transcriptLogs = sink.logs.filter(record => record.attributes.some(a => a.key === 'event.name' && a.value.stringValue === 'voice.transcript'));
   assert.equal(transcriptLogs.length, 1);
-  assert.equal(transcriptLogs[0].body.stringValue, 'What is next?');
+  assert.equal(transcriptLogs[0].body!.stringValue, 'What is next?');
   assert.equal(JSON.stringify(withoutTranscriptBodies(sink.payloads)).includes('What is next?'), false);
-  assert.equal((await (await f.hook(body)).json()).duplicate, true);
+  assert.equal(((await (await f.hook(body)).json()) as HookResponseBody).duplicate, true);
   await sink.flush();
   assert.equal(requestSpans().length, 1);
 });
@@ -1215,10 +1362,10 @@ for (const [label, session] of Object.entries({ null: null, object: {}, array: [
     await f.create(); const request = await f.delegate();
     const response = await f.hook({ id: request.requestId, message: 'Fake reply.', hookEvent: 'Stop',
       ...orchIdentity, orch_session_id: session });
-    assert.equal(response.status, 200); assert.equal((await response.json()).accepted, true);
+    assert.equal(response.status, 200); assert.equal(((await response.json()) as HookResponseBody).accepted, true);
     await until(f.bus, () => f.upstream.clients[0].received.some(event => event.event_id === `ans_${request.requestId}`));
-    assert.equal(f.upstream.clients[0].received.find(event => event.event_id === `ans_${request.requestId}`).content, 'Fake reply.');
-    const entry = readInbox(f.stateDir).get(request.requestId);
+    assert.equal(f.upstream.clients[0].received.find(event => event.event_id === `ans_${request.requestId}`)!.content, 'Fake reply.');
+    const entry = readInbox(f.stateDir).get(request.requestId)!;
     assert.equal(entry.state, 'answered'); assert.equal(entry.orch_session_id, undefined);
     await sink.flush();
     const requestSpans = () => sink.spans.filter(s => s.name === 'voice.request');
@@ -1241,30 +1388,30 @@ for (const lateAfter of ['answer_timeout', 'session_closed']) {
     const sink = await mockTelemetry(t); let time = 10_000;
     const f = await fixture(t, { telemetry: sink.telemetry, now: () => time });
     await f.create(); const request = await f.delegate();
-    const context = parseTraceparent(readInbox(f.stateDir).get(request.requestId).traceparent);
+    const context = parseTraceparent(readInbox(f.stateDir).get(request.requestId)!.traceparent)!;
     if (lateAfter === 'session_closed') {
       const closed = await fetch(`${f.url}/api/session/live_test1/close`, { method: 'POST', headers: { Origin: f.url } });
       assert.equal(closed.status, 200);
     } else time += 120_001;
     const response = await f.hook({ id: request.requestId, message: 'Fake late reply.', hookEvent: 'Stop',
       ...orchIdentity, orch_session_id: orchIdentity.sessionId });
-    assert.equal(response.status, 200); assert.equal((await response.json()).accepted, true);
+    assert.equal(response.status, 200); assert.equal(((await response.json()) as HookResponseBody).accepted, true);
     await sink.flush();
     const coreSpans = () => sink.spans.filter(s => s.name === 'voice.request' || s.name === 'voice.reply');
     await until(sink.bus, () => coreSpans().length === 2);
-    const original = sink.spans.find(span => span.name === 'voice.request');
-    const reply = sink.spans.find(span => span.name === 'voice.reply');
+    const original = sink.spans.find(span => span.name === 'voice.request')!;
+    const reply = sink.spans.find(span => span.name === 'voice.reply')!;
     assert.equal(original.traceId, context.traceId); assert.equal(original.spanId, context.spanId);
     assert.equal(spanAttributes(original)['event.name'], lateAfter === 'session_closed' ? 'delivered' : 'timed_out');
     assert.equal(reply.traceId, context.traceId); assert.equal(reply.parentSpanId, context.spanId);
     assert.equal(spanAttributes(reply)['orch.session_id'], orchIdentity.sessionId);
     assert.equal(spanAttributes(reply)['event.name'], 'answered');
-    const entry = readInbox(f.stateDir).get(request.requestId);
+    const entry = readInbox(f.stateDir).get(request.requestId)!;
     assert.equal(entry.late, true); assert.equal(entry.state, 'answered'); assert.equal(entry.traceparent, `00-${context.traceId}-${context.spanId}-01`);
-    const row = f.logs.find(row => row.event === 'hook_late_accepted');
+    const row = f.logs.find(row => row.event === 'hook_late_accepted')!;
     assert.equal(row.trace_id, reply.traceId); assert.equal(row.span_id, reply.spanId);
     assert.equal(row['orch.session_id'], orchIdentity.sessionId);
-    assert.equal((await (await f.hook({ id: request.requestId, message: 'Duplicate.' })).json()).duplicate, true);
+    assert.equal(((await (await f.hook({ id: request.requestId, message: 'Duplicate.' })).json()) as HookResponseBody).duplicate, true);
     await sink.flush();
     assert.equal(coreSpans().length, 2);
   });
@@ -1279,24 +1426,24 @@ test('voice.reply.delivery joins the request trace and carries spoken assistant 
   await f.create();
   const client = f.upstream.clients[0];
   const request = await f.delegate();
-  const context = parseTraceparent(readInbox(f.stateDir).get(request.requestId).traceparent);
+  const context = parseTraceparent(readInbox(f.stateDir).get(request.requestId)!.traceparent)!;
   const response = await f.hook({ id: request.requestId, message: 'Confidential deployment result.', hookEvent: 'Stop',
     ...orchIdentity, orch_session_id: orchIdentity.sessionId });
   assert.equal(response.status, 200);
   await until(f.bus, () => client.received.some(event => event.event_id === `ans_${request.requestId}`));
   client.send({ type: 'session.output_transcript.delta', event_id: 'out-deliv', start_ms: 2500, end_ms: 2800, delta: 'Confidential deployment result.' });
-  await until(f.bus, () => readInbox(f.stateDir).get(request.requestId).replyState === 'spoken');
+  await until(f.bus, () => readInbox(f.stateDir).get(request.requestId)!.replyState === 'spoken');
   await sink.flush();
   await until(sink.bus, () => sink.spans.some(span => span.name === 'voice.reply.delivery'));
-  const delivery = sink.spans.find(span => span.name === 'voice.reply.delivery');
+  const delivery = sink.spans.find(span => span.name === 'voice.reply.delivery')!;
   const attrs = spanAttributes(delivery);
   assert.equal(delivery.traceId, context.traceId);
   assert.equal(delivery.parentSpanId, context.spanId);
   assert.equal(attrs['voice.request_id'], request.requestId);
   assert.equal(attrs['orch.session_id'], orchIdentity.sessionId);
   assert.equal(attrs['event.name'], 'spoken');
-  assert.ok(attrs['queue.depth'] >= 1);
-  assert.ok(attrs.duration_ms >= 0);
+  assert.ok(Number(attrs['queue.depth']) >= 1);
+  assert.ok(Number(attrs.duration_ms) >= 0);
   assert.ok(sink.metrics.some(metric => metric.name === 'reply_outbox_enqueued'));
   assert.ok(sink.logs.some(record => record.attributes?.some(a => a.key === 'event.name' && a.value?.stringValue === 'reply.draining')));
   const spoken = sink.logs.find(record => record.body?.stringValue === 'Confidential deployment result.');
@@ -1305,12 +1452,12 @@ test('voice.reply.delivery joins the request trace and carries spoken assistant 
   assert.equal(JSON.stringify(withoutTranscriptBodies(sink.payloads)).includes('Confidential deployment result'), false);
 });
 
-async function spawnServerForSigterm(t, otlpEndpoint) {
+async function spawnServerForSigterm(t: TestContext, otlpEndpoint: string) {
   const stateDir = mkdtempSync(path.join(os.tmpdir(), 'voice-sigterm-'));
   const keyPath = path.join(stateDir, 'fake-key');
   writeFileSync(keyPath, apiKey, { mode: 0o600 });
   t.after(() => rmSync(stateDir, { recursive: true, force: true }));
-  const child = spawn(process.execPath, [new URL('../src/server.mjs', import.meta.url).pathname], {
+  const child = spawn(process.execPath, [new URL('../src/server.ts', import.meta.url).pathname], {
     env: {
       ...process.env,
       HOST: '127.0.0.1',
@@ -1330,7 +1477,7 @@ async function spawnServerForSigterm(t, otlpEndpoint) {
   let buffered = '', listening = false;
   child.stdout.on('data', chunk => {
     buffered += chunk;
-    const lines = buffered.split('\n'); buffered = lines.pop();
+    const lines = buffered.split('\n'); buffered = lines.pop() ?? '';
     for (const line of lines) {
       if (!line.trim()) continue;
       if (JSON.parse(line).event === 'server.listening') { listening = true; bus.emit('change'); }
@@ -1341,13 +1488,13 @@ async function spawnServerForSigterm(t, otlpEndpoint) {
 }
 
 test('SIGTERM flushes exactly one server.stop to a responsive OTLP sink before exiting 0', async t => {
-  const logs = [];
+  const logs: OtlpLog[] = [];
   const sinkServer = http.createServer((req, res) => {
     let body = '';
     req.on('data', chunk => { body += chunk; });
     req.on('end', () => {
       if (req.url === '/v1/logs' && body) {
-        const parsed = JSON.parse(body);
+        const parsed = JSON.parse(body) as OtlpPayload;
         for (const rl of parsed.resourceLogs ?? []) {
           for (const sl of rl.scopeLogs ?? []) logs.push(...(sl.logRecords ?? []));
         }
@@ -1357,7 +1504,7 @@ test('SIGTERM flushes exactly one server.stop to a responsive OTLP sink before e
   });
   sinkServer.listen(0, '127.0.0.1'); await once(sinkServer, 'listening');
   t.after(() => { sinkServer.closeAllConnections(); sinkServer.close(); });
-  const endpoint = `http://127.0.0.1:${sinkServer.address().port}`;
+  const endpoint = `http://127.0.0.1:${(sinkServer.address() as AddressInfo).port}`;
 
   const { child } = await spawnServerForSigterm(t, endpoint);
   const exited = once(child, 'exit');
@@ -1377,7 +1524,7 @@ test('SIGTERM exits within ~2.5 s when the OTLP sink hangs', async t => {
   const hungServer = http.createServer(() => { hungRequests++; });
   hungServer.listen(0, '127.0.0.1'); await once(hungServer, 'listening');
   t.after(() => { hungServer.closeAllConnections(); hungServer.close(); });
-  const endpoint = `http://127.0.0.1:${hungServer.address().port}`;
+  const endpoint = `http://127.0.0.1:${(hungServer.address() as AddressInfo).port}`;
   const stateDir = mkdtempSync(path.join(os.tmpdir(), 'voice-sigterm-hung-'));
   t.after(() => rmSync(stateDir, { recursive: true, force: true }));
   const telemetry = createTelemetry({
@@ -1386,7 +1533,7 @@ test('SIGTERM exits within ~2.5 s when the OTLP sink hangs', async t => {
     logScheduleDelayMs: 60_000,
     metricExportIntervalMs: 60_000,
   });
-  const exitCodes = [];
+  const exitCodes: (number | undefined)[] = [];
   const exitBus = new EventEmitter();
   const prevExitCode = process.exitCode;
   t.after(() => { process.exitCode = prevExitCode; });
@@ -1412,10 +1559,10 @@ test('SIGTERM exits within ~2.5 s when the OTLP sink hangs', async t => {
     }),
   });
   await once(server, 'listening');
-  const onSigterm = process.listeners('SIGTERM').at(-1);
+  const onSigterm = process.listeners('SIGTERM').at(-1) as (() => void) | undefined;
   assert.equal(typeof onSigterm, 'function');
   const started = performance.now();
-  onSigterm();
+  onSigterm!();
   await until(exitBus, () => exitCodes.length > 0);
   const elapsed = performance.now() - started;
   assert.deepEqual(exitCodes, [0]);
@@ -1429,18 +1576,18 @@ test('phase2 terminal authority ignores foreign hooks and re-resolves a restarte
   const f = await fixture(t, { now: () => time, env: { VOICE_ORCH_TERMINAL: 'secretary' }, sendResult: { status: 'busy' },
     readTargetImpl: async () => ({ state: 'live', address, status: { app: 'claude-code', state: 'idle' } }) });
   await f.create(); const request = await f.delegate();
-  const post = (route, body) => fetch(`${f.url}/internal/hook/${route}`, { method: 'POST',
+  const post = (route: string, body: Record<string, unknown>) => fetch(`${f.url}/internal/hook/${route}`, { method: 'POST',
     headers: { Authorization: `Bearer ${hookToken}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   const identity = { sessionId: 'secretary-1', terminalId: 'term-orch', interactivePid: 42 };
   for (const route of ['state', 'claim']) {
-    const result = await post(route, { ...identity, hookEvent: 'PostToolUse' }); assert.equal((await result.json()).ignored, true);
+    const result = await post(route, { ...identity, hookEvent: 'PostToolUse' }); assert.equal(((await result.json()) as HookResponseBody).ignored, true);
   }
   for (const route of ['ack', 'stop', 'register']) assert.equal((await post(route, { ...identity, id: request.requestId, message: 'forged' })).status, 409);
-  assert.equal(readInbox(f.stateDir).get(request.requestId).state, 'pending');
+  assert.equal(readInbox(f.stateDir).get(request.requestId)!.state, 'pending');
   time += 3001; address = 'term-secretary-2';
   const good = { ...identity, terminalId: address, hookEvent: 'PostToolUse' };
-  const claimed = await (await post('claim', good)).json(); assert.equal(claimed.entry.id, request.requestId);
-  const status = await (await fetch(`${f.url}/api/session/live_test1/status`)).json(); assert.equal(status.target.terminal, 'secretary');
+  const claimed = await (await post('claim', good)).json() as HookResponseBody; assert.equal(claimed.entry!.id, request.requestId);
+  const status = await (await fetch(`${f.url}/api/session/live_test1/status`)).json() as StatusBody; assert.equal(status.target!.terminal, 'secretary');
 });
 
 test('phase2 registration, real socket delivery and restart/post-call updates preserve floor-gated replies', async t => {
@@ -1449,11 +1596,11 @@ test('phase2 registration, real socket delivery and restart/post-call updates pr
   let address = 'secretary-terminal';
   const f = await fixture(t, { now: clock, env: { VOICE_ORCH_TERMINAL: 'secretary', VOICE_ORCH_TRANSPORT: 'auto' },
     readTargetImpl: async () => ({ state: 'live', address, status: { app: 'claude-code', state: 'idle' } }) });
-  const sock = path.join(f.stateDir, 'secretary.sock'), frames = [];
+  const sock = path.join(f.stateDir, 'secretary.sock'), frames: unknown[] = [];
   const uds = net.createServer(socket => { let text = ''; socket.on('data', data => text += data); socket.on('end', () => { frames.push(JSON.parse(text)); f.bus.emit('change'); }); });
   uds.listen(sock); await once(uds, 'listening'); chmodSync(sock, 0o600);
   t.after(() => new Promise(resolve => uds.close(resolve)));
-  const post = (route, body, extra = {}) => fetch(`${f.url}/internal/hook/${route}`, { method: 'POST',
+  const post = (route: string, body: Record<string, unknown>, extra: Record<string, string> = {}) => fetch(`${f.url}/internal/hook/${route}`, { method: 'POST',
     headers: { Authorization: `Bearer ${hookToken}`, 'Content-Type': 'application/json', ...extra }, body: JSON.stringify(body) });
   let identity = { sessionId: 'secretary-session', terminalId: address, interactivePid: process.pid };
   const registration = { ...identity, socketPath: sock, claudeVersion: '2.1.336' };
@@ -1478,17 +1625,17 @@ test('phase2 registration, real socket delivery and restart/post-call updates pr
   assert.equal((await post('register', { ...identity, socketPath: sock, claudeVersion: '99.0.0' })).status, 200);
   assert.ok(f.logs.some(row => row.event === 'secretary.socket_version_changed'));
   assert.equal((await post('stop', { ...identity, id: entry.id, message: 'Work completed.', update: true })).status, 200);
-  assert.equal(readInbox(f.stateDir).get(entry.id).updates[0].replyState, 'queued');
+  assert.equal(readInbox(f.stateDir).get(entry.id)!.updates![0].replyState, 'queued');
   const close = await fetch(`${f.url}/api/session/live_test1/close`, { method: 'POST', headers: { Origin: f.url } }); assert.equal(close.status, 200);
   assert.equal((await post('stop', { ...identity, id: entry.id, message: 'A post-call update.', update: true })).status, 200);
   assert.equal((await post('stop', { ...identity, id: entry.id, message: 'Last update.', update: true })).status, 200);
   assert.equal((await post('stop', { ...identity, id: entry.id, message: 'Too many.', update: true })).status, 409);
-  const dashboard = await (await fetch(`${f.url}/api/inbox`)).json(); assert.equal(dashboard.entries[0].updates.length, 3);
+  const dashboard = await (await fetch(`${f.url}/api/inbox`)).json() as { entries: InboxEntryRow[] }; assert.equal(dashboard.entries[0].updates!.length, 3);
   await f.create();
   await until(f.bus, () => f.upstream.clients[1].received.some(event => event.type === 'session.thinking.append'));
-  assert.ok(readInbox(f.stateDir).get(entry.id).updates.some(update => update.replyState === 'surfaced_silent'));
+  assert.ok(readInbox(f.stateDir).get(entry.id)!.updates!.some((update: { replyState?: string }) => update.replyState === 'surfaced_silent'));
   const change = await fetch(`${f.url}/api/settings`, { method: 'POST', headers: { Origin: f.url, 'Content-Type': 'application/json' }, body: JSON.stringify({ orchTransport: 'hc' }) });
-  assert.equal(change.status, 200); assert.equal((await change.json()).values.orchTransport, 'hc');
+  assert.equal(change.status, 200); assert.equal(((await change.json()) as { values: { orchTransport: string } }).values.orchTransport, 'hc');
 });
 
 test('phase2 state lazily registers a socket after startup classification races', async t => {
@@ -1515,50 +1662,50 @@ test('phase27 one batched Stop answers the active turn and records only sent esc
       reserveEscalation(dir, 'v-escalated', 'seed', time - 7_200_000); finishEscalation(dir, 'v-escalated', 'seed', true, time - 7_200_000);
     } });
   await f.create(); const request = await f.delegate(); await new Promise(resolve => setImmediate(resolve));
-  const post = (route, body) => fetch(`${f.url}/internal/hook/${route}`, { method: 'POST',
+  const post = (route: string, body: Record<string, unknown>) => fetch(`${f.url}/internal/hook/${route}`, { method: 'POST',
     headers: { Authorization: `Bearer ${hookToken}` }, body: JSON.stringify({ ...identity, ...body }) });
   assert.equal((await post('claim', { hookEvent: 'PostToolUse' })).status, 200);
   time += 1;
-  const posts = [];
+  const posts: string[] = [];
   const output = await stopVoiceReply({ env: { VOICE_ORCH_TERMINAL: 'secretary', VOICE_STATE_DIR: f.stateDir, PORT: new URL(f.url).port },
     identityImpl: async () => identity, input: { session_id: identity.sessionId, hook_event_name: 'Stop', last_assistant_message:
       `[voice-update:v-escalated] Work completed.\n[voice-reply:${request.requestId}] Answer B.\n[voice-update:v-not-escalated] Forged update.` },
-    fetchImpl: (url, init) => { posts.push(url); return fetch(url, init); } });
-  assert.equal(output, true); assert.equal(posts.filter(url => url.endsWith('/stop')).length, 1); assert.ok(posts.at(-1).endsWith('/state'));
+    fetchImpl: (url, init) => { posts.push(String(url)); return fetch(url, init); } });
+  assert.equal(output, true); assert.equal(posts.filter(url => url.endsWith('/stop')).length, 1); assert.ok(posts.at(-1)!.endsWith('/state'));
   const inbox = readInbox(f.stateDir);
-  assert.equal(inbox.get(request.requestId).state, 'answered'); assert.equal(inbox.get(request.requestId).replyText, 'Answer B.');
-  assert.equal(inbox.get('v-escalated').updates.length, 1); assert.equal(inbox.get('v-not-escalated').updates.length, 0);
+  assert.equal(inbox.get(request.requestId)!.state, 'answered'); assert.equal(inbox.get(request.requestId)!.replyText, 'Answer B.');
+  assert.equal(inbox.get('v-escalated')!.updates!.length, 1); assert.equal(inbox.get('v-not-escalated')!.updates!.length, 0);
   const again = await post('stop', { hookEvent: 'Stop', reply: { id: request.requestId, message: 'Duplicate' },
     updates: [{ id: 'v-escalated', message: 'Second update.' }] });
-  const result = await again.json(); assert.equal(result.reply.duplicate, true); assert.equal(result.updates[0].accepted, true);
-  assert.equal(readInbox(f.stateDir).get('v-escalated').updates.length, 2);
-  for (const malformed of [{ updates: Array(6).fill({ id: 'v-escalated', message: 'x' }) }, { reply: null, updates: [] }, { updates: [{}] }]) {
+  const result = await again.json() as HookResponseBody; assert.equal(result.reply!.duplicate, true); assert.equal(result.updates![0].accepted, true);
+  assert.equal(readInbox(f.stateDir).get('v-escalated')!.updates!.length, 2);
+  for (const malformed of [{ updates: Array(6).fill({ id: 'v-escalated', message: 'x' }) }, { reply: null, updates: [] }, { updates: [{}] }] as Record<string, unknown>[]) {
     assert.equal((await post('stop', malformed)).status, 400);
   }
 });
 
 for (const tagged of [true, false]) test(`phase27 Stop-claim continuation beyond five seconds ${tagged ? 'answers safely' : 'releases an unanswered queue'}`, async t => {
   let time = Date.now(), seq = 0;
-  const timers = new Map();
+  const timers = new Map<TimerHandle, { fn: () => void; at: number }>();
   const f = await fixture(t, { now: () => time, env: { VOICE_ORCH_TERMINAL: 'secretary' }, sendResult: { status: 'busy' },
-    deliverySetTimer: (fn, ms) => { timers.set(++seq, { fn, at: time + ms }); return seq; }, deliveryClearTimer: id => timers.delete(id),
+    deliverySetTimer: (fn, ms) => { timers.set(++seq, { fn, at: time + ms }); return seq; }, deliveryClearTimer: id => { if (id !== undefined) timers.delete(id); },
     prepareStateDir: dir => {
       const seed = new VoiceInbox({ stateDir: dir, now: () => time });
       for (const id of ['v-claimed', 'v-next']) seed.create({ id, sessionId: 'live_test1', transcript: 'Fixture pending', targetName: 'secretary' });
     } });
   await f.create(); await until(f.bus, () => f.requests.length >= 1); await new Promise(resolve => setImmediate(resolve));
   const identity = { sessionId: 'secretary-session', terminalId: 'fake-orch', interactivePid: process.pid };
-  const post = (route, body) => fetch(`${f.url}/internal/hook/${route}`, { method: 'POST', headers: { Authorization: `Bearer ${hookToken}` }, body: JSON.stringify({ ...identity, ...body }) });
-  const claim = await (await post('claim', { hookEvent: 'Stop' })).json(); assert.equal(claim.entry.id, 'v-claimed');
+  const post = (route: string, body: Record<string, unknown>) => fetch(`${f.url}/internal/hook/${route}`, { method: 'POST', headers: { Authorization: `Bearer ${hookToken}` }, body: JSON.stringify({ ...identity, ...body }) });
+  const claim = await (await post('claim', { hookEvent: 'Stop' })).json() as HookResponseBody; assert.equal(claim.entry!.id, 'v-claimed');
   assert.ok(f.logs.some(row => row.event === 'orch.hook_state' && row.hookEvent === 'Stop-claim' && row.state === 'working'));
-  const advance = async ms => { time += ms; for (const [id, timer] of [...timers]) if (timer.at <= time) { timers.delete(id); timer.fn(); } await new Promise(resolve => setImmediate(resolve)); };
-  await advance(8000); assert.equal(readInbox(f.stateDir).get('v-claimed').state, 'acked'); assert.equal(timers.size, 0);
+  const advance = async (ms: number) => { time += ms; for (const [id, timer] of [...timers]) if (timer.at <= time) { timers.delete(id); timer.fn(); } await new Promise(resolve => setImmediate(resolve)); };
+  await advance(8000); assert.equal(readInbox(f.stateDir).get('v-claimed')!.state, 'acked'); assert.equal(timers.size, 0);
   if (tagged) {
     assert.equal((await post('stop', { hookEvent: 'Stop', reply: { id: 'v-claimed', message: 'A complete answer.' }, updates: [] })).status, 200);
-    await advance(5001); assert.equal(readInbox(f.stateDir).get('v-claimed').state, 'answered');
+    await advance(5001); assert.equal(readInbox(f.stateDir).get('v-claimed')!.state, 'answered');
   } else {
     assert.equal((await post('state', { hookEvent: 'Stop' })).status, 200); assert.equal(timers.size, 1);
-    await advance(5001); assert.equal(readInbox(f.stateDir).get('v-claimed').reason, 'unanswered_stop');
+    await advance(5001); assert.equal(readInbox(f.stateDir).get('v-claimed')!.reason, 'unanswered_stop');
     assert.ok(f.requests.some(request => request.requestId === 'v-next'));
   }
 });
@@ -1568,33 +1715,33 @@ test('phase27 foreign hook mismatch re-resolution is shared and throttled for th
   const f = await fixture(t, { now: () => time, env: { VOICE_ORCH_TERMINAL: 'secretary' }, readTargetImpl: async () => {
     reads++; return { state: 'live', address: 'secretary-terminal', status: { app: 'claude-code', state: 'idle' } };
   } });
-  const post = terminalId => fetch(`${f.url}/internal/hook/state`, { method: 'POST', headers: { Authorization: `Bearer ${hookToken}` },
+  const post = (terminalId: string) => fetch(`${f.url}/internal/hook/state`, { method: 'POST', headers: { Authorization: `Bearer ${hookToken}` },
     body: JSON.stringify({ sessionId: 'fixture', terminalId, interactivePid: 42, hookEvent: 'PostToolUse' }) });
   const responses = await Promise.all(Array.from({ length: 5 }, () => post('foreign-terminal')));
-  assert.equal(reads, 1); for (const response of responses) assert.equal((await response.json()).ignored, true);
+  assert.equal(reads, 1); for (const response of responses) assert.equal(((await response.json()) as HookResponseBody).ignored, true);
   time += 2999; await post('foreign-terminal'); assert.equal(reads, 1);
   time += 1; await post('foreign-terminal'); assert.equal(reads, 2);
-  assert.equal((await (await post('secretary-terminal')).json()).ignored, undefined); assert.equal(reads, 2);
+  assert.equal(((await (await post('secretary-terminal')).json()) as HookResponseBody).ignored, undefined); assert.equal(reads, 2);
 });
 
 test('internal notices authenticate, reject malformed data, rate-limit and return no_session for text fallback', async t => {
   const f = await fixture(t);
   const body = { key: 'review-ready', text: 'A task needs a decision.', priority: 'normal' };
-  const post = (value = body, authorization = `Bearer ${hookToken}`) => fetch(`${f.url}/internal/notice`, {
+  const post = (value: Record<string, unknown> = body, authorization = `Bearer ${hookToken}`) => fetch(`${f.url}/internal/notice`, {
     method: 'POST', headers: { Authorization: authorization }, body: JSON.stringify(value) });
   assert.equal((await post(body, '')).status, 401); assert.equal((await post(body, 'Bearer wrong')).status, 401);
-  const absent = await post(); assert.equal(absent.status, 409); assert.equal((await absent.json()).error, 'no_session');
+  const absent = await post(); assert.equal(absent.status, 409); assert.equal(((await absent.json()) as { error: string }).error, 'no_session');
   assert.equal((await fetch(`${f.url}/internal/notice`)).status, 405);
   await f.create();
-  for (const patch of [{ text: 'x'.repeat(301) }, { priority: 'bad' }, { key: 'orch_blocked:episode' }, { extra: true }]) assert.equal((await post({ ...body, ...patch })).status, 400);
+  for (const patch of [{ text: 'x'.repeat(301) }, { priority: 'bad' }, { key: 'orch_blocked:episode' }, { extra: true }] as Record<string, unknown>[]) assert.equal((await post({ ...body, ...patch })).status, 400);
   const before = readFileSync(path.join(f.stateDir, 'inbox.jsonl'), 'utf8');
-  assert.equal((await post()).status, 200); assert.equal((await (await post()).json()).outcome, 'duplicate');
+  assert.equal((await post()).status, 200); assert.equal(((await (await post()).json()) as { outcome: string }).outcome, 'duplicate');
   for (let i = 1; i < 6; i++) assert.equal((await post({ ...body, key: `review-${i}` })).status, 200);
   const limited = await post({ ...body, key: 'seventh' }); assert.equal(limited.status, 429); assert.equal(limited.headers.get('retry-after'), '60');
   const client = f.upstream.clients[0];
   await until(f.bus, () => client.received.some(event => event.content === body.text));
-  assert.equal(client.received.find(event => event.content === body.text).type, 'session.commentary.append');
-  assert.equal(client.received.find(event => event.content === body.text).delegation_id, null);
+  assert.equal(client.received.find(event => event.content === body.text)!.type, 'session.commentary.append');
+  assert.equal(client.received.find(event => event.content === body.text)!.delegation_id, null);
   assert.equal(f.requests.length, 0); assert.equal(readFileSync(path.join(f.stateDir, 'inbox.jsonl'), 'utf8'), before);
   assert.ok(!JSON.stringify(f.logs).includes(body.text));
   const closed = await fetch(`${f.url}/api/session/live_test1/close`, { method: 'POST', headers: { Origin: f.url } });
@@ -1605,8 +1752,8 @@ test('managed worker blocks are wired to spoken commentary without changing targ
   const f = await fixture(t, { readManagedTerminalsImpl: async () => [{ address: 'worker', name: 'Review task', state: 'live', labels: { role: 'pr-review' }, status: { state: 'blocked', command: 'private' } }] });
   await f.create(); const client = f.upstream.clients[0];
   await until(f.bus, () => client.received.some(event => event.content === 'Review task is waiting on a permission prompt'));
-  assert.equal(client.received.find(event => event.content?.startsWith('Review task')).type, 'session.commentary.append');
-  const state = await (await fetch(`${f.url}/api/session/live_test1/status`)).json(); assert.equal(state.orchestrator.state, 'idle');
+  assert.equal(client.received.find(event => event.content?.startsWith('Review task'))!.type, 'session.commentary.append');
+  const state = await (await fetch(`${f.url}/api/session/live_test1/status`)).json() as StatusBody; assert.equal(state.orchestrator!.state, 'idle');
   assert.equal(f.requests.length, 0); assert.ok(!JSON.stringify([client.received, f.logs]).includes('private'));
 });
 
@@ -1637,14 +1784,14 @@ test('successful orch handback reaches safe OTLP timing on the first accepted up
   const attrs = Object.fromEntries(log.attributes.map(a => [a.key, a.value.stringValue ?? Number(a.value.intValue ?? a.value.doubleValue)]));
   assert.equal(attrs.orch_handback_ms, 6000); assert.equal(attrs.orch_work_ms, 6000); assert.equal(attrs.secretary_return_ms, 2500);
   assert.ok(!JSON.stringify(log).includes('Synthetic'));
-  assert.equal(f.logs.find(row => row.event === 'reply_draining').input_mode, 'ptt');
+  assert.equal(f.logs.find(row => row.event === 'reply_draining')!.input_mode, 'ptt');
 });
 
 test('upstream expiration keeps its safe close reason for desktop status polling', async t => {
   const f = await fixture(t); await f.create();
   f.upstream.clients[0].send({ type: 'session.closed', reason: 'expired', usage: { seconds: 5 } });
   await until(f.bus, () => f.logs.some(row => row.event === 'session.usage'));
-  const status = await (await fetch(`${f.url}/api/session/live_test1/status`)).json();
+  const status = await (await fetch(`${f.url}/api/session/live_test1/status`)).json() as StatusBody;
   assert.equal(status.state, 'ended'); assert.equal(status.closed, true); assert.equal(status.reason, 'expired');
 });
 
@@ -1652,7 +1799,7 @@ test('progress notices require sent provenance and final escalation updates disc
   let time = 10_000;
   const f = await fixture(t, { now: () => time, env: { VOICE_ORCH_TERMINAL: 'secretary' } });
   await f.create(); const request = await f.delegate();
-  const post = body => fetch(`${f.url}/internal/notice`, { method: 'POST',
+  const post = (body: Record<string, unknown>) => fetch(`${f.url}/internal/notice`, { method: 'POST',
     headers: { Authorization: `Bearer ${hookToken}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   const progress = { key: `prog-${request.requestId}-1`, text: 'Codex is reviewing the synthetic branch.', priority: 'normal' };
   assert.equal((await post(progress)).status, 400);
@@ -1669,10 +1816,10 @@ test('progress notices require sent provenance and final escalation updates disc
   const client = f.upstream.clients[0];
   await until(f.bus, () => client.received.some(event => event.content === 'Synthetic receipt.'));
   client.send({ type: 'session.output_transcript.delta', start_ms: 2000, end_ms: 2500, delta: 'Synthetic receipt.' });
-  await until(f.bus, () => readInbox(f.stateDir).get(request.requestId).replyState === 'spoken');
+  await until(f.bus, () => readInbox(f.stateDir).get(request.requestId)!.replyState === 'spoken');
   time = 21_000;
   assert.equal((await post({ key: 'release-result', text: 'Another synthetic notice.', priority: 'normal' })).status, 200);
-  await until(f.bus, () => client.received.some(event => event.content.includes('Synthetic final outcome.')));
+  await until(f.bus, () => client.received.some(event => event.content?.includes('Synthetic final outcome.')));
   assert.ok(!client.received.some(event => event.content === progress.text));
   assert.equal((await post(progress)).status, 400);
   assert.ok(!JSON.stringify(f.logs).includes(progress.text));
@@ -1681,14 +1828,14 @@ test('progress notices require sent provenance and final escalation updates disc
 test('direct escalation result authenticates and validates before accepting only a sent, answered escalation', async t => {
   let time = 10_000;
   const f = await fixture(t, { now: () => time, env: { VOICE_ORCH_TERMINAL: 'secretary' } });
-  const post = (body, headers = {}) => fetch(`${f.url}/internal/escalation-result`, { method: 'POST',
+  const post = (body: Record<string, unknown>, headers: Record<string, string> = {}) => fetch(`${f.url}/internal/escalation-result`, { method: 'POST',
     headers: { Authorization: `Bearer ${hookToken}`, 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body) });
   const value = { id: 'v-unknown', message: 'Synthetic outcome.' };
   const get = await fetch(`${f.url}/internal/escalation-result`); assert.equal(get.status, 405); assert.equal(get.headers.get('allow'), 'POST');
   assert.equal((await post(value, { Authorization: '' })).status, 403);
   assert.equal((await post(value, { Authorization: 'Bearer wrong' })).status, 403);
   assert.equal((await post(value, { 'X-Forwarded-For': '192.0.2.1' })).status, 403);
-  for (const patch of [{ id: 'bad' }, { message: '' }, { message: 'x'.repeat(1401) }, { terminalId: 'secretary' }, { agent_id: 'child' }]) {
+  for (const patch of [{ id: 'bad' }, { message: '' }, { message: 'x'.repeat(1401) }, { terminalId: 'secretary' }, { agent_id: 'child' }] as Record<string, unknown>[]) {
     assert.equal((await post({ ...value, ...patch })).status, 400);
   }
   assert.equal((await post(value)).status, 409);
@@ -1699,10 +1846,10 @@ test('direct escalation result authenticates and validates before accepting only
   assert.equal((await post(value)).status, 409);
   assert.equal((await f.hook({ id: request.requestId, message: 'Synthetic receipt.' })).status, 200);
   time += 100;
-  const response = await post(value); assert.equal(response.status, 200); assert.equal((await response.json()).accepted, true);
-  const row = readInbox(f.stateDir).get(request.requestId);
-  assert.equal(row.updates.length, 1); assert.equal(row.updates[0].replyText, value.message);
-  const timing = f.logs.find(entry => entry.event === 'escalation.handback');
+  const response = await post(value); assert.equal(response.status, 200); assert.equal(((await response.json()) as HookResponseBody).accepted, true);
+  const row = readInbox(f.stateDir).get(request.requestId)!;
+  assert.equal(row.updates!.length, 1); assert.equal(row.updates![0].replyText, value.message);
+  const timing = f.logs.find(entry => entry.event === 'escalation.handback')!;
   assert.equal(timing.orch_handback_ms, 100); assert.equal(timing.orch_work_ms, 100); assert.equal(timing.secretary_return_ms, 0);
   assert.ok(!JSON.stringify(f.logs).includes(value.message));
   assert.equal(f.requests.length, 1);
@@ -1715,17 +1862,17 @@ test('direct result retries dedupe durably and share the three-update cap with s
   time += 2000;
   reserveEscalation(f.stateDir, request.requestId, 'direct-tool', time);
   finishEscalation(f.stateDir, request.requestId, 'direct-tool', true, time);
-  const post = message => fetch(`${f.url}/internal/escalation-result`, { method: 'POST',
+  const post = (message: string) => fetch(`${f.url}/internal/escalation-result`, { method: 'POST',
     headers: { Authorization: `Bearer ${hookToken}` }, body: JSON.stringify({ id: request.requestId, message }) });
   const responses = await Promise.all(Array.from({ length: 4 }, () => post('First synthetic outcome.')));
   assert.ok(responses.every(response => response.status === 200));
-  assert.equal((await Promise.all(responses.map(response => response.json()))).filter(body => body.duplicate === true).length, 3);
-  assert.equal(readInbox(f.stateDir).get(request.requestId).updates.length, 1);
+  assert.equal((await Promise.all(responses.map(response => response.json() as Promise<HookResponseBody>))).filter(body => body.duplicate === true).length, 3);
+  assert.equal(readInbox(f.stateDir).get(request.requestId)!.updates!.length, 1);
   assert.equal((await post('Second synthetic outcome.')).status, 200);
   assert.equal((await f.hook({ id: request.requestId, message: 'Third synthetic outcome.', update: true })).status, 200);
   assert.equal((await post('Fourth synthetic outcome.')).status, 409);
   assert.equal((await post('First synthetic outcome.')).status, 200);
-  assert.equal(readInbox(f.stateDir).get(request.requestId).updates.length, 3);
+  assert.equal(readInbox(f.stateDir).get(request.requestId)!.updates!.length, 3);
   time = 10_000 + 14_400_000;
   assert.equal(wasEscalationSent(f.stateDir, request.requestId, time), true);
   assert.equal((await post('First synthetic outcome.')).status, 409);
@@ -1741,15 +1888,15 @@ test('direct CLI results after a call close persist and surface silently on the 
   time += 5000;
   const result = await escalationReply([request.requestId, 'Synthetic late outcome.'], { env: { PORT: new URL(f.url).port, VOICE_STATE_DIR: f.stateDir } });
   assert.deepEqual(result, { code: 0, output: 'accepted' });
-  assert.equal(readInbox(f.stateDir).get(request.requestId).updates[0].replyState, 'queued');
+  assert.equal(readInbox(f.stateDir).get(request.requestId)!.updates![0].replyState, 'queued');
   await sink.flush();
-  const span = sink.spans.find(entry => entry.name === 'voice.reply.update'); assert.ok(span);
-  assert.equal(span.traceId, parseTraceparent(readInbox(f.stateDir).get(request.requestId).traceparent).traceId);
+  const span = sink.spans.find(entry => entry.name === 'voice.reply.update')!; assert.ok(span);
+  assert.equal(span.traceId, parseTraceparent(readInbox(f.stateDir).get(request.requestId)!.traceparent)!.traceId);
   assert.equal(spanAttributes(span).secretary_return_ms, 0);
   assert.ok(!JSON.stringify(sink.logs).includes('Synthetic late outcome.'));
   await f.create();
-  await until(f.bus, () => f.upstream.clients[1].received.some(event => event.type === 'session.thinking.append' && event.content.includes('Synthetic late outcome.')));
-  assert.equal(readInbox(f.stateDir).get(request.requestId).updates[0].replyState, 'surfaced_silent');
+  await until(f.bus, () => f.upstream.clients[1].received.some(event => event.type === 'session.thinking.append' && event.content?.includes('Synthetic late outcome.')));
+  assert.equal(readInbox(f.stateDir).get(request.requestId)!.updates![0].replyState, 'surfaced_silent');
   assert.equal(f.requests.length, 1);
 });
 
@@ -1762,7 +1909,7 @@ test('direct results reject sent records belonging to another configured target'
     seed.answer('v-other-target', { spokenText: 'Synthetic receipt.' });
     reserveEscalation(stateDir, 'v-other-target', 'direct-tool', time); finishEscalation(stateDir, 'v-other-target', 'direct-tool', true, time);
   } });
-  assert.equal(readInbox(f.stateDir).get('v-other-target').state, 'answered');
+  assert.equal(readInbox(f.stateDir).get('v-other-target')!.state, 'answered');
   assert.equal(wasEscalationSent(f.stateDir, 'v-other-target', time), true);
   const response = await fetch(`${f.url}/internal/escalation-result`, { method: 'POST', headers: { Authorization: `Bearer ${hookToken}` },
     body: JSON.stringify({ id: 'v-other-target', message: 'Synthetic outcome.' }) });
@@ -1770,10 +1917,10 @@ test('direct results reject sent records belonging to another configured target'
 });
 
 test('blocked orch alerts remain independent of the secretary delivery target', async t => {
-  const reads = [];
+  const reads: (string | undefined)[] = [];
   const f = await fixture(t, {
     env: { VOICE_ORCH_TERMINAL: 'secretary', VOICE_BLOCKED_POLL_MS: '10' },
-    readTargetImpl: async ({ terminal }) => {
+    readTargetImpl: async ({ terminal } = {}) => {
       reads.push(terminal);
       return { state: 'live', address: terminal === 'orch' ? 'fixture-orch' : 'fixture-secretary',
         status: { app: 'claude-code', state: terminal === 'orch' ? 'blocked' : 'working', kind: 'question', msg: 'private dialog text' } };
@@ -1784,22 +1931,22 @@ test('blocked orch alerts remain independent of the secretary delivery target', 
   await f.create();
   await until(f.bus, () => f.logs.some(entry => entry.event === 'orchestrator.blocked'));
   await until(f.bus, () => f.upstream.clients[0].received.some(event => event.event_id?.startsWith('orch_alert_')));
-  assert.equal(f.logs.find(entry => entry.event === 'orchestrator.blocked').kind, 'question');
+  assert.equal(f.logs.find(entry => entry.event === 'orchestrator.blocked')!.kind, 'question');
   const hookState = await fetch(`${f.url}/internal/hook/state`, { method: 'POST', headers: { Authorization: `Bearer ${hookToken}` },
     body: JSON.stringify({ terminalId: 'fixture-secretary', sessionId: 'fixture-secretary-session', interactivePid: 42, hookEvent: 'UserPromptSubmit' }) });
-  assert.equal(hookState.status, 200); assert.equal((await hookState.json()).state, 'working');
+  assert.equal(hookState.status, 200); assert.equal(((await hookState.json()) as HookResponseBody).state, 'working');
   assert.ok(reads.includes('secretary')); assert.ok(reads.includes('orch'));
   const notices = f.upstream.clients[0].received;
   assert.equal(notices.filter(event => event.event_id?.startsWith('orch_alert_')).length, 1);
-  assert.match(notices.find(event => event.event_id?.startsWith('orch_alert_')).content, /I'm waiting on a question in my terminal/);
+  assert.match(notices.find(event => event.event_id?.startsWith('orch_alert_'))!.content!, /I'm waiting on a question in my terminal/);
   assert.ok(!notices.some(event => /(?:orch|secretary) is waiting on a permission prompt/.test(event.content || '')));
   assert.ok(!JSON.stringify([notices, f.logs]).includes('private dialog text'));
 });
 
 test('VOICE_BLOCKED_TERMINAL overrides only alert polling while delivery keeps the secretary target', async t => {
-  const reads = [];
+  const reads: (string | undefined)[] = [];
   const f = await fixture(t, { env: { VOICE_ORCH_TERMINAL: 'secretary', VOICE_BLOCKED_TERMINAL: 'controller' },
-    readTargetImpl: async ({ terminal }) => {
+    readTargetImpl: async ({ terminal } = {}) => {
       reads.push(terminal);
       return { state: 'live', address: `fixture-${terminal}`, status: { app: 'claude-code', state: terminal === 'controller' ? 'blocked' : 'idle', kind: 'question' } };
     },
@@ -1807,18 +1954,19 @@ test('VOICE_BLOCKED_TERMINAL overrides only alert polling while delivery keeps t
   await f.create(); await until(f.bus, () => f.logs.some(entry => entry.event === 'orchestrator.blocked'));
   const hookState = await fetch(`${f.url}/internal/hook/state`, { method: 'POST', headers: { Authorization: `Bearer ${hookToken}` },
     body: JSON.stringify({ terminalId: 'fixture-secretary', sessionId: 'fixture-secretary-session', interactivePid: 42, hookEvent: 'UserPromptSubmit' }) });
-  assert.equal(hookState.status, 200); assert.equal((await hookState.json()).state, 'working');
+  assert.equal(hookState.status, 200); assert.equal(((await hookState.json()) as HookResponseBody).state, 'working');
   assert.ok(reads.includes('controller')); assert.ok(reads.includes('secretary')); assert.ok(!reads.includes('orch'));
 });
 
 for (const marked of [false, true]) test(`only an accepted explicit escalation-intent flag arms a session watchdog (marked=${marked})`, async t => {
-  const watches = new Map();
+  const watches = new Map<TimerHandle, () => void>();
+  let nextWatchId = 0;
   const f = await fixture(t, { env: { VOICE_ORCH_TERMINAL: 'secretary' },
     bridgeSetTimer: (fn, ms) => {
       if (ms !== 10_000) return setTimeout(fn, ms);
-      const id = {}; watches.set(id, fn); return id;
+      const id = ++nextWatchId; watches.set(id, fn); return id;
     },
-    bridgeClearTimer: id => { if (!watches.delete(id)) clearTimeout(id); },
+    bridgeClearTimer: id => { if (id !== undefined && !watches.delete(id)) clearTimeout(id); },
   });
   await f.create(); const request = await f.delegate();
   if (marked) {
@@ -1826,35 +1974,35 @@ for (const marked of [false, true]) test(`only an accepted explicit escalation-i
       last_assistant_message: `[voice-reply:${request.requestId}] Sent.\n[voice-escalated:${request.requestId}]` },
       env: { PORT: new URL(f.url).port, VOICE_STATE_DIR: f.stateDir, VOICE_ORCH_TERMINAL: 'secretary' },
       identityImpl: async () => ({ sessionId: 'fake-orch-session', terminalId: 'fake-orch', interactivePid: 42 }) }), true);
-    assert.equal(readInbox(f.stateDir).get(request.requestId).replyText, 'Sent.');
+    assert.equal(readInbox(f.stateDir).get(request.requestId)!.replyText, 'Sent.');
   } else {
     assert.equal((await f.hook({ id: request.requestId, message: 'Sent to the worker.' })).status, 200);
   }
   assert.equal(watches.size, marked ? 1 : 0);
   const duplicate = await f.hook({ id: request.requestId, message: 'Sent to the worker.', escalationIntended: true });
-  assert.equal((await duplicate.json()).duplicate, true); assert.equal(watches.size, marked ? 1 : 0);
+  assert.equal(((await duplicate.json()) as HookResponseBody).duplicate, true); assert.equal(watches.size, marked ? 1 : 0);
   await f.server.shutdown(); assert.equal(watches.size, 0);
 });
 
 test('activity and inbox escalation proof come from sent records, not intent or reservation, and completed work leaves the active count', async t => {
   let time = 10_000;
   const f = await fixture(t, { now: () => time, env: { VOICE_ORCH_TERMINAL: 'secretary' } });
-  const status = async () => (await (await fetch(`${f.url}/api/session/live_test1/status`)).json()).activity;
-  const inbox = async () => (await (await fetch(`${f.url}/api/inbox`)).json()).entries;
+  const status = async () => ((await (await fetch(`${f.url}/api/session/live_test1/status`)).json()) as StatusBody).activity!;
+  const inbox = async () => ((await (await fetch(`${f.url}/api/inbox`)).json()) as { entries: InboxEntryRow[] }).entries;
   await f.create(); assert.equal((await status()).phase, 'listening');
   const request = await f.delegate(); time = 14_000;
   const thinking = await status(); assert.equal(thinking.phase, 'thinking'); assert.equal(thinking.elapsedMs, 4000);
   reserveEscalation(f.stateDir, request.requestId, 'activity-tool', time);
   await f.hook({ id: request.requestId, message: 'Sent.', escalationIntended: true });
-  let entry = (await inbox()).find(row => row.id === request.requestId);
+  let entry = (await inbox()).find(row => row.id === request.requestId)!;
   assert.equal(entry.escalated, false); assert.equal(entry.escalationSentAtMs, null);
   finishEscalation(f.stateDir, request.requestId, 'activity-tool', true, time);
-  entry = (await inbox()).find(row => row.id === request.requestId);
+  entry = (await inbox()).find(row => row.id === request.requestId)!;
   assert.equal(entry.escalated, true); assert.equal(entry.escalationSentAtMs, 14_000); assert.equal(entry.sessionId, 'live_test1');
   const client = f.upstream.clients[0];
   await until(f.bus, () => client.received.some(event => event.content === 'Sent.'));
   client.send({ type: 'session.output_transcript.delta', start_ms: 2000, end_ms: 2300, delta: 'Sent.' });
-  await until(f.bus, () => readInbox(f.stateDir).get(request.requestId).replyState === 'spoken');
+  await until(f.bus, () => readInbox(f.stateDir).get(request.requestId)!.replyState === 'spoken');
   time = 30_000;
   const escalated = await status(); assert.equal(escalated.phase, 'escalated'); assert.equal(escalated.elapsedMs, 16_000); assert.equal(escalated.activeEscalations, 1);
   client.send({ type: 'session.input_transcript.delta', start_ms: 3000, end_ms: 3100, delta: 'Another synthetic request.' });
@@ -1865,7 +2013,7 @@ test('activity and inbox escalation proof come from sent records, not intent or 
   assert.deepEqual(Object.keys(waiting).sort(), ['activeEscalations', 'elapsedMs', 'floorState', 'phase']);
   assert.ok(!JSON.stringify(waiting).includes('Synthetic'));
   time = 14_000 + 14_400_000;
-  entry = (await inbox()).find(row => row.id === request.requestId); assert.equal(entry.escalated, false);
+  entry = (await inbox()).find(row => row.id === request.requestId)!; assert.equal(entry.escalated, false);
   const closed = await fetch(`${f.url}/api/session/live_test1/close`, { method: 'POST', headers: { Origin: f.url } });
   assert.equal(closed.status, 200); assert.equal((await status()).phase, 'closed');
 });
@@ -1888,8 +2036,8 @@ test('server.start and server.heartbeat export non-secret routing config and ses
   assert.equal(startAttrs['voice.max_session_ms'], 3 * 60 * 60 * 1000);
   assert.equal(startAttrs['voice.telemetry_enabled'], true);
   assert.equal(startAttrs['voice.tailnet_tls_enabled'], false);
-  assert.match(startAttrs['service.version'], /^(?:[0-9a-f]{7,12}|\d+\.\d+\.\d+)$/);
-  const idleBeat = spanAttributes(sink.logs.find(r => spanAttributes(r)['event.name'] === 'server.heartbeat'));
+  assert.match(String(startAttrs['service.version']), /^(?:[0-9a-f]{7,12}|\d+\.\d+\.\d+)$/);
+  const idleBeat = spanAttributes(sink.logs.find(r => spanAttributes(r)['event.name'] === 'server.heartbeat')!);
   assert.equal(idleBeat['voice.session_active'], false);
   assert.equal(idleBeat['queue.depth'], 0);
   assert.equal(idleBeat['voice.delivery_target'], 'secretary');
@@ -1992,8 +2140,8 @@ test('server.crash records inbox_corrupt and re-entry-guarded uncaught_exception
   const sink2 = await mockTelemetry(t);
   const mainDir = mkdtempSync(path.join(os.tmpdir(), 'voice-main-crash-'));
   t.after(() => rmSync(mainDir, { recursive: true, force: true }));
-  const mainLogs = [];
-  const exitCodes = [];
+  const mainLogs: M4bLogRow[] = [];
+  const exitCodes: (number | undefined)[] = [];
   const exitBus = new EventEmitter();
   const prevExitCode = process.exitCode;
   t.after(() => { process.exitCode = prevExitCode; });
@@ -2013,21 +2161,21 @@ test('server.crash records inbox_corrupt and re-entry-guarded uncaught_exception
     }),
   });
   await once(server, 'listening');
-  const listeningLog = mainLogs.find(e => e.event === 'server.listening');
+  const listeningLog = mainLogs.find(e => e.event === 'server.listening')!;
   assert.equal(listeningLog.telemetryEnabled, true);
   assert.equal(listeningLog.deliveryTarget, 'secretary');
   assert.equal(listeningLog.announcerTarget, 'orch');
 
-  const stderrChunks = [];
-  t.mock.method(process.stderr, 'write', chunk => { stderrChunks.push(String(chunk)); return true; });
-  const onUncaught = process.listeners('uncaughtException').at(-1);
-  const onUnhandled = process.listeners('unhandledRejection').at(-1);
+  const stderrChunks: string[] = [];
+  t.mock.method(process.stderr, 'write', (chunk: unknown) => { stderrChunks.push(String(chunk)); return true; });
+  const onUncaught = process.listeners('uncaughtException').at(-1) as ((err: unknown) => void) | undefined;
+  const onUnhandled = process.listeners('unhandledRejection').at(-1) as ((reason: unknown) => void) | undefined;
   assert.equal(typeof onUncaught, 'function');
   assert.equal(typeof onUnhandled, 'function');
   const uncaughtErr = new Error('synthetic uncaught boom');
   const unhandledErr = new Error('synthetic unhandled rejection');
-  onUncaught(uncaughtErr);
-  onUnhandled(unhandledErr);
+  onUncaught!(uncaughtErr);
+  onUnhandled!(unhandledErr);
   await until(exitBus, () => exitCodes.length > 0);
   await until(sink2.bus, () => sink2.logs.some(r => spanAttributes(r)['event.name'] === 'server.crash'));
   assert.deepEqual(exitCodes, [1]);
@@ -2054,12 +2202,12 @@ test('server.crash flushes both log and counter within the 2 s deadline even whe
   });
   const dir = mkdtempSync(path.join(os.tmpdir(), 'voice-hung-crash-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const exitCodes = [];
+  const exitCodes: (number | undefined)[] = [];
   let crashLogAtExit = false;
   let crashMetricAtExit = false;
   const exitBus = new EventEmitter();
-  const stderrChunks = [];
-  t.mock.method(process.stderr, 'write', chunk => { stderrChunks.push(String(chunk)); return true; });
+  const stderrChunks: string[] = [];
+  t.mock.method(process.stderr, 'write', (chunk: unknown) => { stderrChunks.push(String(chunk)); return true; });
   const prevExitCode = process.exitCode;
   t.after(() => { process.exitCode = prevExitCode; });
   const crashCloseTimeoutMs = 150;
@@ -2087,7 +2235,7 @@ test('server.crash flushes both log and counter within the 2 s deadline even whe
     }),
   });
   await once(server, 'listening');
-  const origin = `http://127.0.0.1:${server.address().port}`;
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   const created = await fetch(`${origin}/api/session`, {
     method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json' },
     body: JSON.stringify({ sdp: offer }),
@@ -2095,9 +2243,9 @@ test('server.crash flushes both log and counter within the 2 s deadline even whe
   assert.equal(created.status, 201);
   await created.arrayBuffer();
 
-  const onUncaught = process.listeners('uncaughtException').at(-1);
+  const onUncaught = process.listeners('uncaughtException').at(-1) as ((err: unknown) => void) | undefined;
   const started = performance.now();
-  onUncaught(new Error('hung-call crash'));
+  onUncaught!(new Error('hung-call crash'));
   await until(exitBus, () => exitCodes.length > 0);
   const elapsedMs = performance.now() - started;
   assert.deepEqual(exitCodes, [1]);
@@ -2154,7 +2302,7 @@ test('session lifecycle exports voice.session.create, session.{open,heartbeat,cl
   const usageRow = logRows.find(a => a['event.name'] === 'session.usage');
   assert.ok(usageRow);
   assert.equal(usageRow.usage_seconds, 60);
-  assert.ok(usageRow.cost_usd > 0);
+  assert.ok(Number(usageRow.cost_usd) > 0);
   assert.equal(usageRow.error_class, 'session_limit');
 
   const prunedRow = logRows.find(a => a['event.name'] === 'session.pruned');
@@ -2172,7 +2320,7 @@ test('orch.hook_state dedupes transitions, orch_session_changed emits request.lo
   const f = await fixture(t, { telemetry: sink.telemetry });
   assert.equal((await f.create()).status, 201);
   const req1 = await f.delegate();
-  const postState = hookEvent => fetch(`${f.url}/internal/hook/state`, {
+  const postState = (hookEvent: string) => fetch(`${f.url}/internal/hook/state`, {
     method: 'POST', headers: { Authorization: `Bearer ${hookToken}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ ...orchIdentity, hookEvent }),
   });
@@ -2250,7 +2398,7 @@ test('voice.session.create span preserves sideband_ws_error when sideband setup 
     }
     close() { this.readyState = 3; }
   }
-  const f = await fixture(t, { telemetry: sink.telemetry, WebSocketImpl: FailingSideband });
+  const f = await fixture(t, { telemetry: sink.telemetry, WebSocketImpl: FailingSideband as unknown as SidebandSocketConstructor });
   assert.equal((await f.create()).status, 502);
   await sink.flush();
   const createSpan = sink.spans.find(s => s.name === 'voice.session.create');
@@ -2285,11 +2433,11 @@ test('orch.delivery span joins voice.request trace, and settings/canvas OTLP exp
   })).status, 200);
   await sink.flush();
 
-  const deliverySpan = sink.spans.find(s => s.name === 'orch.delivery');
+  const deliverySpan = sink.spans.find(s => s.name === 'orch.delivery')!;
   assert.ok(deliverySpan);
-  const reqId = spanAttributes(deliverySpan)['voice.request_id'];
-  const entry = readInbox(f.stateDir).get(reqId);
-  const ctx = parseTraceparent(entry.traceparent);
+  const reqId = String(spanAttributes(deliverySpan)['voice.request_id']);
+  const entry = readInbox(f.stateDir).get(reqId)!;
+  const ctx = parseTraceparent(entry.traceparent)!;
   assert.equal(deliverySpan.traceId, ctx.traceId);
   assert.equal(deliverySpan.parentSpanId, ctx.spanId);
   const decodedLogs = sink.logs.map(spanAttributes);
@@ -2323,8 +2471,8 @@ test('escalation e2e emits hook join, bounded voice.escalation.orch and voice.es
   });
   assert.equal((await f.create()).status, 201);
   const req = await f.delegate();
-  const entry = readInbox(f.stateDir).get(req.requestId);
-  const rootCtx = parseTraceparent(entry.traceparent);
+  const entry = readInbox(f.stateDir).get(req.requestId)!;
+  const rootCtx = parseTraceparent(entry.traceparent)!;
   assert.equal((await fetch(`${f.url}/internal/hook/ack`, {
     method: 'POST', headers: { Authorization: `Bearer ${hookToken}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ ...orchIdentity, id: req.requestId, hookEvent: 'UserPromptSubmit' }),
@@ -2358,7 +2506,7 @@ test('escalation e2e emits hook join, bounded voice.escalation.orch and voice.es
   const client = f.upstream.clients[0];
   await until(f.bus, () => client.received.some(ev => ev.event_id === `ans_${req.requestId}`));
   client.send({ type: 'session.output_transcript.delta', event_id: 'out-rcpt-e2e', start_ms: 2100, end_ms: 2300, delta: 'Sent to orch.' });
-  await until(f.bus, () => readInbox(f.stateDir).get(req.requestId).replyState === 'spoken');
+  await until(f.bus, () => readInbox(f.stateDir).get(req.requestId)!.replyState === 'spoken');
 
   clock += 10_000;
   const handbackAtMs = clock;
@@ -2377,10 +2525,10 @@ test('escalation e2e emits hook join, bounded voice.escalation.orch and voice.es
   await until(f.bus, () => client.received.some(ev => typeof ev.event_id === 'string' && ev.event_id.startsWith('ans_update_')));
   clock += 1000;
   client.send({ type: 'session.output_transcript.delta', event_id: 'out-upd-e2e', start_ms: 15_000, end_ms: 15_500, delta: 'All integration tests passed.' });
-  await until(f.bus, () => readInbox(f.stateDir).get(req.requestId).updates?.[0]?.replyState === 'spoken');
+  await until(f.bus, () => readInbox(f.stateDir).get(req.requestId)!.updates?.[0]?.replyState === 'spoken');
   await sink.flush();
 
-  const orchSpan = sink.spans.find(s => s.name === 'voice.escalation.orch');
+  const orchSpan = sink.spans.find(s => s.name === 'voice.escalation.orch')!;
   assert.ok(orchSpan);
   assert.equal(orchSpan.traceId, rootCtx.traceId);
   assert.equal(orchSpan.parentSpanId, rootCtx.spanId);
@@ -2388,22 +2536,22 @@ test('escalation e2e emits hook join, bounded voice.escalation.orch and voice.es
   assert.equal(BigInt(orchSpan.endTimeUnixNano), BigInt(handbackAtMs) * 1_000_000n);
   assert.equal(spanAttributes(orchSpan).orch_work_ms, 10_500);
 
-  const escSpan = sink.spans.find(s => s.name === 'voice.escalation');
-  const updSpan = sink.spans.find(s => s.name === 'voice.reply.update');
+  const escSpan = sink.spans.find(s => s.name === 'voice.escalation')!;
+  const updSpan = sink.spans.find(s => s.name === 'voice.reply.update')!;
   assert.ok(escSpan && updSpan);
   assert.equal(escSpan.traceId, rootCtx.traceId);
   assert.equal(BigInt(escSpan.startTimeUnixNano), BigInt(entry.createdAtMs) * 1_000_000n);
   assert.equal(updSpan.parentSpanId, escSpan.spanId);
 
   const decoded = sink.logs.map(spanAttributes);
-  const policyLog = decoded.find(a => a['event.name'] === 'secretary.message_policy');
+  const policyLog = decoded.find(a => a['event.name'] === 'secretary.message_policy')!;
   assert.equal(policyLog['voice.request_id'], req.requestId);
   assert.equal(policyLog.escalation_dispatch_ms, 1500);
-  const recordedLog = decoded.find(a => a['event.name'] === 'secretary.message_recorded');
+  const recordedLog = decoded.find(a => a['event.name'] === 'secretary.message_recorded')!;
   assert.equal(recordedLog['voice.request_id'], req.requestId);
   assert.equal(recordedLog.escalation_dispatch_ms, 1500);
 
-  const completed = decoded.find(a => a['event.name'] === 'escalation.completed');
+  const completed = decoded.find(a => a['event.name'] === 'escalation.completed')!;
   assert.ok(completed);
   assert.equal(completed['voice.request_id'], req.requestId);
   assert.equal(completed.escalation_dispatch_ms, 1500);
@@ -2431,12 +2579,13 @@ test('escalation e2e emits hook join, bounded voice.escalation.orch and voice.es
 test('real createTelemetry OTLP export keeps reply_outbox_{enqueued,requeued,dropped} metrics strictly low-cardinality', async t => {
   const sink = await mockTelemetry(t);
   let clock = 1000;
+  let timerSeq = 0;
   const bridge = new VoiceBridge({
     sessionId: 'sess-card',
     sendSideband: () => {},
-    sendToOrch: async () => ({ delivered: true }),
+    sendToOrchestrator: async () => ({ status: 'sent' }),
     now: () => clock,
-    setTimer: () => ({}),
+    setTimer: () => ++timerSeq,
     clearTimer: () => {},
     telemetry: sink.telemetry,
   });
@@ -2473,7 +2622,7 @@ test('POST /api/client-event enforces auth, closed 33-enum validation, 60/min ra
   let clock = 1_700_000_000_000;
   const sink = await mockTelemetry(t);
   const f = await fixture(t, { telemetry: sink.telemetry, now: () => clock });
-  const postEvent = (body, headers = {}) => fetch(`${f.url}/api/client-event`, {
+  const postEvent = (body: Record<string, unknown>, headers: Record<string, string> = {}) => fetch(`${f.url}/api/client-event`, {
     method: 'POST',
     headers: { Origin: f.url, 'Content-Type': 'application/json', ...headers },
     body: JSON.stringify(body),
@@ -2524,14 +2673,14 @@ test('POST /api/client-event enforces auth, closed 33-enum validation, 60/min ra
 });
 
 test('client server owns alert polling, routes notices directly, reads the live switch and closes on shutdown', async t => {
-  let pollerOptions, starts = 0, closes = 0;
+  let pollerOptions!: AlertPollerOptions, starts = 0, closes = 0;
   const f = await fixture(t, { alertPollerFactory: options => {
     pollerOptions = options;
     return { start: () => { starts++; }, close: async () => { closes++; } };
   } });
   assert.equal(starts, 1); assert.equal(pollerOptions.stateDir, f.stateDir);
-  assert.equal(pollerOptions.enabled(), true);
-  const notice = { key: 'alert-fixture', text: 'A synthetic alert fired.', priority: 'normal' };
+  assert.equal(pollerOptions.enabled!(), true);
+  const notice = { key: 'alert-fixture', text: 'A synthetic alert fired.', priority: 'normal' as const };
   assert.equal(pollerOptions.routeNotice(notice).status, 409);
   await f.create();
   assert.equal(pollerOptions.routeNotice(notice).status, 200);
@@ -2539,7 +2688,7 @@ test('client server owns alert polling, routes notices directly, reads the live 
   assert.equal(f.fetchCalls.length, 1);
   const response = await fetch(`${f.url}/api/settings`, { method: 'POST', headers: { Origin: f.url, 'Content-Type': 'application/json' },
     body: JSON.stringify({ alertNoticesEnabled: false }) });
-  assert.equal(response.status, 200); assert.equal(pollerOptions.enabled(), false);
+  assert.equal(response.status, 200); assert.equal(pollerOptions.enabled!(), false);
   await f.server.shutdown(); assert.equal(closes, 1);
 });
 
@@ -2549,8 +2698,8 @@ test('responses-mode server does not create an alert poller', async t => {
 });
 
 test('alert orch delivery uses the configured terminal and hc safety failures remain retryable', async t => {
-  let pollerOptions, state = 'working', sendFails = false;
-  const commands = [];
+  let pollerOptions!: AlertPollerOptions, state = 'working', sendFails = false;
+  const commands: { bin: string; args: readonly string[] }[] = [];
   const f = await fixture(t, { env: { VOICE_ORCH_TERMINAL: 'secretary', VOICE_BLOCKED_TERMINAL: 'controller', VOICE_HC_BIN: 'fake-hc' },
     hcExecFileImpl: (bin, args, _options, callback) => {
       commands.push({ bin, args });
@@ -2560,16 +2709,16 @@ test('alert orch delivery uses the configured terminal and hc safety failures re
     },
     alertPollerFactory: options => { pollerOptions = options; return { start() {}, async close() {} }; },
   });
-  const notice = { key: 'alert-test', text: 'Console alert voice_telemetry_export_gap fired. Check local OpenObserve Alert History.' };
+  const notice = { key: 'alert-test', text: 'Console alert voice_telemetry_export_gap fired. Check local OpenObserve Alert History.' } as Parameters<NonNullable<AlertPollerOptions['routeOrch']>>[0];
   const options = { signal: new AbortController().signal };
   for (const blocked of ['working', 'blocked']) {
-    state = blocked; assert.equal((await pollerOptions.routeOrch(notice, options)).status, 503);
+    state = blocked; assert.equal((await pollerOptions.routeOrch!(notice, options)).status, 503);
   }
   assert.equal(commands.filter(command => command.args[0] === 'send').length, 0);
   state = 'idle'; sendFails = true;
-  assert.equal((await pollerOptions.routeOrch(notice, options)).status, 503);
-  sendFails = false; assert.equal((await pollerOptions.routeOrch(notice, options)).status, 200);
+  assert.equal((await pollerOptions.routeOrch!(notice, options)).status, 503);
+  sendFails = false; assert.equal((await pollerOptions.routeOrch!(notice, options)).status, 200);
   assert.ok(commands.every(command => command.bin === 'fake-hc' && command.args[1] === 'controller'));
-  assert.deepEqual(commands.at(-1).args, ['send', 'controller', '--if', 'idle', '--json', `[voice-alert] ${notice.text}`]);
+  assert.deepEqual(commands.at(-1)!.args, ['send', 'controller', '--if', 'idle', '--json', `[voice-alert] ${notice.text}`]);
   assert.equal(f.fetchCalls.length, 0);
 });

@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const desktop = path.join(root, 'desktop');
-const VOICE_CANVAS_SUITES = ['voice/test/canvas.test.ts', 'voice/test/canvas.test.mjs'];
+const VOICE_CANVAS_SUITES = ['voice/test/canvas.test.ts'];
 
 function run(command: string, args: string[], options: SpawnSyncOptions = {}) {
   console.log(`$ ${[command, ...args].join(' ')}`);
@@ -25,7 +25,7 @@ const steps: Record<string, () => void> = {
   },
   'test-canvas'() {
     if (VOICE_CANVAS_SUITES.some(suite => existsSync(path.join(root, suite)))) return run('make', ['test-canvas']);
-    console.log(`SKIP ${VOICE_CANVAS_SUITES[1]}: file absent; running desktop canvas suite only.`);
+    console.log(`SKIP ${VOICE_CANVAS_SUITES[0]}: file absent; running desktop canvas suite only.`);
     run('make', ['build-desktop']);
     run(process.execPath, ['--test', 'test/canvas.test.ts']);
   },

@@ -27,9 +27,9 @@ The runner derives the list from code, not from the manifest:
 
 | Component | Source | How |
 |---|---|---|
-| `voice.http` | `voice/src/server.mjs`, `voice/src/canvas.ts` | Method maps, hook allowlist, single/multiple method guards (including GET/POST settings), expanded session regex, and delegated canvas operation/read routes |
+| `voice.http` | `voice/src/server.ts`, `voice/src/canvas.ts` | Method maps, hook allowlist, single/multiple method guards (including GET/POST settings), expanded session regex, and delegated canvas operation/read routes |
 | `voice.delivery` | `voice/src/bridge.ts` | String literals in `record(...)` first arguments: dispatch, sent, busy, blocked, delivery_failed, hook_accepted/rejected, timeout, withdrawn, follow-up and transcript events |
-| `voice.session` | `voice/src/server.mjs` | `record(...)` literals, including both ternary branches, and `event:` properties |
+| `voice.session` | `voice/src/server.ts` | `record(...)` literals, including both ternary branches, and `event:` properties |
 | `voice.alerts` | `voice/src/blocked-alerts.ts` | `event:` properties |
 | `voice.hook` | `voice/hooks/stop-voice-reply.ts`, `voice/hooks/inject-voice-inbox.ts` | Exported hook entry points |
 | `voice.inbox.state` | `voice/src/inbox.ts` | Create-state literal and transition destinations |

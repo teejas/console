@@ -16,6 +16,7 @@ test('all legacy entrypoints remain one-line shims and can be imported without r
     ...hooks.map(name => `voice/hooks/${name}`),
     ...bins.map(name => `voice/bin/${name}`),
     ...scripts.map(name => `voice/scripts/${name}`),
+    'voice/src/server',
   ];
   for (const stem of entrypoints) {
     assert.equal(readFileSync(`${stem}.mjs`, 'utf8'), `import './${path.basename(stem)}.ts';\n`);
@@ -109,4 +110,19 @@ test('hook and canvas clients use the shared decimal-only PORT validation before
       stderr: { write: text => { stderr += text; } }, stdout: { write: () => assert.fail('invalid PORT produced output') } }), 1);
     assert.match(stderr, /PORT/);
   }
+});
+
+test('legacy and TypeScript voice server entrypoints preserve CLI startup failure behavior', t => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'voice-compat-server-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const keyPath = path.join(dir, 'fake-key');
+  writeFileSync(keyPath, 'obviously-fake-compat-key', { mode: 0o644 });
+  const env = { ...process.env, OPENAI_KEY_FILE: keyPath, HOST: '127.0.0.1', PORT: '0' };
+  const results = ['mjs', 'ts'].map(extension => spawnSync(process.execPath, [`src/server.${extension}`], {
+    cwd: path.resolve('voice'), env, encoding: 'utf8',
+  }));
+  assert.equal(results[0].status, 1);
+  assert.match(results[0].stderr, /mode 0644/);
+  assert.deepEqual(results.map(result => ({ status: result.status, stdout: result.stdout, stderr: result.stderr })),
+    Array(2).fill({ status: 1, stdout: results[0].stdout, stderr: results[0].stderr }));
 });
