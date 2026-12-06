@@ -68,4 +68,4 @@ test-phase2:
 test-orch:
 	$(NODE) --test 'orch-telemetry/test/*.test.{mjs,ts}'
 check-orch-codex:
-	$(NODE) orch-telemetry/scripts/check-codex-strings.mjs
+	$(NODE) orch-telemetry/scripts/check-codex-strings.ts

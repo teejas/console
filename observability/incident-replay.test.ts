@@ -1,3 +1,14 @@
+import type { TestContext } from 'node:test';
+import type { SQLInputValue } from 'node:sqlite';
+import type { TimerHandle } from '../voice/src/blocked-alerts.ts';
+interface AlertDefinition { name: string; enabled: boolean; query_condition: { sql: string } }
+type Scalar = string | number | boolean | undefined;
+type SqlRow = Record<string, SQLInputValue | boolean | undefined>;
+interface ReplayLog extends Record<string, Scalar> { _timestamp: number; body: string; trace_id: string; span_id: string }
+interface ReplaySpan { name: string; traceId: string; spanId: string; parentSpanId: string; startTimeUnixNano: bigint; endTimeUnixNano: bigint; attributes: Record<string, Scalar> }
+interface MetricPoint { attributes?: { key: string }[] }
+interface ReplayMetric { name: string; sum?: { dataPoints: MetricPoint[] }; gauge?: { dataPoints: MetricPoint[] } }
+interface VoiceRequest { requestId: string; [key: string]: unknown }
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import os from 'node:os';
@@ -17,11 +28,11 @@ import { readInbox } from '../voice/src/inbox.mjs';
 import { gateSecretarySendMessage, recordSecretarySendMessage } from '../voice/hooks/gate-secretary-send-message.mjs';
 import { recordHandback } from '../voice/hooks/record-escalation-handback.mjs';
 import { createTelemetryClient } from '../desktop/src/telemetry-client.mjs';
-import { createWatcherTelemetry } from '../orch-telemetry/src/telemetry.mjs';
-import { WatcherLifecycle } from '../orch-telemetry/src/lifecycle.mjs';
+import { createWatcherTelemetry } from '../orch-telemetry/src/telemetry.ts';
+import { WatcherLifecycle } from '../orch-telemetry/src/lifecycle.ts';
 
 const obsDir = path.dirname(fileURLToPath(import.meta.url));
-const alertsDef = JSON.parse(readFileSync(path.join(obsDir, 'definitions/alerts.json'), 'utf8'));
+const alertsDef = JSON.parse(readFileSync(path.join(obsDir, 'definitions/alerts.json'), 'utf8')) as AlertDefinition[];
 const alertByName = new Map(alertsDef.map(alert => [alert.name, alert]));
 const fakeApiKey = 'obviously-fake-openai-key-not-a-credential';
 const fakeHookToken = 'obviously-fake-replay-hook-token';
@@ -33,36 +44,37 @@ const TABLE_COLUMNS = [
   ...COLLECTOR_ALLOWED_KEYS.map(key => key.replace(/\./g, '_')),
 ];
 
-function decodeValue(value) {
+function decodeValue(value: unknown): Scalar {
+  const record = value as Record<string, Scalar>;
   if (!value || typeof value !== 'object') return undefined;
-  if ('stringValue' in value) return value.stringValue;
-  if ('boolValue' in value) return value.boolValue;
+  if ('stringValue' in value) return record.stringValue;
+  if ('boolValue' in value) return record.boolValue;
   if ('intValue' in value) return Number(value.intValue);
   if ('doubleValue' in value) return Number(value.doubleValue);
   return undefined;
 }
 
-function flattenAttributes(list) {
-  const out = {};
+function flattenAttributes(list: { key: string; value: unknown }[] | undefined) {
+  const out: Record<string, Scalar> = {};
   for (const item of list ?? []) {
     out[item.key.replace(/\./g, '_')] = decodeValue(item.value);
   }
   return out;
 }
 
-function serverPort(srv) {
+function serverPort(srv: http.Server) {
   const addr = srv.address();
   assert.ok(addr && typeof addr === 'object');
   return addr.port;
 }
 
-async function startOtlpReceiver(t) {
-  const logs = [];
-  const spans = [];
-  const metrics = [];
-  const rawPayloads = [];
+async function startOtlpReceiver(t: TestContext) {
+  const logs: ReplayLog[] = [];
+  const spans: ReplaySpan[] = [];
+  const metrics: ReplayMetric[] = [];
+  const rawPayloads: string[] = [];
   const server = http.createServer((req, res) => {
-    const chunks = [];
+    const chunks: Buffer[] = [];
     req.on('data', chunk => chunks.push(chunk));
     req.on('end', () => {
       const raw = Buffer.concat(chunks).toString('utf8');
@@ -79,7 +91,7 @@ async function startOtlpReceiver(t) {
                 ...resAttrs,
                 ...attrs,
                 _timestamp: Math.floor(Number(BigInt(tsNano) / 1000n)),
-                body: decodeValue(lr.body) ?? '',
+                body: (decodeValue(lr.body) ?? '') as string,
                 trace_id: lr.traceId ?? '',
                 span_id: lr.spanId ?? '',
               });
@@ -121,14 +133,14 @@ async function startOtlpReceiver(t) {
   return { endpoint: `http://127.0.0.1:${port}`, logs, spans, metrics, rawPayloads };
 }
 
-function runAlertSql(alertName, rows, nowUs = Date.now() * 1000) {
+function runAlertSql(alertName: string, rows: SqlRow[], nowUs = Date.now() * 1000) {
   const alert = alertByName.get(alertName);
   assert.ok(alert, `unknown alert ${alertName}`);
   assert.equal(typeof alert.enabled, 'boolean');
   return runSql(alert.query_condition.sql, rows, nowUs);
 }
 
-function runSql(query, rows, nowUs = Date.now() * 1000) {
+function runSql(query: string, rows: SqlRow[], nowUs = Date.now() * 1000) {
   const db = new DatabaseSync(':memory:');
   try {
     db.function('oo_now_epoch', () => Math.floor(nowUs / 1_000_000));
@@ -155,7 +167,7 @@ function runSql(query, rows, nowUs = Date.now() * 1000) {
   }
 }
 
-function assertPrivacyAndCardinality(receiver, forbiddenSecrets = []) {
+function assertPrivacyAndCardinality(receiver: Awaited<ReturnType<typeof startOtlpReceiver>>, forbiddenSecrets: string[] = []) {
   const joined = receiver.rawPayloads.join('\n');
   for (const secret of forbiddenSecrets) {
     assert.equal(joined.includes(secret), false, `leaked forbidden secret ${secret}`);
@@ -174,16 +186,16 @@ function assertPrivacyAndCardinality(receiver, forbiddenSecrets = []) {
 function makeFakeClock(initial = 0) {
   let time = initial;
   let seq = 0;
-  const timers = new Map();
+  const timers = new Map<number, { fn: () => void; at: number }>();
   return {
     now: () => time,
-    setTimer(fn, ms) {
+    setTimer(fn: () => void, ms: number) {
       const id = ++seq;
       timers.set(id, { fn, at: time + ms });
       return id;
     },
-    clearTimer(id) { timers.delete(id); },
-    advance(ms) {
+    clearTimer(id: TimerHandle | undefined) { timers.delete(id as number); },
+    advance(ms: number) {
       const target = time + ms;
       for (;;) {
         const next = [...timers].filter(([, t]) => t.at <= target).sort((a, b) => a[1].at - b[1].at || a[0] - b[0])[0];
@@ -198,18 +210,18 @@ function makeFakeClock(initial = 0) {
 }
 
 function createFakeSideband() {
-  const sent = [];
-  const listeners = new Map();
+  const sent: unknown[] = [];
+  const listeners = new Map<string, Set<(payload: unknown) => void>>();
   const ws = {
     readyState: 1,
-    addEventListener(type, fn) {
+    addEventListener(type: string, fn: (payload: unknown) => void) {
       const set = listeners.get(type) ?? new Set();
       set.add(fn);
       listeners.set(type, set);
     },
-    send(payload) { sent.push(JSON.parse(payload)); },
+    send(payload: string) { sent.push(JSON.parse(payload)); },
     close() { ws.readyState = 3; },
-    emit(type, payload) {
+    emit(type: string, payload: unknown) {
       for (const fn of listeners.get(type) ?? []) fn(payload);
     },
   };
@@ -222,7 +234,7 @@ function createFakeSideband() {
         return ws;
       }
     },
-    deliver(event) { ws.emit('message', { data: JSON.stringify(event) }); },
+    deliver(event: unknown) { ws.emit('message', { data: JSON.stringify(event) }); },
   };
 }
 
@@ -236,11 +248,11 @@ test('Incident #1: duplicate voice replies (self-answer + verbose receipt + doub
     logScheduleDelayMs: 50,
   });
   t.after(() => telemetry.close());
-  const sentRequests = [];
+  const sentRequests: VoiceRequest[] = [];
   const bridge = new VoiceBridge({
     sessionId: 'live_incident_1',
     sendSideband: () => {},
-    sendToOrchestrator: async req => { sentRequests.push(req); return { status: 'sent' }; },
+    sendToOrchestrator: async (req: VoiceRequest) => { sentRequests.push(req); return { status: 'sent' }; },
     now: clock.now,
     setTimer: clock.setTimer,
     clearTimer: clock.clearTimer,
@@ -642,7 +654,7 @@ test('Incident #6: escalation e2e waterfall shares one trace_id and triggers voi
   t.after(() => telemetry.close());
 
   const sideband = createFakeSideband();
-  const sentToOrch = [];
+  const sentToOrch: VoiceRequest[] = [];
   const bridgeClock = makeFakeClock(0);
   const srv = createAppServer({
     config: loadConfig({
@@ -658,9 +670,9 @@ test('Incident #6: escalation e2e waterfall shares one trace_id and triggers voi
     closeRetryMs: 20,
     bridgeSetTimer: bridgeClock.setTimer,
     bridgeClearTimer: bridgeClock.clearTimer,
-    WebSocketImpl: /** @type {typeof WebSocket} */ (/** @type {unknown} */ (sideband.WebSocketImpl)),
+    WebSocketImpl: sideband.WebSocketImpl as unknown as typeof WebSocket,
     fetchImpl: async () => new Response(JSON.stringify({ session: { id: 'live_inc6' }, transport: { type: 'webrtc', sdp: fakeAnswer } }), { status: 201 }),
-    transport: { send: async req => { sentToOrch.push(req); return { status: 'sent' }; }, close: () => {} },
+    transport: { send: async (req: VoiceRequest) => { sentToOrch.push(req); return { status: 'sent' }; }, close: () => {} },
     readTargetImpl: async () => ({ address: 't-sec', state: 'live', status: { app: 'claude-code', state: 'idle' } }),
     readManagedTerminalsImpl: async () => [],
     log: () => {},
@@ -754,8 +766,8 @@ test('Incident #6: escalation e2e waterfall shares one trace_id and triggers voi
   const escSpan = receiver.spans.find(s => s.name === 'voice.escalation');
   const updSpan = receiver.spans.find(s => s.name === 'voice.reply.update');
   assert.ok(orchSpan && escSpan && updSpan);
-  assert.equal(orchSpan.traceId, rootCtx.traceId);
-  assert.equal(escSpan.traceId, rootCtx.traceId);
+  assert.equal(orchSpan.traceId, rootCtx!.traceId);
+  assert.equal(escSpan.traceId, rootCtx!.traceId);
   assert.equal(updSpan.parentSpanId, escSpan.spanId);
 
   const completed = receiver.logs.find(r => r.event_name === 'escalation.completed' && r.voice_request_id === req.requestId);
@@ -773,9 +785,9 @@ test('Incident #6: escalation e2e waterfall shares one trace_id and triggers voi
 
 test('daily voice spend counts cumulative snapshots once and applies final usage corrections', () => {
   const dashboard = JSON.parse(readFileSync(path.join(obsDir, 'definitions/voice-latency-spend.json'), 'utf8'));
-  const query = dashboard.tabs[0].panels.find(panel => panel.id === 'Panel_console_4').queries[0].query;
+  const query = dashboard.tabs[0].panels.find((panel: { id: string; queries: { query: string }[] }) => panel.id === 'Panel_console_4').queries[0].query;
   const day = 86400000000, base = 20000 * day;
-  const row = (id, at, seconds, idle, event = 'session.heartbeat') => ({ _timestamp: at, service_name: 'console-voice', event_name: event, voice_session_id: id, usage_seconds: seconds, idle_seconds: idle, cost_usd: seconds / 60 * 0.05 });
+  const row = (id: string, at: number, seconds: number, idle: number, event = 'session.heartbeat') => ({ _timestamp: at, service_name: 'console-voice', event_name: event, voice_session_id: id, usage_seconds: seconds, idle_seconds: idle, cost_usd: seconds / 60 * 0.05 });
   const result = runSql(query, [
     row('a', base + 1, 30, 20), row('a', base + 2, 25, 15, 'session.usage'),
     row('b', base + 3, 40, 10), row('b', base + day + 1, 50, 15), row('b', base + day + 2, 60, 20, 'session.usage'),

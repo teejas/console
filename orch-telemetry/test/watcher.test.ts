@@ -1,32 +1,36 @@
+import type { WatcherOptions } from '../src/hc-watcher.ts';
+import type { Alert, TodoitSink, VoiceNotice, TerminalRow, WatcherTelemetry } from '../src/types.ts';
+import type { TestContext } from 'node:test';
+import type { AddressInfo } from 'node:net';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, readFileSync, rmSync, statSync, utimesSync, existsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { TaskStore, readPrivateJson } from '../src/task-store.mjs';
-import { HcWatcher } from '../src/hc-watcher.mjs';
-import { AlertRouter } from '../src/alert-router.mjs';
-import { STARTUP_WINDOW_MAX_MS, harnessOf, startupDialog, screenHash } from '../src/screen.mjs';
-import { checkPinnedStrings } from '../scripts/check-codex-strings.mjs';
+import { TaskStore, readPrivateJson } from '../src/task-store.ts';
+import { HcWatcher } from '../src/hc-watcher.ts';
+import { AlertRouter } from '../src/alert-router.ts';
+import { STARTUP_WINDOW_MAX_MS, harnessOf, startupDialog, screenHash } from '../src/screen.ts';
+import { checkPinnedStrings } from '../scripts/check-codex-strings.ts';
 
 const capture = readFileSync(new URL('./fixtures/codex-0.173-trust.txt', import.meta.url), 'utf8');
-function fixture(t, options = {}) {
+function fixture(t: TestContext, options: Partial<WatcherOptions> = {}) {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'orch-watcher-test-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
   let clock = 1_700_000_000_000;
   const now = () => clock, store = new TaskStore(dir, { now });
-  const calls = { add: [], update: [], complete: [], osc: [], voice: [], telemetry: [], reads: [] };
-  const todoit = { open: async alert => { calls.add.push(structuredClone(alert)); return { id: `row${calls.add.length}`, owned: true }; },
+  const calls: { add: Alert[]; update: [string, string][]; complete: string[]; osc: string[]; voice: VoiceNotice[]; telemetry: [string, unknown?, unknown?][]; reads: string[] } = { add: [], update: [], complete: [], osc: [], voice: [], telemetry: [], reads: [] };
+  const todoit: TodoitSink = { open: async alert => { calls.add.push(structuredClone(alert)); return { id: `row${calls.add.length}`, owned: true }; },
     find: async () => null, update: async (...args) => { calls.update.push(args); }, complete: async id => { calls.complete.push(id); } };
   const router = new AlertRouter({ dir, todoit, osc: value => calls.osc.push(value), notify: async notice => calls.voice.push(notice) });
-  let screens = new Map();
-  const watcherOptions = { store, router, now, readScreen: async address => { calls.reads.push(address); return screens.get(address) ?? 'static'; },
+  let screens = new Map<string, string>();
+  const watcherOptions: WatcherOptions = { store, router, now, readScreen: async address => { calls.reads.push(address); return screens.get(address) ?? 'static'; },
     telemetry: { log: (...args) => calls.telemetry.push(args), count: (...args) => calls.telemetry.push(args) }, ...options };
   let watcher = new HcWatcher(watcherOptions);
-  const row = (address = 't1', state = null, role = 'implementation', harness = 'codex') => ({ address, name: address,
+  const row = (address = 't1', state: string | null = null, role = 'implementation', harness = 'codex'): TerminalRow & { name: string; turn: number; labels: Record<string, string> } => ({ address, name: address,
     state: 'live', turn: 0, labels: { role }, status: state === null ? null : { app: harness, state }, foreground: { argv: [harness] }, argv: [harness] });
-  let rows = [];
-  const snapshot = (...values) => { rows = structuredClone(values); watcher.snapshot(rows); watcher.observeLiveness(); };
-  const advance = async (ms, { connected = true } = {}) => {
+  let rows: TerminalRow[] = [];
+  const snapshot = (...values: TerminalRow[]) => { rows = structuredClone(values); watcher.snapshot(rows); watcher.observeLiveness(); };
+  const advance = async (ms: number, { connected = true } = {}) => {
     for (let elapsed = 0; elapsed < ms; elapsed += Math.min(20_000, ms - elapsed)) {
       clock += Math.min(20_000, ms - elapsed);
       if (connected) watcher.observeLiveness();
@@ -34,8 +38,8 @@ function fixture(t, options = {}) {
     }
   };
   const register = (terminal = 't1', harness = 'codex') => store.create({ terminal, harness, role: 'implementation', reportPath: path.join(dir, `${terminal.replaceAll('/', '_')}.md`) });
-  const report = id => {
-    const task = store.get(id); writeFileSync(task.reportPath, 'Report complete'); utimesSync(task.reportPath, new Date(clock), new Date(clock));
+  const report = (id: string) => {
+    const task = store.get(id)!; writeFileSync(task.reportPath, 'Report complete'); utimesSync(task.reportPath, new Date(clock), new Date(clock));
   };
   return { dir, store, calls, row, snapshot, advance, register, report, screens, now, todoit, router,
     get watcher() { return watcher; }, restart() { watcher = new HcWatcher(watcherOptions); watcher.snapshot(rows); watcher.observeLiveness(); } };
@@ -48,7 +52,7 @@ for (const withTask of [true, false]) test(`static null startup alerts by 140 se
   await f.watcher.tick(); await f.advance(140_000);
   assert.equal(f.calls.add.length, 1); assert.equal(f.calls.add[0].kind, 'worker_blocked');
   assert.equal(f.calls.voice[0].text, 't1 has not started after launch');
-  assert.ok(f.calls.telemetry.some(call => call[0] === 'orch.state.seconds' && call[2]['orch.state'] === 'unknown' && call[2]['worker.harness'] === 'codex'));
+  assert.ok(f.calls.telemetry.some(call => call[0] === 'orch.state.seconds' && (call[2] as Record<string, unknown>)['orch.state'] === 'unknown' && (call[2] as Record<string, unknown>)['worker.harness'] === 'codex'));
   worker.status = { app: 'codex', state: 'working' }; f.screens.set('t1', 'new output'); f.snapshot(worker);
   await f.advance(20_000); assert.equal(f.calls.complete.length, 1);
 });
@@ -146,7 +150,7 @@ test('negative fixtures: idle opencode, shell, orchestrator, servers, secretary,
   for (const row of rows) f.screens.set(row.address, capture);
   f.snapshot(...rows); await f.watcher.tick(); await f.advance(3_600_000);
   assert.equal(f.calls.add.length, 0); assert.equal(f.calls.reads.length, 0);
-  assert.ok(f.calls.telemetry.some(call => call[2]?.['worker.harness'] === 'opencode' && call[2]?.['orch.state'] === 'unknown'));
+  assert.ok(f.calls.telemetry.some(call => (call[2] as Record<string, unknown> | undefined)?.['worker.harness'] === 'opencode' && (call[2] as Record<string, unknown> | undefined)?.['orch.state'] === 'unknown'));
 });
 
 test('opencode quoting trust strings never matches startup; unreported active task stalls at 15min', async t => {
@@ -181,7 +185,7 @@ test('quiet shell active task stalls at 10min; idle/done/finished never stall', 
 
 test('working to blocked permission gets one row at 3min, no voice and no stall at 20min', async t => {
   const f = fixture(t); f.register('t1', 'claude'); const worker = f.row('t1', 'working', 'implementation', 'claude');
-  f.snapshot(worker); await f.watcher.tick(); worker.status.state = 'blocked'; f.snapshot(worker);
+  f.snapshot(worker); await f.watcher.tick(); worker.status!.state = 'blocked'; f.snapshot(worker);
   f.screens.set('t1', 'Do you want to proceed?\n❯ 1. Yes'); await f.watcher.tick(); await f.advance(180_000);
   assert.equal(f.calls.add.length, 1); await f.advance(1_020_000);
   assert.equal(f.calls.add.length, 1); assert.equal(f.calls.voice.length, 0);
@@ -197,13 +201,13 @@ test('five-hour two-worker flapping-dialog replay keeps frozen incident through 
   f.report(b.id); await f.watcher.tick(); assert.equal(f.calls.add.length, 1);
   assert.equal(f.calls.voice.length, 0);
   for (let i = 0; i < 4; i++) {
-    orch.status.state = 'working'; orch.turn++; f.snapshot(orch, f.row('t1', 'done'), f.row('t2', 'done'));
+    orch.status!.state = 'working'; orch.turn++; f.snapshot(orch, f.row('t1', 'done'), f.row('t2', 'done'));
     await f.advance(1_800_000);
-    orch.status.state = 'blocked'; f.snapshot(orch, f.row('t1', 'done'), f.row('t2', 'done')); await f.advance(1_800_000);
+    orch.status!.state = 'blocked'; f.snapshot(orch, f.row('t1', 'done'), f.row('t2', 'done')); await f.advance(1_800_000);
   }
   f.watcher.ack(a.id, 'hook_read'); await f.watcher.tick();
   assert.equal(f.calls.complete.length, 0); assert.equal(f.calls.add.length, 1);
-  assert.equal(f.watcher.saved.activeOrchBlockedIncident.key, frozen);
+  assert.equal(f.watcher.saved.activeOrchBlockedIncident!.key, frozen);
   f.restart(); await f.advance(3_600_000);
   assert.equal(f.calls.add.length, 1); assert.equal(f.calls.complete.length, 0);
   f.watcher.ack(b.id, 'explicit_or_followup'); await f.watcher.tick();
@@ -216,19 +220,19 @@ test('clean delivery, nonblocked turn fallback and cosmetic rewrite do not re-ar
   const f = fixture(t), task = f.register(), worker = f.row('t1', 'done'), orch = f.row('t9', 'idle', 'orchestrator', 'claude'); orch.name = 'orch';
   f.snapshot(worker, orch); f.report(task.id); await f.watcher.tick(); f.watcher.ack(task.id, 'hc_send_delivered');
   await f.advance(1000); f.report(task.id); await f.watcher.tick(); await f.advance(300_000);
-  assert.equal(f.calls.add.length, 0); assert.equal(f.store.get(task.id).pendingSinceMs, null);
-  worker.status.state = 'working'; worker.turn++; f.snapshot(worker, orch); await f.advance(1000);
-  f.report(task.id); worker.status.state = 'done'; f.snapshot(worker, orch); await f.watcher.tick(); await f.advance(300_000);
+  assert.equal(f.calls.add.length, 0); assert.equal(f.store.get(task.id)!.pendingSinceMs, null);
+  worker.status!.state = 'working'; worker.turn++; f.snapshot(worker, orch); await f.advance(1000);
+  f.report(task.id); worker.status!.state = 'done'; f.snapshot(worker, orch); await f.watcher.tick(); await f.advance(300_000);
   assert.equal(f.calls.add.length, 1); orch.turn++; f.snapshot(worker, orch); await f.watcher.tick();
-  assert.equal(f.store.get(task.id).ackSource, 'orch_turn_advanced'); assert.equal(f.calls.complete.length, 1);
+  assert.equal(f.store.get(task.id)!.ackSource, 'orch_turn_advanced'); assert.equal(f.calls.complete.length, 1);
   f.watcher.ack(task.id, 'terminal_closed', true); await f.advance(1000); f.report(task.id); await f.advance(300_000);
   assert.equal(f.calls.add.length, 1);
 });
 
 test('heartbeat stops on hung hc stream even while watcher ticks', async t => {
   const f = fixture(t); f.snapshot(f.row()); await f.watcher.tick();
-  const file = path.join(f.dir, 'watcher-heartbeat.json'), first = readPrivateJson(file).updated_at_ms;
-  await f.advance(240_000, { connected: false }); assert.equal(readPrivateJson(file).updated_at_ms, first);
+  const file = path.join(f.dir, 'watcher-heartbeat.json'), first = readPrivateJson<{ updated_at_ms: number }>(file)!.updated_at_ms;
+  await f.advance(240_000, { connected: false }); assert.equal(readPrivateJson<{ updated_at_ms: number }>(file)!.updated_at_ms, first);
   assert.equal(statSync(file).mode & 0o777, 0o600);
 });
 
@@ -275,7 +279,7 @@ test('a matched startup prompt clears on screen advance even if the harness rema
 test('closed task hashes cannot produce a stall during a later unassigned working turn', async t => {
   const f = fixture(t), task = f.register(); f.snapshot(f.row('t1', 'working')); await f.watcher.tick();
   f.store.update(task.id, task => { task.closed = true; }); await f.advance(1_000_000);
-  assert.equal(f.calls.add.length, 0); assert.equal(f.watcher.workers.get('t1').hash, null);
+  assert.equal(f.calls.add.length, 0); assert.equal(f.watcher.workers.get('t1')!.hash, null);
 });
 
 test('unspooled pending reports raise the local flag so gated Read hooks can still acknowledge them', async t => {

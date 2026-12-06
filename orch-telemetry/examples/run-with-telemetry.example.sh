@@ -5,7 +5,7 @@ if [ "$#" -eq 0 ]; then
   exit 2
 fi
 orch_node=${ORCH_NODE_BIN:-node}
-orch_emitter=${ORCH_HOOK_EMITTER:-/path/to/console/orch-telemetry/src/hook-emit.mjs}
+orch_emitter=${ORCH_HOOK_EMITTER:-/path/to/console/orch-telemetry/src/hook-emit.ts}
 ORCH_PROCESS_INSTANCE_ID=$("$orch_node" -e 'process.stdout.write(require("node:crypto").randomUUID())' 2>/dev/null || true)
 export ORCH_PROCESS_INSTANCE_ID
 printf '%s\n' '{"hook_event_name":"ProcessStart"}' | "$orch_node" "$orch_emitter" >/dev/null 2>&1 || true

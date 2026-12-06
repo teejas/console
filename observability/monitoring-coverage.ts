@@ -1,11 +1,11 @@
 import net from 'node:net';
-import { ENABLED_ALERT_NAMES } from './alert-policy.mjs';
+import { ENABLED_ALERT_NAMES } from './alert-policy.ts';
 import type { AddressInfo } from 'node:net';
 import type { SafeAttributes } from './telemetry-core.ts';
 import { createJsonlLogger } from '../voice/src/log.ts';
-import { ORCH_SIGNALS } from '../orch-telemetry/src/telemetry.mjs';
+import { ORCH_SIGNALS } from '../orch-telemetry/src/telemetry.ts';
 import { COLLECTOR_ALLOWED_KEYS } from './safe-attributes.ts';
-import { orchLifecycleScenario, orchFaultScenario, watcherStaleScenario } from './orch-scenarios.mjs';
+import { orchLifecycleScenario, orchFaultScenario, watcherStaleScenario } from './orch-scenarios.ts';
 import { chmodSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { InboxDelivery } from '../voice/src/inbox-delivery.ts';
@@ -183,7 +183,7 @@ export function collectLiveProducerEvents(manifest: Manifest, sources: Record<st
     resolveVoiceFile('voice/src/blocked-alerts', sources),
     resolveVoiceFile('voice/src/telemetry', sources),
     'observability/telemetry-core.ts',
-    'orch-telemetry/src/lifecycle.mjs',
+    'orch-telemetry/src/lifecycle.ts',
   ];
   for (const file of producerFiles) {
     const text = src(file);

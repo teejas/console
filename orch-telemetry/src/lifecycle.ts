@@ -1,27 +1,40 @@
+import type { TelemetryLogContext } from '../../observability/telemetry-core.ts';
+import type { TaskStore } from './task-store.ts';
+import type { HcWatcher } from './hc-watcher.ts';
+import type { TerminalRow, Task, TaskTelemetry, WatcherTelemetry, LifecycleState, LifecycleActor, LifecycleEntry, TelemetryEffect } from './types.ts';
 import path from 'node:path';
-import { readPrivateJson } from './task-store.mjs';
+import { readPrivateJson } from './task-store.ts';
 import { writePrivateJson } from '../../voice/src/private-state.ts';
-import { MANAGED_ROLES, harnessOf, stateOf, quietStates } from './screen.mjs';
-import { taskParent } from './telemetry.mjs';
-import { opaqueId, terminalId } from './classifier.mjs';
-import { sanitizeHookRecord } from './hook-record.mjs';
-import { spoolKind } from './canvas-spool.mjs';
+import { MANAGED_ROLES, harnessOf, stateOf, quietStates } from './screen.ts';
+import { taskParent } from './telemetry.ts';
+import { opaqueId, terminalId } from './classifier.ts';
+import { sanitizeHookRecord } from './hook-record.ts';
+import { spoolKind } from './canvas-spool.ts';
 
-const elapsed = (start, end) => Math.max(0, end - start);
-const overlap = (a, b, c, d) => Math.max(0, Math.min(b, d) - Math.max(a, c));
-const dialogKind = value => ['permission', 'question', 'auth', 'trust_prompt', 'confirm_prompt', 'unknown'].includes(value) ? value : 'unknown';
+const elapsed = (start: number, end: number) => Math.max(0, end - start);
+const overlap = (a: number, b: number, c: number, d: number) => Math.max(0, Math.min(b, d) - Math.max(a, c));
+const dialogKind = (value: string) => ['permission', 'question', 'auth', 'trust_prompt', 'confirm_prompt', 'unknown'].includes(value) ? value : 'unknown';
 const heartbeatMs = 60_000;
 
+export type LifecycleWatcher = Pick<HcWatcher, 'rows' | 'workers' | 'connected' | 'orch' | 'saved'> & { taskFor: (row: TerminalRow) => Task | null | undefined };
 export class WatcherLifecycle {
-  /** @param {any} options */
-  constructor({ store, telemetry, now = Date.now }) {
+  declare store: Pick<TaskStore, 'dir'> & Partial<Pick<TaskStore, 'update' | 'list'>>;
+  declare telemetry: WatcherTelemetry;
+  declare now: () => number;
+  declare file: string;
+  declare state: LifecycleState;
+  declare lastFlushMs: number;
+  declare lastSpoolMs: number;
+  declare lastSaved: string | undefined;
+  declare effects: TelemetryEffect[];
+  constructor({ store, telemetry, now = Date.now }: { store: Pick<TaskStore, 'dir'> & Partial<Pick<TaskStore, 'update' | 'list'>>; telemetry: WatcherTelemetry; now?: () => number }) {
     this.store = store; this.telemetry = telemetry; this.now = now;
     this.file = path.join(store.dir, 'telemetry-state.json');
     try { this.state = readPrivateJson(this.file, { actors: [], processes: [], sessions: [], compacts: [], agents: [], endedAgents: [] }); }
     catch { this.state = { actors: [], processes: [], sessions: [], compacts: [], agents: [], endedAgents: [] }; }
-    if (!this.state || typeof this.state !== 'object' || Array.isArray(this.state)) this.state = {};
-    for (const key of ['actors', 'processes', 'sessions', 'compacts', 'agents', 'endedAgents']) {
-      this.state[key] = Array.isArray(this.state[key]) ? this.state[key].filter(value => value && typeof value === 'object' && !Array.isArray(value)).slice(-256) : [];
+    if (!this.state || typeof this.state !== 'object' || Array.isArray(this.state)) this.state = {} as LifecycleState;
+    for (const key of ['actors', 'processes', 'sessions', 'compacts', 'agents', 'endedAgents'] as const) {
+      (this.state[key] as object[]) = Array.isArray(this.state[key]) ? this.state[key].filter(value => value && typeof value === 'object' && !Array.isArray(value)).slice(-256) : [];
     }
     if (!opaqueId(this.state.currentSession)) delete this.state.currentSession;
     this.state.actors = this.state.actors.filter(actor => terminalId(actor.address)
@@ -30,21 +43,21 @@ export class WatcherLifecycle {
       && [...MANAGED_ROLES, 'orchestrator'].includes(actor.role));
     for (const actor of this.state.actors) {
       actor.lastAtMs = now();
-      if (actor.dialog && (!Number.isFinite(actor.dialog.startMs) || actor.dialog.startMs < 0 || !Number.isFinite(actor.dialog.lastHeartbeatMs))) actor.dialog = null;
-      if (actor.dialog) actor.dialog.kind = dialogKind(actor.dialog.kind);
+      if (actor.dialog && (!Number.isFinite(actor.dialog!.startMs) || actor.dialog!.startMs < 0 || !Number.isFinite(actor.dialog.lastHeartbeatMs))) actor.dialog = null;
+      if (actor.dialog) actor.dialog!.kind = dialogKind(actor.dialog!.kind);
     }
     this.lastFlushMs = now(); this.lastSpoolMs = -Infinity; this.effects = [];
   }
-  effect(type, name, attrs = {}, extra = {}) { if (this.effects.length < 1024) this.effects.push({ type, name, attrs, ...extra }); }
-  log(name, attrs = {}, context = {}) { this.effect('log', name, attrs, { context }); }
-  span(name, startMs, endMs, attrs, parent) { this.effect('span', name, attrs, { startMs, endMs, parent }); }
+  effect(type: string, name: string, attrs: Record<string, unknown> = {}, extra: Partial<TelemetryEffect> = {}) { if (this.effects.length < 1024) this.effects.push({ type, name, attrs, ...extra }); }
+  log(name: string, attrs: Record<string, unknown> = {}, context: TelemetryLogContext = {}) { this.effect('log', name, attrs, { context }); }
+  span(name: string, startMs: number, endMs: number, attrs: Record<string, unknown>, parent?: string) { this.effect('span', name, attrs, { startMs, endMs, parent }); }
   flushEffects() {
     const effects = this.effects.splice(0);
     for (const effect of effects) {
       try {
         if (effect.type === 'log') this.telemetry.log(effect.name, effect.attrs, effect.context);
-        else if (effect.type === 'counter') this.telemetry.count(effect.name, effect.value, effect.attrs);
-        else this.telemetry.span?.(effect.name, effect.startMs, effect.endMs, effect.attrs, effect.parent);
+        else if (effect.type === 'counter') this.telemetry.count(effect.name, effect.value!, effect.attrs);
+        else this.telemetry.span?.(effect.name, effect.startMs!, effect.endMs!, effect.attrs, effect.parent);
       } catch {}
     }
   }
@@ -53,27 +66,27 @@ export class WatcherLifecycle {
     if (value !== this.lastSaved) { writePrivateJson(this.file, this.state); this.lastSaved = value; }
     this.flushEffects();
   }
-  base(task, row = null) {
+  base(task: Task, row: TerminalRow | null = null): Record<string, unknown> {
     return { 'task.id': task.id, ...(task.parentTaskId ? { 'parent_task.id': task.parentTaskId } : {}),
       'task.role': task.role, 'worker.harness': harnessOf(row ?? {}, task), 'hc.terminal': task.terminal,
       'branch.hash': task.branchHash, 'worker.review_round': task.reviewRound ?? 0,
       ...(this.state.currentSession ? { 'orch.session_id': this.state.currentSession } : {}) };
   }
-  actorAttrs(actor) {
+  actorAttrs(actor: LifecycleActor) {
     return { 'hc.terminal': actor.address, 'worker.harness': actor.harness, 'console.role': actor.role,
       ...(this.state.currentSession ? { 'orch.session_id': this.state.currentSession } : {}) };
   }
-  account(actor, endMs) {
+  account(actor: LifecycleActor, endMs: number) {
     const seconds = elapsed(actor.lastAtMs, endMs) / 1000;
     if (seconds) this.effect('counter', 'orch.state.seconds', { 'orch.state': actor.state, 'worker.harness': actor.harness,
       'console.role': actor.role }, { value: seconds });
     actor.lastAtMs = endMs;
   }
-  observeActors(watcher, { periodic = false } = {}) {
-    const now = this.now(), orch = watcher.orch(), next = [];
+  observeActors(watcher: Omit<LifecycleWatcher, 'saved'>, { periodic = false } = {}) {
+    const now = this.now(), orch = watcher.orch(), next: LifecycleActor[] = [];
     for (const row of watcher.rows.values()) {
-      if (row.state !== 'live' || (!MANAGED_ROLES.includes(row.labels?.role) && row !== orch)) continue;
-      const role = row === orch ? 'orchestrator' : row.labels.role, harness = harnessOf(row, watcher.taskFor(row));
+      if (row.state !== 'live' || (!MANAGED_ROLES.includes(row.labels?.role!) && row !== orch)) continue;
+      const role = row === orch ? 'orchestrator' : row.labels!.role!, harness = harnessOf(row, watcher.taskFor(row));
       let actor = this.state.actors.find(value => value.address === row.address);
       if (!actor) actor = { address: row.address, role, harness, state: stateOf(row), lastAtMs: now, dialog: null };
       const state = stateOf(row);
@@ -84,12 +97,12 @@ export class WatcherLifecycle {
       const block = watcher.workers.get(row.address)?.block;
       const blocked = row.status?.state === 'blocked' || Boolean(block);
       if (blocked && !actor.dialog) {
-        actor.dialog = { startMs: block?.since ?? now, kind: dialogKind(block?.kind ?? row.status?.kind ?? row.status?.blocked_kind), lastHeartbeatMs: now, parent: taskParent(watcher.taskFor(row) ?? {}) };
-        this.log('orch.dialog.open', { ...this.actorAttrs(actor), 'orch.dialog_kind': actor.dialog.kind });
+        actor.dialog = { startMs: block?.since ?? now, kind: dialogKind((block?.kind ?? row.status?.kind ?? row.status?.blocked_kind)!), lastHeartbeatMs: now, parent: taskParent(watcher.taskFor(row) ?? {}) };
+        this.log('orch.dialog.open', { ...this.actorAttrs(actor), 'orch.dialog_kind': actor.dialog!.kind });
       } else if (!blocked && actor.dialog) this.closeDialog(actor, now);
       if (actor.dialog && now - actor.dialog.lastHeartbeatMs >= heartbeatMs) {
-        this.log('orch.dialog.heartbeat', { ...this.actorAttrs(actor), 'orch.dialog_kind': actor.dialog.kind,
-          duration_ms: elapsed(actor.dialog.startMs, now) }); actor.dialog.lastHeartbeatMs = now;
+        this.log('orch.dialog.heartbeat', { ...this.actorAttrs(actor), 'orch.dialog_kind': actor.dialog!.kind,
+          duration_ms: elapsed(actor.dialog!.startMs, now) }); actor.dialog.lastHeartbeatMs = now;
       }
       next.push(actor);
     }
@@ -109,27 +122,27 @@ export class WatcherLifecycle {
     if (periodic && now - this.lastFlushMs >= heartbeatMs) this.lastFlushMs = now;
     this.save();
   }
-  closeDialog(actor, now) {
-    this.span('orch.dialog', actor.dialog.startMs, now, { ...this.actorAttrs(actor), 'orch.dialog_kind': actor.dialog.kind }, actor.dialog.parent);
-    this.log('orch.dialog.closed', { ...this.actorAttrs(actor), 'orch.dialog_kind': actor.dialog.kind,
-      duration_ms: elapsed(actor.dialog.startMs, now) }); actor.dialog = null;
+  closeDialog(actor: LifecycleActor, now: number) {
+    this.span('orch.dialog', actor.dialog!.startMs, now, { ...this.actorAttrs(actor), 'orch.dialog_kind': actor.dialog!.kind }, actor.dialog!.parent);
+    this.log('orch.dialog.closed', { ...this.actorAttrs(actor), 'orch.dialog_kind': actor.dialog!.kind,
+      duration_ms: elapsed(actor.dialog!.startMs, now) }); actor.dialog = null;
   }
-  syncTask(watcher, id, { beforeAck = null, failureCount = 0 } = {}) {
+  syncTask(watcher: LifecycleWatcher, id: string, { beforeAck = null, failureCount = 0 }: { beforeAck?: Task | null; failureCount?: number } = {}) {
     const now = this.now(), effects = this.effects.length;
     try {
-      this.store.update(id, task => {
+      this.store.update!(id, task => {
         const row = watcher.rows.get(task.terminal), actor = this.state.actors.find(value => value.address === task.terminal);
         const attrs = this.base(task, row), parent = taskParent(task), context = { traceparent: parent };
-        const life = task.telemetry ??= { workMs: 0, blockedMs: 0, handoffMs: 0, lastWorkToken: null, work: null, block: null, handoff: null, finished: false };
+        const life: TaskTelemetry = task.telemetry ??= { workMs: 0, blockedMs: 0, handoffMs: 0, lastWorkToken: null, work: null, block: null, handoff: null, finished: false };
         if (life.finished) return;
         if (!life.orchSession && this.state.currentSession) life.orchSession = this.state.currentSession;
         if (life.orchSession) attrs['orch.session_id'] = life.orchSession;
         const end = task.closed ? Math.min(now, task.closedAtMs ?? now) : now;
         const token = task.lastWorkObservedAtMs;
-        const currentRound = task.ackedAtMs == null || token > task.ackedAtMs;
-        const pendingAt = task.pendingSinceMs ?? beforeAck?.pendingSinceMs;
-        const reportEvidenceAt = task.reportMtimeMs >= task.dispatchStartedAtMs
-          && task.reportMtimeMs > (task.ackedReportMtimeMs ?? -Infinity) ? Math.min(end, task.reportMtimeMs) : null;
+        const currentRound = task.ackedAtMs! == null || token! > task.ackedAtMs!;
+        const pendingAt = task.pendingSinceMs! ?? beforeAck?.pendingSinceMs;
+        const reportEvidenceAt = task.reportMtimeMs! >= task.dispatchStartedAtMs
+          && task.reportMtimeMs! > (task.ackedReportMtimeMs! ?? -Infinity) ? Math.min(end, task.reportMtimeMs!) : null;
         const markHandoffEvidence = () => {
           if (life.handoff && (pendingAt != null || (reportEvidenceAt != null && reportEvidenceAt >= life.handoff.startMs))) {
             life.handoff.reason = 'report_pending';
@@ -151,11 +164,11 @@ export class WatcherLifecycle {
         if (!life.block && observedBlock && !task.closed) {
           life.block = { startMs: Math.max(task.dispatchStartedAtMs, observedBlock.startMs), kind: observedBlock.kind, lastHeartbeatMs: now };
         }
-        const reportAt = task.reportMtimeMs >= Math.max(task.dispatchStartedAtMs, life.work?.startMs ?? task.lastWorkStartMs ?? task.dispatchStartedAtMs) ? Math.min(end, task.reportMtimeMs) : null;
-        const acked = task.ackedAtMs != null && task.ackedAtMs >= (life.work?.startMs ?? task.lastWorkStartMs ?? task.dispatchStartedAtMs);
-        if (life.work && (task.closed || quietStates.has(row?.status?.state) || row?.status?.state === 'error' || reportAt != null || acked)) {
+        const reportAt = task.reportMtimeMs! >= Math.max(task.dispatchStartedAtMs, life.work?.startMs ?? task.lastWorkStartMs ?? task.dispatchStartedAtMs) ? Math.min(end, task.reportMtimeMs!) : null;
+        const acked = task.ackedAtMs! != null && task.ackedAtMs! >= (life.work?.startMs ?? task.lastWorkStartMs ?? task.dispatchStartedAtMs);
+        if (life.work && (task.closed || quietStates.has(row?.status?.state!) || row?.status?.state === 'error' || reportAt != null || acked)) {
           const workEnd = Math.max(life.work.startMs, reportAt ?? (task.closed ? end
-            : task.pendingSinceMs >= life.work.startMs ? task.pendingSinceMs : acked ? task.ackedAtMs : now));
+            : task.pendingSinceMs! >= life.work.startMs ? task.pendingSinceMs! : acked ? task.ackedAtMs! : now));
           const active = Math.max(0, elapsed(life.work.startMs, workEnd) - life.work.blockedMs
             - (life.block ? overlap(life.work.startMs, workEnd, life.block.startMs, workEnd) : 0));
           life.workMs += active;
@@ -164,14 +177,14 @@ export class WatcherLifecycle {
           if (!life.handoff) life.handoff = { startMs: workEnd, reason: 'work_end', lastHeartbeatMs: now, failures: failureCount };
           life.work = null;
         }
-        const unackedReportAt = reportAt != null && task.reportMtimeMs > (task.ackedReportMtimeMs ?? -Infinity) ? reportAt : null;
+        const unackedReportAt = reportAt != null && task.reportMtimeMs! > (task.ackedReportMtimeMs! ?? -Infinity) ? reportAt : null;
         const handoffAt = pendingAt ?? unackedReportAt;
         if (!life.handoff && handoffAt != null) life.handoff = { startMs: handoffAt, reason: 'report_pending', lastHeartbeatMs: now, failures: failureCount };
         markHandoffEvidence();
         if (life.handoff) {
           life.handoff.failures = Math.max(life.handoff.failures, failureCount);
-          if (task.closed || (task.ackedAtMs != null && task.ackedAtMs >= life.handoff.startMs)) {
-            const handoffEnd = Math.max(life.handoff.startMs, task.ackedAtMs ?? end);
+          if (task.closed || (task.ackedAtMs! != null && task.ackedAtMs! >= life.handoff.startMs)) {
+            const handoffEnd = Math.max(life.handoff.startMs, task.ackedAtMs! ?? end);
             life.handoffMs += elapsed(life.handoff.startMs, handoffEnd);
             this.span('task.handoff', life.handoff.startMs, handoffEnd, { ...attrs, 'failure.count': life.handoff.failures,
               'task.ack_source': task.ackSource ?? 'terminal_closed' }, parent); life.handoff = null;
@@ -193,7 +206,7 @@ export class WatcherLifecycle {
       this.flushEffects();
     } catch (error) { this.effects.splice(effects); throw error; }
   }
-  accountAgent(agent, now) {
+  accountAgent(agent: LifecycleEntry, now: number) {
     const seconds = elapsed(agent.lastAtMs ?? agent.startMs, now) / 1000;
     if (seconds) this.effect('counter', 'orch.state.seconds', { 'orch.state': 'working', 'worker.harness': 'subagent', 'console.role': 'subagent' }, { value: seconds });
     agent.lastAtMs = now;
@@ -203,25 +216,25 @@ export class WatcherLifecycle {
     for (const agent of this.state.agents) this.accountAgent(agent, this.now());
     this.save();
   }
-  syncTasks(watcher) {
+  syncTasks(watcher: LifecycleWatcher) {
     for (const agent of this.state.agents) if (this.now() - (agent.lastAtMs ?? agent.startMs) >= heartbeatMs) this.accountAgent(agent, this.now());
-    for (const task of this.store.list()) {
+    for (const task of this.store.list!()) {
       if (task.telemetry?.finished) continue;
       const spool = watcher.saved.spool.find(item => spoolKind(item) === 'worker_report' && item.taskId === task.id);
       this.syncTask(watcher, task.id, { failureCount: spool ? (spool.attempts ?? 0) + 1 : 0 });
     }
   }
-  spool(watcher, force = false) {
+  spool(watcher: LifecycleWatcher, force = false) {
     if (!force && this.now() - this.lastSpoolMs < heartbeatMs) return;
     const items = watcher.saved.spool.filter(item => spoolKind(item) === 'worker_report');
     this.log('hc.spool', { 'queue.depth': items.length, 'spool.oldest_age_s': items.length ? elapsed(Math.min(...items.map(item => item.createdAtMs)), this.now()) / 1000 : 0 });
     this.lastSpoolMs = this.now(); this.flushEffects();
   }
-  hook(input) {
+  hook(input: unknown) {
     const record = sanitizeHookRecord(input);
     if (!record) throw new Error('invalid_telemetry_hook');
     const { event, attributes: attrs, traceparent } = record, context = { traceparent }, now = this.now();
-    const session = attrs['orch.session_id'], agent = attrs['worker.session_id'];
+    const session = attrs['orch.session_id'] as string | undefined, agent = attrs['worker.session_id'] as string | undefined;
     if (event === 'PermissionDenied') this.log('orch.permission_denied', attrs, context);
     if (event === 'PostToolUseFailure') this.log(record.sendTarget ? 'hc.send_refused' : 'orch.tool_failure', attrs, context);
     if (event === 'PreCompact') {
@@ -268,7 +281,7 @@ export class WatcherLifecycle {
       if (this.state.currentSession === session) delete this.state.currentSession;
     }
     if (event === 'ProcessStart' && record.processId) {
-      if (!this.state.processes.some(value => value.id === record.processId)) this.state.processes.push({ id: record.processId, startMs: now, terminal: attrs['hc.terminal'], observedClaude: false });
+      if (!this.state.processes.some(value => value.id === record.processId)) this.state.processes.push({ id: record.processId, startMs: now, terminal: attrs['hc.terminal'] as string | undefined, observedClaude: false });
       this.log('orch.process.start', attrs, context);
     }
     if (event === 'ProcessExit' && record.processId) {
@@ -276,7 +289,7 @@ export class WatcherLifecycle {
       this.log('orch.process.exit', { ...attrs, duration_ms: elapsed(prior?.startMs ?? now, now) }, context);
       this.state.processes = this.state.processes.filter(value => value !== prior);
     }
-    for (const key of ['processes', 'sessions', 'compacts', 'agents', 'endedAgents']) this.state[key] = this.state[key].slice(-256);
+    for (const key of ['processes', 'sessions', 'compacts', 'agents', 'endedAgents'] as const) (this.state[key] as object[]) = this.state[key].slice(-256);
     this.save();
   }
 }

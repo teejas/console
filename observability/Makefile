@@ -2,7 +2,7 @@ OTELCOL ?= otelcol-contrib
 .PHONY: validate install-dryrun monitoring-coverage
 validate:
 	@python3 -c 'import json,pathlib; [json.loads(p.read_text()) for p in pathlib.Path(".").glob("definitions/*.json")]; print("JSON definitions parse")'
-	@node --test validate_policy.ts collector-fixture.test.ts incident-replay.test.mjs
+	@node --test validate_policy.ts collector-fixture.test.ts incident-replay.test.ts
 	@if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then \
 	  set -eu; \
 	  docker_config="$${DOCKER_CONFIG:-$$HOME/.docker}"; \

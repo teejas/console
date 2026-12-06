@@ -74,7 +74,7 @@ function typescriptDiagnostics(configPaths) {
 if (!existsSync('voice/node_modules/@opentelemetry/api/package.json') || !existsSync('voice/node_modules/zod/package.json')) {
   throw new Error('Missing voice dependencies: run npm --prefix voice ci --ignore-scripts');
 }
-const diagnostics = typescriptDiagnostics(['voice/jsconfig.json', 'observability/jsconfig.json']);
+const diagnostics = typescriptDiagnostics(['voice/jsconfig.json']);
 const interpreter = path.join(root, '.venv/bin/python');
 if (!existsSync(interpreter)) throw new Error('Create the pinned .venv and run make setup before typecheck');
 const environment = spawnSync(interpreter, ['-c',

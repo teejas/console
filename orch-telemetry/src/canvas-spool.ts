@@ -1,3 +1,4 @@
+import type { CanvasInput, CanvasSpoolItem, SpoolItem, CanvasSeen, WatcherState, CanvasStatusEvent, WorkerSpoolItem } from './types.ts';
 import { createHash } from 'node:crypto';
 import { CANVAS_ACTION_ID_RE, validateCanvasAction } from '../../voice/src/canvas-actions.mjs';
 import { CANVAS_ID_RE } from '../../voice/src/canvas.mjs';
@@ -9,36 +10,39 @@ export const MAX_CANVAS_PENDING = 20;
 export const MAX_CANVAS_SEEN = 2000;
 export const CANVAS_SEEN_STATUSES = new Set(['queued', 'delivered', 'superseded', 'expired']);
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
-export const spoolKind = item => item.kind === undefined ? 'worker_report' : item.kind;
+export const spoolKind = (item: { kind?: unknown }) => item.kind === undefined ? 'worker_report' : item.kind;
 
-export function canvasMessageDigest(canvasId, message) {
+export function canvasMessageDigest(canvasId: string, message: string) {
   return createHash('sha256').update(`${canvasId}\n${message}`, 'utf8').digest('hex');
 }
 
 export class SpoolError extends Error {
-  constructor(status, code, retryAfterSec = undefined) {
+  declare status: number;
+  declare retryAfterSec: number | undefined;
+  constructor(status: number, code: string, retryAfterSec: number | undefined = undefined) {
     super(code); this.status = status; this.retryAfterSec = retryAfterSec;
   }
 }
 
-export function validCallbackUrl(value) {
+export function validCallbackUrl(value: unknown): value is string {
   if (typeof value !== 'string') return false;
   const match = /^http:\/\/127\.0\.0\.1:([0-9]{1,5})\/internal\/canvas\/action-status$/.exec(value);
   if (!match || Number(match[1]) < 1 || Number(match[1]) > 65535) return false;
   try { return new URL(value).hostname === '127.0.0.1'; } catch { return false; }
 }
 
-export const validCallbackPort = port => Number.isInteger(port) && port >= 1 && port <= 65535;
-export function pinnedCallbackUrl(value, port) {
+export const validCallbackPort = (port: unknown): port is number => Number.isInteger(port) && (port as number) >= 1 && (port as number) <= 65535;
+export function pinnedCallbackUrl(value: unknown, port: unknown) {
   return validCallbackPort(port) && validCallbackUrl(value) && Number(new URL(value).port || 80) === port;
 }
 
-function validIds(actionId, canvasId) {
+function validIds(actionId: unknown, canvasId: unknown) {
   return typeof actionId === 'string' && CANVAS_ACTION_ID_RE.test(actionId)
     && typeof canvasId === 'string' && CANVAS_ID_RE.test(canvasId);
 }
 
-export function validCanvasClaim(item) {
+export function validCanvasClaim(value: unknown) {
+  const item = value as Partial<CanvasInput> | null;
   try {
     if (item?.kind !== 'canvas_action' || !validIds(item.actionId, item.canvasId)
         || item.source !== 'console-canvas' || typeof item.message !== 'string'
@@ -53,7 +57,8 @@ export function validCanvasClaim(item) {
   } catch { return false; }
 }
 
-export function validateCanvasSpoolItem(body) {
+export function validateCanvasSpoolItem(value: unknown): CanvasInput {
+  const body = value as CanvasInput | null;
   const allowed = ['kind', 'actionId', 'canvasId', 'source', 'target', 'dedupeKey', 'message', 'ttlMs', 'statusCallbackUrl'];
   if (!body || typeof body !== 'object' || Array.isArray(body)
       || Object.keys(body).some(key => !allowed.includes(key)) || !validCanvasClaim(body)
@@ -68,21 +73,22 @@ export function validateCanvasSpoolItem(body) {
   return { ...body, ttlMs };
 }
 
-export function normalizeSpoolState(saved, { now = Date.now(), log = (_event) => {} } = {}) {
+export function normalizeSpoolState(value: unknown, { now = Date.now(), log = (_event: string) => {} } = {}): WatcherState {
+  const saved = value as WatcherState | null;
   if (!saved || !Array.isArray(saved.spool)) throw new Error('invalid_spool_state');
-  const next = structuredClone(saved), canvas = [], workers = new Set();
-  const diagnostic = event => { try { log(event); } catch {} };
+  const next = structuredClone(saved) as WatcherState, canvas: CanvasSpoolItem[] = [], workers = new Set<SpoolItem>();
+  const diagnostic = (event: string) => { try { log(event); } catch {} };
   for (const item of next.spool) {
     if (!item || typeof item !== 'object' || Array.isArray(item)) throw new Error('invalid_spool_state');
-    if (item.kind === 'canvas_action' || (typeof item.actionId === 'string' && CANVAS_ACTION_ID_RE.test(item.actionId))) canvas.push(item);
+    if (item.kind === 'canvas_action' || (typeof item.actionId === 'string' && CANVAS_ACTION_ID_RE.test((item as { actionId?: string }).actionId!))) canvas.push(item as CanvasSpoolItem);
     else if (spoolKind(item) === 'worker_report') workers.add(item);
     else throw new Error('invalid_spool_state');
   }
   let replayInvalid = next.canvasReplayStateInvalid === true;
   if (next.canvasSeenIds === undefined && canvas.length === 0 && !replayInvalid) next.canvasSeenIds = [];
   let indexValid = Array.isArray(next.canvasSeenIds) && next.canvasSeenIds.length <= MAX_CANVAS_SEEN;
-  const seen = new Map();
-  const seenEntries = new Map();
+  const seen = new Map<string, number>();
+  const seenEntries = new Map<string, CanvasSeen>();
   if (indexValid) for (const entry of next.canvasSeenIds) {
     if (!entry || typeof entry.actionId !== 'string' || !CANVAS_ACTION_ID_RE.test(entry.actionId)
         || !Number.isSafeInteger(entry.expiresAtMs) || entry.expiresAtMs < 1 || seen.has(entry.actionId)
@@ -96,7 +102,7 @@ export function normalizeSpoolState(saved, { now = Date.now(), log = (_event) =>
     seenEntries.set(entry.actionId, entry);
   }
   replayInvalid ||= !indexValid;
-  const ids = new Set(), keys = new Set(), retained = [];
+  const ids = new Set(), keys = new Set(), retained: CanvasSpoolItem[] = [];
   let dropped = false;
   for (const item of canvas) {
     if (Number.isSafeInteger(item.expiresAtMs) && item.expiresAtMs <= now) continue;
@@ -119,8 +125,8 @@ export function normalizeSpoolState(saved, { now = Date.now(), log = (_event) =>
     } catch { dropped = true; }
   }
   const retainedSet = new Set(retained);
-  next.spool = next.spool.filter(item => workers.has(item) || retainedSet.has(item))
-    .map(item => workers.has(item) ? { ...item, kind: 'worker_report' } : item);
+  next.spool = next.spool.filter(item => workers.has(item) || retainedSet.has(item as CanvasSpoolItem))
+    .map(item => workers.has(item) ? { ...item, kind: 'worker_report' } as WorkerSpoolItem : item);
   if (replayInvalid) {
     next.canvasReplayStateInvalid = true;
     diagnostic('canvas.replay_state_invalid');
@@ -146,9 +152,9 @@ export function normalizeSpoolState(saved, { now = Date.now(), log = (_event) =>
   return next;
 }
 
-export function pruneCanvasState(draft, now) {
-  const expired = draft.spool.filter(item => spoolKind(item) === 'canvas_action' && item.expiresAtMs <= now);
-  draft.spool = draft.spool.filter(item => spoolKind(item) !== 'canvas_action' || item.expiresAtMs > now);
+export function pruneCanvasState(draft: WatcherState, now: number): CanvasStatusEvent[] {
+  const expired = draft.spool.filter((item): item is CanvasSpoolItem => spoolKind(item) === 'canvas_action' && item.expiresAtMs! <= now);
+  draft.spool = draft.spool.filter(item => spoolKind(item) !== 'canvas_action' || item.expiresAtMs! > now);
   if (!draft.canvasReplayStateInvalid) {
     draft.canvasSeenIds = draft.canvasSeenIds.filter(entry => entry.expiresAtMs > now);
     const retainedExpired = Array.isArray(draft.canvasExpiredIds)

@@ -1,6 +1,6 @@
 import { inspect, promisify } from 'node:util';
 import { WatcherLiveness } from './orch-watch.mjs';
-import { todoitSink } from '../../orch-telemetry/src/sinks.mjs';
+import { todoitSink } from '../../orch-telemetry/src/sinks.ts';
 import { wasEscalationSent, escalationTimingDetails, recordEscalationHandback, sentEscalations } from './secretary-escalations.mjs';
 import { randomUUID } from 'node:crypto';
 import { SessionSocketTransport, readTarget, registerSocket, loadSocketRegistration, TESTED_CLAUDE_SOCKET_VERSIONS } from './session-socket-transport.mjs';

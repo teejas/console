@@ -17,7 +17,7 @@ import {
   createWatcherSpoolAdapter,
   validateCanvasAction,
 } from '../src/canvas-actions.mjs';
-import { HcWatcher } from '../../orch-telemetry/src/hc-watcher.mjs';
+import { HcWatcher } from '../../orch-telemetry/src/hc-watcher.ts';
 import {
   buildChessCanvasHtml,
   CHESS_INTERACTIONS_CONFIG,
@@ -25,9 +25,9 @@ import {
   createInitialChessData,
   validateAndApplyChessMove,
 } from '../examples/chess-canvas.mjs';
-import { createWatcherServer } from '../../orch-telemetry/src/http-server.mjs';
-import { TaskStore } from '../../orch-telemetry/src/task-store.mjs';
-import { validateCanvasSpoolItem } from '../../orch-telemetry/src/canvas-spool.mjs';
+import { createWatcherServer } from '../../orch-telemetry/src/http-server.ts';
+import { TaskStore } from '../../orch-telemetry/src/task-store.ts';
+import { validateCanvasSpoolItem } from '../../orch-telemetry/src/canvas-spool.ts';
 import { VoiceInbox } from '../src/inbox.mjs';
 import { InboxDelivery } from '../src/inbox-delivery.ts';
 import { loadConfig } from '../src/config.mjs';

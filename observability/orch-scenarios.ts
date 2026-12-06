@@ -1,19 +1,20 @@
+import type { AddressInfo } from 'node:net';
+import type { HookInput, TerminalRow } from '../orch-telemetry/src/types.ts';
 import { mkdtempSync, writeFileSync, utimesSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { once } from 'node:events';
-import { TaskStore } from '../orch-telemetry/src/task-store.mjs';
-import { HcWatcher } from '../orch-telemetry/src/hc-watcher.mjs';
-import { AlertRouter } from '../orch-telemetry/src/alert-router.mjs';
-import { createWatcherTelemetry, taskParent } from '../orch-telemetry/src/telemetry.mjs';
-import { createWatcherServer } from '../orch-telemetry/src/http-server.mjs';
-import { emitHook } from '../orch-telemetry/src/hook-emit.mjs';
+import { TaskStore } from '../orch-telemetry/src/task-store.ts';
+import { HcWatcher } from '../orch-telemetry/src/hc-watcher.ts';
+import { AlertRouter } from '../orch-telemetry/src/alert-router.ts';
+import { createWatcherTelemetry, taskParent } from '../orch-telemetry/src/telemetry.ts';
+import { createWatcherServer } from '../orch-telemetry/src/http-server.ts';
+import { emitHook } from '../orch-telemetry/src/hook-emit.ts';
 import { ensureHookToken } from '../voice/src/config.mjs';
 import { createTelemetry as createVoiceTelemetry } from '../voice/src/telemetry.ts';
 import { WatcherLiveness } from '../voice/src/orch-watch.mjs';
 
-/** @param {NodeJS.ProcessEnv} env */
-export async function orchLifecycleScenario(env) {
+export async function orchLifecycleScenario(env: NodeJS.ProcessEnv) {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'orch-otlp-scenario-'));
   const epoch = 1_700_000_000_000; let clock = epoch;
   const now = () => clock, store = new TaskStore(dir, { now }), telemetry = createWatcherTelemetry({ env });
@@ -22,16 +23,16 @@ export async function orchLifecycleScenario(env) {
   const router = new AlertRouter({ dir, telemetry, todoit });
   let screen = 'PRIVATE_SCREEN_INITIAL';
   const watcher = new HcWatcher({ store, router, now, telemetry, readScreen: async () => screen });
-  const worker = { address: 't1', name: 'worker', state: 'live', turn: 0, labels: { role: 'implementation' }, status: { app: 'codex', state: 'working' }, foreground: { argv: ['codex'] } };
+  const worker = { address: 't1', name: 'worker', state: 'live', turn: 0, labels: { role: 'implementation' }, status: { app: 'codex', state: 'working' } as NonNullable<TerminalRow['status']>, foreground: { argv: ['codex'] } };
   const orch = { address: 't9', name: 'orch', state: 'live', turn: 0, labels: { role: 'orchestrator' }, status: { app: 'claude-code', state: 'idle' }, foreground: { argv: ['claude'] } };
   const planner = { address: 't2', state: 'live', turn: 0, labels: { role: 'planning' }, status: null, foreground: { argv: ['opencode'] } };
   const snapshot = () => { watcher.snapshot(structuredClone([worker, orch, planner])); watcher.observeLiveness(); };
-  const step = async ms => { clock = epoch + ms; snapshot(); await watcher.tick(); };
+  const step = async (ms: number) => { clock = epoch + ms; snapshot(); await watcher.tick(); };
   const token = ensureHookToken(dir), server = createWatcherServer({ watcher, token });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
-  const hookEnv = { ...env, ORCH_WATCH_STATE_DIR: dir, ORCH_WATCH_PORT: String(/** @type {any} */ (server.address()).port),
+  const hookEnv = { ...env, ORCH_WATCH_STATE_DIR: dir, ORCH_WATCH_PORT: String((server.address() as AddressInfo).port),
     HC_TERMINAL_ID: 't9', ORCH_PROCESS_INSTANCE_ID: 'process-probe', TRACEPARENT: taskParent(task) };
-  const hook = async (event, ms, extra = {}) => {
+  const hook = async (event: string, ms: number, extra: HookInput = {}) => {
     clock = epoch + ms;
     const ok = await emitHook({ session_id: 'session-probe', hook_event_name: event, ...extra }, { env: hookEnv });
     if (!ok) throw new Error('fixture_hook_delivery_failed');
@@ -63,12 +64,11 @@ export async function orchLifecycleScenario(env) {
     clock = epoch + 270_000; store.update(task.id, value => { value.closed = true; value.outcome = 'shipped'; }); await step(270_000);
     await hook('SessionEnd', 280_000); await hook('ProcessExit', 290_000, { exit_code: 0 });
     watcher.telemetryStep(() => watcher.lifecycle.flushState()); await telemetry.flush();
-    return { cleanup, watcher, store, task, epoch, telemetry, setClock: ms => { clock = epoch + ms; }, worker, orch, snapshot };
+    return { cleanup, watcher, store, task, epoch, telemetry, setClock: (ms: number) => { clock = epoch + ms; }, worker, orch, snapshot };
   } catch (error) { await cleanup(); throw error; }
 }
 
-/** @param {NodeJS.ProcessEnv} env */
-export async function watcherStaleScenario(env) {
+export async function watcherStaleScenario(env: NodeJS.ProcessEnv) {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'watcher-stale-scenario-')), telemetry = createVoiceTelemetry({ env });
   const check = new WatcherLiveness({ file: path.join(dir, 'missing.json'), telemetry,
     todoit: { open: async () => ({ id: 'row', owned: true }) } });
@@ -76,8 +76,7 @@ export async function watcherStaleScenario(env) {
   return async () => { await telemetry.close(); rmSync(dir, { recursive: true, force: true }); };
 }
 
-/** @param {NodeJS.ProcessEnv} env */
-export async function orchFaultScenario(env) {
+export async function orchFaultScenario(env: NodeJS.ProcessEnv) {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'orch-fault-scenario-')), telemetry = createWatcherTelemetry({ env });
   const store = new TaskStore(dir), now = Date.now();
   const options = { store, telemetry, canvasStateLog: () => {}, router: { reconcile: async () => {} } };
@@ -88,7 +87,7 @@ export async function orchFaultScenario(env) {
     const originalFlag = watcher.syncFlag;
     watcher.syncFlag = () => { throw new Error('PRIVATE_FLAG_FAILURE'); };
     watcher.commitSaved(structuredClone(watcher.saved)); watcher.syncFlag = originalFlag;
-    const action = number => {
+    const action = (number: number) => {
       const actionId = `ca_00000000-0000-4000-8000-${String(number).padStart(12, '0')}`;
       return { kind: 'canvas_action', actionId, canvasId: 'fixture', source: 'console-canvas', target: 'orch',
         dedupeKey: 'canvas:fixture:send_to_orch', ttlMs: 1_800_000, statusCallbackUrl: 'http://127.0.0.1:4791/internal/canvas/action-status',

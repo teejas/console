@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { lstatSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { ENABLED_ALERT_NAMES } from '../../observability/alert-policy.mjs';
+import { ENABLED_ALERT_NAMES } from '../../observability/alert-policy.ts';
 import { loadPrivateFile } from './config.mjs';
 import { ensureStateDirectory, writePrivateJson } from './private-state.ts';
 

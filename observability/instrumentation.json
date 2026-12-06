@@ -2035,7 +2035,7 @@
       "id": "orch.span.task.work",
       "component": "orch.task",
       "kind": "span",
-      "source": "orch-telemetry/src/telemetry.mjs",
+      "source": "orch-telemetry/src/telemetry.ts",
       "status": "covered",
       "scenario": "orch-lifecycle",
       "signal": {
@@ -2047,7 +2047,7 @@
       "id": "orch.span.task.blocked",
       "component": "orch.task",
       "kind": "span",
-      "source": "orch-telemetry/src/telemetry.mjs",
+      "source": "orch-telemetry/src/telemetry.ts",
       "status": "covered",
       "scenario": "orch-lifecycle",
       "signal": {
@@ -2059,7 +2059,7 @@
       "id": "orch.span.task.handoff",
       "component": "orch.task",
       "kind": "span",
-      "source": "orch-telemetry/src/telemetry.mjs",
+      "source": "orch-telemetry/src/telemetry.ts",
       "status": "covered",
       "scenario": "orch-lifecycle",
       "signal": {
@@ -2071,7 +2071,7 @@
       "id": "orch.span.orch.dialog",
       "component": "orch.telemetry",
       "kind": "span",
-      "source": "orch-telemetry/src/telemetry.mjs",
+      "source": "orch-telemetry/src/telemetry.ts",
       "status": "covered",
       "scenario": "orch-lifecycle",
       "signal": {
@@ -2083,7 +2083,7 @@
       "id": "orch.counter.orch.state.seconds",
       "component": "orch.telemetry",
       "kind": "counter",
-      "source": "orch-telemetry/src/telemetry.mjs",
+      "source": "orch-telemetry/src/telemetry.ts",
       "status": "covered",
       "scenario": "orch-lifecycle",
       "signal": {
@@ -2095,7 +2095,7 @@
       "id": "orch.log.orch.state.transition",
       "component": "orch.telemetry",
       "kind": "log",
-      "source": "orch-telemetry/src/telemetry.mjs",
+      "source": "orch-telemetry/src/telemetry.ts",
       "status": "covered",
       "scenario": "orch-lifecycle",
       "signal": {
@@ -2107,7 +2107,7 @@
       "id": "orch.log.orch.dialog.open",
       "component": "orch.telemetry",
       "kind": "log",
-      "source": "orch-telemetry/src/telemetry.mjs",
+      "source": "orch-telemetry/src/telemetry.ts",
       "status": "covered",
       "scenario": "orch-lifecycle",
       "signal": {
@@ -2119,7 +2119,7 @@
       "id": "orch.log.orch.dialog.heartbeat",
       "component": "orch.telemetry",
       "kind": "log",
-      "source": "orch-telemetry/src/telemetry.mjs",
+      "source": "orch-telemetry/src/telemetry.ts",
       "status": "covered",
       "scenario": "orch-lifecycle",
       "signal": {
@@ -2131,7 +2131,7 @@
       "id": "orch.log.orch.dialog.closed",
       "component": "orch.telemetry",
       "kind": "log",
-      "source": "orch-telemetry/src/telemetry.mjs",
+      "source": "orch-telemetry/src/telemetry.ts",
       "status": "covered",
       "scenario": "orch-lifecycle",
       "signal": {
@@ -2143,7 +2143,7 @@
       "id": "orch.log.task.blocked.heartbeat",
       "component": "orch.task",
       "kind": "log",
-      "source": "orch-telemetry/src/telemetry.mjs",
+      "source": "orch-telemetry/src/telemetry.ts",
       "status": "covered",
       "scenario": "orch-lifecycle",
       "signal": {
@@ -2155,7 +2155,7 @@
       "id": "orch.log.task.report_unacked.heartbeat",
       "component": "orch.task",
       "kind": "log",
-      "source": "orch-telemetry/src/telemetry.mjs",
+      "source": "orch-telemetry/src/telemetry.ts",
       "status": "covered",
       "scenario": "orch-lifecycle",
       "signal": {
@@ -2167,7 +2167,7 @@
       "id": "orch.log.task.finished",
       "component": "orch.task",
       "kind": "log",
-      "source": "orch-telemetry/src/telemetry.mjs",
+      "source": "orch-telemetry/src/telemetry.ts",
       "status": "covered",
       "scenario": "orch-lifecycle",
       "signal": {
@@ -2179,7 +2179,7 @@
       "id": "orch.log.watcher.heartbeat",
       "component": "orch.telemetry",
       "kind": "log",
-      "source": "orch-telemetry/src/telemetry.mjs",
+      "source": "orch-telemetry/src/telemetry.ts",
       "status": "covered",
       "scenario": "orch-lifecycle",
       "signal": {
@@ -2191,7 +2191,7 @@
       "id": "orch.log.alert.fired",
       "component": "orch.telemetry",
       "kind": "log",
-      "source": "orch-telemetry/src/telemetry.mjs",
+      "source": "orch-telemetry/src/telemetry.ts",
       "status": "covered",
       "scenario": "orch-lifecycle",
       "signal": {
@@ -2203,7 +2203,7 @@
       "id": "orch.log.alert.resolved",
       "component": "orch.telemetry",
       "kind": "log",
-      "source": "orch-telemetry/src/telemetry.mjs",
+      "source": "orch-telemetry/src/telemetry.ts",
       "status": "covered",
       "scenario": "orch-lifecycle",
       "signal": {
@@ -2215,7 +2215,7 @@
       "id": "orch.log.hc.send_refused",
       "component": "orch.telemetry",
       "kind": "log",
-      "source": "orch-telemetry/src/telemetry.mjs",
+      "source": "orch-telemetry/src/telemetry.ts",
       "status": "covered",
       "scenario": "orch-lifecycle",
       "signal": {
@@ -2227,7 +2227,7 @@
       "id": "orch.log.hc.spool",
       "component": "orch.telemetry",
       "kind": "log",
-      "source": "orch-telemetry/src/telemetry.mjs",
+      "source": "orch-telemetry/src/telemetry.ts",
       "status": "covered",
       "scenario": "orch-lifecycle",
       "signal": {
@@ -2239,7 +2239,7 @@
       "id": "orch.log.orch.permission_denied",
       "component": "orch.telemetry",
       "kind": "log",
-      "source": "orch-telemetry/src/telemetry.mjs",
+      "source": "orch-telemetry/src/telemetry.ts",
       "status": "covered",
       "scenario": "orch-lifecycle",
       "signal": {
@@ -2251,7 +2251,7 @@
       "id": "orch.log.orch.compact.start",
       "component": "orch.telemetry",
       "kind": "log",
-      "source": "orch-telemetry/src/telemetry.mjs",
+      "source": "orch-telemetry/src/telemetry.ts",
       "status": "covered",
       "scenario": "orch-lifecycle",
       "signal": {
@@ -2263,7 +2263,7 @@
       "id": "orch.log.orch.compact.end",
       "component": "orch.telemetry",
       "kind": "log",
-      "source": "orch-telemetry/src/telemetry.mjs",
+      "source": "orch-telemetry/src/telemetry.ts",
       "status": "covered",
       "scenario": "orch-lifecycle",
       "signal": {
@@ -2275,7 +2275,7 @@
       "id": "orch.log.orch.subagent.start",
       "component": "orch.telemetry",
       "kind": "log",
-      "source": "orch-telemetry/src/telemetry.mjs",
+      "source": "orch-telemetry/src/telemetry.ts",
       "status": "covered",
       "scenario": "orch-lifecycle",
       "signal": {
@@ -2287,7 +2287,7 @@
       "id": "orch.log.orch.subagent.end",
       "component": "orch.telemetry",
       "kind": "log",
-      "source": "orch-telemetry/src/telemetry.mjs",
+      "source": "orch-telemetry/src/telemetry.ts",
       "status": "covered",
       "scenario": "orch-lifecycle",
       "signal": {
@@ -2299,7 +2299,7 @@
       "id": "orch.log.orch.process.start",
       "component": "orch.telemetry",
       "kind": "log",
-      "source": "orch-telemetry/src/telemetry.mjs",
+      "source": "orch-telemetry/src/telemetry.ts",
       "status": "covered",
       "scenario": "orch-lifecycle",
       "signal": {
@@ -2311,7 +2311,7 @@
       "id": "orch.log.orch.process.exit",
       "component": "orch.telemetry",
       "kind": "log",
-      "source": "orch-telemetry/src/telemetry.mjs",
+      "source": "orch-telemetry/src/telemetry.ts",
       "status": "covered",
       "scenario": "orch-lifecycle",
       "signal": {
@@ -2323,7 +2323,7 @@
       "id": "orch.log.orch.session.start",
       "component": "orch.telemetry",
       "kind": "log",
-      "source": "orch-telemetry/src/telemetry.mjs",
+      "source": "orch-telemetry/src/telemetry.ts",
       "status": "covered",
       "scenario": "orch-lifecycle",
       "signal": {
@@ -2335,7 +2335,7 @@
       "id": "orch.log.orch.session.end",
       "component": "orch.telemetry",
       "kind": "log",
-      "source": "orch-telemetry/src/telemetry.mjs",
+      "source": "orch-telemetry/src/telemetry.ts",
       "status": "covered",
       "scenario": "orch-lifecycle",
       "signal": {
@@ -2347,7 +2347,7 @@
       "id": "orch.log.orch.tool_failure",
       "component": "orch.telemetry",
       "kind": "log",
-      "source": "orch-telemetry/src/telemetry.mjs",
+      "source": "orch-telemetry/src/telemetry.ts",
       "status": "covered",
       "scenario": "orch-lifecycle",
       "signal": {
@@ -2359,7 +2359,7 @@
       "id": "orch.log.watcher.telemetry_failed",
       "component": "orch.telemetry",
       "kind": "log",
-      "source": "orch-telemetry/src/telemetry.mjs",
+      "source": "orch-telemetry/src/telemetry.ts",
       "status": "covered",
       "scenario": "orch-faults",
       "signal": {
@@ -2371,7 +2371,7 @@
       "id": "orch.log.canvas.callback_failed",
       "component": "orch.telemetry",
       "kind": "log",
-      "source": "orch-telemetry/src/telemetry.mjs",
+      "source": "orch-telemetry/src/telemetry.ts",
       "status": "covered",
       "scenario": "orch-faults",
       "signal": {
@@ -2383,7 +2383,7 @@
       "id": "orch.log.canvas.replay_state_invalid",
       "component": "orch.telemetry",
       "kind": "log",
-      "source": "orch-telemetry/src/telemetry.mjs",
+      "source": "orch-telemetry/src/telemetry.ts",
       "status": "covered",
       "scenario": "orch-faults",
       "signal": {
@@ -2395,7 +2395,7 @@
       "id": "orch.log.canvas.spool_item_dropped",
       "component": "orch.telemetry",
       "kind": "log",
-      "source": "orch-telemetry/src/telemetry.mjs",
+      "source": "orch-telemetry/src/telemetry.ts",
       "status": "covered",
       "scenario": "orch-faults",
       "signal": {
@@ -2407,7 +2407,7 @@
       "id": "orch.log.spool.flag_failed",
       "component": "orch.telemetry",
       "kind": "log",
-      "source": "orch-telemetry/src/telemetry.mjs",
+      "source": "orch-telemetry/src/telemetry.ts",
       "status": "covered",
       "scenario": "orch-faults",
       "signal": {

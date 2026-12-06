@@ -1,18 +1,19 @@
+import type { Alert, TerminalRow, TodoitSink, TodoitRow, VoiceNotice, WatcherTelemetry } from './types.ts';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { containsSecret } from '../../voice/src/secret-redaction.ts';
 import { writePrivateJson } from '../../voice/src/private-state.ts';
-import { readPrivateJson } from './task-store.mjs';
+import { readPrivateJson } from './task-store.ts';
 
-export function safeKey(value) {
+export function safeKey(value: unknown) {
   const key = String(value).replace(/[^A-Za-z0-9_.:-]/g, '_').replace(/^[^A-Za-z0-9]+/, '') || 'alert';
   return key.length <= 96 ? key : `${key.slice(0, 79)}:${createHash('sha256').update(key).digest('hex').slice(0, 16)}`;
 }
-export function safeLabel(value) {
+export function safeLabel(value: unknown) {
   return typeof value === 'string' && !containsSecret(value)
     ? value.replace(/[^A-Za-z0-9 ._-]/g, ' ').trim().slice(0, 80) || 'A managed task' : 'A managed task';
 }
-export function workerAlert(kind, row, key, dialogKind = null) {
+export function workerAlert(kind: string, row: TerminalRow, key: string, dialogKind: string | null = null) {
   const label = safeLabel(row.name || row.address);
   const title = kind === 'worker_blocked' ? `decide: unblock ${label}`
     : kind === 'unacked_report' ? `alert: unacked report from ${label}`
@@ -26,15 +27,21 @@ export function workerAlert(kind, row, key, dialogKind = null) {
 }
 
 export class AlertRouter {
-  /** @param {any} options */
-  constructor({ dir, todoit, osc = () => {}, notify = async () => {}, telemetry = { log() {} } }) {
+  declare todoit: TodoitSink;
+  declare osc: (text: string) => unknown;
+  declare notify: (notice: VoiceNotice) => Promise<unknown>;
+  declare telemetry: Pick<WatcherTelemetry, 'log'>;
+  declare file: string;
+  declare records: Record<string, { alert: Alert; notified: boolean; spoken: boolean; row: TodoitRow | null; syncedTitle: string | null }>;
+  declare badge: string | null;
+  constructor({ dir, todoit, osc = () => {}, notify = async () => {}, telemetry = { log() {} } }: { dir: string; todoit: TodoitSink; osc?: (text: string) => unknown; notify?: (notice: VoiceNotice) => Promise<unknown>; telemetry?: Pick<WatcherTelemetry, 'log'> }) {
     this.todoit = todoit; this.osc = osc; this.notify = notify; this.telemetry = telemetry;
     this.file = path.join(dir, 'alerts.json');
     this.records = readPrivateJson(this.file, {});
     this.badge = null;
   }
   save() { writePrivateJson(this.file, this.records); }
-  async reconcile(desired) {
+  async reconcile(desired: Alert[]) {
     const wanted = new Map(desired.map(alert => [alert.key, alert]));
     for (const [key, alert] of wanted) {
       let record = this.records[key];

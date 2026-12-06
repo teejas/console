@@ -26,14 +26,14 @@ Metadata and reports remain private; use absolute paths for files.
 
 ```sh
 hc label t7 role=implementation branch=example report=/tmp/example/report.md
-node orch-telemetry/bin/orch-task.mjs register \
+node orch-telemetry/bin/orch-task.ts register \
   --terminal t7 --role implementation --harness codex \
   --branch example --report /tmp/example/report.md --worktree /tmp/example
 # Save the returned opaque task id in the private brief and the terminal label:
 hc label t7 task_id=tsk_1234abcd
-node orch-telemetry/bin/hc-report.mjs --task tsk_1234abcd --source t7 'Report ready'
-node orch-telemetry/bin/orch-task.mjs ack tsk_1234abcd
-node orch-telemetry/bin/orch-task.mjs finish tsk_1234abcd shipped
+node orch-telemetry/bin/hc-report.ts --task tsk_1234abcd --source t7 'Report ready'
+node orch-telemetry/bin/orch-task.ts ack tsk_1234abcd
+node orch-telemetry/bin/orch-task.ts finish tsk_1234abcd shipped
 ```
 
 `register --parent ID` gives a review its parent's trace id and acknowledges the
@@ -113,11 +113,11 @@ spoken by the existing `BlockedAlerts` path, with zero extra watcher voice calls
    Per-harness trust-screen detection remains active without any task record.
    Never answer trust/permission prompts during these checks.
 3. Default to Mode B. If Mode A is desired, run the explicit scratch diagnostic:
-   `ORCH_HC_BIN=/absolute/path/to/hc node orch-telemetry/scripts/probe-hc-send-if.mjs`.
+   `ORCH_HC_BIN=/absolute/path/to/hc node orch-telemetry/scripts/probe-hc-send-if.ts`.
    It uses disposable programs reporting synthetic OSC states, testing both the
    quiet-wait race and a block between paste and Enter. It never answers a real
    dialog. A scratch `PostToolUse` hook with matcher `AskUserQuestion` must run
-   `node /absolute/repo/orch-telemetry/scripts/record-hook-probe.mjs`. Set its
+   `node /absolute/repo/orch-telemetry/scripts/record-hook-probe.ts`. Set its
    private `ORCH_HOOK_PROBE_FILE` output path in that scratch launch environment
    and use the same path when invoking the send probe. This independently confirms
    `PostToolUse` after a scratch `AskUserQuestion` answer. The logger saves only the event, tool
@@ -125,7 +125,7 @@ spoken by the existing `BlockedAlerts` path, with zero extra watcher voice calls
    Without both races and that evidence the result is FAIL and Mode B remains
    required. Proof expires after 24 hours and is bound to the hc binary hash.
 4. Start a kept background terminal with the chosen private environment:
-   `hc run --bg --keep --no-parent --outlive-parent --name orch-watch node /absolute/repo/orch-telemetry/bin/orch-watch.mjs`.
+   `hc run --bg --keep --no-parent --outlive-parent --name orch-watch node /absolute/repo/orch-telemetry/bin/orch-watch.ts`.
    This is the first step that enables alerts. No watcher is started by tests.
 5. Set `ORCH_WATCH_HEARTBEAT_PATH` to the private heartbeat file in the coordinator's
    launch environment. Keep the existing identity checks. Use the checked-in

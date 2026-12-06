@@ -1,4 +1,0 @@
-{
-  "extends": "../voice/jsconfig.json",
-  "include": ["*.mjs"]
-}

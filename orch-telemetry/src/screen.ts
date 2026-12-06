@@ -1,3 +1,4 @@
+import type { TerminalRow } from './types.ts';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
@@ -7,21 +8,21 @@ export const SCREEN_POLL_MS = 20_000;
 export const STARTUP_WINDOW_MAX_MS = 1_800_000;
 export const knownStates = new Set(['working', 'blocked', 'idle', 'done', 'finished', 'error']);
 export const quietStates = new Set(['idle', 'done', 'finished']);
-export const stateOf = row => knownStates.has(row?.status?.state)
-  ? row.status.state === 'finished' ? 'done' : row.status.state : 'unknown';
+export const stateOf = (row: TerminalRow | null | undefined) => knownStates.has(row?.status?.state!)
+  ? row!.status!.state === 'finished' ? 'done' : row!.status!.state! : 'unknown';
 
-export function harnessOf(row, task) {
+export function harnessOf(row: Partial<TerminalRow>, task?: { harness?: string } | null) {
   if (task?.harness) return task.harness;
   const app = row.status?.app;
-  if (row.status != null && app) return ({ codex: 'codex', claude: 'claude', 'claude-code': 'claude', opencode: 'opencode' })[app] ?? 'shell';
-  return ({ codex: 'codex', claude: 'claude', opencode: 'opencode' })[path.basename(row.foreground?.argv?.[0] ?? '')] ?? 'shell';
+  if (row.status != null && app) return ({ codex: 'codex', claude: 'claude', 'claude-code': 'claude', opencode: 'opencode' } as Record<string, string>)[app] ?? 'shell';
+  return ({ codex: 'codex', claude: 'claude', opencode: 'opencode' } as Record<string, string>)[path.basename(row.foreground?.argv?.[0] ?? '')] ?? 'shell';
 }
 
-export function cleanScreen(text) {
+export function cleanScreen(text: unknown) {
   return stripVTControlCharacters(String(text)).replace(/\r/g, '').slice(-128 * 1024);
 }
 
-export function screenHash(text) {
+export function screenHash(text: unknown) {
   const normalized = cleanScreen(text)
     .replace(/^(\s*◯\b[^\n]*?)\b(?:\d+m\s+)?\d+s(?:\s*·\s*[↓↑]\s*[\d.]+k?\s*tokens?)?/gm, '$1')
     .replace(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/g, '')
@@ -29,11 +30,11 @@ export function screenHash(text) {
   return createHash('sha256').update(normalized).digest('hex');
 }
 
-export function startupDialog(text, harness) {
+export function startupDialog(text: unknown, harness: string) {
   if (!['codex', 'claude'].includes(harness)) return null;
   const lines = cleanScreen(text).split('\n').filter(line => line.trim()).slice(-12)
     .map(line => line.replace(/^\s*[│┃║]\s?/, '').replace(/\s*[│┃║]\s*$/, ''));
-  const has = regex => lines.some(line => regex.test(line));
+  const has = (regex: RegExp) => lines.some(line => regex.test(line));
   if (harness === 'codex') {
     if (has(/^\s*Trust this folder\?/i) && has(/^\s*[›>❯]?\s*(?:\d+\.\s*)?Trust and continue\b/i)) return 'trust_prompt';
   } else {

@@ -1,20 +1,22 @@
 #!/usr/bin/env node
+import type { Server } from 'node:http';
 import { pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { ensureHookToken } from '../../voice/src/config.mjs';
-import { TaskStore, stateDirectory, readPrivateJson } from '../src/task-store.mjs';
-import { acquireProcessLock } from '../src/process-lock.mjs';
-import { createWatcherTelemetry } from '../src/telemetry.mjs';
-import { HcWatcher } from '../src/hc-watcher.mjs';
-import { HcClient } from '../src/hc-client.mjs';
-import { AlertRouter } from '../src/alert-router.mjs';
-import { todoitSink, voiceSink } from '../src/sinks.mjs';
-import { createWatcherServer } from '../src/http-server.mjs';
-import { createCanvasStatusNotifier } from '../src/canvas-callback.mjs';
+import { TaskStore, stateDirectory, readPrivateJson } from '../src/task-store.ts';
+import { acquireProcessLock } from '../src/process-lock.ts';
+import { createWatcherTelemetry } from '../src/telemetry.ts';
+import { HcWatcher } from '../src/hc-watcher.ts';
+import { HcClient } from '../src/hc-client.ts';
+import { AlertRouter } from '../src/alert-router.ts';
+import { todoitSink, voiceSink } from '../src/sinks.ts';
+import { createWatcherServer } from '../src/http-server.ts';
+import { createCanvasStatusNotifier } from '../src/canvas-callback.ts';
 
-export function modeAProofValid(proof, hcBin, now = Date.now()) {
+export function modeAProofValid(value: unknown, hcBin: string, now = Date.now()) {
+  const proof = value as { version?: number; passed?: boolean; hookVerified?: boolean; waitRacePassed?: boolean; enterRacePassed?: boolean; checkedAtMs: number; hcSha256?: string } | null;
   try {
     return proof?.version === 1 && proof.passed === true && proof.hookVerified === true
       && proof.waitRacePassed === true && proof.enterRacePassed === true
@@ -35,10 +37,10 @@ export async function startWatcher({ env = process.env } = {}) {
   const port = Number(env.ORCH_WATCH_PORT || 4792);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('invalid_port');
   const release = acquireProcessLock(dir, 'watcher.lock');
-  let client, server, timer, telemetry, watcher, closed = false;
+  let client: HcClient | undefined, server: Server | undefined, timer: NodeJS.Timeout | undefined, telemetry: ReturnType<typeof createWatcherTelemetry> | undefined, watcher: HcWatcher | undefined, closed = false;
   const close = async () => {
     if (closed) return;
-    closed = true; watcher?.telemetryStep(() => watcher.lifecycle.flushState()); clearInterval(timer); client?.close(); server?.closeAllConnections(); server?.close(); release(); await telemetry?.close();
+    closed = true; watcher?.telemetryStep(() => watcher!.lifecycle.flushState()); clearInterval(timer); client?.close(); server?.closeAllConnections(); server?.close(); release(); await telemetry?.close();
   };
   try {
     telemetry = createWatcherTelemetry({ env });
@@ -48,15 +50,15 @@ export async function startWatcher({ env = process.env } = {}) {
       canvasCallbackPort,
       notifyCanvasStatus: createCanvasStatusNotifier({ tokenFile: env.ORCH_CANVAS_CALLBACK_TOKEN_FILE, callbackPort: canvasCallbackPort }),
       modeAStillValid: () => modeAProofValid(readPrivateJson(path.join(dir, 'mode-a-probe.json')), hcBin),
-      readScreen: terminal => client.readScreen(terminal), readOrch: () => client.readOrch(), sendIdle: message => client.sendIdle(message) });
+      readScreen: terminal => client!.readScreen(terminal), readOrch: () => client!.readOrch(), sendIdle: message => client!.sendIdle(message) });
     client = new HcClient({ watcher, hcBin });
     server = createWatcherServer({ watcher, token });
-    await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, '127.0.0.1', () => { server.off('error', reject); resolve(); }); });
+    await new Promise<void>((resolve, reject) => { server!.once('error', reject); server!.listen(port, '127.0.0.1', () => { server!.off('error', reject); resolve(); }); });
     let busy = false;
     const tick = async () => {
-      if (busy || !watcher.connected) return;
+      if (busy || !watcher!.connected) return;
       busy = true;
-      try { await watcher.tick(); } catch { process.stderr.write('watcher_tick_failed\n'); }
+      try { await watcher!.tick(); } catch { process.stderr.write('watcher_tick_failed\n'); }
       finally { busy = false; }
     };
     timer = setInterval(() => { void tick(); }, 1000);
@@ -65,7 +67,7 @@ export async function startWatcher({ env = process.env } = {}) {
   } catch (error) { await close(); throw error; }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   try {
     const app = await startWatcher();
     for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, () => app.close());

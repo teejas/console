@@ -231,8 +231,8 @@ test('the real late-reply endpoint emits a child span in the stored request trac
 });
 
 test('new literal watcher logs and counters are source-enumerated even without a registry edit', () => {
-  const source = readFileSync(path.join(repoRoot, 'orch-telemetry/src/lifecycle.mjs'), 'utf8');
-  const points = enumerateAll({ executor, sources: { 'orch-telemetry/src/lifecycle.mjs': source + "\nthis.log('new.orch.log'); this.effect('counter', 'new.orch.counter', {});\n" } });
+  const source = readFileSync(path.join(repoRoot, 'orch-telemetry/src/lifecycle.ts'), 'utf8');
+  const points = enumerateAll({ executor, sources: { 'orch-telemetry/src/lifecycle.ts': source + "\nthis.log('new.orch.log'); this.effect('counter', 'new.orch.counter', {});\n" } });
   const errors = checkCompleteness(points, manifest);
   assert.ok(errors.some(error => error.includes('orch.log.new.orch.log')));
   assert.ok(errors.some(error => error.includes('orch.counter.new.orch.counter')));

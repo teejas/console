@@ -4,9 +4,9 @@ import path from 'node:path';
 import os from 'node:os';
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { exec, rpcOnce } from '../src/hc-client.mjs';
+import { exec, rpcOnce } from '../src/hc-client.ts';
 import { writePrivateJson } from '../../voice/src/private-state.ts';
-import { TaskStore, stateDirectory, readPrivateJson } from '../src/task-store.mjs';
+import { TaskStore, stateDirectory, readPrivateJson } from '../src/task-store.ts';
 
 const hcBin = process.env.ORCH_HC_BIN;
 if (!hcBin || !path.isAbsolute(hcBin)) {
@@ -15,7 +15,7 @@ if (!hcBin || !path.isAbsolute(hcBin)) {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'orch-send-probe-'));
   const script = path.join(dir, 'scratch.mjs'), resultFile = path.join(dir, 'received.json');
   let terminal;
-  const runTrial = async phase => {
+  const runTrial = async (phase: string) => {
     writeFileSync(script, `import fs from 'node:fs';
 const record={entered:false,pasted:false};
 const save=()=>fs.writeFileSync(${JSON.stringify(resultFile)},JSON.stringify(record));
@@ -38,7 +38,7 @@ setInterval(()=>{},1000);`, { mode: 0o600 });
     let refused = false;
     try { await exec(hcBin, ['send', '--if', 'idle', terminal, 'probe'], { timeout: 10_000, maxBuffer: 64 * 1024 }); }
     catch (error) {
-      try { refused = ['status_mismatch', 'blocked'].includes(JSON.parse(error.stderr).error.kind); } catch {}
+      try { refused = ['status_mismatch', 'blocked'].includes(JSON.parse((error as { stderr: string }).stderr).error.kind); } catch {}
     }
     await delay(100);
     const record = JSON.parse(readFileSync(resultFile, 'utf8'));
@@ -47,7 +47,7 @@ setInterval(()=>{},1000);`, { mode: 0o600 });
   };
   try {
     const waitRacePassed = await runTrial('wait'), enterRacePassed = await runTrial('enter');
-    const hook = process.env.ORCH_HOOK_PROBE_FILE ? readPrivateJson(process.env.ORCH_HOOK_PROBE_FILE) : null;
+    const hook = process.env.ORCH_HOOK_PROBE_FILE ? readPrivateJson<{ hook_event_name: string; tool_name: string; verified: boolean; checkedAtMs: number }>(process.env.ORCH_HOOK_PROBE_FILE) : null;
     const hookVerified = hook?.hook_event_name === 'PostToolUse' && hook.tool_name === 'AskUserQuestion'
       && hook.verified === true && hook.checkedAtMs <= Date.now() && Date.now() - hook.checkedAtMs < 86_400_000;
     const proof = { version: 1, checkedAtMs: Date.now(), waitRacePassed, enterRacePassed, hookVerified,
