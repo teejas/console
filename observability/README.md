@@ -530,8 +530,9 @@ Unknown names always go to orch. This does not enable any disabled definition.
 
 No active call (`409`) or a full notice rate limit (`429`) leaves the firing
 eligible for a later tick. Other notice admission failures and non-success orch
-deliveries (busy, blocked, or hc failure) retain the firing and pin the cursor
-below it for retry next tick. The tick keeps processing the other route; later
+deliveries (busy, blocked, or hc failure) retain the firing and limit cursor
+advancement for retry next tick, without moving behind the tick-start cursor.
+The tick keeps processing the other route; later
 firings on the failed route wait for the next tick. Successful deliveries beyond
 the pinned cursor remain deduped across restart.
 Normal, error, suppressed, silenced, malformed-name, and foreign events do not

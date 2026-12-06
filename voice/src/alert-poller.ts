@@ -167,6 +167,7 @@ export class AlertPoller {
   async run() {
     const endUs = this.now() * 1000;
     this.loadState(endUs);
+    const cursorFloorUs = this.state!.cursorUs;
     const authorization = loadAlertAuthorization(this.credentialsFile);
     const startUs = Math.max(0, endUs - lookbackUs, this.state!.cursorUs - overlapUs);
     const url = new URL('http://127.0.0.1:5080/api/v2/default/alerts/history');
@@ -192,7 +193,7 @@ export class AlertPoller {
           const route = routes.get(row.alert_name) ?? 'orch';
           if (failedRoutes.has(route)) continue;
           if (admitted >= maxNotices) {
-            this.state!.cursorUs = Math.min(this.state!.cursorUs, Math.max(0, row.timestamp - 1));
+            this.state!.cursorUs = Math.min(this.state!.cursorUs, Math.max(cursorFloorUs, row.timestamp - 1));
             this.persist(); return;
           }
           if (this.state!.delivered.length >= maxRows) throw new Error();
@@ -203,7 +204,7 @@ export class AlertPoller {
           this.log({ event: 'alert.routed', name: row.alert_name, route, status: result.status });
           if (result.status !== 200) {
             failedRoutes.add(route);
-            cursorCeilingUs = Math.min(cursorCeilingUs, Math.max(0, row.timestamp - 1));
+            cursorCeilingUs = Math.min(cursorCeilingUs, Math.max(cursorFloorUs, row.timestamp - 1));
             this.state!.cursorUs = Math.min(this.state!.cursorUs, cursorCeilingUs);
             this.persist();
             continue;

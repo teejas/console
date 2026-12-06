@@ -72,8 +72,10 @@ test('filters foreign, silenced and non-firing events and never includes source 
 
 test('caps catch-up to five admissions per poll and preserves different alerts at the same timestamp', async t => {
   const f = fixture(t), ts = now * 1000 - 1000;
+  await f.poller.poll();
   f.setHits(Array.from({ length: 7 }, (_, i) => firing(ts + i)));
   await f.poller.poll(); assert.equal(f.notices.length, 5);
+  assert.equal(f.poller.state!.cursorUs, now * 1000);
   await f.poller.poll(); assert.equal(f.notices.length, 7);
   f.setHits([firing(ts + 6), firing(ts + 6, { alert_name: 'voice_escalation_latency_high' })]);
   await f.poller.poll(); assert.equal(f.notices.length, 8);
@@ -192,14 +194,14 @@ for (const failedRoute of ['orch', 'spoken']) {
     await f.poller.poll();
     const stateFile = path.join(f.stateDir, 'alert-poller.json');
     const state = JSON.parse(readFileSync(stateFile, 'utf8'));
-    assert.equal(state.cursorUs, timestamp - 1);
+    assert.equal(state.cursorUs, now * 1000);
     assert.deepEqual(state.delivered, [{ name: deliveredName, timestamp: timestamp + 1 }]);
     assert.equal(f.notices.length, 2);
     const restarted = new AlertPoller(f.defaults);
     try {
       await restarted.poll();
       assert.equal(f.notices.length, 3);
-      assert.equal(JSON.parse(readFileSync(stateFile, 'utf8')).cursorUs, timestamp - 1);
+      assert.equal(JSON.parse(readFileSync(stateFile, 'utf8')).cursorUs, now * 1000);
       fail(200); await restarted.poll(); await restarted.poll();
       assert.equal(f.notices.length, 5);
       assert.equal(JSON.parse(readFileSync(stateFile, 'utf8')).cursorUs, now * 1000);
@@ -231,4 +233,30 @@ test('shutdown cancels an in-flight orch delivery and leaves the firing undelive
   const pending = f.poller.poll(); await started;
   await f.poller.close(); await pending;
   assert.equal(f.poller.state!.delivered.length, 0);
+});
+
+test('a late failing alert cannot rewind the cursor and replay pruned earlier firings', async t => {
+  let clock = now;
+  const minuteUs = 60_000_000;
+  const earlier = firing(now * 1000 - 4 * minuteUs);
+  const history = [earlier], starts: number[] = [];
+  const f = fixture(t, { now: () => clock, fetchImpl: async url => {
+    const startUs = Number(url.searchParams.get('start_time'));
+    starts.push(startUs);
+    const hits = history.filter(row => row.timestamp >= startUs);
+    return new Response(JSON.stringify({ total: hits.length, hits }));
+  } });
+  await f.poller.poll();
+  clock += 120_000;
+  await f.poller.poll();
+  assert.equal(f.spoken.length, 1);
+  assert.deepEqual(f.poller.state!.delivered, []);
+  const cursorFloorUs = f.poller.state!.cursorUs;
+  history.push(firing(clock * 1000 - 4 * minuteUs, { alert_name: 'voice_telemetry_export_gap' }));
+  f.setOrchDelivery(503);
+  await f.poller.poll(); await f.poller.poll();
+  assert.equal(f.spoken.length, 1);
+  assert.equal(f.orch.length, 2);
+  assert.equal(f.poller.state!.cursorUs, cursorFloorUs);
+  assert.deepEqual(starts.slice(-2), [cursorFloorUs - 5 * minuteUs, cursorFloorUs - 5 * minuteUs]);
 });
