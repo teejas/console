@@ -13,16 +13,15 @@ export class RequestBodyError extends Error {
 }
 
 export function sendJson(c: Context<HttpEnvironment>, status: number, body: unknown, headers: Record<string, string> = {}) {
-  return new Response(c.req.method === 'HEAD' ? null : JSON.stringify(body), {
-    status,
-    headers: {
-      'Content-Type': 'application/json; charset=utf-8',
-      'Cache-Control': 'no-store',
-      'X-Content-Type-Options': 'nosniff',
-      ...(c.req.method === 'HEAD' ? {} : { 'Transfer-Encoding': 'chunked' }),
-      ...headers,
-    },
+  const res = c.env.outgoing;
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    ...headers,
   });
+  res.end(JSON.stringify(body));
+  return new Response(null, { headers: { 'x-hono-already-sent': 'true' } });
 }
 
 export async function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<Record<string, unknown>> {
@@ -56,7 +55,7 @@ export async function readJsonBody(req: IncomingMessage, maxBytes: number): Prom
 
 export function jsonBodyLimit(maxBytes: number): MiddlewareHandler<HttpEnvironment> {
   return async (c, next) => {
-    c.set('jsonBody', await readJsonBody(c.env.incoming, maxBytes));
+    if (c.get('jsonBody') === undefined) c.set('jsonBody', await readJsonBody(c.env.incoming, maxBytes));
     await next();
   };
 }

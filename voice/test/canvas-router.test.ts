@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import http, { type IncomingHttpHeaders } from 'node:http';
+import net from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -90,6 +91,7 @@ function request(f: Fixture, method: string, route: string, body?: string, autho
       res.once('error', reject);
     });
     req.once('error', reject);
+    req.setTimeout(5000, () => req.destroy(new Error(`Timed out: ${method} ${route}`)));
     if (chunked && body !== undefined) {
       req.write(body.slice(0, Math.floor(body.length / 2)));
       setImmediate(() => req.end(body.slice(Math.floor(body.length / 2))));
@@ -120,7 +122,7 @@ for (const route of cases) {
 test('unknown, trailing-slash and encoded canvas routes retain auth-first 403/404/405 behavior', async t => {
   const old = await fixture(t, referenceFactory);
   const next = await fixture(t, createCanvasHandler);
-  for (const route of ['/internal/canvas/nope', '/api/canvas/nope', '/api/canvas/', '/internal/canvas/', '/api/canvas/board/action/', '/api/canvas/a%2Fb/action', '/api/canvas/%62oard/action']) {
+  for (const route of ['/internal/canvas/nope', '/api/canvas/nope', '/api/canvas/', '/internal/canvas/', '/api/canvas/board/action/', '/api/canvas/a%2Fb/action', '/api/canvas/%62oard/action', '/api/canvas/:id/action']) {
     for (const method of ['GET', 'POST', 'HEAD']) {
       for (const authorized of [false, true]) {
         const before = await request(old, method, route, method === 'POST' ? '{}' : undefined, authorized);
@@ -262,9 +264,63 @@ test('mounting the canvas sub-app preserves encoded-path validation in a parent 
   };
   const old = await fixture(t, referenceFactory);
   const mounted = await fixture(t, mountedFactory);
-  for (const route of ['/api/canvas/%62oard/action', '/api/canvas/%73tate', '/internal/canvas/%72ender']) {
+  for (const route of ['/api/canvas/%62oard/action', '/api/canvas/%73tate', '/internal/canvas/%72ender', '/api/canvas/:id/action']) {
     const before = await request(old, 'POST', route, '{}');
     const after = await request(mounted, 'POST', route, '{}');
     assert.deepEqual(normalized(after), normalized(before), route);
+  }
+});
+
+
+function rawRequest(f: Fixture, version: '1.0' | '1.1', method: string, route: string, body?: string): Promise<Reply> {
+  return new Promise((resolve, reject) => {
+    const socket = net.connect(f.port, '127.0.0.1');
+    const chunks: Buffer[] = [];
+    socket.setTimeout(5000, () => socket.destroy(new Error(`Timed out: HTTP/${version} ${method} ${route}`)));
+    socket.once('error', reject);
+    socket.on('data', chunk => chunks.push(chunk));
+    socket.once('connect', () => socket.write([
+      `${method} ${route} HTTP/${version}`,
+      `Host: 127.0.0.1:${f.port}`,
+      'Authorization: Bearer fixture-token',
+      'x-client-auth: yes',
+      'Connection: close',
+      ...(body === undefined ? [] : [`Content-Length: ${Buffer.byteLength(body)}`]),
+      '',
+      body ?? '',
+    ].join('\r\n')));
+    socket.once('end', () => {
+      const response = Buffer.concat(chunks).toString('utf8');
+      const boundary = response.indexOf('\r\n\r\n');
+      if (boundary < 0) { reject(new Error('Missing HTTP response headers')); return; }
+      const [statusLine, ...lines] = response.slice(0, boundary).split('\r\n');
+      const headers: IncomingHttpHeaders = {};
+      for (const line of lines) {
+        const colon = line.indexOf(':');
+        const name = line.slice(0, colon).toLowerCase();
+        if (name !== 'date') headers[name] = line.slice(colon + 1).trim();
+      }
+      resolve({ status: Number(statusLine.split(' ')[1]), headers, body: response.slice(boundary + 4) });
+    });
+  });
+}
+
+test('HTTP/1.0 and HTTP/1.1 preserve legacy JSON headers and wire framing', async t => {
+  const old = await fixture(t, referenceFactory);
+  const next = await fixture(t, createCanvasHandler);
+  for (const version of ['1.0', '1.1'] as const) {
+    for (const [method, route, body] of [
+      ['GET', '/api/canvas', undefined],
+      ['POST', '/api/canvas/open', '{}'],
+      ['HEAD', '/api/canvas', undefined],
+    ] as const) {
+      const before = await rawRequest(old, version, method, route, body);
+      const after = await rawRequest(next, version, method, route, body);
+      assert.deepEqual(normalized(after), normalized(before), `HTTP/${version} ${method} ${route}`);
+      if (version === '1.0') {
+        assert.equal(after.headers['transfer-encoding'], undefined);
+        if (method !== 'HEAD') assert.doesNotThrow(() => JSON.parse(after.body));
+      }
+    }
   }
 });
