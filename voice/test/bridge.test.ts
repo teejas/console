@@ -3,7 +3,7 @@ import { test, type TestContext } from 'node:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { CanvasError, CanvasStore } from '../src/canvas.mjs';
+import { CanvasError, CanvasStore } from '../src/canvas.ts';
 import { matchSpokenAnswer, VoiceBridge, type VoiceBridgeOptions, type BridgeAppendEvent, type BridgeTransportRequest, type BridgePendingRequest, type BridgeStoredRequest, type BridgeTelemetry } from '../src/bridge.ts';
 import { createTelemetry, parseTraceparent, type TelemetrySpanOptions, type TelemetrySpan } from '../src/telemetry.ts';
 import { DEFAULT_SETTINGS, validateSettings } from '../src/settings-schema.ts';

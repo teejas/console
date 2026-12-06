@@ -30,9 +30,9 @@ import { BlockedAlerts } from '../voice/src/blocked-alerts.ts';
 import { createAppServer } from '../voice/src/server.mjs';
 import { loadConfig } from '../voice/src/config.ts';
 import { DEFAULT_SETTINGS } from '../voice/src/settings-schema.ts';
-import { VoiceInbox, readInbox } from '../voice/src/inbox.mjs';
+import { VoiceInbox, readInbox } from '../voice/src/inbox.ts';
 import { OrchestratorTransport } from '../voice/src/orchestrator-transport.ts';
-import { CanvasStore, createCanvasHandler } from '../voice/src/canvas.mjs';
+import { CanvasStore, createCanvasHandler, listCanvasRoutes } from '../voice/src/canvas.ts';
 import { stopVoiceReply } from '../voice/hooks/stop-voice-reply.ts';
 import { injectVoiceInbox } from '../voice/hooks/inject-voice-inbox.ts';
 import { voiceAsk } from '../voice/hooks/voice-ask.ts';
@@ -260,28 +260,8 @@ function stripTypeDeclarations(src: string) {
   return out.join('\n');
 }
 
-export function enumerateCanvasRoutes(src: string) {
-  const result = new Map<string, Route>();
-  const operations = /const routes = \{([\s\S]*?)\n\s*\};/.exec(src);
-  const writes = new Set([...(operations?.[1] ?? '').matchAll(/'([^']+)':/g)].map(m => m[1]));
-  if (!writes.size || !src.includes("req.method !== 'GET'") || !src.includes("req.method !== 'POST'")) {
-    throw new Error('Canvas routing declarations changed; update the monitoring enumerator');
-  }
-  if (!src.includes("pathname === '/api/canvas/state'")) {
-    throw new Error('Canvas state routing changed; update the monitoring enumerator');
-  }
-  writes.add('/api/canvas/state');
-  writes.add('/api/canvas/open');
-  for (const match of src.matchAll(/'(\/(?:internal|api)\/canvas(?:\/[a-z-]+)*)'/g)) {
-    const route = match[1];
-    const method = writes.has(route) ? 'POST' : 'GET';
-    result.set(`${method} ${route}`, { method, route });
-  }
-  if (!src.includes(String.raw`pathname.match(/^\/api\/canvas\/([^/]+)\/action$/)`)) {
-    throw new Error('Canvas action routing changed; update the monitoring enumerator');
-  }
-  result.set('POST /api/canvas/:id/action', { method: 'POST', route: '/api/canvas/:id/action' });
-  return [...result.values()];
+export function enumerateCanvasRoutes() {
+  return listCanvasRoutes();
 }
 
 function guardedMethods(segment: string) {
@@ -291,10 +271,10 @@ function guardedMethods(segment: string) {
   return single ? [single[1]] : [];
 }
 
-export function enumerateVoiceRoutes(src: string, canvasSrc: string) {
+export function enumerateVoiceRoutes(src: string, canvasRoutes: Route[] = listCanvasRoutes()) {
   const routes = new Map<string, Route>();
   const add = (method: string, route: string) => routes.set(`${method} ${route}`, { method, route });
-  for (const r of enumerateCanvasRoutes(canvasSrc)) add(r.method, r.route);
+  for (const r of canvasRoutes) add(r.method, r.route);
   const mapBody = /const methods = \{([^}]*)\}/.exec(src)?.[1] ?? '';
   for (const m of mapBody.matchAll(/'([^']+)':\s*'([A-Z]+)'/g)) add(m[2], m[1]);
   for (const m of src.matchAll(/\[([^\]]+)\]\.includes\(pathname\)/g)) {
@@ -418,7 +398,7 @@ export function enumerateOrchTelemetry(sources: Record<string, string> = {}) {
   return [...points.values()];
 }
 
-export function enumerateAll({ executor = enumerateExecutor(), sources = {} }: { executor?: ExecutorPoints, sources?: Record<string, string> } = {}) {
+export function enumerateAll({ executor = enumerateExecutor(), sources = {}, canvasRoutes = listCanvasRoutes() }: { executor?: ExecutorPoints, sources?: Record<string, string>, canvasRoutes?: Route[] } = {}) {
   const src = (file: string) => sources[file] ?? read(file);
   const voiceFile = (stem: string) => resolveVoiceFile(stem, sources);
   const points: Point[] = [];
@@ -434,7 +414,7 @@ export function enumerateAll({ executor = enumerateExecutor(), sources = {} }: {
   if (src(orchWatchFile).includes("log('watcher.stale'")) add('voice.watcher.stale', 'voice.watcher', 'log', orchWatchFile);
   const serverFile = voiceFile('voice/src/server');
   const canvasFile = voiceFile('voice/src/canvas');
-  for (const r of group(enumerateVoiceRoutes(src(serverFile), src(canvasFile)), 'voice HTTP routes')) {
+  for (const r of group(enumerateVoiceRoutes(src(serverFile), canvasRoutes), 'voice HTTP routes')) {
     add(`voice.http.${r.method} ${r.route}`, 'voice.http', 'route',
       /^\/(?:api|internal)\/canvas(?:\/|$)/.test(r.route) ? canvasFile : serverFile);
   }

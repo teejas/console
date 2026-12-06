@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { createTelemetry } from './telemetry.ts';
 import path from 'node:path';
 import { z } from 'zod';
-import { RETENTION_MS } from './inbox.mjs';
+import { RETENTION_MS } from './inbox.ts';
 import { loadPrivateFile } from './config.ts';
 import { ensureStateDirectory, writePrivateJson } from './private-state.ts';
 

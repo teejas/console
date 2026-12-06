@@ -3,19 +3,21 @@ import { mkdtempSync, mkdirSync, chmodSync, readFileSync, renameSync, rmSync, st
 import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { DEFAULT_SETTINGS, ORCH_TRANSPORTS, SETTINGS_RANGES, SettingsValidationError, validateSettings } from '../src/settings-schema.ts';
-import { VoiceSettings } from '../src/settings.mjs';
+import type { NumericSettingKey, VoiceSettingsValues } from '../src/settings-schema.ts';
+import type { SettingsLogEntry } from '../src/settings.ts';
+import { VoiceSettings } from '../src/settings.ts';
 
-function fixture(t, initial) {
+function fixture(t: TestContext, initial?: string) {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'voice-settings-'));
-  const file = path.join(dir, 'settings.json'), logs = [];
+  const file = path.join(dir, 'settings.json'), logs: SettingsLogEntry[] = [];
   if (initial !== undefined) writeFileSync(file, initial, { mode: 0o600 });
   const settings = new VoiceSettings({ file, log: entry => logs.push(entry), debounceMs: 10 });
   t.after(() => { settings.close(); rmSync(dir, { recursive: true, force: true }); });
   return { dir, file, logs, settings };
 }
-async function until(predicate, timeoutMs = 10_000) {
+async function until(predicate: () => boolean, timeoutMs = 10_000) {
   const deadline = performance.now() + timeoutMs;
   while (performance.now() < deadline) {
     if (predicate()) return;
@@ -23,8 +25,8 @@ async function until(predicate, timeoutMs = 10_000) {
   }
   assert.ok(predicate(), 'Settings did not reload before the deadline');
 }
-async function watcherReady({ dir, settings }) {
-  const watcher = settings.watcher;
+async function watcherReady({ dir, settings }: ReturnType<typeof fixture>) {
+  const watcher = settings.watcher!;
   let ready = false;
   const changed = () => { ready = true; };
   watcher.once('change', changed);
@@ -41,7 +43,7 @@ async function watcherReady({ dir, settings }) {
     rmSync(probe, { force: true });
   }
 }
-function replace(file, values) {
+function replace(file: string, values: unknown) {
   const next = `${file}.next`;
   writeFileSync(next, JSON.stringify(values), { mode: 0o600 }); renameSync(next, file);
 }
@@ -65,7 +67,7 @@ test('missing file and missing keys use the approved defaults', t => {
   assert.equal(typeof DEFAULT_SETTINGS.voiceAnswersEnabled, 'boolean');
   assert.ok(ORCH_TRANSPORTS.includes(DEFAULT_SETTINGS.orchTransport));
   for (const [key, range] of Object.entries(SETTINGS_RANGES)) {
-    const value = DEFAULT_SETTINGS[key];
+    const value = DEFAULT_SETTINGS[key as NumericSettingKey];
     assert.equal(typeof value, 'number', `${key} default must be a number`);
     assert.ok(Number.isFinite(value), `${key} default must be finite`);
     assert.ok(value >= range.min && value <= range.max, `${key} default ${value} out of [${range.min}, ${range.max}]`);
@@ -90,7 +92,7 @@ test('every setting rejects invalid types, fractions and values outside its rang
     }
     for (const value of [min, max, ...(isFloat ? [0.025] : [])]) {
       const base = { ...DEFAULT_SETTINGS, presendMs: 2000, sendMs: 5000, ackWaitMs: 5000, requestTimeoutMs: 180000 };
-      assert.equal(validateSettings({ [key]: value }, base)[key], value);
+      assert.equal(validateSettings({ [key]: value }, base)[key as NumericSettingKey], value);
     }
   }
   for (const patch of [null, [], 3, { typo: 1 }, JSON.parse('{"__proto__":1}')]) {
@@ -106,7 +108,7 @@ test('sum rule rejects equality and overflow, keeping all previous values and fi
     assert.throws(() => f.settings.update({ requestTimeoutMs, settleMs: 4000 }), SettingsValidationError);
     assert.equal(f.settings.snapshot(), previous); assert.equal(readFileSync(f.file, 'utf8'), bytes);
   }
-  assert.ok(f.logs.some(entry => entry.event === 'settings.rejected' && entry.errors.requestTimeoutMs));
+  assert.ok(f.logs.some(entry => entry.event === 'settings.rejected' && entry.errors!.requestTimeoutMs));
   assert.equal(f.settings.update({ requestTimeoutMs: 35001 }).values.requestTimeoutMs, 35001);
 });
 
@@ -114,7 +116,7 @@ test('partial updates write atomically as 0600 and log old and new values once',
   const f = fixture(t);
   f.settings.update({ settleMs: 3000 });
   f.settings.update({ transcriptCapChars: 5000 });
-  assert.equal(statSync(f.file).mode & 0o777, 0o600); assert.equal(statSync(f.file).uid, process.getuid());
+  assert.equal(statSync(f.file).mode & 0o777, 0o600); assert.equal(statSync(f.file).uid, process.getuid!());
   assert.deepEqual(JSON.parse(readFileSync(f.file, 'utf8')), { ...DEFAULT_SETTINGS, settleMs: 3000, transcriptCapChars: 5000 });
   assert.deepEqual(f.logs.filter(entry => entry.event === 'settings.changed').map(entry => entry.changes), [
     { settleMs: { old: 2000, new: 3000 } }, { transcriptCapChars: { old: 4000, new: 5000 } },
@@ -163,7 +165,7 @@ test('wrong mode or owner at startup falls back safely', t => {
   const unsafe = new VoiceSettings({ file: f.file }); t.after(() => unsafe.close());
   assert.deepEqual(unsafe.snapshot(), DEFAULT_SETTINGS);
   chmodSync(f.file, 0o600);
-  const uid = process.getuid(); t.mock.method(process, 'getuid', () => uid + 1);
+  const uid = process.getuid!(); t.mock.method(process as NodeJS.Process & { getuid: () => number }, 'getuid', () => uid + 1);
   const wrongOwner = new VoiceSettings({ file: f.file }); t.after(() => wrongOwner.close());
   assert.deepEqual(wrongOwner.snapshot(), DEFAULT_SETTINGS);
 });
@@ -183,7 +185,7 @@ test('answer timeout is independent of the transport sum rule', () => {
 });
 
 test('settings subscribers receive accepted reloads and API changes, never rejected files', async t => {
-  const f = fixture(t), updates = [];
+  const f = fixture(t), updates: Readonly<VoiceSettingsValues>[] = [];
   await watcherReady(f);
   const unsubscribe = f.settings.subscribe(values => updates.push(values));
   replace(f.file, { transcriptWindowMs: 900000 });

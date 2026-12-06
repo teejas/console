@@ -10,7 +10,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { injectVoiceInbox } from '../voice/hooks/inject-voice-inbox.ts';
 import { stopVoiceReply } from '../voice/hooks/stop-voice-reply.ts';
-import { readInbox } from '../voice/src/inbox.mjs';
+import { readInbox } from '../voice/src/inbox.ts';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DEFAULT_CHROME_CANDIDATES = [

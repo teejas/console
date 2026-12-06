@@ -41,7 +41,7 @@ function fixture(t: TestContext) {
 for (const [name, file, expected] of [
   ['docs only', 'docs/ci.md', []],
   ['component readme', 'desktop/README.md', []],
-  ['voice only', 'voice/src/canvas.mjs', ['voice', 'desktop_canvas', 'typecheck', 'monitoring']],
+  ['voice only', 'voice/src/canvas.ts', ['voice', 'desktop_canvas', 'typecheck', 'monitoring']],
   ['voice telemetry', 'voice/src/telemetry.ts', ['voice', 'desktop_canvas', 'observability', 'typecheck', 'monitoring']],
   ['voice package.json', 'voice/package.json', ['voice', 'desktop_canvas', 'observability', 'typecheck', 'monitoring']],
   ['voice package-lock.json', 'voice/package-lock.json', ['voice', 'desktop_canvas', 'observability', 'typecheck', 'monitoring']],

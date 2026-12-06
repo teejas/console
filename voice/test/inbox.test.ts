@@ -10,7 +10,7 @@ import { test } from 'node:test';
 import { appendFileSync, chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { VoiceInbox, readInbox, RETENTION_MS } from '../src/inbox.mjs';
+import { VoiceInbox, readInbox, RETENTION_MS } from '../src/inbox.ts';
 import { VoiceBridge } from '../src/bridge.ts';
 import { OrchestratorTransport } from '../src/orchestrator-transport.ts';
 import { InboxDelivery } from '../src/inbox-delivery.ts';
@@ -57,15 +57,15 @@ test('recovered acknowledgements can repeat in the same Claude session after pro
 
 test('withdrawal, superseding pending follow-ups, FIFO, and active-entry exclusion', t => {
   const f = fixture(t); f.create('first'); f.create('second');
-  assert.equal(f.inbox.oldestPending().id, 'first');
+  assert.equal(f.inbox.oldestPending()!.id, 'first');
   assert.equal(f.inbox.ack('second', identity).valid, false);
   f.inbox.deliver('first', 'hc-send'); assert.equal(f.inbox.oldestPending(), null);
   f.inbox.withdraw('first'); assert.equal(f.inbox.answer('first', {}).accepted, false);
   f.create('replacement', { supersedesId: 'second' });
-  assert.equal(f.inbox.entries.get('second').reason, 'superseded');
-  assert.equal(f.inbox.oldestPending().id, 'replacement');
+  assert.equal(f.inbox.entries.get('second')!.reason, 'superseded');
+  assert.equal(f.inbox.oldestPending()!.id, 'replacement');
   f.create('follow-a', { followUpTo: 'replacement' }); f.create('follow-b', { followUpTo: 'replacement' });
-  assert.equal(f.inbox.entries.get('follow-a').state, 'withdrawn');
+  assert.equal(f.inbox.entries.get('follow-a')!.state, 'withdrawn');
 });
 
 test('startup repairs a torn last line and restores pending.flag without losing valid history', t => {
@@ -87,7 +87,7 @@ test('state IO rejects symlinks and insecure directory or file modes', t => {
   chmodSync(f.dir, 0o700);
   const target = path.join(f.dir, 'target'); writeFileSync(target, 'untouched', { mode: 0o600 });
   unlinkSync(f.inbox.file); symlinkSync(target, f.inbox.file);
-  assert.throws(() => readInbox(f.dir)); assert.throws(() => f.inbox.append({ op: 'create', id: 'bad' }));
+  assert.throws(() => readInbox(f.dir)); assert.throws(() => f.inbox.append({ op: 'create', id: 'bad' } as Parameters<VoiceInbox['append']>[0]));
   assert.equal(readFileSync(target, 'utf8'), 'untouched');
 });
 
@@ -124,7 +124,7 @@ test('CLI reads status and transcript without a token, process tools, or a serve
   assert.equal(result.status, 0); assert.match(result.stdout, /^STATUS delivered 1 User: fake request/);
   assert.equal(result.stderr, '');
   assert.equal(readFileSync(f.inbox.file, 'utf8'), before);
-  assert.equal(f.inbox.entries.get('v-1').state, 'delivered');
+  assert.equal(f.inbox.entries.get('v-1')!.state, 'delivered');
 });
 
 test('recent defaults to five, caps at twenty and 8 KiB, and filters retained history', async t => {
@@ -133,7 +133,7 @@ test('recent defaults to five, caps at twenty and 8 KiB, and filters retained hi
   const read = (args: string[]) => checkInbox(args, { env: f.env, now: () => f.time });
   assert.equal(JSON.parse((await read(['--recent'])).output).length, 5);
   assert.equal(JSON.parse((await read(['--recent', '999'])).output).length, 20);
-  f.inbox.entries.get('v-29').transcript = 'x'.repeat(9000); f.inbox.compact();
+  f.inbox.entries.get('v-29')!.transcript = 'x'.repeat(9000); f.inbox.compact();
   assert.ok(Buffer.byteLength((await read(['--recent', '20'])).output) <= 8192);
   f.time += RETENTION_MS; assert.deepEqual(JSON.parse((await read(['--recent'])).output), []);
 });
@@ -144,7 +144,7 @@ test('delivery queue serializes hc and hook claims and leaves busy/blocked reque
     transport: { send: request => { assert.equal(request.retry, false); return new Promise<TransportResult>(resolve => { finish = resolve; }); } } });
   const poll = queue.poll(); assert.equal(queue.claim(identity), null);
   finish!({ status: 'busy' }); await poll;
-  assert.equal(f.inbox.entries.get('v-1').state, 'pending'); assert.ok(existsSync(f.inbox.flag));
+  assert.equal(f.inbox.entries.get('v-1')!.state, 'pending'); assert.ok(existsSync(f.inbox.flag));
   assert.deepEqual(logs, [{ event: 'inbox.requeued', requestId: 'v-1', status: 'busy', reason: 'busy', hc: undefined }]);
   assert.ok(!JSON.stringify(logs).includes('fake request'));
   assert.equal(queue.claim(identity)!.id, 'v-1'); assert.equal(queue.claim(identity), null);
@@ -178,7 +178,7 @@ test('parent and subagent Bash share the same environment and can only read inbo
       { code: 1, output: 'STATUS unavailable' }, caller);
   }
   assert.equal(readFileSync(f.inbox.file, 'utf8'), before);
-  assert.equal(f.inbox.oldestPending().id, 'v-1');
+  assert.equal(f.inbox.oldestPending()!.id, 'v-1');
 });
 
 test('a forged next ID or even a known pending ID cannot ack or stall the real queued request', async t => {
@@ -191,8 +191,8 @@ test('a forged next ID or even a known pending ID cannot ack or stall the real q
   assert.deepEqual(await checkInbox([guessed], options), { code: 1, output: 'STATUS unknown' });
   assert.deepEqual(await checkInbox([realId], options), { code: 0, output: 'STATUS pending 1 User: fake request' });
   assert.equal(f.inbox.ack(realId, identity).valid, false);
-  assert.equal(f.inbox.entries.get(realId).state, 'pending');
-  assert.equal(f.inbox.oldestPending().id, realId); assert.ok(existsSync(f.inbox.flag));
+  assert.equal(f.inbox.entries.get(realId)!.state, 'pending');
+  assert.equal(f.inbox.oldestPending()!.id, realId); assert.ok(existsSync(f.inbox.flag));
   const queue = new InboxDelivery({ inbox: f.inbox, transport: {} as InboxDeliveryOptions['transport'] });
   assert.equal(queue.claim(identity)!.id, realId);
   assert.equal(f.inbox.ack(realId, identity).valid, true); queue.close();
@@ -203,13 +203,13 @@ test('hc request is marked delivered before typing, so an immediate real check c
   const transport = new OrchestratorTransport({ execFileImpl: (bin, args, options, callback) => {
     if (args[0] === 'get') callback(null, JSON.stringify({ state: 'live', status: { app: 'claude-code', state: 'idle' } }), '');
     else {
-      assert.equal(f.inbox.entries.get('v-1').state, 'delivered');
+      assert.equal(f.inbox.entries.get('v-1')!.state, 'delivered');
       assert.equal(f.inbox.ack('v-1', identity).valid, true);
       callback(null, '{"turn":1}', '');
     }
   } });
   const queue = new InboxDelivery({ inbox: f.inbox, transport });
-  await queue.poll(); assert.equal(f.inbox.entries.get('v-1').state, 'acked'); queue.close();
+  await queue.poll(); assert.equal(f.inbox.entries.get('v-1')!.state, 'acked'); queue.close();
 });
 
 for (const outcome of ['sent', 'unconfirmed']) {
@@ -233,7 +233,7 @@ for (const outcome of ['sent', 'unconfirmed']) {
     bridge.start({ requestId: 'v-fast-ack', delegationId: 'fake-delegation', promptText: 'User: fake request' } as Parameters<VoiceBridge['start']>[0]);
     await new Promise(setImmediate);
     assert.equal(typeof finishSend, 'function');
-    assert.equal(f.inbox.entries.get('v-fast-ack').state, 'delivered');
+    assert.equal(f.inbox.entries.get('v-fast-ack')!.state, 'delivered');
     assert.equal(bridge.inFlight!.sending, true); assert.deepEqual(events, []);
     assert.equal(queue.ack('v-fast-ack', { ...identity, hookEvent: 'UserPromptSubmit' }).valid, true);
     assert.equal((await completion).status, 'sent');
@@ -243,7 +243,7 @@ for (const outcome of ['sent', 'unconfirmed']) {
     await new Promise(setImmediate);
     assert.equal(queue.ack('v-fast-ack', identity).valid, true);
     await queue.poll();
-    assert.equal(f.inbox.entries.get('v-fast-ack').state, 'acked');
+    assert.equal(f.inbox.entries.get('v-fast-ack')!.state, 'acked');
     assert.equal(sends, 1); assert.equal(delivered.length, 1);
     assert.equal(logs.filter(event => event.event === 'sent').length, 1);
     assert.deepEqual(events, []);
@@ -270,8 +270,8 @@ test('a pre-send timeout requeues without typing or withdrawing and can later de
   const result = await completion;
   await Promise.resolve();
   assert.equal(result.status, 'busy'); assert.equal(result.reason, 'presend_timeout');
-  assert.equal(sends, 0); assert.equal(f.inbox.entries.get('v-presend').state, 'pending');
-  assert.ok(existsSync(f.inbox.flag)); assert.equal(f.inbox.oldestPending().id, 'v-presend');
+  assert.equal(sends, 0); assert.equal(f.inbox.entries.get('v-presend')!.state, 'pending');
+  assert.ok(existsSync(f.inbox.flag)); assert.equal(f.inbox.oldestPending()!.id, 'v-presend');
   assert.equal(bridge.inFlight!.sent, false); assert.equal(bridge.inFlight!.sending, false);
   assert.equal(logs.filter(event => event.event === 'inbox.requeued' && event.reason === 'presend_timeout').length, 1);
   assert.equal((logs.find(event => event.event === 'inbox.requeued')!.hc)!.command, 'get');
@@ -281,7 +281,7 @@ test('a pre-send timeout requeues without typing or withdrawing and can later de
   assert.equal((await result.completion)!.status, 'sent');
   await Promise.resolve();
   assert.equal(bridge.inFlight!.sent, true); assert.equal(sends, 1);
-  assert.equal(f.inbox.entries.get('v-presend').state, 'delivered');
+  assert.equal(f.inbox.entries.get('v-presend')!.state, 'delivered');
 });
 
 test('a refused hc status race restores pending and never leaves the FIFO queue stuck', async t => {
@@ -291,7 +291,7 @@ test('a refused hc status race restores pending and never leaves the FIFO queue 
     else callback(Object.assign(new Error('fake status race'), { code: 10 }), '', '{"error":{"kind":"status_mismatch"}}');
   } });
   const queue = new InboxDelivery({ inbox: f.inbox, transport, log: (event: RecordedEvent) => logs.push(event) });
-  await queue.poll(); assert.equal(f.inbox.entries.get('v-1').state, 'pending');
+  await queue.poll(); assert.equal(f.inbox.entries.get('v-1')!.state, 'pending');
   assert.equal(logs[0].event, 'inbox.requeued'); assert.equal(logs[0].reason, 'status_mismatch');
   assert.equal(logs[0].hc!.exitCode, 10); assert.ok(Number.isInteger(logs[0].hc!.elapsedMs));
   assert.equal(logs[0].hc!.stderrFirstLine, '{"error":{"kind":"status_mismatch"}}');
@@ -349,7 +349,7 @@ for (const sendMs of [4000, 10_000]) {
     assert.deepEqual(budgets.map(([command]) => command), ['get', 'read', 'read', 'send']);
     assert.ok(budgets.slice(0, 3).every(([, budget]) => budget > 0 && budget <= 5000));
     assert.equal(budgets.at(-1)![1], 15_000);
-    assert.equal(f.inbox.entries.get('v-slow').state, 'delivered');
+    assert.equal(f.inbox.entries.get('v-slow')!.state, 'delivered');
     assert.equal(bridge.inFlight!.sent, true);
     assert.ok(!events.some(event => /couldn't reach/.test(event.content!)));
     assert.ok(!logs.some(event => event.event === 'delivery_failed'));
@@ -383,7 +383,7 @@ function unconfirmedFixture(t: TestContext, { earlyAck = false } = {}) {
 test('a timed-out send waits for an exact hook ack, delivers once, and never resends', async t => {
   const f = unconfirmedFixture(t);
   await new Promise(setImmediate);
-  assert.equal(f.inbox.entries.get('v-unconfirmed').state, 'delivered');
+  assert.equal(f.inbox.entries.get('v-unconfirmed')!.state, 'delivered');
   assert.equal(f.timers.size, 1); assert.equal([...f.timers.values()][0].ms, 15_000);
   assert.equal(f.queue.ack('v-other', identity).valid, false);
   assert.equal(f.queue.ack('v-unconfirmed', {}).valid, false);
@@ -393,7 +393,7 @@ test('a timed-out send waits for an exact hook ack, delivers once, and never res
   assert.equal(f.queue.ack('v-unconfirmed', identity).valid, true);
   assert.equal((await f.completion).status, 'sent');
   await Promise.resolve();
-  assert.equal(f.inbox.entries.get('v-unconfirmed').state, 'acked');
+  assert.equal(f.inbox.entries.get('v-unconfirmed')!.state, 'acked');
   assert.equal(f.bridge.inFlight!.sent, true); assert.equal(f.timers.size, 0);
   assert.equal(f.queue.ack('v-unconfirmed', identity).valid, true);
   await f.queue.poll(); assert.equal(f.sends, 1);
@@ -405,7 +405,7 @@ test('a hook ack arriving before the timed-out hc callback already proves delive
   const f = unconfirmedFixture(t, { earlyAck: true });
   assert.equal((await f.completion).status, 'sent');
   await new Promise(setImmediate);
-  assert.equal(f.inbox.entries.get('v-unconfirmed').state, 'acked');
+  assert.equal(f.inbox.entries.get('v-unconfirmed')!.state, 'acked');
   assert.equal(f.timers.size, 0); assert.equal(f.sends, 1);
   assert.ok(!f.logs.some(event => event.event === 'delivery_failed' || event.event === 'inbox.withdrawn'));
   assert.deepEqual(f.events, []);
@@ -425,13 +425,13 @@ test('an ack recorded during confirmation is accepted silently when the wait fin
 test('a timed-out send with no ack fails once after 15 seconds and logs the reason and hc diagnostics', async t => {
   const f = unconfirmedFixture(t);
   await new Promise(setImmediate);
-  assert.equal(f.inbox.entries.get('v-unconfirmed').state, 'delivered');
+  assert.equal(f.inbox.entries.get('v-unconfirmed')!.state, 'delivered');
   assert.ok(!f.logs.some(event => event.event === 'delivery_failed'));
   const timer = [...f.timers.values()][0]; assert.equal(timer.ms, 15_000); f.advanceBridge(15_000); timer.fn();
   assert.equal((await f.completion).reason, 'send_timeout');
   await Promise.resolve();
   const entry = f.inbox.entries.get('v-unconfirmed');
-  assert.equal(entry.state, 'withdrawn'); assert.equal(entry.reason, 'send_timeout');
+  assert.equal(entry!.state, 'withdrawn'); assert.equal(entry!.reason, 'send_timeout');
   const withdrawn = f.logs.filter(event => event.event === 'inbox.withdrawn');
   assert.equal(withdrawn.length, 1); assert.equal(withdrawn[0].reason, 'send_timeout');
   assert.equal(withdrawn[0].hc!.exitCode, null); assert.equal(withdrawn[0].hc!.errorCode, 'ETIMEDOUT');
@@ -441,7 +441,7 @@ test('a timed-out send with no ack fails once after 15 seconds and logs the reas
   assert.equal(failures.length, 1); assert.equal(failures[0].reason, 'send_timeout');
   assert.equal(f.events.filter(event => event.content === "I couldn't confirm delivery. Check the terminal.").length, 1);
   assert.ok(!f.events.some(event => /couldn't reach/.test(event.content!)));
-  assert.equal(f.queue.ack(entry.id, identity).valid, false);
+  assert.equal(f.queue.ack(entry!.id, identity).valid, false);
   await f.queue.poll(); assert.equal(f.sends, 1); assert.equal(f.timers.size, 0);
 });
 
@@ -451,7 +451,7 @@ test('closing during ack confirmation cancels the wait without withdrawing or re
   assert.equal((await f.completion).reason, 'closed');
   await new Promise(setImmediate);
   assert.equal(f.timers.size, 0); assert.equal(f.sends, 1);
-  assert.equal(f.inbox.entries.get('v-unconfirmed').state, 'delivered');
+  assert.equal(f.inbox.entries.get('v-unconfirmed')!.state, 'delivered');
   assert.ok(!f.logs.some(event => event.event === 'inbox.withdrawn'));
 });
 
@@ -462,9 +462,9 @@ test('pending TTL snapshots survive reload and inbox compaction/restart', t => {
   f.inbox.compact();
   const restored = new VoiceInbox({ stateDir: f.dir, now: () => f.time, pendingTtlMs: 3600000 });
   f.time += 60000; restored.expire();
-  assert.equal(restored.entries.get('v-old-settings').state, 'expired');
-  assert.equal(restored.entries.get('v-new-settings').state, 'pending');
-  f.time += 60000; restored.expire(); assert.equal(restored.entries.get('v-new-settings').state, 'expired');
+  assert.equal(restored.entries.get('v-old-settings')!.state, 'expired');
+  assert.equal(restored.entries.get('v-new-settings')!.state, 'pending');
+  f.time += 60000; restored.expire(); assert.equal(restored.entries.get('v-new-settings')!.state, 'expired');
 });
 
 test('an unconfirmed delivery uses its captured ack budget after settings change', async t => {
@@ -483,7 +483,7 @@ test('an unconfirmed delivery uses its captured ack budget after settings change
   });
   const completion = queue.poll(); await Promise.resolve();
   assert.equal(timer!.ms, 5000); timer!.fn(); await completion;
-  assert.equal(f.inbox.entries.get('v-ack-settings').state, 'withdrawn'); queue.close();
+  assert.equal(f.inbox.entries.get('v-ack-settings')!.state, 'withdrawn'); queue.close();
 });
 
 test('inbox-check reads pending TTL from settings and falls back to defaults without using the removed env var', async t => {
@@ -512,7 +512,7 @@ test('request trace context survives delivery requeue, disk recovery, compaction
   const context = { traceparent: `00-${'a'.repeat(32)}-${'b'.repeat(16)}-01`, correlation_id: 'v-1' };
   f.create('v-1', context);
   f.inbox.deliver('v-1', 'hc-send');
-  assert.equal(f.inbox.requeue('v-1').state, 'pending');
+  assert.equal(f.inbox.requeue('v-1')!.state, 'pending');
   const recovered = new VoiceInbox({ stateDir: f.dir, now: () => f.time });
   recovered.compact();
   for (const entry of [recovered.oldestPending(), readInbox(f.dir).get('v-1')]) {
@@ -530,14 +530,14 @@ test('reply outbox states survive compaction and restart while staying compatibl
   f.create('v-spoken', { sessionId: 'sess-1' });
   f.inbox.deliver('v-spoken', 'hc-send');
   f.inbox.answer('v-spoken', { replyText: 'Spoken reply.', spokenText: 'Spoken reply.', replySpoken: false, late: false });
-  assert.equal(f.inbox.entries.get('v-spoken').replyState, 'queued');
-  assert.equal(f.inbox.entries.get('v-spoken').replyPriority, 'normal');
-  assert.equal(f.inbox.entries.get('v-spoken').replyQueuedAtMs, 1000);
+  assert.equal(f.inbox.entries.get('v-spoken')!.replyState, 'queued');
+  assert.equal(f.inbox.entries.get('v-spoken')!.replyPriority, 'normal');
+  assert.equal(f.inbox.entries.get('v-spoken')!.replyQueuedAtMs, 1000);
   f.inbox.markReplyState('v-spoken', 'draining');
   f.time += 500;
   f.inbox.markReplyState('v-spoken', 'spoken');
-  assert.equal(f.inbox.entries.get('v-spoken').replySpoken, true);
-  assert.equal(f.inbox.entries.get('v-spoken').replySpokenAtMs, 1500);
+  assert.equal(f.inbox.entries.get('v-spoken')!.replySpoken, true);
+  assert.equal(f.inbox.entries.get('v-spoken')!.replySpokenAtMs, 1500);
 
   f.create('v-withdrawn', { sessionId: 'sess-1' });
   f.inbox.deliver('v-withdrawn', 'hc-send');
@@ -562,10 +562,10 @@ test('reply outbox states survive compaction and restart while staying compatibl
 
   f.inbox.compact();
   const restored = new VoiceInbox({ stateDir: f.dir, now: () => f.time });
-  assert.equal(restored.entries.get('v-spoken').replyState, 'spoken');
-  assert.equal(restored.entries.get('v-spoken').replySpoken, true);
-  assert.equal(restored.entries.get('v-withdrawn').replyState, 'withdrawn');
-  assert.equal(restored.entries.get('v-urgent').replyPriority, 'urgent');
+  assert.equal(restored.entries.get('v-spoken')!.replyState, 'spoken');
+  assert.equal(restored.entries.get('v-spoken')!.replySpoken, true);
+  assert.equal(restored.entries.get('v-withdrawn')!.replyState, 'withdrawn');
+  assert.equal(restored.entries.get('v-urgent')!.replyPriority, 'urgent');
 
   assert.deepEqual(restored.queuedReplies('sess-1').map(e => e.id), ['v-urgent', 'v-normal']);
   assert.deepEqual(restored.queuedReplies('sess-2').map(e => e.id), ['v-current']);
@@ -573,7 +573,7 @@ test('reply outbox states survive compaction and restart while staying compatibl
   const prior = restored.unspokenPriorReplies('sess-2', 5);
   assert.deepEqual(prior.map(e => e.id), ['v-normal', 'v-urgent']);
   restored.markReplyState('v-normal', 'surfaced_silent');
-  assert.equal(restored.entries.get('v-normal').lateSurfacedAtMs, f.time);
+  assert.equal(restored.entries.get('v-normal')!.lateSurfacedAtMs, f.time);
   assert.deepEqual(restored.unspokenPriorReplies('sess-2', 5).map(e => e.id), ['v-urgent']);
 
   const status = await checkInbox(['v-normal'], { env: f.env, now: () => f.time });

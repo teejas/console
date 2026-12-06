@@ -1,14 +1,32 @@
-import { lstatSync, watch } from 'node:fs';
+import { lstatSync, watch, type FSWatcher } from 'node:fs';
 import path from 'node:path';
 import { loadPrivateFile } from './config.ts';
 import { ensureStateDirectory, writePrivateJson } from './private-state.ts';
 import { DEFAULT_SETTINGS, SETTINGS_RANGES, SettingsValidationError, validateSettings } from './settings-schema.ts';
+import type { VoiceSettingsValues } from './settings-schema.ts';
+import type { TelemetryClient } from './telemetry.ts';
 
-export function readSettingsFile(file, { previous = DEFAULT_SETTINGS, defaults = DEFAULT_SETTINGS, onRejected = () => {} } = {}) {
+export interface SettingsLogEntry {
+  event: string;
+  source: string;
+  reason?: string;
+  errors?: Record<string, string>;
+  changes?: Record<string, { old: unknown; new: unknown }>;
+}
+
+interface SettingsOptions {
+  file: string;
+  log?: (entry: SettingsLogEntry) => void;
+  debounceMs?: number;
+  defaults?: Readonly<VoiceSettingsValues>;
+  telemetry?: Pick<TelemetryClient, 'log'> | null;
+}
+
+export function readSettingsFile(file: string, { previous = DEFAULT_SETTINGS, defaults = DEFAULT_SETTINGS, onRejected = () => {} }: { previous?: Readonly<VoiceSettingsValues>; defaults?: Readonly<VoiceSettingsValues>; onRejected?: (error: unknown) => void } = {}) {
   try {
     try { lstatSync(file); }
     catch (error) {
-      if (error.code !== 'ENOENT') throw error;
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       return defaults;
     }
     ensureStateDirectory(path.dirname(file), { create: false });
@@ -18,17 +36,28 @@ export function readSettingsFile(file, { previous = DEFAULT_SETTINGS, defaults =
 }
 
 export class VoiceSettings {
-  constructor({ file, log = () => {}, debounceMs = 150, defaults = DEFAULT_SETTINGS, telemetry = null }) {
+  declare file: string;
+  declare log: NonNullable<SettingsOptions['log']>;
+  declare debounceMs: number;
+  declare defaults: Readonly<VoiceSettingsValues>;
+  declare values: Readonly<VoiceSettingsValues>;
+  declare telemetry: SettingsOptions['telemetry'];
+  declare closed: boolean;
+  declare listeners: Set<(values: Readonly<VoiceSettingsValues>) => void>;
+  declare watcher: FSWatcher | null | undefined;
+  declare timer: ReturnType<typeof setTimeout> | null | undefined;
+  declare retryTimer: ReturnType<typeof setTimeout> | undefined;
+  constructor({ file, log = () => {}, debounceMs = 150, defaults = DEFAULT_SETTINGS, telemetry = null }: SettingsOptions) {
     this.file = path.resolve(file); this.log = log; this.debounceMs = debounceMs;
     this.defaults = defaults; this.values = defaults; this.telemetry = telemetry; this.closed = false; this.listeners = new Set();
     this.reload(); this.startWatching();
   }
 
   snapshot() { return this.values; }
-  subscribe(listener) { this.listeners.add(listener); return () => this.listeners.delete(listener); }
+  subscribe(listener: (values: Readonly<VoiceSettingsValues>) => void) { this.listeners.add(listener); return () => this.listeners.delete(listener); }
   describe() { return { values: this.values, defaults: this.defaults, ranges: SETTINGS_RANGES }; }
 
-  reportRejected(source, error) {
+  reportRejected(source: string, error: unknown) {
     const reason = error instanceof SettingsValidationError ? 'validation' : error instanceof SyntaxError ? 'invalid_json' : 'unsafe_or_unreadable_file';
     this.log({ event: 'settings.rejected', source, reason,
       ...(error instanceof SettingsValidationError ? { errors: Object.fromEntries(
@@ -36,8 +65,8 @@ export class VoiceSettings {
     this.telemetry?.log?.('settings.rejected', { error_class: reason });
   }
 
-  swap(values, source) {
-    const changes = Object.fromEntries(Object.keys(DEFAULT_SETTINGS).filter(key => this.values[key] !== values[key])
+  swap(values: Readonly<VoiceSettingsValues>, source: string) {
+    const changes = Object.fromEntries((Object.keys(DEFAULT_SETTINGS) as (keyof VoiceSettingsValues)[]).filter(key => this.values[key] !== values[key])
       .map(key => [key, { old: this.values[key], new: values[key] }]));
     if (!Object.keys(changes).length) return;
     this.values = values;
@@ -51,7 +80,7 @@ export class VoiceSettings {
       onRejected: error => this.reportRejected('file', error) }), 'file');
   }
 
-  update(patch) {
+  update(patch: unknown) {
     let next;
     try { next = validateSettings(patch, this.values); }
     catch (error) { this.reportRejected('api', error); throw error; }
@@ -66,7 +95,7 @@ export class VoiceSettings {
     try {
       this.watcher = watch(path.dirname(this.file), { persistent: false }, (_event, name) => {
         if (name != null && name.toString() !== path.basename(this.file)) return;
-        clearTimeout(this.timer);
+        clearTimeout(this.timer!);
         this.timer = setTimeout(() => { this.timer = null; this.reload(); }, this.debounceMs);
         this.timer.unref?.();
       });
@@ -80,6 +109,6 @@ export class VoiceSettings {
 
   close() {
     this.closed = true; this.listeners.clear(); this.watcher?.close(); this.watcher = null;
-    clearTimeout(this.timer); clearTimeout(this.retryTimer);
+    clearTimeout(this.timer!); clearTimeout(this.retryTimer);
   }
 }

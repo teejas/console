@@ -12,4 +12,4 @@ export interface MockTimer {
   fn: () => void;
   ms: number;
 }
-export type StoredRequest = Parameters<import('../src/inbox.mjs').VoiceInbox['create']>[0];
+export type StoredRequest = Parameters<import('../src/inbox.ts').VoiceInbox['create']>[0];

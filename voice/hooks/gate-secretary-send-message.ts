@@ -32,7 +32,7 @@ async function loadDeps() {
       ] = await Promise.all([
         import('zod'),
         import('../src/config.ts'),
-        import('../src/inbox.mjs'),
+        import('../src/inbox.ts'),
         import('../src/secretary-escalations.mjs'),
         import('../src/hook-telemetry.ts'),
         import('../src/telemetry.ts'),

@@ -5,14 +5,13 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import {
-  alertsPath, checkAlertProducers, checkCompleteness, checkDowngrades, checkSchema, enumerateAll, enumerateCloudWorkerRoutes, enumerateEvents,
+  alertsPath, enumerateCanvasRoutes, enumerateVoiceRoutes, checkAlertProducers, checkCompleteness, checkDowngrades, checkSchema, enumerateAll, enumerateCloudWorkerRoutes, enumerateEvents,
   enumerateExecutor, enumerateExports, enumerateInboxStates, loadBaseManifest, manifestPath, repoRoot,
   resolveVoiceFile, run, startReceiver, verifyCovered, scenarios,
 } from './monitoring-coverage.ts';
 
 const manifest: Manifest = JSON.parse(readFileSync(path.join(repoRoot, manifestPath), 'utf8'));
 const serverSrc = readFileSync(path.join(repoRoot, 'voice/src/server.mjs'), 'utf8');
-const canvasSrc = readFileSync(path.join(repoRoot, 'voice/src/canvas.mjs'), 'utf8');
 const executor = enumerateExecutor();
 
 test('full run passes: schema, completeness, downgrade ratchet and covered emission', async () => {
@@ -152,28 +151,27 @@ test('baseline loading fails closed on bad refs and malformed manifests', () => 
 
 test('new hook and delegated canvas routes must be declared', () => {
   const server = serverSrc.replace("'/internal/hook/claim',", "'/internal/hook/debug', '/internal/hook/claim',");
-  const canvas = canvasSrc.replace("'/internal/canvas/render':", "'/internal/canvas/debug': { run: () => {} }, '/internal/canvas/render':");
+  const canvasRoutes = [...enumerateCanvasRoutes(), { method: 'POST', route: '/internal/canvas/debug' }];
   assert.notEqual(server, serverSrc);
-  assert.notEqual(canvas, canvasSrc);
-  const errors = checkCompleteness(enumerateAll({ executor, sources: {
-    'voice/src/server.mjs': server, 'voice/src/canvas.mjs': canvas,
+  const errors = checkCompleteness(enumerateAll({ executor, canvasRoutes, sources: {
+    'voice/src/server.mjs': server,
   } }), manifest);
   assert.deepEqual(errors.sort(), [
-    'missing manifest entry: voice.http.POST /internal/canvas/debug (voice/src/canvas.mjs)',
+    'missing manifest entry: voice.http.POST /internal/canvas/debug (voice/src/canvas.ts)',
     'missing manifest entry: voice.http.POST /internal/hook/debug (voice/src/server.mjs)',
   ]);
 });
 
 test('durable inbox states and settings events are enumerated and ratcheted', () => {
-  const inbox = readFileSync(path.join(repoRoot, 'voice/src/inbox.mjs'), 'utf8');
-  const settings = readFileSync(path.join(repoRoot, 'voice/src/settings.mjs'), 'utf8');
+  const inbox = readFileSync(path.join(repoRoot, 'voice/src/inbox.ts'), 'utf8');
+  const settings = readFileSync(path.join(repoRoot, 'voice/src/settings.ts'), 'utf8');
   const points = enumerateAll({ executor, sources: {
-    'voice/src/inbox.mjs': `${inbox}\ninbox.transition(id, 'paused');`,
-    'voice/src/settings.mjs': `${settings}\nlog({ event: 'settings.saved' });`,
+    'voice/src/inbox.ts': `${inbox}\ninbox.transition(id, 'paused');`,
+    'voice/src/settings.ts': `${settings}\nlog({ event: 'settings.saved' });`,
   } });
   assert.deepEqual(checkCompleteness(points, manifest).sort(), [
-    'missing manifest entry: voice.inbox.state.paused (voice/src/inbox.mjs)',
-    'missing manifest entry: voice.settings.settings.saved (voice/src/settings.mjs)',
+    'missing manifest entry: voice.inbox.state.paused (voice/src/inbox.ts)',
+    'missing manifest entry: voice.settings.settings.saved (voice/src/settings.ts)',
   ]);
 });
 
@@ -322,4 +320,14 @@ test('poller alerts reject every notification destination, including the old pla
   for (const destinations of [['REPLACE_WITH_LOCAL_DESTINATION'], ['console_local_notice'], ['http://127.0.0.1:4791/internal/notice'], ['https://external.invalid'], null]) {
     assert.ok(checkAlertProducers(alerts.map(alert => ({ ...alert, destinations })), manifest).some(error => error.includes('destinations must be empty')));
   }
+});
+
+test('Hono canvas routes preserve the complete pre-migration voice route snapshot', () => {
+  const before: { method: string; route: string; source: string }[] = JSON.parse(
+    readFileSync(path.join(repoRoot, 'voice/test/fixtures/voice-routes-before.json'), 'utf8'));
+  const expected = before.map(route => ({ ...route, source: route.source.replace('canvas.mjs', 'canvas.ts') }));
+  const actual = enumerateVoiceRoutes(serverSrc).map(route => ({ ...route,
+    source: /^\/(?:api|internal)\/canvas(?:\/|$)/.test(route.route) ? 'voice/src/canvas.ts' : 'voice/src/server.mjs' }));
+  const sorted = (routes: typeof before) => routes.sort((a, b) => `${a.method} ${a.route}`.localeCompare(`${b.method} ${b.route}`));
+  assert.deepEqual(sorted(actual), sorted(expected));
 });

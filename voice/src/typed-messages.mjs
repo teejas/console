@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { TokenBucket } from './canvas.mjs';
+import { TokenBucket } from './canvas.ts';
 import { containsForbiddenMarker } from './canvas-actions.mjs';
 
 export const MAX_TYPED_CHARS = 4000;

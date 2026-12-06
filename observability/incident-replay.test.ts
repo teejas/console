@@ -24,7 +24,7 @@ import { createAppServer } from '../voice/src/server.mjs';
 import { loadConfig } from '../voice/src/config.ts';
 import { VoiceBridge } from '../voice/src/bridge.ts';
 import { BlockedAlerts } from '../voice/src/blocked-alerts.ts';
-import { readInbox } from '../voice/src/inbox.mjs';
+import { readInbox } from '../voice/src/inbox.ts';
 import { gateSecretarySendMessage, recordSecretarySendMessage } from '../voice/hooks/gate-secretary-send-message.ts';
 import { recordHandback } from '../voice/hooks/record-escalation-handback.ts';
 import { createTelemetryClient } from '../desktop/src/telemetry-client.ts';

@@ -6,7 +6,7 @@ import { emitHookError } from '../src/hook-telemetry.ts';
 import { AckedHookEntrySchema, StopHookInputSchema, hookValidationReason } from '../src/hook-schemas.ts';
 import { pathToFileURL } from 'node:url';
 import { voiceEnv, voiceStateDir } from '../src/config.ts';
-import { effectiveState, readInbox, sameSession } from '../src/inbox.mjs';
+import { effectiveState, readInbox, sameSession } from '../src/inbox.ts';
 import { spokenReply } from '../src/bridge.ts';
 import { hookIdentity, hookPost, pendingFlag, readHookInput, reminder, hookSignal, withinDeadline, reportHookValidationFailure } from './hook-client.ts';
 import { typedReminder } from './typed-reminder.ts';

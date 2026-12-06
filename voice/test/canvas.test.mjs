@@ -26,7 +26,7 @@ import {
   MAX_RENDER_HTML_BYTES,
   MAX_SET_DATA_BYTES,
   validateManifest,
-} from '../src/canvas.mjs';
+} from '../src/canvas.ts';
 import { candidateClaudeSettingsPaths, extractCommandEnvVar, parseCanvasArgs, runCanvasCli, verifyCanvasWaitDeliveryPath } from '../bin/canvas.ts';
 
 function makeTempStateDir(t) {

@@ -3,7 +3,7 @@ import { lstatSync } from 'node:fs';
 import path from 'node:path';
 import { loadHookToken, loadPrivateFile } from './config.ts';
 import { ensureStateDirectory, writePrivateJson } from './private-state.ts';
-import { CanvasError, measureJsonDepth, TokenBucket, validateCanvasId } from './canvas.mjs';
+import { CanvasError, measureJsonDepth, TokenBucket, validateCanvasId } from './canvas.ts';
 
 export const MAX_ACTION_PAYLOAD_BYTES = 4 * 1024;
 export const MAX_ACTION_DEPTH = 6;

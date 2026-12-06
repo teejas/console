@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
-import { VoiceInbox, readInbox } from '../src/inbox.mjs';
+import { VoiceInbox, readInbox } from '../src/inbox.ts';
 import { InboxDelivery, SocketCircuitBreaker } from '../src/inbox-delivery.ts';
 import { DEFAULT_SETTINGS, validateSettings } from '../src/settings-schema.ts';
 import { loadConfig } from '../src/config.ts';

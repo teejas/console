@@ -124,8 +124,8 @@ export interface GateDependencies {
   sendInput: import('zod').ZodType<SendMessageInput>;
   voiceEnv: typeof import('../src/config.ts').voiceEnv;
   voiceStateDir: typeof import('../src/config.ts').voiceStateDir;
-  readInbox: typeof import('../src/inbox.mjs').readInbox;
-  effectiveState: typeof import('../src/inbox.mjs').effectiveState;
+  readInbox: typeof import('../src/inbox.ts').readInbox;
+  effectiveState: typeof import('../src/inbox.ts').effectiveState;
   reserveEscalation: typeof import('../src/secretary-escalations.mjs').reserveEscalation;
   finishEscalation: typeof import('../src/secretary-escalations.mjs').finishEscalation;
   closeHookTelemetry: typeof import('../src/hook-telemetry.ts').closeHookTelemetry;

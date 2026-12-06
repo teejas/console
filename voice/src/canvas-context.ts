@@ -1,4 +1,4 @@
-import { CANVAS_ID_RE } from './canvas.mjs';
+import { CANVAS_ID_RE } from './canvas.ts';
 
 export interface CanvasContextTaintOnly {
   tainted: boolean;

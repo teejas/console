@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { _electron as electron, chromium } from 'playwright';
 import type { Browser, ElectronApplication, Page } from 'playwright';
-import { canvasTokenPath, ensureCanvasToken } from '../../voice/src/canvas.mjs';
+import { canvasTokenPath, ensureCanvasToken } from '../../voice/src/canvas.ts';
 import { watcherHookContext } from '../../voice/src/orch-watch.mjs';
 import { runCanvasCli } from '../../voice/bin/canvas.ts';
 import {

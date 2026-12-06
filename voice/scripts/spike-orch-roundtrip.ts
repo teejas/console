@@ -10,7 +10,7 @@ import http from 'node:http';
 import { pathToFileURL } from 'node:url';
 import { ensureHookToken, voiceStateDir } from '../src/config.ts';
 import { PrivateStateError } from '../src/private-state.ts';
-import { VoiceInbox } from '../src/inbox.mjs';
+import { VoiceInbox } from '../src/inbox.ts';
 import { OrchestratorTransport, sanitizeHcStderr } from '../src/orchestrator-transport.ts';
 
 export class SpikeError extends Error {

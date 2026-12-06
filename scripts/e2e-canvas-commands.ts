@@ -15,7 +15,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { loadApiKey, loadConfig } from '../voice/src/config.ts';
 import { createAppServer } from '../voice/src/server.mjs';
-import { CanvasStore } from '../voice/src/canvas.mjs';
+import { CanvasStore } from '../voice/src/canvas.ts';
 import { createPttController } from '../desktop/src/ptt-controller.ts';
 import { createCanvasClient } from '../desktop/src/canvas-view.ts';
 import { wrapCanvasFrameHtml } from '../desktop/src/canvas-security.ts';

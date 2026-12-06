@@ -27,16 +27,16 @@ The runner derives the list from code, not from the manifest:
 
 | Component | Source | How |
 |---|---|---|
-| `voice.http` | `voice/src/server.mjs`, `voice/src/canvas.mjs` | Method maps, hook allowlist, single/multiple method guards (including GET/POST settings), expanded session regex, and delegated canvas operation/read routes |
+| `voice.http` | `voice/src/server.mjs`, `voice/src/canvas.ts` | Method maps, hook allowlist, single/multiple method guards (including GET/POST settings), expanded session regex, and delegated canvas operation/read routes |
 | `voice.delivery` | `voice/src/bridge.ts` | String literals in `record(...)` first arguments: dispatch, sent, busy, blocked, delivery_failed, hook_accepted/rejected, timeout, withdrawn, follow-up and transcript events |
 | `voice.session` | `voice/src/server.mjs` | `record(...)` literals, including both ternary branches, and `event:` properties |
 | `voice.alerts` | `voice/src/blocked-alerts.ts` | `event:` properties |
 | `voice.hook` | `voice/hooks/stop-voice-reply.ts`, `voice/hooks/inject-voice-inbox.ts` | Exported hook entry points |
-| `voice.inbox.state` | `voice/src/inbox.mjs` | Create-state literal and transition destinations |
+| `voice.inbox.state` | `voice/src/inbox.ts` | Create-state literal and transition destinations |
 | `voice.inbox.delivery` | `voice/src/inbox-delivery.ts` | Structured `event:` properties |
-| `voice.canvas` | `voice/src/canvas.mjs` | CanvasStore emitted render/set-data/close transitions |
+| `voice.canvas` | `voice/src/canvas.ts` | CanvasStore emitted render/set-data/close transitions |
 | `voice.transport` | `voice/src/orchestrator-transport.ts` | Literal progress phases |
-| `voice.settings` | `voice/src/settings.mjs` | Change/rejection events |
+| `voice.settings` | `voice/src/settings.ts` | Change/rejection events |
 | `voice.telemetry` | `voice/src/telemetry.ts` | Keys of a real `createTelemetry()` instance, minus `close` |
 | `executor.state` | `executors/contract.py` | `RunState` values, imported from Python |
 | `executor.phase` | `executors/contract.py` | `ExecutorTransport.__abstractmethods__` |

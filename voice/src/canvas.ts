@@ -1,10 +1,97 @@
+import { Hono, type Context, type Handler } from 'hono';
+import { TrieRouter } from 'hono/router/trie-router';
+import { getRequestListener, RequestError as NodeRequestError } from '@hono/node-server';
+import { jsonBodyLimit, readJsonObject, RequestBodyError, sendJson, type HttpEnvironment } from './http-helpers.ts';
 import { lstatSync } from 'node:fs';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { AuthRequestLike } from './auth.ts';
+import type { TelemetryClient } from './telemetry.ts';
 import { randomBytes, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { authorizeInternalHook } from './auth.ts';
 import { createCanvasActions } from './canvas-actions.mjs';
 import { loadPrivateFile } from './config.ts';
 import { ensureStateDirectory, PrivateStateError, writePrivateJson, writePrivateText } from './private-state.ts';
+
+export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
+
+export interface CanvasManifest {
+  version: number;
+  kind: string;
+  title?: string;
+  pages: { index: number; slug: string; title: string; narration: string; facts: string[] }[];
+}
+
+export interface CanvasInteractions {
+  enabled: boolean;
+  allowedTypes: string[];
+  mode: string;
+}
+
+interface CanvasRecord {
+  id: string;
+  instanceId: string;
+  title: string;
+  html: string;
+  data: JsonValue;
+  pinned: boolean;
+  htmlRevision: number;
+  dataRevision: number;
+  revision: number;
+  manifest: CanvasManifest | null;
+  manifestHtmlRevision: number | null;
+  interactions: CanvasInteractions | null;
+  interactionsHtmlRevision: number | null;
+  createdAtMs: number;
+  updatedAtMs: number;
+  expiresAtMs: number;
+}
+
+export interface CanvasUiState {
+  activeCanvasId: string | null;
+  htmlRevision: number | null;
+  page: number | null;
+  navSeq: number | null;
+  autoNarrate: boolean;
+  updatedAtMs: number;
+}
+
+interface CanvasStateInput {
+  id?: unknown;
+  htmlRevision?: number | null;
+  page?: number | null;
+  navSeq?: number | null;
+  autoNarrate?: unknown;
+}
+
+interface CanvasNavigation {
+  id: string;
+  htmlRevision: number;
+  page: number;
+  navSeq: number;
+  acknowledged: boolean;
+  expiresAtMs: number;
+}
+
+interface TokenBucketOptions {
+  burst?: number;
+  opsPerWindow?: number;
+  windowMs?: number;
+  now?: () => number;
+}
+
+interface CanvasStoreOptions {
+  stateDir: string;
+  now?: () => number;
+  ttlMs?: number;
+  maxCanvases?: number;
+  rateLimit?: TokenBucketOptions;
+  stateRateLimit?: TokenBucketOptions;
+  telemetry?: Pick<TelemetryClient, 'log'> | null;
+  initialize?: boolean;
+}
+
+type CanvasEvent = { event: string; data: Record<string, unknown> };
 
 export const CANVAS_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 export const MAX_RENDER_HTML_BYTES = 256 * 1024;
@@ -35,7 +122,11 @@ const STATE_KEYS = new Set(['id', 'htmlRevision', 'page', 'navSeq', 'autoNarrate
 const DISALLOWED_PROSE_CTRL_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
 
 export class CanvasError extends Error {
-  constructor(status, message, extra = {}) {
+  declare status: number;
+  declare reason: string | undefined;
+  declare retryAfterSec: number | undefined;
+
+  constructor(status: number, message: string, extra: { reason?: string; retryAfterSec?: number; [key: string]: unknown } = {}) {
     super(message);
     this.status = status;
     this.reason = extra.reason;
@@ -43,15 +134,15 @@ export class CanvasError extends Error {
   }
 }
 
-export function canvasTokenPath(stateDir) {
+export function canvasTokenPath(stateDir: string) {
   return path.join(stateDir, 'canvas-token');
 }
 
-export function canvasStatePath(stateDir) {
+export function canvasStatePath(stateDir: string) {
   return path.join(stateDir, 'canvas-state.json');
 }
 
-export function loadCanvasToken(tokenPath) {
+export function loadCanvasToken(tokenPath: string) {
   return loadPrivateFile(tokenPath, {
     label: 'canvas token',
     exactMode: 0o600,
@@ -60,22 +151,22 @@ export function loadCanvasToken(tokenPath) {
   }).trim();
 }
 
-export function ensureCanvasToken(stateDir) {
+export function ensureCanvasToken(stateDir: string) {
   ensureStateDirectory(stateDir);
   const file = canvasTokenPath(stateDir);
   try { lstatSync(file); } catch (error) {
-    if (error.code !== 'ENOENT') throw new PrivateStateError('canvas_token_unreadable');
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new PrivateStateError('canvas_token_unreadable');
     try { writePrivateText(file, `${randomBytes(32).toString('hex')}\n`, { exclusive: true }); }
     catch (writeError) {
       if (writeError instanceof PrivateStateError) throw writeError;
-      if (writeError.code !== 'EEXIST') throw new PrivateStateError('canvas_token_create_failed');
+      if ((writeError as NodeJS.ErrnoException).code !== 'EEXIST') throw new PrivateStateError('canvas_token_create_failed');
     }
   }
   try { return loadCanvasToken(file); }
   catch { throw new PrivateStateError('canvas_token_invalid'); }
 }
 
-export function authorizeInternalCanvas(req, canvasToken) {
+export function authorizeInternalCanvas(req: AuthRequestLike, canvasToken: string) {
   const headers = req.headers || {};
   if (Object.keys(headers).some(name => name.toLowerCase() === 'forwarded')) {
     return { ok: false, status: 403, reason: 'forbidden' };
@@ -83,14 +174,14 @@ export function authorizeInternalCanvas(req, canvasToken) {
   return authorizeInternalHook(req, canvasToken);
 }
 
-export function validateCanvasId(id) {
+export function validateCanvasId(id: unknown) {
   if (typeof id !== 'string' || !CANVAS_ID_RE.test(id)) {
     throw new CanvasError(400, 'Invalid canvas id');
   }
   return id;
 }
 
-export function validateTitle(title, fallbackId) {
+export function validateTitle(title: unknown, fallbackId: string) {
   if (title === undefined || title === null) return fallbackId;
   if (typeof title !== 'string') throw new CanvasError(400, 'Invalid canvas title');
   if (/[\x00-\x1f\x7f]/.test(title)) throw new CanvasError(400, 'Canvas title must not contain control characters');
@@ -100,7 +191,7 @@ export function validateTitle(title, fallbackId) {
   return trimmed;
 }
 
-export function validateHtml(html) {
+export function validateHtml(html: unknown) {
   if (typeof html !== 'string') throw new CanvasError(400, 'Canvas html must be a string');
   if (Buffer.byteLength(html, 'utf8') > MAX_RENDER_HTML_BYTES) {
     throw new CanvasError(413, 'Canvas html exceeds 256 KiB limit');
@@ -108,7 +199,7 @@ export function validateHtml(html) {
   return html;
 }
 
-export function measureJsonDepth(value, currentDepth = 0, depthLimit = MAX_DATA_DEPTH, label = 'Canvas data') {
+export function measureJsonDepth(value: unknown, currentDepth = 0, depthLimit = MAX_DATA_DEPTH, label = 'Canvas data'): number {
   if (value === null || typeof value === 'string' || typeof value === 'boolean') return currentDepth;
   if (typeof value === 'number') {
     if (!Number.isFinite(value)) throw new CanvasError(400, `${label} must be valid JSON`);
@@ -132,13 +223,13 @@ export function measureJsonDepth(value, currentDepth = 0, depthLimit = MAX_DATA_
     throw new CanvasError(400, `${label} must be plain JSON`);
   }
   for (const key of Object.keys(value)) {
-    const childDepth = measureJsonDepth(value[key], nextDepth, depthLimit, label);
+    const childDepth = measureJsonDepth((value as Record<string, unknown>)[key], nextDepth, depthLimit, label);
     if (childDepth > maxDepth) maxDepth = childDepth;
   }
   return maxDepth;
 }
 
-export function validateCanvasData(data) {
+export function validateCanvasData(data: unknown): JsonValue {
   if (data === undefined) throw new CanvasError(400, 'Canvas data is required');
   measureJsonDepth(data, 0);
   let serialized;
@@ -151,13 +242,13 @@ export function validateCanvasData(data) {
   return JSON.parse(serialized);
 }
 
-function isTagBoundary(lower, index) {
+function isTagBoundary(lower: string, index: number) {
   if (index >= lower.length) return false;
   const ch = lower.charCodeAt(index);
   return ch <= 32 || ch === 62 || ch === 47;
 }
 
-function findClosingTag(lower, closePrefix, fromIndex) {
+function findClosingTag(lower: string, closePrefix: string, fromIndex: number) {
   const openEnd = lower.indexOf('>', fromIndex);
   if (openEnd === -1) return -1;
   let pos = openEnd + 1;
@@ -179,12 +270,12 @@ function findClosingTag(lower, closePrefix, fromIndex) {
   return -1;
 }
 
-function scanInputTag(html, lower, start) {
+function scanInputTag(html: string, lower: string, start: number) {
   const len = html.length;
   if (html.indexOf('>', start) === -1) return { closed: false, nextIndex: len, typeVal: null, classVal: null };
   let i = start;
-  let typeVal = null;
-  let classVal = null;
+  let typeVal: string | null = null;
+  let classVal: string | null = null;
   while (i < len) {
     while (i < len) {
       const ch = html.charCodeAt(i);
@@ -231,7 +322,7 @@ function scanInputTag(html, lower, start) {
   return { closed: false, nextIndex: len, typeVal, classVal };
 }
 
-export function countWalkthroughRadios(html) {
+export function countWalkthroughRadios(html: unknown) {
   if (typeof html !== 'string' || !html) return 0;
   const lower = html.toLowerCase();
   const len = html.length;
@@ -273,7 +364,7 @@ export function countWalkthroughRadios(html) {
   return count;
 }
 
-export function validateManifest(manifest, html = undefined) {
+export function validateManifest(manifest: unknown, html: string | undefined = undefined): CanvasManifest {
   if (manifest === undefined) throw new CanvasError(400, 'Canvas manifest is required');
   measureJsonDepth(manifest, 0, MAX_DATA_DEPTH, 'Canvas manifest');
   let serialized;
@@ -283,7 +374,7 @@ export function validateManifest(manifest, html = undefined) {
   if (Buffer.byteLength(serialized, 'utf8') > MAX_MANIFEST_BYTES) {
     throw new CanvasError(413, 'Canvas manifest exceeds 64 KiB limit');
   }
-  const parsed = JSON.parse(serialized);
+  const parsed = JSON.parse(serialized) as CanvasManifest;
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new CanvasError(400, 'Canvas manifest must be a JSON object');
   }
@@ -380,7 +471,7 @@ export function validateManifest(manifest, html = undefined) {
   };
 }
 
-export function validateCanvasState(body) {
+export function validateCanvasState(body: CanvasStateInput) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     throw new CanvasError(400, 'Invalid canvas state');
   }
@@ -404,27 +495,32 @@ export function validateCanvasState(body) {
     return { id: null, htmlRevision: null, page: null, navSeq: null, autoNarrate: false };
   }
   const id = validateCanvasId(body.id);
-  if (!Number.isSafeInteger(body.htmlRevision) || body.htmlRevision < 1) {
+  if (!Number.isSafeInteger(body.htmlRevision) || (body.htmlRevision as number) < 1) {
     throw new CanvasError(400, 'Invalid canvas state htmlRevision');
   }
   const page = body.page === undefined ? null : body.page;
-  if (page !== null && (!Number.isSafeInteger(page) || page < 1 || page > MAX_MANIFEST_PAGES)) {
+  if (page !== null && (!Number.isSafeInteger(page) || (page as number) < 1 || (page as number) > MAX_MANIFEST_PAGES)) {
     throw new CanvasError(400, 'Invalid canvas state page');
   }
   const navSeq = body.navSeq === undefined ? null : body.navSeq;
-  if (navSeq !== null && (!Number.isSafeInteger(navSeq) || navSeq < 0)) {
+  if (navSeq !== null && (!Number.isSafeInteger(navSeq) || (navSeq as number) < 0)) {
     throw new CanvasError(400, 'Invalid canvas state navSeq');
   }
-  return { id, htmlRevision: body.htmlRevision, page, navSeq, autoNarrate };
+  return { id, htmlRevision: body.htmlRevision as number, page: page as number | null, navSeq: navSeq as number | null, autoNarrate };
 }
 
 export class TokenBucket {
+  declare burst: number;
+  declare refillPerMs: number;
+  declare now: () => number;
+  declare tokens: number;
+  declare lastRefillMs: number;
   constructor({
     burst = RATE_LIMIT_BURST,
     opsPerWindow = RATE_LIMIT_OPS_PER_WINDOW,
     windowMs = RATE_LIMIT_WINDOW_MS,
     now = Date.now,
-  } = {}) {
+  }: TokenBucketOptions = {}) {
     this.burst = burst;
     this.refillPerMs = opsPerWindow / windowMs;
     this.now = now;
@@ -453,7 +549,8 @@ export const ALLOWED_INTERACTION_MODES = Object.freeze(['single_pending']);
 const INTERACTION_TYPE_SET = new Set(ALLOWED_INTERACTION_TYPES);
 const INTERACTION_MODE_SET = new Set(ALLOWED_INTERACTION_MODES);
 
-export function validateCanvasInteractions(input) {
+export function validateCanvasInteractions(raw: unknown): CanvasInteractions | null {
+  const input = raw as Record<string, unknown> | null | undefined;
   if (input === undefined || input === null) return null;
   if (typeof input !== 'object' || Array.isArray(input)
       || Object.keys(input).some(key => !['enabled', 'allowedTypes', 'mode'].includes(key))) {
@@ -482,7 +579,7 @@ export function validateCanvasInteractions(input) {
   return { enabled: true, allowedTypes, mode };
 }
 
-function cloneCanvas(record) {
+function cloneCanvas(record: CanvasRecord) {
   const hasManifest = record.manifest !== null && record.manifestHtmlRevision === record.htmlRevision;
   const hasInteractions = Boolean(record.interactions && record.interactionsHtmlRevision === record.htmlRevision);
   return {
@@ -496,9 +593,9 @@ function cloneCanvas(record) {
     dataRevision: record.dataRevision,
     revision: record.revision,
     hasManifest,
-    pageCount: hasManifest ? record.manifest.pages.length : 0,
+    pageCount: hasManifest ? record.manifest!.pages.length : 0,
     interactions: hasInteractions
-      ? { enabled: true, allowedTypes: [...record.interactions.allowedTypes], mode: record.interactions.mode }
+      ? { enabled: true, allowedTypes: [...record.interactions!.allowedTypes], mode: record.interactions!.mode }
       : null,
     createdAtMs: record.createdAtMs,
     updatedAtMs: record.updatedAtMs,
@@ -507,6 +604,23 @@ function cloneCanvas(record) {
 }
 
 export class CanvasStore {
+  declare stateDir: string;
+  declare stateFile: string;
+  declare now: () => number;
+  declare ttlMs: number;
+  declare maxCanvases: number;
+  declare telemetry: CanvasStoreOptions['telemetry'];
+  declare rateLimiter: TokenBucket;
+  declare stateRateLimiter: TokenBucket;
+  declare canvases: Map<string, CanvasRecord>;
+  declare listeners: Set<(event: CanvasEvent) => void>;
+  declare stateListeners: Set<(state: CanvasUiState) => void>;
+  declare views: Map<string, Map<string, number>>;
+  declare navigationSeq: number;
+  declare navigations: Map<string, CanvasNavigation>;
+  declare uiState: CanvasUiState;
+  declare initialized: boolean;
+  declare initListeners: Set<() => void>;
   constructor({
     stateDir,
     now = Date.now,
@@ -516,7 +630,7 @@ export class CanvasStore {
     stateRateLimit = {},
     telemetry = null,
     initialize = true,
-  }) {
+  }: CanvasStoreOptions) {
     if (!stateDir) throw new Error('CanvasStore requires stateDir');
     this.stateDir = stateDir;
     this.stateFile = canvasStatePath(stateDir);
@@ -551,7 +665,7 @@ export class CanvasStore {
     if (initialize) this.initialize();
   }
 
-  onInitialized(listener) {
+  onInitialized(listener: () => void) {
     if (typeof listener !== 'function') return () => {};
     if (this.initialized) {
       try { listener(); } catch {}
@@ -574,7 +688,7 @@ export class CanvasStore {
   loadFromDisk() {
     ensureStateDirectory(this.stateDir);
     try { lstatSync(this.stateFile); } catch (error) {
-      if (error.code === 'ENOENT') return;
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
       throw new PrivateStateError('canvas_state_unreadable');
     }
     const raw = loadPrivateFile(this.stateFile, {
@@ -582,10 +696,10 @@ export class CanvasStore {
       exactMode: 0o600,
       requireOwner: true,
     });
-    let parsed;
+    let parsed: { navigationSeq?: number; canvases?: CanvasRecord[] };
     try { parsed = JSON.parse(raw); }
     catch { return; }
-    this.navigationSeq = Number.isSafeInteger(parsed?.navigationSeq) && parsed.navigationSeq >= 0 ? parsed.navigationSeq : 0;
+    this.navigationSeq = Number.isSafeInteger(parsed?.navigationSeq) && (parsed.navigationSeq as number) >= 0 ? parsed.navigationSeq! : 0;
     const entries = Array.isArray(parsed?.canvases) ? parsed.canvases : [];
     const ts = this.now();
     let changed = false;
@@ -610,8 +724,8 @@ export class CanvasStore {
         const htmlRevision = Number.isInteger(item?.htmlRevision) && item.htmlRevision >= 1 ? item.htmlRevision : 1;
         const dataRevision = Number.isInteger(item?.dataRevision) && item.dataRevision >= 0 ? item.dataRevision : 0;
         const revision = Number.isInteger(item?.revision) && item.revision >= 1 ? item.revision : 1;
-        let manifest = null;
-        let manifestHtmlRevision = null;
+        let manifest: CanvasManifest | null = null;
+        let manifestHtmlRevision: number | null = null;
         if (item?.manifest !== undefined && item?.manifest !== null) {
           if (item?.manifestHtmlRevision !== htmlRevision) {
             changed = true;
@@ -626,8 +740,8 @@ export class CanvasStore {
         } else if (item?.manifestHtmlRevision !== undefined && item?.manifestHtmlRevision !== null) {
           changed = true;
         }
-        let interactions = null;
-        let interactionsHtmlRevision = null;
+        let interactions: CanvasInteractions | null = null;
+        let interactionsHtmlRevision: number | null = null;
         if (item?.interactions !== undefined && item?.interactions !== null) {
           if (item?.interactionsHtmlRevision !== htmlRevision) {
             changed = true;
@@ -667,19 +781,19 @@ export class CanvasStore {
     });
   }
 
-  emit(event, data) {
+  emit(event: string, data: Record<string, unknown>) {
     this.telemetry?.log?.(`canvas.${event.replace(/-/g, '_')}`, { 'queue.depth': this.canvases.size });
     for (const listener of this.listeners) {
       try { listener({ event, data }); } catch {}
     }
   }
 
-  subscribe(listener) {
+  subscribe(listener: (event: CanvasEvent) => void) {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
   }
 
-  subscribeState(listener) {
+  subscribeState(listener: (state: CanvasUiState) => void) {
     this.stateListeners.add(listener);
     return () => { this.stateListeners.delete(listener); };
   }
@@ -711,10 +825,7 @@ export class CanvasStore {
     this.notifyState();
   }
 
-  /**
-   * @param {{ id?: any, htmlRevision?: any, page?: any, navSeq?: any, autoNarrate?: any }} [body]
-   */
-  updateState(body = {}) {
+  updateState(body: CanvasStateInput = {}) {
     this.checkStateRateLimit();
     const valid = validateCanvasState(body);
     this.pruneExpired();
@@ -741,7 +852,7 @@ export class CanvasStore {
     const hasManifest = record.manifest !== null && record.manifestHtmlRevision === record.htmlRevision;
     if (valid.page !== null) {
       if (!hasManifest) throw new CanvasError(400, 'Canvas has no walkthrough manifest for page state');
-      if (valid.page > record.manifest.pages.length) throw new CanvasError(400, 'Canvas page out of range');
+      if (valid.page > record.manifest!.pages.length) throw new CanvasError(400, 'Canvas page out of range');
     }
     const navigation = valid.navSeq === null ? null : this.navigations.get(valid.id);
     if (valid.navSeq !== null && (!navigation || navigation.htmlRevision !== valid.htmlRevision
@@ -768,16 +879,16 @@ export class CanvasStore {
     return viewId;
   }
 
-  unregisterView(viewId) {
-    this.views.delete(viewId);
+  unregisterView(viewId: string | undefined) {
+    this.views.delete(viewId!);
     this.retireClosedNavigations();
   }
 
-  clearOpenCanvas(id) {
+  clearOpenCanvas(id: string) {
     for (const open of this.views.values()) open.delete(id);
   }
 
-  isCanvasOpen(id, htmlRevision) {
+  isCanvasOpen(id: string, htmlRevision: number | null) {
     return [...this.views.values()].some(open => open.has(id) && open.get(id) === htmlRevision);
   }
 
@@ -787,8 +898,7 @@ export class CanvasStore {
     }
   }
 
-  /** @param {{ viewId?: any, canvases?: any }} [body] */
-  updateOpenCanvases(body = {}) {
+  updateOpenCanvases(body: { viewId?: unknown; canvases?: { id?: unknown; htmlRevision: number }[] } = {}) {
     this.checkStateRateLimit();
     if (!body || typeof body !== 'object' || Array.isArray(body)
         || Object.keys(body).some(key => key !== 'viewId' && key !== 'canvases')
@@ -829,8 +939,7 @@ export class CanvasStore {
       .map(({ id, htmlRevision, page, navSeq }) => ({ id, htmlRevision, page, navSeq }));
   }
 
-  /** @param {{ id?: any, page?: any }} [body] */
-  navigate(body = {}) {
+  navigate(body: { id?: unknown; page?: number } = {}) {
     this.checkRateLimit();
     if (!body || typeof body !== 'object' || Array.isArray(body)
         || Object.keys(body).some(key => key !== 'id' && key !== 'page')) {
@@ -838,7 +947,7 @@ export class CanvasStore {
     }
     const id = validateCanvasId(body.id);
     const page = body.page;
-    if (!Number.isSafeInteger(page) || page < 1 || page > MAX_MANIFEST_PAGES) {
+    if (!Number.isSafeInteger(page) || (page as number) < 1 || (page as number) > MAX_MANIFEST_PAGES) {
       throw new CanvasError(400, 'Canvas page out of range');
     }
     this.pruneExpired();
@@ -847,12 +956,12 @@ export class CanvasStore {
     if (!record.manifest || record.manifestHtmlRevision !== record.htmlRevision) {
       throw new CanvasError(400, 'Canvas has no walkthrough manifest');
     }
-    if (page > record.manifest.pages.length) throw new CanvasError(400, 'Canvas page out of range');
+    if ((page as number) > record.manifest!.pages.length) throw new CanvasError(400, 'Canvas page out of range');
     if (!this.isCanvasOpen(id, record.htmlRevision)) {
       throw new CanvasError(409, 'Canvas is not open. Re-render it in a connected desktop before navigating.', { reason: 'not_open' });
     }
     if (this.navigationSeq === Number.MAX_SAFE_INTEGER) throw new CanvasError(409, 'Canvas navigation sequence exhausted');
-    const navigation = { id, htmlRevision: record.htmlRevision, page, navSeq: ++this.navigationSeq };
+    const navigation = { id, htmlRevision: record.htmlRevision, page: page as number, navSeq: ++this.navigationSeq };
     this.persist();
     this.navigations.clear();
     this.navigations.set(id, { ...navigation, acknowledged: false, expiresAtMs: this.now() + NAVIGATION_DELIVERY_TTL_MS });
@@ -895,18 +1004,14 @@ export class CanvasStore {
     return [...this.canvases.values()].map(cloneCanvas);
   }
 
-  get(id) {
+  get(id: string) {
     this.pruneExpired();
     if (!CANVAS_ID_RE.test(id)) return null;
     const record = this.canvases.get(id);
     return record ? cloneCanvas(record) : null;
   }
 
-  /**
-   * @param {string} id
-   * @param {{ htmlRevision?: number }} [options]
-   */
-  getManifest(id, { htmlRevision } = {}) {
+  getManifest(id: string, { htmlRevision }: { htmlRevision?: number } = {}) {
     this.pruneExpired();
     if (typeof id !== 'string' || !CANVAS_ID_RE.test(id)) return null;
     const record = this.canvases.get(id);
@@ -920,10 +1025,7 @@ export class CanvasStore {
     };
   }
 
-  /**
-   * @param {{ id?: any, html?: any, title?: any, pinned?: any, data?: any, manifest?: any, interactions?: any }} [input]
-   */
-  render({ id, html, title, pinned, data, manifest, interactions } = {}) {
+  render({ id, html, title, pinned, data, manifest, interactions }: { id?: unknown; html?: unknown; title?: unknown; pinned?: unknown; data?: unknown; manifest?: unknown; interactions?: unknown } = {}) {
     this.checkRateLimit();
     const validId = validateCanvasId(id);
     const validHtml = validateHtml(html);
@@ -943,7 +1045,7 @@ export class CanvasStore {
     let evicted = null;
 
     if (!this.canvases.has(validId) && this.canvases.size >= this.maxCanvases) {
-      let victim = null;
+      let victim: CanvasRecord | null = null;
       for (const candidate of this.canvases.values()) {
         if (candidate.pinned) continue;
         if (!victim
@@ -1020,8 +1122,7 @@ export class CanvasStore {
     return { canvas: snapshot, evicted };
   }
 
-  /** @param {{ id?: any, data?: any, expectedDataRevision?: any, instanceId?: any }} [options] */
-  setData({ id, data, expectedDataRevision, instanceId } = {}) {
+  setData({ id, data, expectedDataRevision, instanceId }: { id?: unknown; data?: unknown; expectedDataRevision?: number; instanceId?: unknown } = {}) {
     this.checkRateLimit();
     const validId = validateCanvasId(id);
     const validData = validateCanvasData(data);
@@ -1066,7 +1167,7 @@ export class CanvasStore {
     this.emit('chirp', { kind: 'canvas' });
   }
 
-  dismiss({ id } = {}) {
+  dismiss({ id }: { id?: unknown } = {}) {
     this.checkRateLimit();
     const validId = validateCanvasId(id);
     this.pruneExpired();
@@ -1080,7 +1181,7 @@ export class CanvasStore {
     return { id: validId, dismissed: true };
   }
 
-  close({ id } = {}) {
+  close({ id }: { id?: unknown } = {}) {
     this.checkRateLimit();
     const validId = validateCanvasId(id);
     this.pruneExpired();
@@ -1098,52 +1199,58 @@ export class CanvasStore {
   }
 }
 
-async function readJsonBody(req, maxBytes) {
-  if (Number(req.headers['content-length']) > maxBytes) {
-    req.resume();
-    throw new CanvasError(413, 'Request body too large');
-  }
-  const chunks = [];
-  let size = 0;
-  await new Promise((resolve, reject) => {
-    req.on('data', chunk => {
-      size += chunk.length;
-      if (size > maxBytes) {
-        chunks.length = 0;
-        reject(new CanvasError(413, 'Request body too large'));
-      } else {
-        chunks.push(chunk);
-      }
-    });
-    req.once('end', resolve);
-    req.once('error', () => reject(new CanvasError(400, 'Invalid request body')));
-    req.once('aborted', () => reject(new CanvasError(400, 'Invalid request body')));
-  });
-  try {
-    const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error();
-    return parsed;
-  } catch {
-    throw new CanvasError(400, 'Invalid JSON body');
-  }
-}
-
-function sendJson(res, status, body, extraHeaders = {}) {
-  res.writeHead(status, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Cache-Control': 'no-store',
-    'X-Content-Type-Options': 'nosniff',
-    ...extraHeaders,
-  });
-  res.end(JSON.stringify(body));
-}
-
-function writeSse(res, event, data) {
+function writeSse(res: ServerResponse, event: string, data: unknown) {
   if (res.destroyed || res.writableEnded) return;
   res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 }
 
-export function createCanvasHandler({
+type CanvasActionSink = ((input: { actionId: string; canvasId: string; htmlRevision: number; payload: unknown }) => Promise<Record<string, unknown>>) & {
+  lookupStatus?: (actionId: string) => Promise<Record<string, unknown>>;
+};
+
+export interface CanvasHandlerOptions {
+  store: CanvasStore;
+  canvasToken: string;
+  authorizeClient?: (req: IncomingMessage) => { ok: boolean } | Promise<{ ok: boolean }>;
+  actionSink?: CanvasActionSink;
+  actionStatusLookup?: CanvasActionSink['lookupStatus'];
+  waitCooldownMs?: number;
+  authorizeInternal?: typeof authorizeInternalCanvas;
+  maxSseClients?: number;
+  heartbeatMs?: number;
+}
+
+type CanvasRouteName = 'internalList' | 'render' | 'setData' | 'close' | 'navigate' | 'actionStatus' | 'wait'
+  | 'action' | 'open' | 'state' | 'list' | 'events';
+type CanvasRouteHandlers = Partial<Record<CanvasRouteName, Handler<HttpEnvironment>>>;
+
+function createCanvasRouter(handlers: CanvasRouteHandlers = {}, app = new Hono<HttpEnvironment>({ getPath: req => new URL(req.url).pathname })) {
+  const unavailable: Handler<HttpEnvironment> = c => sendJson(c, 404, { error: 'Not found' });
+  app.get('/internal/canvas', handlers.internalList ?? unavailable);
+  app.post('/internal/canvas/render', jsonBodyLimit(MAX_RENDER_BODY_BYTES), handlers.render ?? unavailable);
+  app.post('/internal/canvas/set-data', jsonBodyLimit(MAX_SET_DATA_BODY_BYTES), handlers.setData ?? unavailable);
+  app.post('/internal/canvas/close', jsonBodyLimit(MAX_CLOSE_BODY_BYTES), handlers.close ?? unavailable);
+  app.post('/internal/canvas/navigate', jsonBodyLimit(MAX_STATE_BODY_BYTES), handlers.navigate ?? unavailable);
+  app.post('/internal/canvas/action-status', jsonBodyLimit(1024), handlers.actionStatus ?? unavailable);
+  app.post('/internal/canvas/wait', jsonBodyLimit(2048), handlers.wait ?? unavailable);
+  app.post('/api/canvas/:id/action', jsonBodyLimit(8 * 1024), handlers.action ?? unavailable);
+  app.post('/api/canvas/open', jsonBodyLimit(MAX_STATE_BODY_BYTES), handlers.open ?? unavailable);
+  app.post('/api/canvas/state', jsonBodyLimit(MAX_STATE_BODY_BYTES), handlers.state ?? unavailable);
+  app.get('/api/canvas', handlers.list ?? unavailable);
+  app.get('/api/canvas/events', handlers.events ?? unavailable);
+  return app;
+}
+
+export function listCanvasRoutes() {
+  return [...new Map(createCanvasRouter().routes.filter(route => route.method !== 'ALL')
+    .map(({ method, path }) => [`${method} ${path}`, { method, route: path }])).values()];
+}
+
+function canvasRequestPath(c: Context<HttpEnvironment>) {
+  return new URL(c.env.incoming.url ?? '/', 'http://localhost').pathname;
+}
+
+export function createCanvasApp({
   store,
   canvasToken,
   authorizeClient,
@@ -1153,24 +1260,26 @@ export function createCanvasHandler({
   authorizeInternal = authorizeInternalCanvas,
   maxSseClients = 16,
   heartbeatMs = 25_000,
-}) {
+}: CanvasHandlerOptions) {
   const actions = createCanvasActions({
     store,
     sink: actionSink,
     lookupStatus: actionStatusLookup ?? actionSink?.lookupStatus,
     stateDir: store?.stateDir,
     now: store.now,
-    emit: data => store.emit('action-status', data),
+    emit: (data: Record<string, unknown>) => store.emit('action-status', data),
     ...(waitCooldownMs === undefined ? {} : { waitCooldownMs }),
-  });
-  const streams = new Set();
-  const streamViews = new WeakMap();
-  function removeStream(res) {
+  }) as unknown as Omit<ReturnType<typeof createCanvasActions>, 'wait'> & {
+    wait: (body: Record<string, unknown>, res: ServerResponse) => Promise<Record<string, unknown>>;
+  };
+  const streams = new Set<ServerResponse>();
+  const streamViews = new WeakMap<ServerResponse, string>();
+  function removeStream(res: ServerResponse) {
     streams.delete(res);
     store.unregisterView(streamViews.get(res));
     streamViews.delete(res);
   }
-  let heartbeatTimer = null;
+  let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 
   function ensureHeartbeat() {
     if (heartbeatTimer || streams.size === 0 || heartbeatMs <= 0) return;
@@ -1213,114 +1322,69 @@ export function createCanvasHandler({
     }
   }
 
-  async function handleRequest(req, res, pathname) {
-    const isInternal = pathname === '/internal/canvas' || pathname.startsWith('/internal/canvas/');
-    const isClient = pathname === '/api/canvas' || pathname.startsWith('/api/canvas/');
-    const actionMatch = pathname.match(/^\/api\/canvas\/([^/]+)\/action$/);
-    if (!isInternal && !isClient) return false;
-
-    try {
-      if (isInternal) {
-        if (!authorizeInternal(req, canvasToken).ok) {
-          req.resume();
-          sendJson(res, 403, { error: 'forbidden' });
-          return true;
-        }
-        if (pathname === '/internal/canvas') {
-          if (req.method !== 'GET') {
-            req.resume();
-            sendJson(res, 405, { error: 'Method not allowed' }, { Allow: 'GET' });
-            return true;
-          }
-          req.resume();
-          sendJson(res, 200, { ok: true, canvases: store.list(), pendingActions: actions.listPending() });
-          return true;
-        }
-        const routes = {
-          '/internal/canvas/render': { maxBytes: MAX_RENDER_BODY_BYTES, run: body => store.render(body) },
-          '/internal/canvas/set-data': { maxBytes: MAX_SET_DATA_BODY_BYTES, run: body => store.setData(body) },
-          '/internal/canvas/close': { maxBytes: MAX_CLOSE_BODY_BYTES, run: body => store.close(body) },
-          '/internal/canvas/navigate': { maxBytes: MAX_STATE_BODY_BYTES, run: body => store.navigate(body) },
-          '/internal/canvas/action-status': { maxBytes: 1024, run: body => actions.updateStatus(body) },
-          '/internal/canvas/wait': { maxBytes: 2048, run: (body, response) => actions.wait(body, response) },
-        };
-        if (!Object.hasOwn(routes, pathname)) {
-          req.resume();
-          sendJson(res, 404, { error: 'Not found' });
-          return true;
-        }
-        if (req.method !== 'POST') {
-          req.resume();
-          sendJson(res, 405, { error: 'Method not allowed' }, { Allow: 'POST' });
-          return true;
-        }
-        const route = routes[pathname];
-        const body = await readJsonBody(req, route.maxBytes);
-        const result = await route.run(body, res);
-        if (res.destroyed || res.writableEnded) return true;
-        sendJson(res, 200, { ok: true, ...result });
-        return true;
-      }
-
-      if (!authorizeClient || !(await authorizeClient(req)).ok) {
-        req.resume();
-        sendJson(res, 403, { error: 'forbidden' });
-        return true;
-      }
-      if (actionMatch) {
-        if (req.method !== 'POST') {
-          req.resume();
-          sendJson(res, 405, { ok: false, error: 'Method not allowed', reason: 'method_not_allowed' }, { Allow: 'POST' });
-          return true;
-        }
-        const body = await readJsonBody(req, 8 * 1024);
-        const result = await actions.submit(actionMatch[1], body);
-        const { httpStatus, ...payload } = result;
-        sendJson(res, httpStatus ?? 200, { ok: true, ...payload });
-        return true;
-      }
-      if (pathname === '/api/canvas/open') {
-        if (req.method !== 'POST') {
-          req.resume();
-          sendJson(res, 405, { error: 'Method not allowed' }, { Allow: 'POST' });
-          return true;
-        }
-        const body = await readJsonBody(req, MAX_STATE_BODY_BYTES);
-        sendJson(res, 200, { ok: true, ...store.updateOpenCanvases(body) });
-        return true;
-      }
-      if (pathname === '/api/canvas/state') {
-        if (req.method !== 'POST') {
-          req.resume();
-          sendJson(res, 405, { error: 'Method not allowed' }, { Allow: 'POST' });
-          return true;
-        }
-        const body = await readJsonBody(req, MAX_STATE_BODY_BYTES);
-        const result = store.updateState(body);
-        sendJson(res, 200, { ok: true, ...result });
-        return true;
-      }
-      if (pathname !== '/api/canvas' && pathname !== '/api/canvas/events') {
-        req.resume();
-        sendJson(res, 404, { error: 'Not found' });
-        return true;
-      }
-      if (req.method !== 'GET') {
-        req.resume();
-        sendJson(res, 405, { error: 'Method not allowed' }, { Allow: 'GET' });
-        return true;
-      }
-      req.resume();
-
-      if (pathname === '/api/canvas') {
-        sendJson(res, 200, { ok: true, canvases: store.list() });
-        return true;
-      }
-
-      if (streams.size >= maxSseClients) {
-        sendJson(res, 503, { error: 'Too many canvas event streams' });
-        return true;
-      }
+  const app = new Hono<HttpEnvironment>({ getPath: req => new URL(req.url).pathname });
+  function handleError(error: unknown, c: Context<HttpEnvironment>) {
+    if (c.env.outgoing.destroyed || c.env.outgoing.writableEnded) return alreadySent();
+    if (error instanceof CanvasError || error instanceof RequestBodyError) {
+      const extra: Record<string, string> = error instanceof CanvasError && error.status === 429 && error.retryAfterSec
+        ? { 'Retry-After': String(error.retryAfterSec) } : {};
+      return sendJson(c, error.status, {
+        ok: false,
+        error: error.message,
+        reason: error instanceof CanvasError ? error.reason ?? 'invalid_request' : 'invalid_request',
+      }, extra);
+    }
+    return sendJson(c, 500, { error: 'Internal server error' });
+  }
+  app.use('*', async (c, next) => {
+    try { await next(); }
+    catch (error) { return handleError(error, c); }
+  });
+  app.use('*', async (c, next) => {
+    const req = c.env.incoming;
+    const pathname = canvasRequestPath(c);
+    const internal = pathname === '/internal/canvas' || pathname.startsWith('/internal/canvas/');
+    if (internal ? !authorizeInternal(req, canvasToken).ok : !authorizeClient || !(await authorizeClient(req)).ok) {
+      return sendJson(c, 403, { error: 'forbidden' });
+    }
+    await next();
+  });
+  const methods = new TrieRouter<string>();
+  app.use('*', async (c, next) => {
+    const pathname = canvasRequestPath(c);
+    const allowed = [...new Set(methods.match('ALL', pathname)[0].map(([method]) => method))];
+    if (!allowed.length) return sendJson(c, 404, { error: 'Not found' });
+    if (!allowed.includes(c.req.method)) {
+      const body = /^\/api\/canvas\/([^/]+)\/action$/.test(pathname)
+        ? { ok: false, error: 'Method not allowed', reason: 'method_not_allowed' }
+        : { error: 'Method not allowed' };
+      return sendJson(c, 405, body, { Allow: allowed.join(', ') });
+    }
+    await next();
+  });
+  createCanvasRouter({
+    internalList: c => sendJson(c, 200, { ok: true, canvases: store.list(), pendingActions: actions.listPending() }),
+    render: c => sendJson(c, 200, { ok: true, ...store.render(readJsonObject(c)) }),
+    setData: c => sendJson(c, 200, { ok: true, ...store.setData(readJsonObject(c)) }),
+    close: c => sendJson(c, 200, { ok: true, ...store.close(readJsonObject(c)) }),
+    navigate: c => sendJson(c, 200, { ok: true, ...store.navigate(readJsonObject(c)) }),
+    actionStatus: c => sendJson(c, 200, { ok: true, ...actions.updateStatus(readJsonObject(c)) }),
+    wait: async c => {
+      const result = await actions.wait(readJsonObject(c), c.env.outgoing);
+      if (c.env.outgoing.destroyed || c.env.outgoing.writableEnded) return alreadySent();
+      return sendJson(c, 200, { ok: true, ...result });
+    },
+    action: async c => {
+      const result = await actions.submit(canvasRequestPath(c).split('/')[3], readJsonObject(c));
+      const { httpStatus, ...payload } = result;
+      return sendJson(c, httpStatus ?? 200, { ok: true, ...payload });
+    },
+    open: c => sendJson(c, 200, { ok: true, ...store.updateOpenCanvases(readJsonObject(c)) }),
+    state: c => sendJson(c, 200, { ok: true, ...store.updateState(readJsonObject(c)) }),
+    list: c => sendJson(c, 200, { ok: true, canvases: store.list() }),
+    events: c => {
+      const res = c.env.outgoing;
+      if (streams.size >= maxSseClients) return sendJson(c, 503, { error: 'Too many canvas event streams' });
       res.socket?.setTimeout?.(0);
       res.writeHead(200, {
         'Content-Type': 'text/event-stream; charset=utf-8',
@@ -1347,19 +1411,37 @@ export function createCanvasHandler({
         actionStatuses: actions.listStatuses(),
       });
       void actions.reconcilePending().catch(() => {});
-      return true;
-    } catch (error) {
-      if (res.destroyed || res.writableEnded) return true;
-      if (error instanceof CanvasError) {
-        const extra = error.status === 429 && error.retryAfterSec
-          ? { 'Retry-After': String(error.retryAfterSec) } : {};
-        sendJson(res, error.status, { ok: false, error: error.message, reason: error.reason ?? 'invalid_request' }, extra);
-      } else {
-        sendJson(res, 500, { error: 'Internal server error' });
-      }
-      return true;
-    }
+      return alreadySent();
+    },
+  }, app);
+  for (const { method, path } of app.routes) {
+    if (method !== 'ALL') methods.add('ALL', path, method);
   }
+  app.notFound(c => sendJson(c, 404, { error: 'Not found' }));
+  app.onError(handleError);
+  return Object.freeze({ app, closeAllStreams });
+}
 
+function alreadySent() {
+  return new Response(null, { headers: { 'x-hono-already-sent': 'true' } });
+}
+
+export function createCanvasHandler(options: CanvasHandlerOptions) {
+  const { app, closeAllStreams } = createCanvasApp(options);
+  async function handleRequest(req: IncomingMessage, res: ServerResponse, pathname: string) {
+    if (!/^\/(?:internal|api)\/canvas(?:\/|$)/.test(pathname)) return false;
+    const listener = getRequestListener(app.fetch, {
+      overrideGlobalObjects: false,
+      hostname: 'localhost',
+      errorHandler: error => {
+        if (!(error instanceof NodeRequestError)) throw error;
+        const request = new Request(new URL(pathname, 'http://localhost'));
+        Object.defineProperty(request, 'method', { value: req.method ?? 'GET' });
+        return app.fetch(request, { incoming: req, outgoing: res });
+      },
+    });
+    await listener(req, res);
+    return true;
+  }
   return Object.freeze({ handleRequest, closeAllStreams });
 }

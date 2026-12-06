@@ -8,7 +8,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { formatSpikeFailure, runSpike, SpikeError } from '../scripts/spike-orch-roundtrip.ts';
 import { ensureStateDirectory, PrivateStateError, writePrivateJson } from '../src/private-state.ts';
-import { VoiceInbox, readInbox } from '../src/inbox.mjs';
+import { VoiceInbox, readInbox } from '../src/inbox.ts';
 import { OrchestratorTransport } from '../src/orchestrator-transport.ts';
 
 const fakeToken = 'obviously-fake-spike-token-not-a-credential';

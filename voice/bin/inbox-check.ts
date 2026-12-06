@@ -2,8 +2,8 @@
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { voiceEnv, voiceSettingsPath, voiceStateDir } from '../src/config.ts';
-import { effectiveState, readInbox, RETENTION_MS } from '../src/inbox.mjs';
-import { readSettingsFile } from '../src/settings.mjs';
+import { effectiveState, readInbox, RETENTION_MS } from '../src/inbox.ts';
+import { readSettingsFile } from '../src/settings.ts';
 
 export async function checkInbox(args: string[], { env = process.env, now = Date.now }: { env?: NodeJS.ProcessEnv; now?: () => number; fetchImpl?: unknown } = {}) {
   try {

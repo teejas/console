@@ -20,7 +20,7 @@ import { normalizeIp, isTailscaleIpv4, isTailscaleIp, formatAddrPort, createTail
 import { authorizeTailnetRequest } from '../src/auth.ts';
 import { loadConfig } from '../src/config.ts';
 import { createAppServer, loadTailnetTlsCredentials, main } from '../src/server.mjs';
-import { VoiceInbox } from '../src/inbox.mjs';
+import { VoiceInbox } from '../src/inbox.ts';
 import { initCa, issueLeaf, verifyChain, runCli, runRogueTest } from '../scripts/tailnet-tls.ts';
 
 const host = 'voice.example.test', ip = '100.64.0.1', login = 'user@example.com';

@@ -1,0 +1,265 @@
+async function readJsonBody(req, maxBytes) {
+  if (Number(req.headers['content-length']) > maxBytes) {
+    req.resume();
+    throw new CanvasError(413, 'Request body too large');
+  }
+  const chunks = [];
+  let size = 0;
+  await new Promise((resolve, reject) => {
+    req.on('data', chunk => {
+      size += chunk.length;
+      if (size > maxBytes) {
+        chunks.length = 0;
+        reject(new CanvasError(413, 'Request body too large'));
+      } else {
+        chunks.push(chunk);
+      }
+    });
+    req.once('end', resolve);
+    req.once('error', () => reject(new CanvasError(400, 'Invalid request body')));
+    req.once('aborted', () => reject(new CanvasError(400, 'Invalid request body')));
+  });
+  try {
+    const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error();
+    return parsed;
+  } catch {
+    throw new CanvasError(400, 'Invalid JSON body');
+  }
+}
+
+function sendJson(res, status, body, extraHeaders = {}) {
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    ...extraHeaders,
+  });
+  res.end(JSON.stringify(body));
+}
+
+function writeSse(res, event, data) {
+  if (res.destroyed || res.writableEnded) return;
+  res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+}
+
+export function createCanvasHandler({
+  store,
+  canvasToken,
+  authorizeClient,
+  actionSink = undefined,
+  actionStatusLookup = undefined,
+  waitCooldownMs = undefined,
+  authorizeInternal = authorizeInternalCanvas,
+  maxSseClients = 16,
+  heartbeatMs = 25_000,
+}) {
+  const actions = createCanvasActions({
+    store,
+    sink: actionSink,
+    lookupStatus: actionStatusLookup ?? actionSink?.lookupStatus,
+    stateDir: store?.stateDir,
+    now: store.now,
+    emit: data => store.emit('action-status', data),
+    ...(waitCooldownMs === undefined ? {} : { waitCooldownMs }),
+  });
+  const streams = new Set();
+  const streamViews = new WeakMap();
+  function removeStream(res) {
+    streams.delete(res);
+    store.unregisterView(streamViews.get(res));
+    streamViews.delete(res);
+  }
+  let heartbeatTimer = null;
+
+  function ensureHeartbeat() {
+    if (heartbeatTimer || streams.size === 0 || heartbeatMs <= 0) return;
+    heartbeatTimer = setInterval(() => {
+      for (const res of [...streams]) {
+        if (res.destroyed || res.writableEnded) {
+          removeStream(res);
+          continue;
+        }
+        try { res.write(': ping\n\n'); } catch { removeStream(res); }
+      }
+      if (streams.size === 0) stopHeartbeat();
+    }, heartbeatMs);
+    heartbeatTimer.unref?.();
+  }
+
+  function stopHeartbeat() {
+    if (!heartbeatTimer) return;
+    clearInterval(heartbeatTimer);
+    heartbeatTimer = null;
+  }
+
+  const unsubscribeStore = store.subscribe(({ event, data }) => {
+    for (const res of [...streams]) {
+      if (res.destroyed || res.writableEnded) {
+        removeStream(res);
+        continue;
+      }
+      try { writeSse(res, event, data); } catch { removeStream(res); }
+    }
+  });
+
+  function closeAllStreams() {
+    unsubscribeStore();
+    actions.dispose();
+    stopHeartbeat();
+    for (const res of [...streams]) {
+      removeStream(res);
+      try { if (!res.destroyed && !res.writableEnded) res.end(); } catch {}
+    }
+  }
+
+  async function handleRequest(req, res, pathname) {
+    const isInternal = pathname === '/internal/canvas' || pathname.startsWith('/internal/canvas/');
+    const isClient = pathname === '/api/canvas' || pathname.startsWith('/api/canvas/');
+    const actionMatch = pathname.match(/^\/api\/canvas\/([^/]+)\/action$/);
+    if (!isInternal && !isClient) return false;
+
+    try {
+      if (isInternal) {
+        if (!authorizeInternal(req, canvasToken).ok) {
+          req.resume();
+          sendJson(res, 403, { error: 'forbidden' });
+          return true;
+        }
+        if (pathname === '/internal/canvas') {
+          if (req.method !== 'GET') {
+            req.resume();
+            sendJson(res, 405, { error: 'Method not allowed' }, { Allow: 'GET' });
+            return true;
+          }
+          req.resume();
+          sendJson(res, 200, { ok: true, canvases: store.list(), pendingActions: actions.listPending() });
+          return true;
+        }
+        const routes = {
+          '/internal/canvas/render': { maxBytes: MAX_RENDER_BODY_BYTES, run: body => store.render(body) },
+          '/internal/canvas/set-data': { maxBytes: MAX_SET_DATA_BODY_BYTES, run: body => store.setData(body) },
+          '/internal/canvas/close': { maxBytes: MAX_CLOSE_BODY_BYTES, run: body => store.close(body) },
+          '/internal/canvas/navigate': { maxBytes: MAX_STATE_BODY_BYTES, run: body => store.navigate(body) },
+          '/internal/canvas/action-status': { maxBytes: 1024, run: body => actions.updateStatus(body) },
+          '/internal/canvas/wait': { maxBytes: 2048, run: (body, response) => actions.wait(body, response) },
+        };
+        if (!Object.hasOwn(routes, pathname)) {
+          req.resume();
+          sendJson(res, 404, { error: 'Not found' });
+          return true;
+        }
+        if (req.method !== 'POST') {
+          req.resume();
+          sendJson(res, 405, { error: 'Method not allowed' }, { Allow: 'POST' });
+          return true;
+        }
+        const route = routes[pathname];
+        const body = await readJsonBody(req, route.maxBytes);
+        const result = await route.run(body, res);
+        if (res.destroyed || res.writableEnded) return true;
+        sendJson(res, 200, { ok: true, ...result });
+        return true;
+      }
+
+      if (!authorizeClient || !(await authorizeClient(req)).ok) {
+        req.resume();
+        sendJson(res, 403, { error: 'forbidden' });
+        return true;
+      }
+      if (actionMatch) {
+        if (req.method !== 'POST') {
+          req.resume();
+          sendJson(res, 405, { ok: false, error: 'Method not allowed', reason: 'method_not_allowed' }, { Allow: 'POST' });
+          return true;
+        }
+        const body = await readJsonBody(req, 8 * 1024);
+        const result = await actions.submit(actionMatch[1], body);
+        const { httpStatus, ...payload } = result;
+        sendJson(res, httpStatus ?? 200, { ok: true, ...payload });
+        return true;
+      }
+      if (pathname === '/api/canvas/open') {
+        if (req.method !== 'POST') {
+          req.resume();
+          sendJson(res, 405, { error: 'Method not allowed' }, { Allow: 'POST' });
+          return true;
+        }
+        const body = await readJsonBody(req, MAX_STATE_BODY_BYTES);
+        sendJson(res, 200, { ok: true, ...store.updateOpenCanvases(body) });
+        return true;
+      }
+      if (pathname === '/api/canvas/state') {
+        if (req.method !== 'POST') {
+          req.resume();
+          sendJson(res, 405, { error: 'Method not allowed' }, { Allow: 'POST' });
+          return true;
+        }
+        const body = await readJsonBody(req, MAX_STATE_BODY_BYTES);
+        const result = store.updateState(body);
+        sendJson(res, 200, { ok: true, ...result });
+        return true;
+      }
+      if (pathname !== '/api/canvas' && pathname !== '/api/canvas/events') {
+        req.resume();
+        sendJson(res, 404, { error: 'Not found' });
+        return true;
+      }
+      if (req.method !== 'GET') {
+        req.resume();
+        sendJson(res, 405, { error: 'Method not allowed' }, { Allow: 'GET' });
+        return true;
+      }
+      req.resume();
+
+      if (pathname === '/api/canvas') {
+        sendJson(res, 200, { ok: true, canvases: store.list() });
+        return true;
+      }
+
+      if (streams.size >= maxSseClients) {
+        sendJson(res, 503, { error: 'Too many canvas event streams' });
+        return true;
+      }
+      res.socket?.setTimeout?.(0);
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-store',
+        Connection: 'keep-alive',
+        'X-Content-Type-Options': 'nosniff',
+        'X-Accel-Buffering': 'no',
+      });
+      res.flushHeaders?.();
+      const viewId = store.registerView();
+      streamViews.set(res, viewId);
+      streams.add(res);
+      ensureHeartbeat();
+      const cleanup = () => {
+        removeStream(res);
+        if (streams.size === 0) stopHeartbeat();
+      };
+      res.once('close', cleanup);
+      res.once('error', cleanup);
+      writeSse(res, 'snapshot', {
+        canvases: store.list(),
+        navigations: store.getPendingNavigations(),
+        viewId,
+        actionStatuses: actions.listStatuses(),
+      });
+      void actions.reconcilePending().catch(() => {});
+      return true;
+    } catch (error) {
+      if (res.destroyed || res.writableEnded) return true;
+      if (error instanceof CanvasError) {
+        const extra = error.status === 429 && error.retryAfterSec
+          ? { 'Retry-After': String(error.retryAfterSec) } : {};
+        sendJson(res, error.status, { ok: false, error: error.message, reason: error.reason ?? 'invalid_request' }, extra);
+      } else {
+        sendJson(res, 500, { error: 'Internal server error' });
+      }
+      return true;
+    }
+  }
+
+  return Object.freeze({ handleRequest, closeAllStreams });
+}

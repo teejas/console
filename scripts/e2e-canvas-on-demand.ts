@@ -350,7 +350,7 @@ async function main() {
     })`);
     assert.deepEqual(onLoadDom.tabs, []);
     assert.deepEqual(onLoadDom.iframes, []);
-    assert.equal(activeController!.getView().visible, false);
+    assert.equal(activeController!.getView()!.visible, false);
     console.log(`STEP 3 OK: On load with 2 pre-existing canvases on ${voicePort} -> 0 tabs, 0 iframes, panel hidden`);
 
     await renderViaCli('live-three', 'Live Three', '<html><body><h1>Live Three</h1></body></html>');
@@ -361,7 +361,7 @@ async function main() {
     })`);
     assert.deepEqual(afterLiveDom.tabs, ['Live Three']);
     assert.deepEqual(afterLiveDom.iframes, ['app://canvas-frame/live-three?rev=1']);
-    assert.equal(activeController!.getView().visible, true);
+    assert.equal(activeController!.getView()!.visible, true);
     console.log('STEP 4 OK: Newly rendered live-three opened immediately (pre-one/pre-two stayed closed):', afterLiveDom);
 
     await renderViaCli('pre-one', 'Pre One', '<html><body><h1>Pre One Reopened</h1></body></html>', ['--pin']);
@@ -383,7 +383,7 @@ async function main() {
     })`);
     assert.deepEqual(afterReloadDom.tabs, []);
     assert.deepEqual(afterReloadDom.iframes, []);
-    assert.equal(activeController!.getView().visible, false);
+    assert.equal(activeController!.getView()!.visible, false);
     console.log(`STEP 6 OK: Fresh reload with 3 stored canvases on ${voicePort} -> 0 tabs, 0 iframes, panel hidden`);
     console.log('ALL E2E CHECKS PASSED');
   } finally {

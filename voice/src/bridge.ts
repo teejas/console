@@ -4,7 +4,7 @@ import { FloorGate } from './floor-gate.ts';
 import { TranscriptBuffer } from './transcript-buffer.ts';
 import { answerTokens, normalizedWords } from './answer-tokens.ts';
 import { canvasContextMetadata, isCanvasCommandPrefix, parseCanvasCommand } from './canvas-context.ts';
-import { CanvasError, type CanvasStore } from './canvas.mjs';
+import { CanvasError, type CanvasStore } from './canvas.ts';
 import { QuestionSession } from './question-session.ts';
 import { DEFAULT_SETTINGS, type VoiceSettingsValues } from './settings-schema.ts';
 import type { QuestionAudioSample, QuestionTimerHandle, QuestionSessionOptions } from './question-session.ts';

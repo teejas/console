@@ -1,0 +1,182 @@
+[
+  {
+    "method": "GET",
+    "route": "/internal/canvas",
+    "source": "voice/src/canvas.mjs"
+  },
+  {
+    "method": "GET",
+    "route": "/api/canvas",
+    "source": "voice/src/canvas.mjs"
+  },
+  {
+    "method": "POST",
+    "route": "/internal/canvas/render",
+    "source": "voice/src/canvas.mjs"
+  },
+  {
+    "method": "POST",
+    "route": "/internal/canvas/set-data",
+    "source": "voice/src/canvas.mjs"
+  },
+  {
+    "method": "POST",
+    "route": "/internal/canvas/close",
+    "source": "voice/src/canvas.mjs"
+  },
+  {
+    "method": "POST",
+    "route": "/internal/canvas/navigate",
+    "source": "voice/src/canvas.mjs"
+  },
+  {
+    "method": "POST",
+    "route": "/internal/canvas/action-status",
+    "source": "voice/src/canvas.mjs"
+  },
+  {
+    "method": "POST",
+    "route": "/internal/canvas/wait",
+    "source": "voice/src/canvas.mjs"
+  },
+  {
+    "method": "POST",
+    "route": "/api/canvas/open",
+    "source": "voice/src/canvas.mjs"
+  },
+  {
+    "method": "POST",
+    "route": "/api/canvas/state",
+    "source": "voice/src/canvas.mjs"
+  },
+  {
+    "method": "GET",
+    "route": "/api/canvas/events",
+    "source": "voice/src/canvas.mjs"
+  },
+  {
+    "method": "POST",
+    "route": "/api/canvas/:id/action",
+    "source": "voice/src/canvas.mjs"
+  },
+  {
+    "method": "GET",
+    "route": "/",
+    "source": "voice/src/server.mjs"
+  },
+  {
+    "method": "GET",
+    "route": "/api/health",
+    "source": "voice/src/server.mjs"
+  },
+  {
+    "method": "GET",
+    "route": "/api/history",
+    "source": "voice/src/server.mjs"
+  },
+  {
+    "method": "GET",
+    "route": "/api/inbox",
+    "source": "voice/src/server.mjs"
+  },
+  {
+    "method": "GET",
+    "route": "/api/todoit",
+    "source": "voice/src/server.mjs"
+  },
+  {
+    "method": "GET",
+    "route": "/api/assets/version",
+    "source": "voice/src/server.mjs"
+  },
+  {
+    "method": "GET",
+    "route": "/api/assets/events",
+    "source": "voice/src/server.mjs"
+  },
+  {
+    "method": "POST",
+    "route": "/api/session",
+    "source": "voice/src/server.mjs"
+  },
+  {
+    "method": "POST",
+    "route": "/api/orch/message",
+    "source": "voice/src/server.mjs"
+  },
+  {
+    "method": "POST",
+    "route": "/api/client-event",
+    "source": "voice/src/server.mjs"
+  },
+  {
+    "method": "POST",
+    "route": "/internal/hook/claim",
+    "source": "voice/src/server.mjs"
+  },
+  {
+    "method": "POST",
+    "route": "/internal/hook/ack",
+    "source": "voice/src/server.mjs"
+  },
+  {
+    "method": "POST",
+    "route": "/internal/hook/stop",
+    "source": "voice/src/server.mjs"
+  },
+  {
+    "method": "POST",
+    "route": "/internal/hook/state",
+    "source": "voice/src/server.mjs"
+  },
+  {
+    "method": "POST",
+    "route": "/internal/hook/register",
+    "source": "voice/src/server.mjs"
+  },
+  {
+    "method": "POST",
+    "route": "/internal/notice",
+    "source": "voice/src/server.mjs"
+  },
+  {
+    "method": "POST",
+    "route": "/internal/escalation-result",
+    "source": "voice/src/server.mjs"
+  },
+  {
+    "method": "POST",
+    "route": "/internal/question",
+    "source": "voice/src/server.mjs"
+  },
+  {
+    "method": "GET",
+    "route": "/api/settings",
+    "source": "voice/src/server.mjs"
+  },
+  {
+    "method": "POST",
+    "route": "/api/settings",
+    "source": "voice/src/server.mjs"
+  },
+  {
+    "method": "POST",
+    "route": "/internal/question/:qid/wait",
+    "source": "voice/src/server.mjs"
+  },
+  {
+    "method": "POST",
+    "route": "/api/session/:id/close",
+    "source": "voice/src/server.mjs"
+  },
+  {
+    "method": "GET",
+    "route": "/api/session/:id/status",
+    "source": "voice/src/server.mjs"
+  },
+  {
+    "method": "POST",
+    "route": "/api/session/:id/mic-state",
+    "source": "voice/src/server.mjs"
+  }
+]

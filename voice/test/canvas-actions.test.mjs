@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { authorizeClientRequest, authorizeTailnetRequest } from '../src/auth.ts';
-import { createCanvasHandler, CanvasStore, measureJsonDepth } from '../src/canvas.mjs';
+import { createCanvasHandler, CanvasStore, measureJsonDepth } from '../src/canvas.ts';
 import {
   ACTION_NONCE_TTL_MS,
   buildCanvasSpoolMessage,
@@ -28,7 +28,7 @@ import {
 import { createWatcherServer } from '../../orch-telemetry/src/http-server.ts';
 import { TaskStore } from '../../orch-telemetry/src/task-store.ts';
 import { validateCanvasSpoolItem } from '../../orch-telemetry/src/canvas-spool.ts';
-import { VoiceInbox } from '../src/inbox.mjs';
+import { VoiceInbox } from '../src/inbox.ts';
 import { InboxDelivery } from '../src/inbox-delivery.ts';
 import { loadConfig } from '../src/config.ts';
 import { createAppServer } from '../src/server.mjs';

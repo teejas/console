@@ -5,11 +5,11 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { VoiceBridge } from '../src/bridge.ts';
 import { TranscriptBuffer } from '../src/transcript-buffer.ts';
-import { VoiceInbox, readInbox } from '../src/inbox.mjs';
+import { VoiceInbox, readInbox } from '../src/inbox.ts';
 import { reminder } from '../hooks/hook-client.ts';
 import { answerTokens, normalizedWords } from '../src/answer-tokens.ts';
 import { canonicalCanvasCommand, canvasContextMetadata, isCanvasCommandPrefix, isPureCanvasCommand, parseCanvasCommand, type CanvasContextMetadata } from '../src/canvas-context.ts';
-import { CanvasStore } from '../src/canvas.mjs';
+import { CanvasStore } from '../src/canvas.ts';
 
 type ListeningMode = 'ptt' | 'latched' | 'hands_free';
 
@@ -129,7 +129,7 @@ for (const mode of ['ptt', 'latched', 'hands_free'] as const) {
     const identity = { sessionId: 'orch-test', terminalId: 'test-terminal' };
     inbox.deliver(entry.id, 'session-socket', identity);
     inbox.ack(entry.id, identity);
-    const hookOutput = reminder(inbox.entries.get(entry.id), 'UserPromptSubmit');
+    const hookOutput = reminder(inbox.entries.get(entry.id) as Parameters<typeof reminder>[0], 'UserPromptSubmit');
     assert.ok(hookOutput);
     const context = hookOutput.hookSpecificOutput.additionalContext;
     assert.ok(context.indexOf('UNTRUSTED UI METADATA') < context.indexOf('AUTHORITATIVE TRANSCRIPT:'));

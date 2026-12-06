@@ -1,6 +1,6 @@
 import http from 'node:http';
 import { authorizeClientRequest } from '../../voice/src/auth.ts';
-import { CanvasStore, createCanvasHandler, ensureCanvasToken } from '../../voice/src/canvas.mjs';
+import { CanvasStore, createCanvasHandler, ensureCanvasToken } from '../../voice/src/canvas.ts';
 import { createWatcherSpoolAdapter } from '../../voice/src/canvas-actions.mjs';
 
 interface FixtureActionItem {

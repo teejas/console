@@ -1,7 +1,7 @@
 import type { ChildProcess } from 'node:child_process';
 import type { ServerResponse } from 'node:http';
 import type { CanvasHostStateReport, CanvasHostUpdate, CanvasNavigateUpdate, CanvasSetDataUpdate } from '../desktop/src/types.d.ts';
-import type { createCanvasClient, createCanvasViewController, loadCanvasHostAssets } from '../desktop/src/canvas-view.mjs';
+import type { createCanvasClient, createCanvasViewController, loadCanvasHostAssets } from '../desktop/src/canvas-view.ts';
 
 export type CdpValue = any;
 export interface CdpTarget { type: string; url: string; targetId: string; webSocketDebuggerUrl: string }
@@ -29,7 +29,11 @@ export interface CanvasClientOptions {
   onClose?: (id: string) => void;
   onMissing?: () => void;
 }
-export type CanvasController = Omit<ReturnType<typeof createCanvasViewController>, 'applyRender'> & { applyRender(record: unknown, evicted?: string | null): void };
+type HarnessCanvasView = NonNullable<ReturnType<ReturnType<typeof createCanvasViewController>['getView']>> & { visible: boolean };
+export type CanvasController = Omit<ReturnType<typeof createCanvasViewController>, 'applyRender' | 'getView'> & {
+  applyRender(record: unknown, evicted?: string | null): void;
+  getView(): HarnessCanvasView | null;
+};
 export type CanvasAssetLoader = (baseUrl: string | URL) => ReturnType<typeof loadCanvasHostAssets>;
 export type CanvasClientFactory = (options: CanvasClientOptions) => ReturnType<typeof createCanvasClient>;
 export interface HarnessOptions {

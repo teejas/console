@@ -13,7 +13,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { VoiceInbox, readInbox } from '../src/inbox.mjs';
+import { VoiceInbox, readInbox } from '../src/inbox.ts';
 import { loadConfig } from '../src/config.ts';
 import { acquireEscalationLock, readEscalations, reserveEscalation, finishEscalation, wasEscalationSent } from '../src/secretary-escalations.mjs';
 import { DEFAULT_SETTINGS, OrchTransportSchema, SettingsValidationError, VoiceSettingsPatchSchema, VoiceSettingsSchema, validateSettings } from '../src/settings-schema.ts';
@@ -146,7 +146,7 @@ test('4-hour updates use independent unread state, and late revival never violat
   f.inbox.compact(); const recovered = new VoiceInbox({ stateDir: f.dir, now: () => f.now });
   assert.equal(recovered.unspokenPriorReplies('next').length, 0); assert.equal(recovered.unspokenUpdates('next').length, 1);
   recovered.markUpdateState('v-1', 'u1', 'surfaced_silent'); assert.equal(recovered.unspokenUpdates('next').length, 0);
-  assert.equal(recovered.entries.get('v-1').updates[0].surfacedAtMs, f.now);
+  assert.equal(recovered.entries.get('v-1')!.updates[0].surfacedAtMs, f.now);
   f.advance(7_200_000); assert.equal(f.inbox.recordUpdate('v-1', { updateId: 'u2', spokenText: 'Too late.' }), null);
   f.create('v-old'); f.inbox.withdraw('v-old', 'socket_unacked'); f.create('v-new');
   assert.equal(f.inbox.reviveUnacked('v-old', identity), false);
@@ -621,7 +621,7 @@ test('repeated answered transitions retain authority; redundant native fields no
   assert.equal(output.hookSpecificOutput.permissionDecision, 'allow');
   assert.deepEqual(output.hookSpecificOutput.updatedInput, { to: 'orch', message: '[voice-escalation:v-1] Fixture request.', summary: 'Fixture' });
   assert.equal(await recordSecretarySendMessage({ ...f.options, input: { ...input, hook_event_name: 'PostToolUse', tool_input: output.hookSpecificOutput.updatedInput } }), true);
-  assert.equal(new VoiceInbox({ stateDir: f.dir, now: () => f.now }).entries.get('v-1').answeredAtMs, answeredAtMs);
+  assert.equal(new VoiceInbox({ stateDir: f.dir, now: () => f.now }).entries.get('v-1')!.answeredAtMs, answeredAtMs);
   assert.equal(await decision({ ...f.options, input }), 'deny');
   f.advance(300000); assert.equal(await decision({ ...f.options, input }), 'deny');
 });
