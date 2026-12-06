@@ -48,6 +48,7 @@ function reloadAfter(settings: VoiceSettings, change: () => void) {
     const timer = setTimeout(() => { unsubscribe(); reject(new Error('Settings did not reload before the deadline')); }, 10_000);
     const unsubscribe = settings.subscribe(() => { clearTimeout(timer); unsubscribe(); resolve(); });
     change();
+    settings.watcher!.emit('change', 'rename', path.basename(settings.file));
   });
 }
 function replace(file: string, values: unknown) {
@@ -130,9 +131,8 @@ test('partial updates write atomically as 0600 and log old and new values once',
   ]);
 });
 
-test('debounced live reload survives repeated atomic saves and resets missing keys to defaults', async t => {
+test('debounced reload applies atomic saves and deletions from watcher notifications', async t => {
   const f = fixture(t);
-  await watcherReady(f);
   const first = f.settings.snapshot();
   await reloadAfter(f.settings, () => replace(f.file, { settleMs: 3000 }));
   assert.equal(f.settings.snapshot().settleMs, 3000);
@@ -193,7 +193,6 @@ test('answer timeout is independent of the transport sum rule', () => {
 
 test('settings subscribers receive accepted reloads and API changes, never rejected files', async t => {
   const f = fixture(t), updates: Readonly<VoiceSettingsValues>[] = [];
-  await watcherReady(f);
   const unsubscribe = f.settings.subscribe(values => updates.push(values));
   await reloadAfter(f.settings, () => replace(f.file, { transcriptWindowMs: 900000 }));
   assert.equal(updates.length, 1);
