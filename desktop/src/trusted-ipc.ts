@@ -1,14 +1,24 @@
-import { sanitizeMicrophones } from './microphone-devices.mjs';
+import { sanitizeMicrophones } from './microphone-devices.ts';
+import type {
+  GuardIpcEvent,
+  IpcMainLike,
+  RegisterVoiceAndSettingsIpcOptions,
+  TrustedIpcRegistrar,
+} from './types.d.ts';
 
-export function createTrustedIpc(ipcMain, isTrusted, untrustedMessage) {
+export function createTrustedIpc(
+  ipcMain: IpcMainLike,
+  isTrusted: (event: GuardIpcEvent) => boolean,
+  untrustedMessage: string,
+): TrustedIpcRegistrar {
   return Object.freeze({
-    handle(channel, handler) {
+    handle(channel: string, handler: (event: GuardIpcEvent, ...args: unknown[]) => unknown) {
       ipcMain.handle(channel, (event, ...args) => {
         if (!isTrusted(event)) throw new Error(untrustedMessage);
         return handler(event, ...args);
       });
     },
-    on(channel, handler) {
+    on(channel: string, handler: (event: GuardIpcEvent, ...args: unknown[]) => void) {
       ipcMain.on(channel, (event, ...args) => {
         if (!isTrusted(event)) return;
         handler(event, ...args);
@@ -31,7 +41,7 @@ export function registerVoiceAndSettingsIpc({
   loadSettings,
   previewAppearance,
   saveSettings,
-}) {
+}: RegisterVoiceAndSettingsIpcOptions): void {
   const voiceIpc = createTrustedIpc(ipcMain, isTrustedVoice, 'Untrusted voice frame');
   const settingsIpc = createTrustedIpc(ipcMain, isTrustedSettings, 'Untrusted settings frame');
 
@@ -45,13 +55,17 @@ export function registerVoiceAndSettingsIpc({
   });
   voiceIpc.on('voice:state', (_event, value) => { onState(value); });
   voiceIpc.on('voice:client-event', (_event, value) => { onClientEvent(value); });
-  voiceIpc.on('voice:command-result', (_event, value) => { onCommandResult(value); });
+  voiceIpc.on('voice:command-result', (_event, value) => {
+    onCommandResult(value as { id?: unknown; confirmed?: unknown } | null | undefined);
+  });
 
   settingsIpc.handle('settings:load', () => loadSettings());
   settingsIpc.on('settings:preview-appearance', (_event, value) => {
-    if (typeof value?.translucency !== 'number' || !Number.isFinite(value.translucency)
-        || value.translucency < 0 || value.translucency > 1) return;
-    previewAppearance(value.translucency);
+    if (!value || typeof value !== 'object') return;
+    const translucency = (value as Record<string, unknown>).translucency;
+    if (typeof translucency !== 'number' || !Number.isFinite(translucency)
+        || translucency < 0 || translucency > 1) return;
+    previewAppearance(translucency);
   });
   settingsIpc.handle('settings:save', (_event, patch) => saveSettings(patch));
 }

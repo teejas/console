@@ -18,6 +18,50 @@ import {
   validateCanvasInteractionsMeta,
   wrapCanvasFrameHtml,
 } from './canvas-security.ts';
+import type {
+  CanvasActionStatus,
+  CanvasActionStatusValue,
+  CanvasActionSubmitBody,
+  CanvasActionSubmitResult,
+  CanvasClient,
+  CanvasClientOptions,
+  CanvasCommitTransferResult,
+  CanvasContentViewLike,
+  CanvasControllerSnapshot,
+  CanvasDetachedMeta,
+  CanvasHostAssetEntry,
+  CanvasHostHandlers,
+  CanvasHostRole,
+  CanvasHostStateReport,
+  CanvasHostWebContents,
+  CanvasInteractionReceipt,
+  CanvasManager,
+  CanvasManagerChange,
+  CanvasManagerOptions,
+  CanvasNarrationTarget,
+  CanvasNavigatePayload,
+  CanvasNavigateResult,
+  CanvasOpenEntry,
+  CanvasPlacementHandlers,
+  CanvasPresentation,
+  CanvasRecord,
+  CanvasRegisteredHost,
+  CanvasSessionLike,
+  CanvasSnapshotItem,
+  CanvasSseEvent,
+  CanvasSseParser,
+  CanvasTransferDirection,
+  CanvasTransferState,
+  CanvasValidatedState,
+  CanvasViewController,
+  CanvasViewControllerOptions,
+  CanvasVisibleRecord,
+  CanvasWebContentsViewLike,
+  GuardIpcEvent,
+  IntervalHandle,
+  RectBounds,
+  TimerHandle,
+} from './types.d.ts';
 
 export const CANVAS_DRAG_TIMEOUT_MS = 10_000;
 export const CANVAS_NAVIGATION_TIMEOUT_MS = 2500;
@@ -25,56 +69,73 @@ const SCRIM_CSS = 'html::after { content: ""; position: fixed; inset: 0; z-index
 
 export { COLLAPSED_WIDTH, DETACHED_RAIL_WIDTH, MIN_PANEL_WIDTH, MAX_PANEL_WIDTH, computePanelLayout } from './canvas-layout.ts';
 
-export function computeCanvasBounds({ width, height, openCount, collapsed }) {
+function unrefTimer(handle: unknown): void {
+  if (handle && typeof handle === 'object' && 'unref' in handle && typeof handle.unref === 'function') {
+    handle.unref();
+  }
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
+export function computeCanvasBounds({ width, height, openCount, collapsed }: {
+  width: number;
+  height: number;
+  openCount: number;
+  collapsed: boolean;
+}): { visible: boolean; bounds: RectBounds } {
   const { canvasVisible, canvasBounds } = computePanelLayout({ width, height, openCount, collapsed });
   return { visible: canvasVisible, bounds: canvasBounds };
 }
 
-export function createSseParser(onEvent) {
+export function createSseParser(onEvent: (event: CanvasSseEvent) => void): CanvasSseParser {
   const parser = createParser({
     onEvent: ({ event, data }) => onEvent({ event: event || 'message', data }),
   });
   return {
-    push(chunk) { parser.feed(chunk); },
+    push(chunk: string) { parser.feed(chunk); },
     end() { parser.reset(); },
   };
 }
 
-function normalizeCanvasRecord(raw) {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  if (!isValidCanvasId(raw.id) || typeof raw.html !== 'string') return null;
-  if (raw.instanceId !== undefined && !isValidCanvasInstanceId(raw.instanceId)) return null;
-  const title = typeof raw.title === 'string' && raw.title.trim() ? raw.title.trim().slice(0, 160) : raw.id;
-  const htmlRevision = Number.isInteger(raw.htmlRevision) && raw.htmlRevision >= 1 ? raw.htmlRevision : 1;
-  const dataRevision = Number.isInteger(raw.dataRevision) && raw.dataRevision >= 0 ? raw.dataRevision : 0;
-  const hasManifest = raw.hasManifest === true
-    && Number.isInteger(raw.pageCount) && raw.pageCount >= 1 && raw.pageCount <= 200;
+function normalizeCanvasRecord(raw: unknown): CanvasRecord | null {
+  const rec = asRecord(raw);
+  if (!rec) return null;
+  if (!isValidCanvasId(rec.id) || typeof rec.html !== 'string') return null;
+  if (rec.instanceId !== undefined && !isValidCanvasInstanceId(rec.instanceId)) return null;
+  const title = typeof rec.title === 'string' && rec.title.trim() ? rec.title.trim().slice(0, 160) : rec.id;
+  const htmlRevision = typeof rec.htmlRevision === 'number' && Number.isInteger(rec.htmlRevision) && rec.htmlRevision >= 1 ? rec.htmlRevision : 1;
+  const dataRevision = typeof rec.dataRevision === 'number' && Number.isInteger(rec.dataRevision) && rec.dataRevision >= 0 ? rec.dataRevision : 0;
+  const pageCountRaw = rec.pageCount;
+  const hasManifest = rec.hasManifest === true
+    && typeof pageCountRaw === 'number' && Number.isInteger(pageCountRaw) && pageCountRaw >= 1 && pageCountRaw <= 200;
   return {
-    id: raw.id,
-    instanceId: raw.instanceId ?? null,
-    revision: Number.isSafeInteger(raw.revision) && raw.revision >= 1 ? raw.revision : htmlRevision + dataRevision,
+    id: rec.id,
+    instanceId: rec.instanceId ?? null,
+    revision: typeof rec.revision === 'number' && Number.isSafeInteger(rec.revision) && rec.revision >= 1 ? rec.revision : htmlRevision + dataRevision,
     title,
-    html: raw.html,
-    data: raw.data === undefined ? null : raw.data,
-    pinned: raw.pinned === true,
+    html: rec.html,
+    data: rec.data === undefined ? null : rec.data,
+    pinned: rec.pinned === true,
     htmlRevision,
     dataRevision,
     hasManifest,
-    pageCount: hasManifest ? raw.pageCount : 0,
-    interactions: validateCanvasInteractionsMeta(raw.interactions),
-    createdAtMs: Number.isFinite(raw.createdAtMs) ? raw.createdAtMs : 0,
-    updatedAtMs: Number.isFinite(raw.updatedAtMs) ? raw.updatedAtMs : 0,
-    expiresAtMs: Number.isFinite(raw.expiresAtMs) ? raw.expiresAtMs : 0,
+    pageCount: hasManifest ? pageCountRaw : 0,
+    interactions: validateCanvasInteractionsMeta(rec.interactions),
+    createdAtMs: typeof rec.createdAtMs === 'number' && Number.isFinite(rec.createdAtMs) ? rec.createdAtMs : 0,
+    updatedAtMs: typeof rec.updatedAtMs === 'number' && Number.isFinite(rec.updatedAtMs) ? rec.updatedAtMs : 0,
+    expiresAtMs: typeof rec.expiresAtMs === 'number' && Number.isFinite(rec.expiresAtMs) ? rec.expiresAtMs : 0,
   };
 }
 
-export async function loadCanvasHostAssets(baseUrl = import.meta.url) {
+export async function loadCanvasHostAssets(baseUrl: string | URL = import.meta.url): Promise<Map<string, CanvasHostAssetEntry>> {
   const [html, css, js] = await Promise.all([
     readFile(new URL('./canvas-host.html', baseUrl), 'utf8'),
     readFile(new URL('./canvas-host.css', baseUrl), 'utf8'),
     readFile(new URL('./canvas-host.js', baseUrl), 'utf8'),
   ]);
-  return new Map([
+  return new Map<string, CanvasHostAssetEntry>([
     [CANVAS_HOST_URL, {
       body: html,
       headers: {
@@ -114,7 +175,10 @@ export async function loadCanvasHostAssets(baseUrl = import.meta.url) {
   ]);
 }
 
-export function createCanvasProtocolHandler({ getHostAssets, getCanvasHtml }) {
+export function createCanvasProtocolHandler({ getHostAssets, getCanvasHtml }: {
+  getHostAssets: () => Map<string, CanvasHostAssetEntry> | null | undefined;
+  getCanvasHtml: (id: string, rev: number | null) => string | null;
+}): (request: { url: string }) => Response {
   return request => {
     const assets = getHostAssets();
     const asset = assets?.get(request.url);
@@ -139,37 +203,37 @@ export function createCanvasProtocolHandler({ getHostAssets, getCanvasHtml }) {
   };
 }
 
-export function createCanvasClient({
+export function createCanvasClient<TTimer = TimerHandle>({
   origin,
   fetchImpl = fetch,
   onSnapshot = (_list, _actionStatuses = null) => {},
   getOpenCanvases = null,
   onRender = () => {},
   onSetData = () => {},
-  onNavigate = (_navigation) => {},
-  onDismiss = (_payload) => {},
+  onNavigate = _navigation => {},
+  onDismiss = _payload => {},
   onChirp = () => {},
-  onActionStatus = (_status) => {},
+  onActionStatus = _status => {},
   onClose = () => {},
   onMissing = () => {},
   onError = () => {},
   retryBaseMs = 1000,
   retryMaxMs = 15_000,
   missingRetryMs = 30_000,
-  setTimer = setTimeout,
-  clearTimer = clearTimeout,
-}) {
+  setTimer = setTimeout as unknown as (fn: () => void, ms: number) => TTimer,
+  clearTimer = clearTimeout as unknown as (timer: TTimer | undefined) => void,
+}: CanvasClientOptions<TTimer>): CanvasClient {
   let stopped = false;
   let running = false;
-  let controller = null;
-  let retryTimer;
+  let controller: AbortController | null = null;
+  let retryTimer: TTimer | undefined;
   let retryDelayMs = retryBaseMs;
   let connectionGeneration = 0;
-  let viewId = null;
-  let queuedOpenKey = null;
-  let openReports = Promise.resolve(true);
+  let viewId: string | null = null;
+  let queuedOpenKey: string | null = null;
+  let openReports: Promise<boolean> = Promise.resolve(true);
 
-  function reportOpenCanvases(canvases, { force = false } = {}) {
+  function reportOpenCanvases(canvases: CanvasOpenEntry[], { force = false }: { force?: boolean } = {}): Promise<boolean> {
     const lease = viewId;
     if (stopped || !lease || !controller) return Promise.resolve(false);
     const body = JSON.stringify({ viewId: lease, canvases });
@@ -195,21 +259,22 @@ export function createCanvasClient({
     return openReports;
   }
 
-  function scheduleRetry(delayMs) {
+  function scheduleRetry(delayMs: number): void {
     if (stopped) return;
     clearTimer(retryTimer);
     retryTimer = setTimer(() => {
       retryTimer = undefined;
       void connect();
     }, delayMs);
-    retryTimer?.unref?.();
+    unrefTimer(retryTimer);
   }
 
-  function handleSseEvent({ event, data }, generation) {
+  function handleSseEvent({ event, data }: CanvasSseEvent, generation: number): void {
     if (stopped || generation !== connectionGeneration || controller?.signal.aborted) return;
-    let payload;
-    try { payload = JSON.parse(data); } catch { return; }
-    if (!payload || typeof payload !== 'object') return;
+    let parsed: unknown;
+    try { parsed = JSON.parse(data); } catch { return; }
+    const payload = asRecord(parsed);
+    if (!payload) return;
     if (event === 'snapshot' && Array.isArray(payload.canvases)) {
       viewId = typeof payload.viewId === 'string' && /^[a-f0-9]{32}$/.test(payload.viewId) ? payload.viewId : null;
       queuedOpenKey = null;
@@ -222,12 +287,12 @@ export function createCanvasClient({
         for (const status of payload.actionStatuses) onActionStatus(status);
       }
     } else if (event === 'render' && payload.canvas) {
-      onRender(payload.canvas, payload.evicted || null);
+      onRender(payload.canvas, typeof payload.evicted === 'string' ? payload.evicted : null);
     } else if (event === 'set-data' && isValidCanvasId(payload.id)) {
       onSetData(payload);
     } else if (event === 'navigate') {
       onNavigate(payload);
-    } else if (event === 'dismiss' && isValidCanvasId(payload.id) && Number.isSafeInteger(payload.htmlRevision)) {
+    } else if (event === 'dismiss' && isValidCanvasId(payload.id) && typeof payload.htmlRevision === 'number' && Number.isSafeInteger(payload.htmlRevision)) {
       onDismiss(payload);
     } else if (event === 'chirp') {
       onChirp();
@@ -238,10 +303,13 @@ export function createCanvasClient({
     }
   }
 
-  async function readSseBody(body, generation) {
+  async function readSseBody(
+    body: ReadableStream<Uint8Array | string> | AsyncIterable<Uint8Array | string>,
+    generation: number,
+  ): Promise<void> {
     const decoder = new TextDecoder();
     const parser = createSseParser(event => handleSseEvent(event, generation));
-    if (typeof body.getReader === 'function') {
+    if ('getReader' in body && typeof body.getReader === 'function') {
       const reader = body.getReader();
       try {
         while (!stopped && generation === connectionGeneration) {
@@ -263,7 +331,7 @@ export function createCanvasClient({
     parser.end();
   }
 
-  async function connect() {
+  async function connect(): Promise<void> {
     if (stopped || running) return;
     running = true;
     controller = new AbortController();
@@ -295,8 +363,9 @@ export function createCanvasClient({
       retryDelayMs = retryBaseMs;
       await readSseBody(eventsRes.body, generation);
       if (!stopped) scheduleRetry(retryBaseMs);
-    } catch (error) {
-      if (!stopped && error?.name !== 'AbortError') {
+    } catch (error: unknown) {
+      const errorName = error && typeof error === 'object' && 'name' in error ? error.name : undefined;
+      if (!stopped && errorName !== 'AbortError') {
         onError(error);
         const delay = retryDelayMs;
         retryDelayMs = Math.min(retryMaxMs, retryDelayMs * 2);
@@ -323,7 +392,7 @@ export function createCanvasClient({
       controller = null;
     },
     reportOpenCanvases,
-    reportState(state) {
+    reportState(state: CanvasHostStateReport): Promise<boolean> {
       if (stopped) return Promise.resolve(false);
       return fetchImpl(`${origin}/api/canvas/state`, {
         method: 'POST',
@@ -340,7 +409,7 @@ export function createCanvasClient({
         return res.ok;
       }).catch(() => false);
     },
-    async submitAction(canvasId, body) {
+    async submitAction(canvasId: string, body: unknown): Promise<CanvasInteractionReceipt> {
       if (stopped || !isValidCanvasId(canvasId)) {
         return { ok: false, status: 'unavailable', canvasId, reason: stopped ? 'client_stopped' : 'invalid_id' };
       }
@@ -356,12 +425,12 @@ export function createCanvasClient({
           cache: 'no-store',
           signal: AbortSignal.timeout(5000),
         });
-        let parsed = null;
-        try { parsed = await res.json(); } catch {}
+        let parsed: Record<string, unknown> | null = null;
+        try { parsed = asRecord(await res.json?.()); } catch {}
         if (res.ok && parsed?.ok === true) {
           return {
             ok: true,
-            status: typeof parsed.status === 'string' ? parsed.status : 'queued',
+            status: (typeof parsed.status === 'string' ? parsed.status : 'queued') as CanvasActionStatusValue,
             canvasId,
             ...(typeof parsed.actionId === 'string' ? { actionId: parsed.actionId } : {}),
             ...(typeof parsed.instanceId === 'string' ? { instanceId: parsed.instanceId } : {}),
@@ -384,65 +453,97 @@ export function createCanvasClient({
   });
 }
 
-export function validateCanvasStatePayload(payload, getOwnedRecord) {
-  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
-  for (const key of Object.keys(payload)) {
+export function validateCanvasStatePayload(
+  payload: unknown,
+  getOwnedRecord: (id: string) => CanvasRecord | null | undefined,
+): CanvasValidatedState | null {
+  const rec = asRecord(payload);
+  if (!rec) return null;
+  for (const key of Object.keys(rec)) {
     if (key !== 'id' && key !== 'htmlRevision' && key !== 'page' && key !== 'navSeq' && key !== 'autoNarrate') return null;
   }
-  const autoNarrate = payload.autoNarrate === undefined ? false : payload.autoNarrate;
+  const autoNarrate = rec.autoNarrate === undefined ? false : rec.autoNarrate;
   if (typeof autoNarrate !== 'boolean') return null;
-  if (payload.id === null) {
-    if ((payload.htmlRevision !== undefined && payload.htmlRevision !== null)
-        || (payload.page !== undefined && payload.page !== null)
-        || (payload.navSeq !== undefined && payload.navSeq !== null)) return null;
+  if (rec.id === null) {
+    if ((rec.htmlRevision !== undefined && rec.htmlRevision !== null)
+        || (rec.page !== undefined && rec.page !== null)
+        || (rec.navSeq !== undefined && rec.navSeq !== null)) return null;
     return { id: null, htmlRevision: null, page: null, navSeq: null, autoNarrate: false, record: null };
   }
-  if (!isValidCanvasId(payload.id)) return null;
-  const record = getOwnedRecord(payload.id);
+  if (!isValidCanvasId(rec.id)) return null;
+  const record = getOwnedRecord(rec.id);
   if (!record) return null;
-  if (!Number.isSafeInteger(payload.htmlRevision) || payload.htmlRevision !== record.htmlRevision) return null;
-  const page = payload.page === undefined ? null : payload.page;
-  if (page !== null) {
-    if (!Number.isSafeInteger(page) || page < 1 || !record.hasManifest || page > record.pageCount) return null;
+  if (typeof rec.htmlRevision !== 'number' || !Number.isSafeInteger(rec.htmlRevision) || rec.htmlRevision !== record.htmlRevision) return null;
+  const rawPage = rec.page === undefined ? null : rec.page;
+  let page: number | null = null;
+  if (rawPage !== null) {
+    if (typeof rawPage !== 'number' || !Number.isSafeInteger(rawPage) || rawPage < 1 || !record.hasManifest || rawPage > record.pageCount) return null;
+    page = rawPage;
   }
-  const navSeq = payload.navSeq === undefined ? null : payload.navSeq;
-  if (navSeq !== null && (!Number.isSafeInteger(navSeq) || navSeq < 0)) return null;
+  const rawNavSeq = rec.navSeq === undefined ? null : rec.navSeq;
+  let navSeq: number | null = null;
+  if (rawNavSeq !== null) {
+    if (typeof rawNavSeq !== 'number' || !Number.isSafeInteger(rawNavSeq) || rawNavSeq < 0) return null;
+    navSeq = rawNavSeq;
+  }
   return { id: record.id, htmlRevision: record.htmlRevision, page, navSeq, autoNarrate, record };
 }
 
-export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = loadCanvasHostAssets }) {
-  const canvases = new Map();
-  const presentations = new Map();
-  const localPins = new Map();
-  const listeners = new Set();
-  const hosts = new Map();
-  const placementChannels = new Set(['detach', 'reattach', 'focus', 'transfer-ready', 'retry']);
-  const channels = ['collapse', 'resize', 'pin', 'close', 'state', ...placementChannels];
-  const ipcListeners = new Map();
-  const pageByKey = new Map();
-  const detachedNarration = new Map();
-  const inFlightActions = new Set();
-  const actionStatuses = new Map();
-  const RESOLVED_ACTION_STATUSES = new Set(['applied', 'rejected', 'canceled', 'superseded', 'expired']);
-  let placementHandlers = null;
-  let detachedNavigateHandler = null;
-  let actionSubmitter = null;
-  let stateObserver = null;
+interface DetachedNarrationState {
+  eligible: boolean;
+  focusSeq: number;
+  navSeq: number | null;
+  autoNarrate: boolean;
+}
+
+interface AttachedNarrationState {
+  eligible: boolean;
+  activeId: string | null;
+  focusSeq: number;
+  navSeq: number | null;
+  autoNarrate: boolean;
+}
+
+type PlacementChannel = 'detach' | 'reattach' | 'focus' | 'transfer-ready' | 'retry';
+type HostChannel = 'collapse' | 'resize' | 'pin' | 'close' | 'state';
+
+export function createCanvasManager<TSession extends CanvasSessionLike = CanvasSessionLike>({
+  canvasSession,
+  ipcMain,
+  loadHostAssets = loadCanvasHostAssets,
+}: CanvasManagerOptions<TSession>): CanvasManager<TSession> {
+  const canvases = new Map<string, CanvasRecord>();
+  const presentations = new Map<string, CanvasPresentation>();
+  const localPins = new Map<string, boolean>();
+  const listeners = new Set<(change: CanvasManagerChange) => void>();
+  const hosts = new Map<number, CanvasRegisteredHost>();
+  const placementChannels = new Set<PlacementChannel>(['detach', 'reattach', 'focus', 'transfer-ready', 'retry']);
+  const channels: ReadonlyArray<HostChannel | PlacementChannel> = ['collapse', 'resize', 'pin', 'close', 'state', ...placementChannels];
+  const ipcListeners = new Map<string, (event: GuardIpcEvent, payload: unknown) => void>();
+  const pageByKey = new Map<string, number>();
+  const detachedNarration = new Map<string, DetachedNarrationState>();
+  const inFlightActions = new Set<string>();
+  const actionStatuses = new Map<string, CanvasActionStatus>();
+  const RESOLVED_ACTION_STATUSES = new Set<CanvasActionStatusValue>(['applied', 'rejected', 'canceled', 'superseded', 'expired']);
+  let placementHandlers: CanvasPlacementHandlers | null = null;
+  let detachedNavigateHandler: ((payload: CanvasNavigatePayload) => boolean) | null = null;
+  let actionSubmitter: ((req: { canvasId: string; body: CanvasActionSubmitBody }) => Promise<CanvasActionSubmitResult> | CanvasActionSubmitResult) | null = null;
+  let stateObserver: ((state: CanvasHostStateReport, options?: { force?: boolean }) => void) | null = null;
   let focusSeq = 0;
   let attachedWindowVisible = true;
-  let attachedNarration = { eligible: false, activeId: null, focusSeq: 0, navSeq: null, autoNarrate: false };
-  let currentTarget = null;
-  let hostAssets = new Map();
-  let initPromise;
+  let attachedNarration: AttachedNarrationState = { eligible: false, activeId: null, focusSeq: 0, navSeq: null, autoNarrate: false };
+  let currentTarget: CanvasNarrationTarget | null = null;
+  let hostAssets = new Map<string, CanvasHostAssetEntry>();
+  let initPromise: Promise<void> | undefined;
   let destroyed = false;
   let nextHostGeneration = 0;
   let nextPlacementGeneration = 0;
-  let attachedHost = null;
+  let attachedHost: CanvasRegisteredHost | null = null;
 
-  function pageKey(record) {
+  function pageKey(record: CanvasRecord): string {
     return `${record.id}:${record.instanceId ?? 'legacy'}:${record.htmlRevision}`;
   }
-  function isTargetEligible(target) {
+  function isTargetEligible(target: CanvasNarrationTarget | null): boolean {
     if (!target) return false;
     if (target.kind === 'attached') {
       return attachedNarration.eligible && attachedWindowVisible && !!attachedNarration.activeId
@@ -452,8 +553,8 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
     const entry = detachedNarration.get(target.id);
     return !!entry?.eligible && presentations.get(target.id)?.placement === 'detached' && canvases.has(target.id);
   }
-  function pickBestEligibleTarget() {
-    const candidates = [];
+  function pickBestEligibleTarget(): CanvasNarrationTarget | null {
+    const candidates: Array<{ target: CanvasNarrationTarget; seq: number }> = [];
     if (isTargetEligible({ kind: 'attached' })) {
       candidates.push({ target: { kind: 'attached' }, seq: attachedNarration.focusSeq });
     }
@@ -465,45 +566,51 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
     candidates.sort((a, b) => b.seq - a.seq);
     return candidates[0]?.target ?? null;
   }
-  function computeArbitratedState() {
+  function computeArbitratedState(): CanvasHostStateReport {
     if (!isTargetEligible(currentTarget)) currentTarget = pickBestEligibleTarget();
     if (!currentTarget) return { id: null, htmlRevision: null, page: null, navSeq: null, autoNarrate: false };
     if (currentTarget.kind === 'attached') {
-      const record = canvases.get(attachedNarration.activeId);
-      const page = record?.hasManifest ? (pageByKey.get(pageKey(record)) ?? null) : null;
+      const record = attachedNarration.activeId ? canvases.get(attachedNarration.activeId) : undefined;
+      if (!record) return { id: null, htmlRevision: null, page: null, navSeq: null, autoNarrate: false };
+      const page = record.hasManifest ? (pageByKey.get(pageKey(record)) ?? null) : null;
       return { id: record.id, htmlRevision: record.htmlRevision, page, navSeq: attachedNarration.navSeq, autoNarrate: attachedNarration.autoNarrate };
     }
     const entry = detachedNarration.get(currentTarget.id);
     const record = canvases.get(currentTarget.id);
-    const page = record?.hasManifest ? (pageByKey.get(pageKey(record)) ?? null) : null;
+    if (!entry || !record) return { id: null, htmlRevision: null, page: null, navSeq: null, autoNarrate: false };
+    const page = record.hasManifest ? (pageByKey.get(pageKey(record)) ?? null) : null;
     return { id: record.id, htmlRevision: record.htmlRevision, page, navSeq: entry.navSeq, autoNarrate: entry.autoNarrate };
   }
-  function emitArbitratedState({ force = false } = {}) {
+  function emitArbitratedState({ force = false }: { force?: boolean } = {}): void {
     if (destroyed || !stateObserver) return;
     stateObserver(computeArbitratedState(), { force });
   }
 
-  function notify(change) {
+  function notify(change: CanvasManagerChange): void {
     for (const listener of listeners) listener(change);
   }
-  function remove(id) {
+  function remove(id: string): void {
     presentations.delete(id);
     localPins.delete(id);
     detachedNarration.delete(id);
     actionStatuses.delete(id);
     canvases.delete(id);
   }
-  function trustedHost(event) {
-    const host = hosts.get(event?.sender?.id);
+  function trustedHost(event: GuardIpcEvent): CanvasRegisteredHost | null {
+    const senderId = event?.sender?.id;
+    if (senderId === undefined) return null;
+    const host = hosts.get(senderId);
     return host && isTrustedCanvasIpc(event, host.contents) ? host : null;
   }
-  function isOwner(contents, id) {
-    const presentation = presentations.get(id), host = hosts.get(contents?.id);
+  function isOwner(contents: CanvasHostWebContents | null | undefined, id: string): boolean {
+    if (!contents) return false;
+    const presentation = presentations.get(id), host = hosts.get(contents.id);
     return !!host && host.contents === contents && presentation?.ownerHostId === contents.id
       && presentation.ownerGeneration === host.generation;
   }
-  function isTransferTarget(contents, id, rev = null) {
-    const presentation = presentations.get(id), record = canvases.get(id), host = hosts.get(contents?.id);
+  function isTransferTarget(contents: CanvasHostWebContents | null | undefined, id: string, rev: number | null = null): boolean {
+    if (!contents) return false;
+    const presentation = presentations.get(id), record = canvases.get(id), host = hosts.get(contents.id);
     const transfer = presentation?.transfer;
     if (!host || host.contents !== contents || host.contents.isDestroyed?.() || !record || !transfer) return false;
     if (transfer.phase !== 'preparing' || transfer.targetHostId !== contents.id
@@ -511,48 +618,54 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
     if (transfer.instanceId !== record.instanceId || transfer.htmlRevision !== record.htmlRevision) return false;
     return rev === null || record.htmlRevision === rev;
   }
-  function canLoadFrame(contents, id, rev = null) {
-    const host = hosts.get(contents?.id);
+  function canLoadFrame(contents: CanvasHostWebContents | null | undefined, id: string, rev: number | null = null): boolean {
+    if (!contents) return false;
+    const host = hosts.get(contents.id);
     if (!host || host.contents !== contents || host.frameBlocked) return false;
     const record = presentations.has(id) ? canvases.get(id) : undefined;
     if (!record || (rev !== null && record.htmlRevision !== rev)) return false;
     return isOwner(contents, id) || isTransferTarget(contents, id, rev);
   }
-  function visibleCanvases(contents = null) {
-    return [...presentations.entries()].filter(([id]) => !contents || isOwner(contents, id))
-      .map(([id, presentation]) => {
-        const record = canvases.get(id);
-        return {
-          ...record,
-          pinned: localPins.get(id) ?? record.pinned,
-          moving: Boolean(presentation.transfer),
-          pendingActionStatus: actionStatuses.get(id) ?? null,
-        };
-      })
-      .sort((a, b) => Number(b.pinned) - Number(a.pinned));
+  function visibleCanvases(contents: CanvasHostWebContents | null = null): CanvasVisibleRecord[] {
+    const out: CanvasVisibleRecord[] = [];
+    for (const [id, presentation] of presentations.entries()) {
+      if (contents && !isOwner(contents, id)) continue;
+      const record = canvases.get(id);
+      if (!record) continue;
+      out.push({
+        ...record,
+        pinned: localPins.get(id) ?? record.pinned,
+        moving: Boolean(presentation.transfer),
+        pendingActionStatus: actionStatuses.get(id) ?? null,
+      });
+    }
+    return out.sort((a, b) => Number(b.pinned) - Number(a.pinned));
   }
-  function detachedCanvases() {
-    return [...presentations.entries()].filter(([, presentation]) => presentation.placement === 'detached')
-      .map(([id, presentation]) => {
-        const record = canvases.get(id);
-        return {
-          id,
-          instanceId: record.instanceId,
-          title: record.title,
-          pinned: localPins.get(id) ?? record.pinned,
-          moving: Boolean(presentation.transfer),
-        };
-      })
-      .sort((a, b) => Number(b.pinned) - Number(a.pinned));
+  function detachedCanvases(): CanvasDetachedMeta[] {
+    const out: CanvasDetachedMeta[] = [];
+    for (const [id, presentation] of presentations.entries()) {
+      if (presentation.placement !== 'detached') continue;
+      const record = canvases.get(id);
+      if (!record) continue;
+      out.push({
+        id,
+        instanceId: record.instanceId,
+        title: record.title,
+        pinned: localPins.get(id) ?? record.pinned,
+        moving: Boolean(presentation.transfer),
+      });
+    }
+    return out.sort((a, b) => Number(b.pinned) - Number(a.pinned));
   }
-  const manager = {
+  const manager: CanvasManager<TSession> = {
     getSession() { return canvasSession; },
     getRecord(id) { return presentations.has(id) ? canvases.get(id) : undefined; },
     isOwner,
     isTransferTarget,
     canLoadFrame,
     getHostGeneration(contents) {
-      const host = hosts.get(contents?.id);
+      if (!contents) return null;
+      const host = hosts.get(contents.id);
       return host && host.contents === contents ? host.generation : null;
     },
     getAttachedHost() {
@@ -649,7 +762,7 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
         else pageByKey.set(pageKey(record), page);
       }
       const prev = detachedNarration.get(id) || { eligible: false, focusSeq: 0, navSeq: null, autoNarrate: false };
-      const next = {
+      const next: DetachedNarrationState = {
         eligible: eligible === undefined ? prev.eligible : Boolean(eligible),
         focusSeq: focused ? ++focusSeq : prev.focusSeq,
         navSeq: navSeq === undefined ? prev.navSeq : navSeq,
@@ -681,7 +794,8 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
       }
     },
     notifyPrepareFailed(contents, id, reason) {
-      const host = hosts.get(contents?.id);
+      if (!contents) return;
+      const host = hosts.get(contents.id);
       if (!host || host.contents !== contents) return;
       placementHandlers?.prepareFailed?.(host, id, reason);
     },
@@ -703,9 +817,9 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
       return true;
     },
     rebindDetachedHost(id, contents, { frameBlocked = false } = {}) {
-      if (destroyed) return false;
+      if (destroyed || !contents) return false;
       const presentation = presentations.get(id);
-      const host = hosts.get(contents?.id);
+      const host = hosts.get(contents.id);
       if (!presentation || presentation.placement !== 'detached' || !host || host.contents !== contents || host.role !== 'detached') {
         return false;
       }
@@ -716,7 +830,8 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
       return true;
     },
     setHostFrameBlocked(contents, blocked) {
-      const host = hosts.get(contents?.id);
+      if (!contents) return false;
+      const host = hosts.get(contents.id);
       if (!host || host.contents !== contents) return false;
       host.frameBlocked = Boolean(blocked);
       return true;
@@ -729,7 +844,7 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
       if (direction === 'reattach' && presentation.placement !== 'detached') return null;
       if (direction !== 'detach' && direction !== 'reattach') return null;
       const generation = ++nextPlacementGeneration;
-      presentation.transfer = {
+      const transfer: CanvasTransferState = {
         generation,
         direction,
         targetHostId,
@@ -739,7 +854,8 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
         revealMain: Boolean(revealMain),
         phase: 'preparing',
       };
-      const copy = { ...presentation.transfer };
+      presentation.transfer = transfer;
+      const copy = { ...transfer };
       notify({ type: 'transfer-start', id, transfer: copy });
       return copy;
     },
@@ -750,7 +866,7 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
       presentation.transfer.targetGeneration = targetGeneration;
       return true;
     },
-    commitTransfer(id, generation) {
+    commitTransfer(id, generation): CanvasCommitTransferResult {
       if (destroyed) return { ok: false, reason: 'destroyed' };
       const presentation = presentations.get(id), record = canvases.get(id);
       const transfer = presentation?.transfer;
@@ -760,7 +876,7 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
       if (record.instanceId !== transfer.instanceId || record.htmlRevision !== transfer.htmlRevision) {
         return { ok: false, reason: 'content_changed' };
       }
-      const targetHost = hosts.get(transfer.targetHostId);
+      const targetHost = transfer.targetHostId !== null ? hosts.get(transfer.targetHostId) : undefined;
       if (!targetHost || targetHost.generation !== transfer.targetGeneration || targetHost.contents.isDestroyed?.()) {
         return { ok: false, reason: 'target_unavailable' };
       }
@@ -786,14 +902,14 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
     rollbackTransfer(id, generation, reason = 'failed') {
       const presentation = presentations.get(id);
       if (!presentation || presentation.transfer?.generation !== generation) return false;
-      const direction = presentation.transfer.direction;
+      const direction: CanvasTransferDirection = presentation.transfer.direction;
       presentation.transfer = null;
       notify({ type: 'transfer-rollback', id, direction, reason });
       return true;
     },
-    registerHost(contents, handlers, { role = 'host', canvasId = null } = {}) {
+    registerHost(contents: CanvasHostWebContents, handlers: CanvasHostHandlers, { role = 'host', canvasId = null }: { role?: CanvasHostRole | 'host'; canvasId?: string | null } = {}) {
       if (destroyed) throw new Error('Canvas manager is destroyed');
-      const host = { contents, handlers, role, canvasId, generation: ++nextHostGeneration };
+      const host: CanvasRegisteredHost = { contents, handlers, role, canvasId, generation: ++nextHostGeneration };
       hosts.set(contents.id, host);
       if (role === 'attached') {
         const prevAttached = attachedHost;
@@ -831,7 +947,7 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
         if (destroyed) return;
         await installCanvasSessionGuards(canvasSession, {
           allowRequest(details) {
-            const host = hosts.get(details?.webContentsId);
+            const host = details?.webContentsId !== undefined ? hosts.get(details.webContentsId) : undefined;
             if (!host || host.contents.isDestroyed()) return false;
             const frame = parseCanvasFrameUrl(details.url);
             if (!frame) return true;
@@ -851,7 +967,7 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
           if (!host) throw new Error('Untrusted canvas frame');
           return host.handlers.snapshot(event);
         });
-        ipcMain.handle('canvas:interaction', async (event, rawEvent, rawMeta = undefined) => {
+        ipcMain.handle('canvas:interaction', async (event, rawEvent, rawMeta = undefined): Promise<CanvasInteractionReceipt> => {
           const host = trustedHost(event);
           if (!host) throw new Error('Untrusted canvas frame');
           const canvasId = host.role === 'detached' ? host.canvasId : host.handlers.getActiveCanvasId?.();
@@ -891,7 +1007,7 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
           if (!actionSubmitter) {
             return { ok: false, status: 'unavailable', canvasId, eventId: cleanEvent.eventId, reason: 'spool_unavailable' };
           }
-          const body = {
+          const body: CanvasActionSubmitBody = {
             action: 'send_to_orch',
             htmlRevision: record.htmlRevision,
             nonce: randomUUID(),
@@ -900,8 +1016,8 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
           inFlightActions.add(canvasId);
           try {
             const result = await actionSubmitter({ canvasId, body });
-            const status = typeof result?.status === 'string' ? result.status : (result?.ok === true ? 'queued' : 'unavailable');
-            const receipt = {
+            const status = (typeof result?.status === 'string' ? result.status : (result?.ok === true ? 'queued' : 'unavailable')) as CanvasActionStatusValue;
+            const receipt: CanvasInteractionReceipt = {
               ok: result?.ok === true,
               status,
               canvasId,
@@ -937,12 +1053,12 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
           }
         });
         for (const channel of channels) {
-          const isPlacement = placementChannels.has(channel);
-          const listener = (event, payload) => {
+          const isPlacement = placementChannels.has(channel as PlacementChannel);
+          const listener = (event: GuardIpcEvent, payload: unknown): void => {
             const host = trustedHost(event);
             if (!host) return;
-            if (isPlacement) placementHandlers?.[channel]?.(host, payload);
-            else host.handlers[channel]?.(event, payload);
+            if (isPlacement) placementHandlers?.[channel as PlacementChannel]?.(host, payload);
+            else host.handlers[channel as HostChannel]?.(event, payload);
           };
           ipcListeners.set(channel, listener);
           ipcMain.on(`canvas:${channel}`, listener);
@@ -952,7 +1068,7 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
     },
     applySnapshot(list, snapshotActionStatuses = null) {
       if (destroyed || !Array.isArray(list)) return;
-      const seen = new Set();
+      const seen = new Set<string>();
       for (const raw of list) {
         const record = normalizeCanvasRecord(raw);
         if (!record) continue;
@@ -973,7 +1089,7 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
       }
       for (const id of canvases.keys()) if (!seen.has(id)) remove(id);
       if (Array.isArray(snapshotActionStatuses)) {
-        const nextStatuses = new Map();
+        const nextStatuses = new Map<string, CanvasActionStatus>();
         for (const rawStatus of snapshotActionStatuses) {
           const valid = validateCanvasActionStatus(rawStatus);
           if (!valid || !presentations.has(valid.canvasId) || RESOLVED_ACTION_STATUSES.has(valid.status)) continue;
@@ -995,7 +1111,7 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
       if (prev?.instanceId === record.instanceId && record.revision <= prev.revision) return;
       const evicted = evictedId && isValidCanvasId(evictedId) && canvases.has(evictedId) ? evictedId : null;
       if (evicted) remove(evicted);
-      let abortedTransfer = null;
+      let abortedTransfer: CanvasTransferState | null = null;
       if (prev && prev.instanceId !== record.instanceId) {
         const prevPresentation = presentations.get(record.id);
         if (prevPresentation?.transfer) abortedTransfer = { ...prevPresentation.transfer };
@@ -1026,19 +1142,21 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
       if (currentTarget && !isTargetEligible(currentTarget)) emitArbitratedState();
     },
     applySetData(payload) {
-      if (destroyed || !isValidCanvasId(payload?.id)) return;
-      const record = canvases.get(payload.id);
-      if (!record || record.instanceId !== (payload.instanceId ?? null)
-          || !Number.isSafeInteger(payload.dataRevision) || payload.dataRevision <= record.dataRevision) return;
-      const revision = payload.revision ?? record.htmlRevision + payload.dataRevision;
-      if (!Number.isSafeInteger(revision) || revision <= record.revision) return;
-      record.data = payload.data === undefined ? null : payload.data;
-      record.dataRevision = payload.dataRevision;
+      const rec = asRecord(payload);
+      if (destroyed || !rec || !isValidCanvasId(rec.id)) return;
+      const record = canvases.get(rec.id);
+      const dataRevision = rec.dataRevision;
+      if (!record || record.instanceId !== (rec.instanceId ?? null)
+          || typeof dataRevision !== 'number' || !Number.isSafeInteger(dataRevision) || dataRevision <= record.dataRevision) return;
+      const revision = rec.revision ?? record.htmlRevision + dataRevision;
+      if (typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision <= record.revision) return;
+      record.data = rec.data === undefined ? null : rec.data;
+      record.dataRevision = dataRevision;
       record.revision = revision;
-      if (Number.isFinite(payload.updatedAtMs)) record.updatedAtMs = payload.updatedAtMs;
-      if (Number.isFinite(payload.expiresAtMs)) record.expiresAtMs = payload.expiresAtMs;
+      if (typeof rec.updatedAtMs === 'number' && Number.isFinite(rec.updatedAtMs)) record.updatedAtMs = rec.updatedAtMs;
+      if (typeof rec.expiresAtMs === 'number' && Number.isFinite(rec.expiresAtMs)) record.expiresAtMs = rec.expiresAtMs;
       const cachedStatus = actionStatuses.get(record.id);
-      const dataObj = record.data && typeof record.data === 'object' && !Array.isArray(record.data) ? record.data : null;
+      const dataObj = asRecord(record.data);
       if (cachedStatus && dataObj && (
         (cachedStatus.eventId && (dataObj.lastEventId === cachedStatus.eventId || dataObj.rejectedEventId === cachedStatus.eventId || dataObj.canceledEventId === cachedStatus.eventId))
         || (cachedStatus.actionId && (dataObj.appliedActionId === cachedStatus.actionId || dataObj.canceledActionId === cachedStatus.actionId))
@@ -1074,12 +1192,13 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
       notify({ type: 'missing' });
     },
     applyDismiss(payload) {
-      if (destroyed || !payload || !isValidCanvasId(payload.id)) return false;
-      const record = canvases.get(payload.id);
-      if (!record || !presentations.has(payload.id)) return false;
-      if (typeof payload.instanceId === 'string' && record.instanceId && payload.instanceId !== record.instanceId) return false;
-      if (Number.isSafeInteger(payload.htmlRevision) && payload.htmlRevision !== record.htmlRevision) return false;
-      manager.dismiss(payload.id);
+      const rec = asRecord(payload);
+      if (destroyed || !rec || !isValidCanvasId(rec.id)) return false;
+      const record = canvases.get(rec.id);
+      if (!record || !presentations.has(rec.id)) return false;
+      if (typeof rec.instanceId === 'string' && record.instanceId && rec.instanceId !== record.instanceId) return false;
+      if (typeof rec.htmlRevision === 'number' && Number.isSafeInteger(rec.htmlRevision) && rec.htmlRevision !== record.htmlRevision) return false;
+      manager.dismiss(rec.id);
       return true;
     },
     dismiss(id) {
@@ -1114,7 +1233,7 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
       if (ipcListeners.size) {
         ipcMain.removeHandler?.('canvas:snapshot');
         ipcMain.removeHandler?.('canvas:interaction');
-        for (const [channel, listener] of ipcListeners) ipcMain.removeListener(`canvas:${channel}`, listener);
+        for (const [channel, listener] of ipcListeners) ipcMain.removeListener?.(`canvas:${channel}`, listener);
         canvasSession.protocol.unhandle?.('app');
       }
     },
@@ -1122,7 +1241,11 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
   return Object.freeze(manager);
 }
 
-export function createCanvasViewController({
+export function createCanvasViewController<
+  TTimer = TimerHandle,
+  TView extends CanvasWebContentsViewLike = CanvasWebContentsViewLike,
+  TSession extends CanvasSessionLike = CanvasSessionLike,
+>({
   parentWindow,
   manager: sharedManager = null,
   canvasSession,
@@ -1132,8 +1255,8 @@ export function createCanvasViewController({
   panelWidth: initialPanelWidth = DEFAULT_PANEL_WIDTH,
   fullScreen: initialFullScreen = false,
   onPanelWidthChange = (_width, _fullScreen) => {},
-  onStateChange = /** @type {(state: any) => any} */ (_state => {}),
-  onOpenChange = /** @type {(canvases: any[]) => any} */ (_canvases => {}),
+  onStateChange = _state => {},
+  onOpenChange = _canvases => {},
   stateRetryBaseMs = 1000,
   stateRetryMaxMs = 15_000,
   maxStateRetries = 5,
@@ -1143,66 +1266,70 @@ export function createCanvasViewController({
   getAppMetrics = null,
   subframePollMs = 2000,
   onLog = () => {},
-  onClientEvent = /** @type {(errorClass: string) => void} */ (_errorClass => {}),
+  onClientEvent = _errorClass => {},
   now = Date.now,
-  setTimer = setTimeout,
-  clearTimer = clearTimeout,
+  setTimer = setTimeout as unknown as (fn: () => void, ms: number) => TTimer,
+  clearTimer = clearTimeout as unknown as (timer: TTimer | undefined) => void,
   setIntervalImpl = setInterval,
   clearIntervalImpl = clearInterval,
-}) {
-  const manager = sharedManager || createCanvasManager({ canvasSession, ipcMain, loadHostAssets });
+}: CanvasViewControllerOptions<TTimer, TView, TSession>): CanvasViewController<TView> {
+  const manager = sharedManager || createCanvasManager<TSession>({
+    canvasSession: canvasSession!,
+    ipcMain: ipcMain!,
+    loadHostAssets,
+  });
   const canvases = {
-    get: id => manager.isOwner(view?.webContents, id) ? manager.getRecord(id) : undefined,
-    has: id => manager.isOwner(view?.webContents, id),
+    get: (id: string): CanvasRecord | undefined => (manager.isOwner(view?.webContents, id) ? manager.getRecord(id) : undefined),
+    has: (id: string): boolean => manager.isOwner(view?.webContents, id),
   };
-  let unregisterHost = () => {};
-  let unsubscribeManager = () => {};
-  const subframeRecoveries = new Map();
-  let containerView = null;
-  let view = null;
+  let unregisterHost: () => void = () => {};
+  let unsubscribeManager: () => void = () => {};
+  const subframeRecoveries = new Map<string, number>();
+  let containerView: CanvasContentViewLike | null = null;
+  let view: TView | null = null;
   let panelWidth = normalizePanelWidth(initialPanelWidth);
   let fullScreen = initialFullScreen === true;
-  let drag = null;
+  let drag: { id: number; width: number } | null = null;
   let lastDragId = 0;
-  let dragTimer;
+  let dragTimer: TTimer | undefined;
   let scrimVisible = false;
-  let scrimKey = null;
+  let scrimKey: string | null = null;
   let scrimGeneration = 0;
   let collapsed = false;
-  let activeId = null;
-  let forceSelectId = null;
+  let activeId: string | null = null;
+  let forceSelectId: string | null = null;
   let destroyed = false;
   let initialized = false;
-  let recoveryTimer;
-  let subframeTimer;
+  let recoveryTimer: TTimer | undefined;
+  let subframeTimer: IntervalHandle;
   let recentCrashCount = 0;
   let lastCrashAtMs = 0;
   let recentRealCrashCount = 0;
   let lastRealCrashAtMs = 0;
-  let currentState = null;
-  let currentStateInstanceId = null;
-  let syncedStateKey = null;
-  let inFlightStateKey = null;
+  let currentState: CanvasHostStateReport | null = null;
+  let currentStateInstanceId: string | null = null;
+  let syncedStateKey: string | null = null;
+  let inFlightStateKey: string | null = null;
   let stateSyncGeneration = 0;
-  let stateRetryTimer;
+  let stateRetryTimer: TTimer | undefined;
   let stateRetryCount = 0;
   let lastNavigationSeq = 0;
-  let pendingNavigation = null;
+  let pendingNavigation: CanvasNavigatePayload | null = null;
   let navigationDeadlineMs = 0;
-  let navigationTimer;
+  let navigationTimer: TTimer | undefined;
 
-  function clearPendingNavigation() {
+  function clearPendingNavigation(): void {
     clearTimer(navigationTimer);
     navigationTimer = undefined;
     pendingNavigation = null;
   }
 
-  function clearStateRetry() {
+  function clearStateRetry(): void {
     clearTimer(stateRetryTimer);
     stateRetryTimer = undefined;
   }
 
-  function isCurrentStateStillValid() {
+  function isCurrentStateStillValid(): boolean {
     if (!currentState) return false;
     if (currentState.id === null) return manager.getNarrationState().id === null;
     const presentation = manager.getPresentation(currentState.id);
@@ -1214,20 +1341,23 @@ export function createCanvasViewController({
     return true;
   }
 
-  function scheduleStateRetry(generation) {
+  function scheduleStateRetry(generation: number): void {
     if (destroyed || stateRetryCount >= maxStateRetries) return;
     const delayMs = Math.min(stateRetryMaxMs, stateRetryBaseMs * (2 ** stateRetryCount));
     stateRetryCount += 1;
     clearStateRetry();
     stateRetryTimer = setTimer(() => {
       stateRetryTimer = undefined;
-      if (destroyed || generation !== stateSyncGeneration || !isCurrentStateStillValid()) return;
+      if (destroyed || generation !== stateSyncGeneration || !isCurrentStateStillValid() || !currentState) return;
       emitState(currentState, { force: true, isRetry: true });
     }, delayMs);
-    stateRetryTimer?.unref?.();
+    unrefTimer(stateRetryTimer);
   }
 
-  function emitState(next, { force = false, isRetry = false, allowRetry = true } = {}) {
+  function emitState(
+    next: CanvasHostStateReport,
+    { force = false, isRetry = false, allowRetry = true }: { force?: boolean; isRetry?: boolean; allowRetry?: boolean } = {},
+  ): void {
     currentState = next;
     currentStateInstanceId = next.id === null ? null : manager.getRecord(next.id)?.instanceId ?? null;
     const key = JSON.stringify([currentStateInstanceId, next]);
@@ -1236,7 +1366,7 @@ export function createCanvasViewController({
     if (!isRetry) stateRetryCount = 0;
     const generation = ++stateSyncGeneration;
     inFlightStateKey = key;
-    const finish = ok => {
+    const finish = (ok: boolean): void => {
       if (destroyed || generation !== stateSyncGeneration) return;
       inFlightStateKey = null;
       if (ok === false) {
@@ -1249,8 +1379,8 @@ export function createCanvasViewController({
     };
     try {
       const result = onStateChange(next);
-      if (result && typeof result.then === 'function') {
-        void result.then(
+      if (result && typeof result === 'object' && 'then' in result && typeof result.then === 'function') {
+        void (result as PromiseLike<unknown>).then(
           ok => finish(ok !== false),
           () => finish(false),
         );
@@ -1262,7 +1392,7 @@ export function createCanvasViewController({
     }
   }
 
-  function syncAttachedEligibility({ force = false } = {}) {
+  function syncAttachedEligibility({ force = false }: { force?: boolean } = {}): void {
     const list = visibleCanvases();
     const eligible = !collapsed && list.length > 0 && Boolean(activeId) && list.some(item => item.id === activeId);
     manager.reportAttachedState({
@@ -1273,25 +1403,25 @@ export function createCanvasViewController({
     });
   }
 
-  function clearStateIfEmpty() {
+  function clearStateIfEmpty(): void {
     syncAttachedEligibility();
     if ((collapsed || visibleCanvases().length === 0) && manager.getNarrationTarget() === null) {
       emitState({ id: null, htmlRevision: null, page: null, navSeq: null, autoNarrate: false });
     }
   }
 
-  function visibleCanvases() {
+  function visibleCanvases(): CanvasSnapshotItem[] {
     return (view ? manager.visibleCanvases(view.webContents) : []).map(({ html: _html, ...record }) => record);
   }
 
-  function snapshotPayload() {
+  function snapshotPayload(): CanvasControllerSnapshot {
     const list = visibleCanvases();
     const detached = manager.detachedCanvases();
     if (pendingNavigation && now() >= navigationDeadlineMs) clearPendingNavigation();
     if (!list.some(item => item.id === activeId)) {
       activeId = list.length > 0 ? list[0].id : null;
     }
-    if (pendingNavigation && !list.some(item => item.id === pendingNavigation.id
+    if (pendingNavigation && !list.some(item => item.id === pendingNavigation?.id
         && item.htmlRevision === pendingNavigation.htmlRevision)) clearPendingNavigation();
     const selectActive = forceSelectId !== null && forceSelectId === activeId;
     return {
@@ -1300,34 +1430,40 @@ export function createCanvasViewController({
       canvases: list,
       detached,
       activeId,
-      ...(selectActive ? { selectActive: true } : {}),
+      ...(selectActive ? { selectActive: true as const } : {}),
       collapsed,
       ...layoutPayload(),
-      ...(pendingNavigation ? { navigation: { type: 'navigate', ...pendingNavigation } } : {}),
+      ...(pendingNavigation ? { navigation: { type: 'navigate' as const, ...pendingNavigation } } : {}),
     };
   }
 
-  function getContentDimensions() {
+  function getContentDimensions(): { width: number; height: number } {
     const contentBounds = parentWindow?.getContentBounds?.() || parentWindow?.getBounds?.() || { width: 0, height: 0 };
     return { width: contentBounds.width, height: contentBounds.height };
   }
 
-  function displayedWidth() {
+  function displayedWidth(): number {
     const { width } = getContentDimensions();
     return normalizePanelWidth(drag?.width ?? (fullScreen ? width : panelWidth), width, { snap: false });
   }
 
-  function layoutPayload() {
+  function layoutPayload(): {
+    panelWidth: number;
+    preferredWidth: number;
+    fullScreen: boolean;
+    windowWidth: number;
+    dragging: boolean;
+  } {
     return { panelWidth: displayedWidth(), preferredWidth: panelWidth, fullScreen,
       windowWidth: getContentDimensions().width, dragging: drag !== null };
   }
 
-  function removeScrim(key) {
+  function removeScrim(key: string | null): void {
     const wc = voiceView.webContents;
     if (key && !wc.isDestroyed()) void wc.removeInsertedCSS(key).catch(() => {});
   }
 
-  function setScrim(visible) {
+  function setScrim(visible: boolean): void {
     if (scrimVisible === visible) return;
     scrimVisible = visible;
     const generation = ++scrimGeneration;
@@ -1341,13 +1477,13 @@ export function createCanvasViewController({
     }).catch(() => {});
   }
 
-  const onVoiceLoad = () => {
+  const onVoiceLoad = (): void => {
     const visible = scrimVisible;
     setScrim(false);
     setScrim(visible);
   };
 
-  function clearDrag(notify = false) {
+  function clearDrag(notify = false): void {
     if (!drag) return;
     const id = drag.id;
     drag = null;
@@ -1356,16 +1492,16 @@ export function createCanvasViewController({
     if (notify) sendToHost({ type: 'drag-ended', dragId: id });
   }
 
-  function cancelDrag() {
+  function cancelDrag(): void {
     if (!drag) return;
     clearDrag(true);
     updateLayout();
   }
 
-  function armDragTimeout() {
+  function armDragTimeout(): void {
     clearTimer(dragTimer);
     dragTimer = setTimer(cancelDrag, CANVAS_DRAG_TIMEOUT_MS);
-    dragTimer?.unref?.();
+    unrefTimer(dragTimer);
   }
 
   const windowLayout = createCanvasWindowLayout({
@@ -1380,7 +1516,7 @@ export function createCanvasViewController({
     },
   });
 
-  function updateLayout({ closing = false } = {}) {
+  function updateLayout({ closing = false }: { closing?: boolean } = {}): void {
     if ((destroyed && !closing) || !parentWindow || parentWindow.isDestroyed?.()) return;
     const openCount = closing ? 0 : visibleCanvases().length;
     const detachedCount = closing ? 0 : manager.detachedCanvases().length;
@@ -1390,14 +1526,14 @@ export function createCanvasViewController({
     reconcileSubframeMonitor(openCount);
   }
 
-  function sendToHost(payload) {
+  function sendToHost(payload: unknown): boolean {
     const wc = view?.webContents;
     if (!wc || wc.isDestroyed?.() || wc.getURL?.() !== CANVAS_HOST_URL) return false;
     wc.send('canvas:update', payload);
     return true;
   }
 
-  function requestSubframeRecovery(id, reason) {
+  function requestSubframeRecovery(id: string, reason: string): boolean {
     const record = canvases.get(id);
     if (!record) return false;
     const key = `${record.id}:${record.instanceId}:${record.htmlRevision}`;
@@ -1409,18 +1545,22 @@ export function createCanvasViewController({
     return sendToHost({ type: 'recover-frame', id });
   }
 
-  function checkSubframeHealth() {
+  function checkSubframeHealth(): boolean {
     if (destroyed || !view || collapsed) return false;
     const wc = view.webContents;
     if (!wc || wc.isDestroyed?.()) return false;
     const frames = wc.mainFrame?.frames;
     if (!Array.isArray(frames) || frames.length === 0) return false;
-    let livePids = null;
+    let livePids: Set<number> | null = null;
     if (typeof getAppMetrics === 'function') {
       try {
         const metrics = getAppMetrics();
         if (Array.isArray(metrics)) {
-          livePids = new Set(metrics.map(m => m?.pid).filter(pid => Number.isInteger(pid) && pid > 0));
+          livePids = new Set(
+            metrics
+              .map(m => m?.pid)
+              .filter((pid): pid is number => typeof pid === 'number' && Number.isInteger(pid) && pid > 0),
+          );
         }
       } catch {}
     }
@@ -1433,7 +1573,7 @@ export function createCanvasViewController({
       let isDead = false;
       try {
         if (typeof frame.isDestroyed === 'function' && frame.isDestroyed()) isDead = true;
-        else if (livePids && Number.isInteger(frame.osProcessId) && frame.osProcessId > 0 && !livePids.has(frame.osProcessId)) {
+        else if (livePids && typeof frame.osProcessId === 'number' && Number.isInteger(frame.osProcessId) && frame.osProcessId > 0 && !livePids.has(frame.osProcessId)) {
           isDead = true;
         }
       } catch {
@@ -1446,30 +1586,30 @@ export function createCanvasViewController({
     return recovered;
   }
 
-  function stopSubframeMonitor() {
+  function stopSubframeMonitor(): void {
     if (!subframeTimer) return;
     clearIntervalImpl(subframeTimer);
     subframeTimer = undefined;
   }
 
-  function reconcileSubframeMonitor(openCount) {
+  function reconcileSubframeMonitor(openCount: number): void {
     if (destroyed || !view || openCount <= 0 || collapsed || !subframePollMs || subframePollMs <= 0) {
       stopSubframeMonitor();
       return;
     }
     if (subframeTimer) return;
     subframeTimer = setIntervalImpl(() => { checkSubframeHealth(); }, subframePollMs);
-    subframeTimer?.unref?.();
+    unrefTimer(subframeTimer);
   }
 
-  function publishSnapshot() {
+  function publishSnapshot(): void {
     updateLayout();
     const sent = sendToHost(snapshotPayload());
     if (sent && forceSelectId && forceSelectId === activeId) forceSelectId = null;
     onOpenChange(manager.getOpenCanvases());
   }
 
-  function detachView() {
+  function detachView(): void {
     stopSubframeMonitor();
     clearDrag();
     setScrim(false);
@@ -1485,7 +1625,7 @@ export function createCanvasViewController({
     if (!oldView.webContents.isDestroyed?.()) oldView.webContents.close?.();
   }
 
-  function mountView() {
+  function mountView(): TView | null {
     if (destroyed || !parentWindow || parentWindow.isDestroyed?.()) return null;
     detachView();
     const nextView = new WebContentsViewClass({
@@ -1511,15 +1651,16 @@ export function createCanvasViewController({
     });
     wc.on('did-fail-load', (_event, code, _description, validatedURL, isMainFrame) => {
       if (view !== nextView || destroyed || isMainFrame || code === -3) return;
-      const parsed = parseCanvasFrameUrl(validatedURL);
+      const parsed = parseCanvasFrameUrl(typeof validatedURL === 'string' ? validatedURL : '');
       if (parsed) {
-        if (manager.isTransferTarget(wc, parsed.id)) manager.notifyPrepareFailed(wc, parsed.id, `did_fail_load_${code}`);
-        else requestSubframeRecovery(parsed.id, `did_fail_load_${code}`);
+        if (manager.isTransferTarget(wc, parsed.id)) manager.notifyPrepareFailed(wc, parsed.id, `did_fail_load_${String(code)}`);
+        else requestSubframeRecovery(parsed.id, `did_fail_load_${String(code)}`);
       }
     });
     wc.on('render-process-gone', (_event, details) => {
       if (view !== nextView || destroyed) return;
-      const reason = details?.reason || 'unknown';
+      const detailRecord = asRecord(details);
+      const reason = typeof detailRecord?.reason === 'string' && detailRecord.reason ? detailRecord.reason : 'unknown';
       onLog(`canvas renderer gone reason=${reason}`);
       detachView();
       const ts = now();
@@ -1539,7 +1680,7 @@ export function createCanvasViewController({
         recoveryTimer = undefined;
         if (!destroyed) mountView();
       }, delayMs);
-      recoveryTimer?.unref?.();
+      unrefTimer(recoveryTimer);
     });
     wc.on('unresponsive', () => { if (view === nextView && !destroyed) cancelDrag(); });
     lastDragId = 0;
@@ -1555,35 +1696,36 @@ export function createCanvasViewController({
     return nextView;
   }
 
-  const onResize = () => updateLayout();
-  const onParentFocus = () => {
+  const onResize = (): void => updateLayout();
+  const onParentFocus = (): void => {
     syncAttachedEligibility();
     manager.reportAttachedWindow({ visible: true, focused: true });
   };
-  const onParentShow = () => {
+  const onParentShow = (): void => {
     syncAttachedEligibility();
     manager.reportAttachedWindow({ visible: true, focused: false });
   };
-  const onParentHide = () => {
+  const onParentHide = (): void => {
     manager.reportAttachedWindow({ visible: false, focused: false });
   };
-  const onParentMinimize = () => {
+  const onParentMinimize = (): void => {
     manager.reportAttachedWindow({ visible: false, focused: false });
   };
-  const onParentRestore = () => {
+  const onParentRestore = (): void => {
     syncAttachedEligibility();
     manager.reportAttachedWindow({ visible: true, focused: false });
   };
-  const windowEvents = ['resize', 'move', 'maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen', 'restore'];
-  const displayEvents = ['display-metrics-changed', 'display-removed'];
-  const handleSnapshotIpc = event => {
+  const windowEvents = ['resize', 'move', 'maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen', 'restore'] as const;
+  const displayEvents = ['display-metrics-changed', 'display-removed'] as const;
+  const handleSnapshotIpc = (event: GuardIpcEvent): CanvasControllerSnapshot => {
     if (!isTrustedCanvasIpc(event, view?.webContents)) throw new Error('Untrusted canvas frame');
     return snapshotPayload();
   };
-  const handleCollapseIpc = (event, payload) => {
+  const handleCollapseIpc = (event: GuardIpcEvent, payload: unknown): void => {
     if (!isTrustedCanvasIpc(event, view?.webContents)) return;
-    if (typeof payload?.collapsed !== 'boolean') return;
-    collapsed = payload.collapsed;
+    const rec = asRecord(payload);
+    if (typeof rec?.collapsed !== 'boolean') return;
+    collapsed = rec.collapsed;
     const retired = collapsed && pendingNavigation !== null;
     if (retired) clearPendingNavigation();
     publishSnapshot();
@@ -1592,29 +1734,31 @@ export function createCanvasViewController({
       emitState({ id: null, htmlRevision: null, page: null, navSeq: null, autoNarrate: false });
     }
   };
-  const handleResizeIpc = (event, payload) => {
+  const handleResizeIpc = (event: GuardIpcEvent, payload: unknown): void => {
     if (!isTrustedCanvasIpc(event, view?.webContents) || collapsed || visibleCanvases().length === 0) return;
-    if (!Number.isFinite(payload?.width)) return;
-    if (payload.dragging !== undefined && typeof payload.dragging !== 'boolean') return;
-    if (payload.toggleFullScreen !== undefined && typeof payload.toggleFullScreen !== 'boolean') return;
-    if (payload.dragId !== undefined && (!Number.isSafeInteger(payload.dragId) || payload.dragId < 1)) return;
+    const rec = asRecord(payload);
+    if (!rec || typeof rec.width !== 'number' || !Number.isFinite(rec.width)) return;
+    if (rec.dragging !== undefined && typeof rec.dragging !== 'boolean') return;
+    if (rec.toggleFullScreen !== undefined && typeof rec.toggleFullScreen !== 'boolean') return;
+    if (rec.dragId !== undefined && (typeof rec.dragId !== 'number' || !Number.isSafeInteger(rec.dragId) || rec.dragId < 1)) return;
     const windowWidth = getContentDimensions().width;
-    if (payload.toggleFullScreen) {
+    if (rec.toggleFullScreen) {
       clearDrag(true);
       fullScreen = !fullScreen;
-    } else if (payload.dragging === true) {
-      if (drag ? drag.id !== payload.dragId : !payload.dragId || payload.dragId <= lastDragId) return;
+    } else if (rec.dragging === true) {
+      const dragId = rec.dragId;
+      if (drag ? drag.id !== dragId : !dragId || dragId <= lastDragId) return;
       if (!drag) {
-        drag = { id: payload.dragId, width: displayedWidth() };
-        lastDragId = payload.dragId;
+        drag = { id: dragId!, width: displayedWidth() };
+        lastDragId = dragId!;
       }
-      drag.width = normalizePanelWidth(payload.width, windowWidth, { snap: false });
+      drag.width = normalizePanelWidth(rec.width, windowWidth, { snap: false });
       armDragTimeout();
       updateLayout();
       return;
-    } else if (payload.dragging === false) {
-      if (payload.dragId !== undefined ? drag?.id !== payload.dragId : drag !== null) return;
-      const width = normalizePanelWidth(payload.width, windowWidth);
+    } else if (rec.dragging === false) {
+      if (rec.dragId !== undefined ? drag?.id !== rec.dragId : drag !== null) return;
+      const width = normalizePanelWidth(rec.width, windowWidth);
       const snapToFull = width === windowWidth;
       clearDrag();
       if (!snapToFull) panelWidth = width;
@@ -1623,17 +1767,19 @@ export function createCanvasViewController({
     updateLayout();
     onPanelWidthChange(panelWidth, fullScreen);
   };
-  const handlePinIpc = (event, payload) => {
+  const handlePinIpc = (event: GuardIpcEvent, payload: unknown): void => {
     if (!isTrustedCanvasIpc(event, view?.webContents)) return;
-    if (!isValidCanvasId(payload?.id) || !manager.isOwner(view?.webContents, payload.id)) return;
-    manager.togglePin(payload.id);
+    const rec = asRecord(payload);
+    if (!isValidCanvasId(rec?.id) || !manager.isOwner(view?.webContents, rec.id)) return;
+    manager.togglePin(rec.id);
   };
-  const handleCloseIpc = (event, payload) => {
+  const handleCloseIpc = (event: GuardIpcEvent, payload: unknown): void => {
     if (!isTrustedCanvasIpc(event, view?.webContents)) return;
-    if (!isValidCanvasId(payload?.id) || !manager.isOwner(view?.webContents, payload.id)) return;
-    manager.dismiss(payload.id);
+    const rec = asRecord(payload);
+    if (!isValidCanvasId(rec?.id) || !manager.isOwner(view?.webContents, rec.id)) return;
+    manager.dismiss(rec.id);
   };
-  const handleStateIpc = (event, payload) => {
+  const handleStateIpc = (event: GuardIpcEvent, payload: unknown): void => {
     if (!isTrustedCanvasIpc(event, view?.webContents)) return;
     const parsed = validateCanvasStatePayload(payload, id => (manager.isOwner(view?.webContents, id) ? manager.getRecord(id) : null));
     if (!parsed) return;
@@ -1713,7 +1859,7 @@ export function createCanvasViewController({
           syncedStateKey = null;
           clearStateRetry();
           stateRetryCount = 0;
-          if (isCurrentStateStillValid()) emitState(currentState, { force: true });
+          if (isCurrentStateStillValid() && currentState) emitState(currentState, { force: true });
           else if (currentState) { currentState = null; clearStateIfEmpty(); }
         } else if (change.type !== 'host' && change.type !== 'transfer-start' && change.type !== 'transfer-rollback') {
           clearStateIfEmpty();
@@ -1732,46 +1878,47 @@ export function createCanvasViewController({
     },
     applySnapshot: manager.applySnapshot,
     applyRender: manager.applyRender,
-    applyNavigate(payload) {
-      if (destroyed || !payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    applyNavigate(payload: unknown): CanvasNavigateResult {
+      const rec = asRecord(payload);
+      if (destroyed || !rec) {
         return { ok: false, error: 'invalid_navigation' };
       }
-      if (Object.keys(payload).some(key => !['id', 'htmlRevision', 'page', 'navSeq'].includes(key))) {
+      if (Object.keys(rec).some(key => !['id', 'htmlRevision', 'page', 'navSeq'].includes(key))) {
         return { ok: false, error: 'invalid_navigation' };
       }
-      if (!isValidCanvasId(payload.id) || !Number.isSafeInteger(payload.htmlRevision)) {
+      if (!isValidCanvasId(rec.id) || typeof rec.htmlRevision !== 'number' || !Number.isSafeInteger(rec.htmlRevision)) {
         return { ok: false, error: 'invalid_navigation' };
       }
-      const record = manager.getRecord(payload.id);
-      const presentation = manager.getPresentation(payload.id);
+      const record = manager.getRecord(rec.id);
+      const presentation = manager.getPresentation(rec.id);
       if (!record || !presentation) return { ok: false, error: 'canvas_not_open' };
-      if (!record.hasManifest || record.htmlRevision !== payload.htmlRevision
-          || !Number.isSafeInteger(payload.page) || payload.page < 1 || payload.page > record.pageCount
-          || !Number.isSafeInteger(payload.navSeq) || payload.navSeq <= lastNavigationSeq) {
+      if (!record.hasManifest || record.htmlRevision !== rec.htmlRevision
+          || typeof rec.page !== 'number' || !Number.isSafeInteger(rec.page) || rec.page < 1 || rec.page > record.pageCount
+          || typeof rec.navSeq !== 'number' || !Number.isSafeInteger(rec.navSeq) || rec.navSeq <= lastNavigationSeq) {
         return { ok: false, error: 'invalid_navigation' };
       }
       if (presentation.placement === 'detached') {
         const routed = manager.routeDetachedNavigate({
           id: record.id,
           htmlRevision: record.htmlRevision,
-          page: payload.page,
-          navSeq: payload.navSeq,
+          page: rec.page,
+          navSeq: rec.navSeq,
         });
         if (!routed) return { ok: false, error: 'canvas_not_open' };
-        lastNavigationSeq = payload.navSeq;
+        lastNavigationSeq = rec.navSeq;
         return { ok: true, placement: 'detached' };
       }
       if (!canvases.has(record.id)) return { ok: false, error: 'canvas_not_open' };
-      lastNavigationSeq = payload.navSeq;
+      lastNavigationSeq = rec.navSeq;
       clearPendingNavigation();
-      pendingNavigation = { id: record.id, htmlRevision: record.htmlRevision, page: payload.page, navSeq: payload.navSeq };
+      pendingNavigation = { id: record.id, htmlRevision: record.htmlRevision, page: rec.page, navSeq: rec.navSeq };
       navigationDeadlineMs = now() + CANVAS_NAVIGATION_TIMEOUT_MS;
       navigationTimer = setTimer(clearPendingNavigation, CANVAS_NAVIGATION_TIMEOUT_MS);
-      navigationTimer?.unref?.();
+      unrefTimer(navigationTimer);
       activeId = record.id;
       collapsed = false;
       publishSnapshot();
-      sendToHost({ type: 'navigate', id: record.id, htmlRevision: record.htmlRevision, page: payload.page, navSeq: payload.navSeq });
+      sendToHost({ type: 'navigate', id: record.id, htmlRevision: record.htmlRevision, page: rec.page, navSeq: rec.navSeq });
       return { ok: true, placement: 'attached' };
     },
     applySetData: manager.applySetData,
@@ -1792,7 +1939,7 @@ export function createCanvasViewController({
         emitState({ id: null, htmlRevision: null, page: null, navSeq: null, autoNarrate: false }, { allowRetry: false });
       }
     },
-    revealCanvas(id) {
+    revealCanvas(id: string): boolean {
       if (destroyed || !canvases.has(id)) return false;
       activeId = id;
       forceSelectId = id;

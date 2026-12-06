@@ -3,9 +3,9 @@ import { EventEmitter } from 'node:events';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { getCanvasWindowGeometry, loadConfig, saveConfig, upsertCanvasWindowGeometry } from '../src/config.mjs';
-import { createCanvasClient, createCanvasManager, createCanvasViewController, loadCanvasHostAssets } from '../src/canvas-view.mjs';
-import { createCanvasWindowManager, resolveTargetDisplay } from '../src/canvas-windows.mjs';
+import { getCanvasWindowGeometry, loadConfig, saveConfig, upsertCanvasWindowGeometry } from '../src/config.ts';
+import { createCanvasClient, createCanvasManager, createCanvasViewController, loadCanvasHostAssets } from '../src/canvas-view.ts';
+import { createCanvasWindowManager, resolveTargetDisplay } from '../src/canvas-windows.ts';
 import { CANVAS_PARTITION } from '../src/canvas-security.ts';
 
 if (process.env.PORT !== '4799' || !process.env.VOICE_STATE_DIR || !process.env.CANVAS_FIXTURE_USER_DATA) {

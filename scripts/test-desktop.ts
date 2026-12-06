@@ -20,7 +20,7 @@ function fixture(t: TestContext, { desktop = true, packages = true, voiceCanvas 
   };
   if (desktop) {
     write('desktop/Makefile', `.PHONY: build-desktop test test-canvas\nbuild-desktop:\n\t@true\ntest:\n\t${makeTest}\ntest-canvas:\n\t@echo MAKE-TEST-CANVAS\n`);
-    write('desktop/test/canvas.test.mjs', "import { test } from 'node:test';\ntest('desktop canvas', () => {});\n");
+    write('desktop/test/canvas.test.ts', "import { test } from 'node:test';\ntest('desktop canvas', () => {});\n");
     if (packages) mkdirSync(path.join(dir, 'desktop/node_modules'));
   }
   if (voiceCanvas) write(voiceCanvas === true ? 'voice/test/canvas.test.mjs' : voiceCanvas, '');

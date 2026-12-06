@@ -18,7 +18,8 @@ import {
   parseConfig,
   saveConfig,
   upsertCanvasWindowGeometry,
-} from '../src/config.mjs';
+} from '../src/config.ts';
+import type { CanvasWindowGeometryMap } from '../src/types.d.ts';
 
 test('config is explicit, frozen and defaults muteShortcut, ptt, appearance and devReload', () => {
   const config = parseConfig({ allowedOrigin: 'https://voice.example' });
@@ -37,7 +38,7 @@ test('config is explicit, frozen and defaults muteShortcut, ptt, appearance and 
   assert.equal(parseConfig({ allowedOrigin: 'https://voice.example', devReload: true }).devReload, true);
   assert.throws(() => parseConfig({ allowedOrigin: 'https://voice.example', devReload: 'yes' }));
   assert.equal(parseConfig({ allowedOrigin: 'http://127.0.0.1:4791', muteShortcut: 'Control+Alt+F12' }).muteShortcut, 'Control+Alt+F12');
-  assert.doesNotThrow(() => parseConfig(JSON.parse(readFileSync(new URL('../config.example', import.meta.url)))));
+  assert.doesNotThrow(() => parseConfig(JSON.parse(readFileSync(new URL('../config.example', import.meta.url), 'utf8'))));
 });
 
 test('reject absent, noncanonical, insecure remote or credential-bearing origin and malformed shortcuts', () => {
@@ -65,7 +66,7 @@ test('loads local JSON and errors never echo local data', t => {
   const file = join(dir, 'config.json');
   assert.throws(() => loadConfig(file), /Copy desktop\/config.example/);
   writeFileSync(file, '{fake-private-value');
-  assert.throws(() => loadConfig(file), error => error.message === 'Desktop config must be valid JSON.');
+  assert.throws(() => loadConfig(file), error => error instanceof Error && error.message === 'Desktop config must be valid JSON.');
   writeFileSync(file, JSON.stringify({ allowedOrigin: 'https://voice.example' }));
   assert.equal(loadConfig(file).allowedOrigin, 'https://voice.example');
 });
@@ -94,7 +95,7 @@ test('appearance validates translucency 0..1 and fades every layer smoothly to 0
   const samples = [0, 0.5, 0.8, 0.9, 0.95, 0.99, 1].map(appearanceMetrics);
   assert.deepEqual(samples[0], { translucency: 0, bgAlpha: 1, panelAlpha: 1, bubbleAlpha: 1, controlAlpha: 1 });
   assert.deepEqual(samples.at(-1), { translucency: 1, bgAlpha: 0, panelAlpha: 0, bubbleAlpha: 0, controlAlpha: 0 });
-  for (const key of ['bgAlpha', 'panelAlpha', 'bubbleAlpha', 'controlAlpha']) {
+  for (const key of ['bgAlpha', 'panelAlpha', 'bubbleAlpha', 'controlAlpha'] as const) {
     for (let i = 0; i < samples.length - 1; i++) {
       assert.ok(samples[i][key] > 0, `${key} must be nonzero at t=${samples[i].translucency}`);
       assert.ok(samples[i][key] > samples[i + 1][key],
@@ -226,7 +227,7 @@ test('canvas window geometry is bounded to 64 entries and 90-day expiry, rejects
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const origin = 'https://voice.example';
   const now = 1_800_000_000_000;
-  let geom = {};
+  let geom: CanvasWindowGeometryMap = {};
   for (let i = 0; i < MAX_CANVAS_GEOMETRY_ENTRIES + 5; i++) {
     geom = upsertCanvasWindowGeometry(geom, {
       origin,
@@ -245,11 +246,13 @@ test('canvas window geometry is bounded to 64 entries and 90-day expiry, rejects
 
   const file = join(dir, 'config.json');
   const saved = saveConfig(file, { allowedOrigin: origin, canvas: { panelWidth: 620, windowGeometry: geom } });
+  assert.ok(saved.canvas.windowGeometry);
   assert.equal(Object.keys(saved.canvas.windowGeometry).length, MAX_CANVAS_GEOMETRY_ENTRIES);
   const merged = mergeSettings(loadConfig(file), { appearance: { translucency: 0.4 } });
   assert.deepEqual(merged.canvas.windowGeometry, saved.canvas.windowGeometry);
 
   const validKey = canvasGeometryKey(origin, 'chess');
+  assert.ok(validKey);
   const validEntry = { x: 50, y: 60, width: 640, height: 700, displayId: 1, maximized: false, updatedAtMs: now };
   for (const badGeometry of [
     null, [],

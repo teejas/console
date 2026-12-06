@@ -9,7 +9,7 @@ import { test } from 'node:test';
 import vm from 'node:vm';
 import { FuseV1Options } from '@electron/fuses';
 import { SETTINGS_CSP, SETTINGS_URL } from '../src/security.ts';
-import { bootstrapVoiceWindow, createMainWindowOptions, createSettingsWindow, createSettingsWindowOptions, createVoiceViewOptions } from '../src/window-options.mjs';
+import { bootstrapVoiceWindow, createMainWindowOptions, createSettingsWindow, createSettingsWindowOptions, createVoiceViewOptions } from '../src/window-options.ts';
 
 const require = createRequire(import.meta.url);
 test('packaging enforces asar, all seven fuses, mic usage text and exact dependency pins', () => {

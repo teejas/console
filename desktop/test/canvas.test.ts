@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
@@ -39,7 +40,7 @@ import {
   createCanvasViewController,
   createSseParser,
   loadCanvasHostAssets,
-} from '../src/canvas-view.mjs';
+} from '../src/canvas-view.ts';
 import {
   CANVAS_TRANSFER_TIMEOUT_MS,
   clampDetachedBounds,
@@ -50,16 +51,32 @@ import {
   DETACHED_CRASH_WINDOW_MS,
   GEOMETRY_SAVE_DEBOUNCE_MS,
   resolveTargetDisplay,
-} from '../src/canvas-windows.mjs';
+} from '../src/canvas-windows.ts';
 import { DEFAULT_PANEL_WIDTH, MIN_PANEL_WIDTH, normalizePanelWidth } from '../src/canvas-layout.ts';
-import { loadConfig, mergeSettings, saveConfig } from '../src/config.mjs';
+import { loadConfig, mergeSettings, saveConfig } from '../src/config.ts';
+import type {
+  BeforeRequestDetails,
+  CanvasControllerSnapshot,
+  CanvasMainFrameLike,
+  CanvasProxyConfig,
+  CanvasSubframeLike,
+  CanvasViewControllerOptions,
+  CanvasWindowManagerOptions,
+  DetachedWindowOptions,
+  DisplayLike,
+  GuardIpcEvent,
+  IpcMainLike,
+  RectBounds,
+  ScreenLike,
+  TimerHandle,
+} from '../src/types.d.ts';
 
 const INSTANCE_A = '00000000-0000-4000-8000-000000000001';
 const INSTANCE_B = '00000000-0000-4000-8000-000000000002';
 const INSTANCE_C = '00000000-0000-4000-8000-000000000003';
 
 test('SSE parser treats CRLF split across chunks as one line ending', () => {
-  const events = [];
+  const events: Array<{ event: string; data: string }> = [];
   const parser = createSseParser(event => events.push(event));
   parser.push('event: render\r\ndata: first\r');
   parser.push('\ndata: second\r\n');
@@ -71,7 +88,7 @@ test('SSE parser treats CRLF split across chunks as one line ending', () => {
 
 test('SSE parser discards half-received events when the stream ends', () => {
   for (const tail of ['data: partial', 'data: partial\n', 'event: render\ndata: partial\n']) {
-    const events = [];
+    const events: Array<{ event: string; data: string }> = [];
     const parser = createSseParser(event => events.push(event));
     parser.push('data: complete\n\n');
     parser.push(tail);
@@ -81,23 +98,28 @@ test('SSE parser discards half-received events when the stream ends', () => {
 });
 
 function makeMockSession() {
-  let proxyConfig = null;
-  let webrtcPolicy = null;
-  let protocolHandler = null;
+  let proxyConfig: CanvasProxyConfig | null = null;
+  let webrtcPolicy: string | null = null;
+  let protocolHandler: ((request: { url: string }) => Response | Promise<Response>) | null = null;
   const session = Object.assign(new EventEmitter(), {
-    setPermissionCheckHandler(fn) { this.check = fn; },
-    setPermissionRequestHandler(fn) { this.request = fn; },
-    setDisplayMediaRequestHandler(fn) { this.display = fn; },
-    setWebRTCIPHandlingPolicy(policy) { webrtcPolicy = policy; },
-    async setProxy(cfg) { proxyConfig = cfg; },
+    check: undefined as ((...args: unknown[]) => boolean) | undefined,
+    request: undefined as ((webContents: unknown, permission: string, callback: (granted: boolean) => void) => void) | undefined,
+    display: undefined as ((request: unknown, callback: (streams: Record<string, never>) => void) => void) | undefined,
+    setPermissionCheckHandler(fn: () => boolean) { this.check = fn; },
+    setPermissionRequestHandler(fn: (webContents: unknown, permission: string, callback: (granted: boolean) => void) => void) { this.request = fn; },
+    setDisplayMediaRequestHandler(fn: (request: unknown, callback: (streams: Record<string, never>) => void) => void) { this.display = fn; },
+    setWebRTCIPHandlingPolicy(policy: 'disable_non_proxied_udp') { webrtcPolicy = policy; },
+    async setProxy(cfg: CanvasProxyConfig) { proxyConfig = cfg; },
     webRequest: {
-      onBeforeRequest(fn) { this.beforeRequest = fn; },
+      beforeRequest: undefined as ((details: BeforeRequestDetails, callback: (response: { cancel: boolean }) => void) => void) | undefined,
+      onBeforeRequest(fn: (details: BeforeRequestDetails, callback: (response: { cancel: boolean }) => void) => void) { this.beforeRequest = fn; },
     },
     protocol: {
-      handle(scheme, fn) {
+      handle(scheme: string, fn: (request: { url: string }) => Response | Promise<Response>) {
         assert.equal(scheme, 'app');
         protocolHandler = fn;
       },
+      unhandle(_scheme: string) {},
     },
     getProxyConfig: () => proxyConfig,
     getWebrtcPolicy: () => webrtcPolicy,
@@ -106,33 +128,37 @@ function makeMockSession() {
   return session;
 }
 
+type MockContents = ReturnType<typeof makeMockContents>;
+
 function makeMockContents(id = 77) {
   let currentUrl = CANVAS_HOST_URL;
   let destroyed = false;
-  let webrtcPolicy = null;
-  const sent = [];
-  const insertedCss = new Map();
+  let webrtcPolicy: string | null = null;
+  const sent: Array<[string, Record<string, unknown>]> = [];
+  const insertedCss = new Map<string, string>();
   let nextCssKey = 0;
-  const mainFrame = { origin: CANVAS_HOST_ORIGIN, url: CANVAS_HOST_URL };
+  const mainFrame: CanvasMainFrameLike & { origin: string; url: string; frames?: CanvasSubframeLike[] } = { origin: CANVAS_HOST_ORIGIN, url: CANVAS_HOST_URL };
   const contents = Object.assign(new EventEmitter(), {
     id,
     mainFrame,
+    open: undefined as ((details: { url: string }) => { action: 'deny' }) | undefined,
+    loadedUrl: undefined as string | undefined,
     getURL: () => currentUrl,
-    setURL: url => { currentUrl = url; },
+    setURL: (url: string) => { currentUrl = url; },
     isDestroyed: () => destroyed,
     markDestroyed: () => { destroyed = true; },
     close: () => { destroyed = true; },
-    setWindowOpenHandler(fn) { this.open = fn; },
-    setWebRTCIPHandlingPolicy(policy) { webrtcPolicy = policy; },
+    setWindowOpenHandler(fn: (details: { url: string }) => { action: 'deny' }) { this.open = fn; },
+    setWebRTCIPHandlingPolicy(policy: 'disable_non_proxied_udp') { webrtcPolicy = policy; },
     getWebrtcPolicy: () => webrtcPolicy,
-    send: (...args) => sent.push(args),
+    send: (channel: string, payload: unknown) => { sent.push([channel, payload as Record<string, unknown>]); },
     sent,
     insertedCss,
-    async insertCSS(css) { const key = `css-${++nextCssKey}`; insertedCss.set(key, css); return key; },
-    async removeInsertedCSS(key) { insertedCss.delete(key); },
+    async insertCSS(css: string) { const key = `css-${++nextCssKey}`; insertedCss.set(key, css); return key; },
+    async removeInsertedCSS(key: string) { insertedCss.delete(key); },
     reloaded: 0,
     reloadIgnoringCache() { this.reloaded++; },
-    async loadURL(url) {
+    async loadURL(url: string) {
       currentUrl = url;
       this.loadedUrl = url;
     },
@@ -141,33 +167,37 @@ function makeMockContents(id = 77) {
 }
 
 function makeMockIpcMain() {
-  const handlers = new Map();
+  const handlers = new Map<string, (event: GuardIpcEvent, ...args: unknown[]) => unknown>();
   const emitter = new EventEmitter();
   return Object.assign(emitter, {
-    handle(channel, fn) { handlers.set(channel, fn); },
-    removeHandler(channel) { handlers.delete(channel); },
-    invoke(channel, event, ...args) {
+    handle(channel: string, fn: (event: GuardIpcEvent, ...args: unknown[]) => unknown) { handlers.set(channel, fn); },
+    removeHandler(channel: string) { handlers.delete(channel); },
+    invoke(channel: string, event: GuardIpcEvent, ...args: unknown[]) {
       const fn = handlers.get(channel);
       if (!fn) throw new Error(`No handler for ${channel}`);
       return fn(event, ...args);
     },
-  });
+  }) as EventEmitter & IpcMainLike & { invoke(channel: string, event: GuardIpcEvent, ...args: unknown[]): unknown };
 }
 
 class FakeView {
-  constructor() {
-    this.children = [];
-    this.bounds = null;
-  }
-  addChildView(v) { this.children.push(v); }
-  removeChildView(v) {
+  children: unknown[] = [];
+  bounds: RectBounds = { x: 0, y: 0, width: 0, height: 0 };
+  visible: boolean | undefined;
+  backgroundColor: string | undefined;
+  webContents!: MockContents;
+  options?: unknown;
+  addChildView(v: unknown) { this.children.push(v); }
+  removeChildView(v: unknown) {
     const idx = this.children.indexOf(v);
     if (idx >= 0) this.children.splice(idx, 1);
   }
-  setBounds(b) { this.bounds = b; }
-  setVisible(visible) { this.visible = visible; }
-  setBackgroundColor(color) { this.backgroundColor = color; }
+  setBounds(b: RectBounds) { this.bounds = b; }
+  setVisible(visible: boolean) { this.visible = visible; }
+  setBackgroundColor(color: string) { this.backgroundColor = color; }
 }
+
+type MockWindow = ReturnType<typeof makeMockWindow>;
 
 function makeMockWindow(width = 1100, height = 800) {
   const voiceView = new FakeView();
@@ -179,6 +209,16 @@ function makeMockWindow(width = 1100, height = 800) {
     voiceView,
     contentView: new FakeView(),
     isDestroyed: () => false,
+    shown: 0,
+    focused: 0,
+    restored: 0,
+    minimized: false,
+    visible: true,
+    show() { this.shown++; },
+    focus() { this.focused++; },
+    restore() { this.minimized = false; this.restored++; },
+    isMinimized() { return this.minimized; },
+    isVisible() { return this.visible; },
     bounds: { x: 100, y: 50, width, height },
     frameWidth: 0,
     frameHeight: 0,
@@ -191,30 +231,31 @@ function makeMockWindow(width = 1100, height = 800) {
   return win;
 }
 
-function makeMockScreen(workArea = { x: 0, y: 0, width: 2400, height: 1400 }) {
-  return Object.assign(new EventEmitter(), { getDisplayMatching: () => ({ workArea }) });
+function makeMockScreen(workArea: RectBounds = { x: 0, y: 0, width: 2400, height: 1400 }): EventEmitter & ScreenLike {
+  return Object.assign(new EventEmitter(), { getDisplayMatching: (): DisplayLike => ({ workArea }) });
 }
 
 const loadDistHostAssets = () => loadCanvasHostAssets(new URL('../dist/', import.meta.url));
 
-async function layoutFixture(options = {}) {
+class LayoutCanvasView extends FakeView {
+  webContents = makeMockContents();
+  setVisible(visible: boolean) { this.visible = visible; }
+}
+
+async function layoutFixture<TTimer = TimerHandle>(options: Partial<Omit<CanvasViewControllerOptions<TTimer, LayoutCanvasView>, 'WebContentsViewClass'>> & { win?: MockWindow } = {}) {
   const win = options.win || makeMockWindow();
   const ipcMain = makeMockIpcMain();
-  class CanvasView extends FakeView {
-    webContents = makeMockContents();
-    setVisible(visible) { this.visible = visible; }
-  }
   const controller = createCanvasViewController({
     parentWindow: win, voiceView: win.voiceView, screen: makeMockScreen(),
-    canvasSession: makeMockSession(), WebContentsViewClass: CanvasView,
+    canvasSession: makeMockSession(), WebContentsViewClass: LayoutCanvasView,
     preloadPath: '/fake/preload-canvas.cjs', ipcMain, subframePollMs: 0,
     loadHostAssets: loadDistHostAssets,
     ...options,
   });
   await controller.init();
-  const render = id => controller.applyRender({ id, html: '<p>Canvas</p>', htmlRevision: 1 });
-  const send = (channel, payload) => {
-    const wc = controller.getView().webContents;
+  const render = (id: string) => controller.applyRender({ id, html: '<p>Canvas</p>', htmlRevision: 1 });
+  const send = (channel: string, payload: unknown) => {
+    const wc = controller.getView()!.webContents;
     ipcMain.emit(channel, { sender: wc, senderFrame: wc.mainFrame }, payload);
   };
   return { win, controller, render, send, ipcMain };
@@ -228,12 +269,12 @@ test('canvas session guards enforce deny-all permissions, dead proxy, WebRTC pol
 
   assert.deepEqual(session.getProxyConfig(), { mode: 'fixed_servers', proxyRules: '127.0.0.1:0', proxyBypassRules: '<-loopback>' });
   assert.equal(session.getWebrtcPolicy(), CANVAS_WEBRTC_POLICY);
-  assert.equal(session.check({}, 'media', CANVAS_HOST_ORIGIN, { mediaType: 'audio', isMainFrame: true }), false);
-  let reqGranted;
-  session.request({}, 'media', val => { reqGranted = val; });
+  assert.equal(session.check!({}, 'media', CANVAS_HOST_ORIGIN, { mediaType: 'audio', isMainFrame: true }), false);
+  let reqGranted: boolean | undefined;
+  session.request!({}, 'media', val => { reqGranted = val; });
   assert.equal(reqGranted, false);
-  let displayResult;
-  session.display({}, val => { displayResult = val; });
+  let displayResult: Record<string, never> | undefined;
+  session.display!({}, val => { displayResult = val; });
   assert.deepEqual(displayResult, {});
 
   let downloadPrevented = false;
@@ -248,8 +289,8 @@ test('canvas session guards enforce deny-all permissions, dead proxy, WebRTC pol
     'app://canvas-frame/todos',
     'app://canvas-frame/top-5_items?rev=3',
   ]) {
-    let decision;
-    session.webRequest.beforeRequest({ url: allowed }, res => { decision = res; });
+    let decision: { cancel: boolean } | undefined;
+    session.webRequest.beforeRequest!({ url: allowed }, res => { decision = res; });
     assert.deepEqual(decision, { cancel: false }, allowed);
     assert.equal(isAllowedCanvasRequest(allowed), true, allowed);
   }
@@ -271,8 +312,8 @@ test('canvas session guards enforce deny-all permissions, dead proxy, WebRTC pol
     '',
     null,
   ]) {
-    let decision;
-    session.webRequest.beforeRequest({ url: blocked }, res => { decision = res; });
+    let decision: { cancel: boolean } | undefined;
+    session.webRequest.beforeRequest!({ url: blocked as unknown as string | undefined }, res => { decision = res; });
     assert.deepEqual(decision, { cancel: true }, String(blocked));
     assert.equal(isAllowedCanvasRequest(blocked), false, String(blocked));
   }
@@ -286,7 +327,7 @@ test('canvas view guards allow iframe first load of app://canvas-frame/<id> and 
   installCanvasViewGuards(contents, { hasCanvasId: id => id === 'todos' });
 
   assert.equal(contents.getWebrtcPolicy(), 'disable_non_proxied_udp');
-  assert.deepEqual(contents.open({ url: 'https://example.com' }), { action: 'deny' });
+  assert.deepEqual(contents.open!({ url: 'https://example.com' }), { action: 'deny' });
 
   let webviewBlocked = false;
   contents.emit('will-attach-webview', { preventDefault() { webviewBlocked = true; } });
@@ -428,15 +469,30 @@ test('canvas IPC trust check requires exact canvas webContents, id, mainFrame an
 });
 
 test('preload-canvas exposes frozen M3a host bridge without actions/patch and strips IPC events', async () => {
-  let bridge;
-  const sent = [];
-  const invoked = [];
+  interface RawCanvasBridge {
+    getSnapshot(): Promise<CanvasControllerSnapshot>;
+    onCanvasUpdate(cb: (...args: unknown[]) => void): () => void;
+    submitInteraction(event: unknown, meta?: unknown): Promise<{ ok: boolean; reason?: string; status?: string; canvasId?: string; actionId?: string; eventId?: string }>;
+    setCollapsed(v: unknown): void;
+    setPanelWidth(w: unknown, opts?: unknown): void;
+    togglePin(id: unknown): void;
+    closeCanvas(id: unknown): void;
+    detachCanvas(id: unknown): void;
+    reattachCanvas(id: unknown): void;
+    focusCanvas(id: unknown): void;
+    retryCanvas(id: unknown): void;
+    reportTransferReady(payload: unknown): void;
+    reportState(payload: unknown): void;
+  }
+  let bridge!: RawCanvasBridge;
+  const sent: unknown[][] = [];
+  const invoked: Array<[string, unknown]> = [];
   const ipc = Object.assign(new EventEmitter(), {
-    send: (...args) => sent.push(args),
-    invoke: async (channel, arg) => {
+    send: (...args: unknown[]) => sent.push(args),
+    invoke: async (channel: string, arg?: Record<string, unknown>) => {
       invoked.push([channel, arg]);
       if (channel === 'canvas:interaction') {
-        return { ok: true, status: 'queued', canvasId: 'todos', actionId: 'ca_00000000-0000-4000-8000-000000000001', eventId: arg.eventId, extra: 'drop' };
+        return { ok: true, status: 'queued', canvasId: 'todos', actionId: 'ca_00000000-0000-4000-8000-000000000001', eventId: arg?.eventId, extra: 'drop' };
       }
       assert.equal(channel, 'canvas:snapshot');
       return {
@@ -454,11 +510,11 @@ test('preload-canvas exposes frozen M3a host bridge without actions/patch and st
   });
   const preloadPath = fileURLToPath(new URL('../dist/preload-canvas.cjs', import.meta.url));
   vm.runInNewContext(readFileSync(preloadPath, 'utf8'), {
-    require(name) {
+    require(name: string) {
       assert.equal(name, 'electron');
       return {
         contextBridge: {
-          exposeInMainWorld(key, value) {
+          exposeInMainWorld(key: string, value: RawCanvasBridge) {
             assert.equal(key, 'consoleCanvasHost');
             bridge = value;
           },
@@ -511,8 +567,8 @@ test('preload-canvas exposes frozen M3a host bridge without actions/patch and st
   });
   assert.equal(invoked.filter(([ch]) => ch === 'canvas:interaction').length, 1);
 
-  const received = [];
-  const stop = bridge.onCanvasUpdate((...args) => received.push(args));
+  const received: Array<[Record<string, unknown>, ...unknown[]]> = [];
+  const stop = bridge.onCanvasUpdate((...args: unknown[]) => { received.push(args as [Record<string, unknown>, ...unknown[]]); });
   ipc.emit('canvas:update', { sender: 'secret-ipc-event' }, { type: 'set-data', id: 'todos', instanceId: null, revision: 4, data: { count: 5 }, dataRevision: 3 });
   ipc.emit('canvas:update', { sender: 'secret' }, { type: 'patch', id: 'todos', selector: 'body', html: '<x>' });
   ipc.emit('canvas:update', { sender: 'secret' }, { type: 'set-data', id: 'BAD ID', data: {}, dataRevision: 4 });
@@ -541,7 +597,7 @@ test('preload-canvas exposes frozen M3a host bridge without actions/patch and st
   ipc.emit('canvas:update', {}, { type: 'prepare-attach', canvas: { id: 'chess', instanceId: null, revision: 1, title: 'C', pinned: false, htmlRevision: 1, dataRevision: 0 }, transferGeneration: 1, extra: true });
   assert.equal(received.length, 5);
   assert.equal(received[4][0].type, 'prepare-attach');
-  assert.equal('html' in received[4][0].canvas, false);
+  assert.equal('html' in (received[4][0].canvas as Record<string, unknown>), false);
   assert.equal(received[4][0].transferGeneration, 3);
   ipc.emit('canvas:update', {}, { type: 'cancel-prepare', id: 'chess', transferGeneration: 3 });
   ipc.emit('canvas:update', {}, { type: 'cancel-prepare', id: 'BAD', transferGeneration: 3 });
@@ -645,17 +701,19 @@ test('preload-canvas exposes frozen M3a host bridge without actions/patch and st
 
 test('eval-free set_data updates [data-bind] via textContent only, prevents HTML injection and dispatches canvas:data', () => {
   const nodes = [
-    { bind: 'user.name', textContent: '', innerHTML: '', getAttribute(k) { return k === 'data-bind' ? this.bind : null; } },
-    { bind: 'stats.count', textContent: '', innerHTML: '', getAttribute(k) { return k === 'data-bind' ? this.bind : null; } },
-    { bind: '__proto__.polluted', textContent: 'safe', innerHTML: '', getAttribute(k) { return k === 'data-bind' ? this.bind : null; } },
-    { bind: 'missing.key', textContent: 'unchanged', innerHTML: '', getAttribute(k) { return k === 'data-bind' ? this.bind : null; } },
+    { bind: 'user.name', textContent: '', innerHTML: '', getAttribute(k: string) { return k === 'data-bind' ? this.bind : null; } },
+    { bind: 'stats.count', textContent: '', innerHTML: '', getAttribute(k: string) { return k === 'data-bind' ? this.bind : null; } },
+    { bind: '__proto__.polluted', textContent: 'safe', innerHTML: '', getAttribute(k: string) { return k === 'data-bind' ? this.bind : null; } },
+    { bind: 'missing.key', textContent: 'unchanged', innerHTML: '', getAttribute(k: string) { return k === 'data-bind' ? this.bind : null; } },
   ];
-  const dispatched = [];
+  const dispatched: FakeCustomEvent[] = [];
   class FakeCustomEvent {
-    constructor(type, opts) { this.type = type; this.detail = opts?.detail; }
+    type: string;
+    detail: unknown;
+    constructor(type: string, opts?: { detail?: unknown }) { this.type = type; this.detail = opts?.detail; }
   }
-  const fakeRoot = { querySelectorAll: sel => (sel === '[data-bind]' ? nodes : []) };
-  const fakeWindow = { CustomEvent: FakeCustomEvent, dispatchEvent: ev => dispatched.push(ev) };
+  const fakeRoot = { querySelectorAll: (sel: string) => (sel === '[data-bind]' ? nodes : []) };
+  const fakeWindow = { CustomEvent: FakeCustomEvent, dispatchEvent: (ev: unknown) => { dispatched.push(ev as FakeCustomEvent); return true; } };
 
   const count = applyCanvasData(fakeRoot, { user: { name: '<img src=x onerror=alert(1)>' }, stats: { count: 42 } }, fakeWindow);
   assert.equal(count, 2);
@@ -671,23 +729,23 @@ test('eval-free set_data updates [data-bind] via textContent only, prevents HTML
   const wrapped = wrapCanvasFrameHtml('<!doctype html><html><body><span data-bind="a.b"></span></body></html>');
   const scriptMatch = wrapped.match(/<script>([\s\S]*?)<\/script>/);
   assert.ok(scriptMatch, 'wrapped HTML must inject helper script');
-  const listeners = new Map();
+  const listeners = new Map<string, (ev: unknown) => void>();
   const vmNodes = [{ textContent: '', innerHTML: '', getAttribute: () => 'a.b' }];
-  const vmDispatched = [];
-  const pongs = [];
-  const fakeParent = { role: 'parent', postMessage(msg, target) { pongs.push({ msg, target }); } };
+  const vmDispatched: FakeCustomEvent[] = [];
+  const pongs: Array<{ msg: unknown; target: unknown }> = [];
+  const fakeParent = { role: 'parent', postMessage(msg: unknown, target: unknown) { pongs.push({ msg, target }); } };
   const sandboxWindow = {
     parent: fakeParent,
     CustomEvent: FakeCustomEvent,
-    addEventListener(type, fn) { listeners.set(type, fn); },
-    dispatchEvent(ev) { vmDispatched.push(ev); },
+    addEventListener(type: string, fn: (ev: unknown) => void) { listeners.set(type, fn); },
+    dispatchEvent(ev: FakeCustomEvent) { vmDispatched.push(ev); },
   };
   vm.runInNewContext(scriptMatch[1], {
     window: sandboxWindow,
     document: { querySelectorAll: () => vmNodes },
     CustomEvent: FakeCustomEvent,
   });
-  const onMessage = listeners.get('message');
+  const onMessage = listeners.get('message')!;
   assert.equal(typeof onMessage, 'function');
 
   onMessage({ source: {}, data: { type: 'canvas:set-data', data: { a: { b: 'spoofed' } } } });
@@ -710,23 +768,26 @@ test('render-process-gone recreates only canvasView and keeps Voice window alive
   const session = makeMockSession();
   const ipcMain = makeMockIpcMain();
   let viewSeq = 100;
-  const createdViews = [];
+  const createdViews: FakeWebContentsView[] = [];
 
   class FakeWebContentsView {
-    constructor(options) {
+    options: { webPreferences: Record<string, unknown> };
+    webContents: MockContents;
+    bounds: RectBounds = { x: 0, y: 0, width: 0, height: 0 };
+    visible: boolean | null = null;
+    constructor(options: { webPreferences: Record<string, unknown> }) {
       this.options = options;
       this.webContents = makeMockContents(++viewSeq);
-      this.bounds = null;
-      this.visible = null;
       createdViews.push(this);
     }
-    setBounds(b) { this.bounds = b; }
-    setVisible(v) { this.visible = v; }
+    setBounds(b: RectBounds) { this.bounds = b; }
+    setVisible(v: boolean) { this.visible = v; }
   }
 
-  const timers = [];
-  const logs = [];
-  const controller = createCanvasViewController({
+  interface FakeCrashTimer { fn: () => void; ms: number; cleared: boolean; }
+  const timers: FakeCrashTimer[] = [];
+  const logs: string[] = [];
+  const controller = createCanvasViewController<FakeCrashTimer, FakeWebContentsView>({
     parentWindow: win,
     canvasSession: session,
     WebContentsViewClass: FakeWebContentsView,
@@ -737,8 +798,8 @@ test('render-process-gone recreates only canvasView and keeps Voice window alive
     loadHostAssets: loadDistHostAssets,
     getAppMetrics: () => [{ pid: 9001 }],
     subframePollMs: 0,
-    onLog: msg => logs.push(msg),
-    setTimer: (fn, ms) => { const entry = { fn, ms, cleared: false }; timers.push(entry); return entry; },
+    onLog: msg => { logs.push(msg); },
+    setTimer: (fn, ms) => { const entry: FakeCrashTimer = { fn, ms, cleared: false }; timers.push(entry); return entry; },
     clearTimer: t => { if (t) t.cleared = true; },
   });
 
@@ -788,7 +849,7 @@ test('render-process-gone recreates only canvasView and keeps Voice window alive
   assert.equal(controller.getSnapshot().dragging, false);
 
   assert.throws(() => ipcMain.invoke('canvas:snapshot', { sender: firstView.webContents, senderFrame: firstView.webContents.mainFrame }), /Untrusted/);
-  const restored = ipcMain.invoke('canvas:snapshot', { sender: secondView.webContents, senderFrame: secondView.webContents.mainFrame });
+  const restored = ipcMain.invoke('canvas:snapshot', { sender: secondView.webContents, senderFrame: secondView.webContents.mainFrame }) as CanvasControllerSnapshot;
   assert.equal(restored.canvases.length, 1);
   assert.equal(restored.canvases[0].id, 'todos');
   assert.equal(restored.canvases[0].pinned, true);
@@ -819,7 +880,7 @@ test('overlay stays within the content area at screen edges and below the panel 
     const original = win.getBounds();
     const { controller, render } = await layoutFixture({ win });
     render('one');
-    const panel = controller.getView().bounds;
+    const panel = controller.getView()!.bounds;
     assert.equal(panel.width, Math.min(width, DEFAULT_PANEL_WIDTH));
     assert.equal(panel.x + panel.width, width);
     assert.equal(panel.y, 0);
@@ -840,10 +901,10 @@ test('widths clamp to the window and snap only within 40 px of full width', () =
 });
 
 test('trusted resize IPC clamps and persists while rejecting malformed payloads and foreign frames', async () => {
-  const saved = [];
+  const saved: number[] = [];
   const { win, controller, render, send, ipcMain } = await layoutFixture({ panelWidth: 620, onPanelWidthChange: width => saved.push(width) });
   render('one');
-  const wc = controller.getView().webContents;
+  const wc = controller.getView()!.webContents;
   ipcMain.emit('canvas:resize', { sender: wc, senderFrame: { ...wc.mainFrame } }, { width: 800 });
   for (const width of [null, '800', NaN, Infinity]) send('canvas:resize', { width });
   send('canvas:resize', { width: 800, dragging: 'true' });
@@ -853,14 +914,14 @@ test('trusted resize IPC clamps and persists while rejecting malformed payloads 
   assert.deepEqual(saved, []);
   send('canvas:resize', { width: 680, dragging: false });
   send('canvas:resize', { width: -100, dragging: false });
-  assert.equal(controller.getView().bounds.width, MIN_PANEL_WIDTH);
+  assert.equal(controller.getView()!.bounds.width, MIN_PANEL_WIDTH);
   send('canvas:resize', { width: 1e9, dragging: false });
-  assert.equal(controller.getView().bounds.width, 1100);
+  assert.equal(controller.getView()!.bounds.width, 1100);
   assert.deepEqual(saved, [680, MIN_PANEL_WIDTH, MIN_PANEL_WIDTH]);
   assert.equal(win.voiceView.bounds.width, 1100);
   send('canvas:collapse', { collapsed: true });
   send('canvas:resize', { width: 600, dragging: true, dragId: 1 });
-  assert.equal(controller.getView().bounds.width, COLLAPSED_WIDTH);
+  assert.equal(controller.getView()!.bounds.width, COLLAPSED_WIDTH);
   controller.destroy();
   assert.equal(ipcMain.listenerCount('canvas:resize'), 0);
 });
@@ -870,14 +931,14 @@ test('full-screen toggle and snapped widths restore the previous non-full width'
   render('one');
   const toggle = () => send('canvas:resize', { width: controller.getSnapshot().panelWidth, toggleFullScreen: true, dragging: false });
   toggle();
-  assert.equal(controller.getView().bounds.width, 1100);
+  assert.equal(controller.getView()!.bounds.width, 1100);
   assert.equal(controller.getSnapshot().fullScreen, true);
   toggle();
-  assert.equal(controller.getView().bounds.width, 640);
+  assert.equal(controller.getView()!.bounds.width, 640);
   send('canvas:resize', { width: 800, dragging: false });
   send('canvas:resize', { width: 1060, dragging: false });
   toggle();
-  assert.equal(controller.getView().bounds.width, 800);
+  assert.equal(controller.getView()!.bounds.width, 800);
   controller.destroy();
 });
 
@@ -909,14 +970,14 @@ test('drag capture expands the trusted host across the window and ends on stop a
   const { win, controller, render, send } = await layoutFixture();
   render('one');
   send('canvas:resize', { width: 640, dragging: true, dragId: 1 });
-  assert.deepEqual(controller.getView().bounds, win.voiceView.bounds);
+  assert.deepEqual(controller.getView()!.bounds, win.voiceView.bounds);
   assert.equal(controller.getSnapshot().panelWidth, 640);
   send('canvas:resize', { width: 700, dragging: false, dragId: 1 });
-  assert.equal(controller.getView().bounds.width, 700);
+  assert.equal(controller.getView()!.bounds.width, 700);
   send('canvas:resize', { width: 700, dragging: true, dragId: 2 });
   send('canvas:collapse', { collapsed: true });
   assert.equal(controller.getSnapshot().dragging, false);
-  assert.equal(controller.getView().bounds.width, COLLAPSED_WIDTH);
+  assert.equal(controller.getView()!.bounds.width, COLLAPSED_WIDTH);
   controller.destroy();
 });
 
@@ -925,7 +986,7 @@ test('chosen width and explicit full-screen mode survive settings saves and cont
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const filename = join(dir, 'config.json');
   saveConfig(filename, { allowedOrigin: 'https://voice.example' });
-  const persist = (panelWidth, fullScreen) => saveConfig(filename, { ...loadConfig(filename), canvas: { panelWidth, fullScreen } });
+  const persist = (panelWidth: number, fullScreen: boolean) => saveConfig(filename, { ...loadConfig(filename), canvas: { panelWidth, fullScreen } });
   const first = await layoutFixture({ panelWidth: loadConfig(filename).canvas.panelWidth, onPanelWidthChange: persist });
   first.render('one');
   first.send('canvas:resize', { width: 720, dragging: false });
@@ -933,25 +994,25 @@ test('chosen width and explicit full-screen mode survive settings saves and cont
   saveConfig(filename, mergeSettings(loadConfig(filename), { appearance: { translucency: 0.5 } }));
   const second = await layoutFixture({ ...loadConfig(filename).canvas, onPanelWidthChange: persist });
   second.render('one');
-  assert.equal(second.controller.getView().bounds.width, 720);
+  assert.equal(second.controller.getView()!.bounds.width, 720);
   second.send('canvas:resize', { width: 720, toggleFullScreen: true, dragging: false });
   second.controller.destroy();
   const third = await layoutFixture(loadConfig(filename).canvas);
   third.render('one');
-  assert.equal(third.controller.getView().bounds.width, 1100);
+  assert.equal(third.controller.getView()!.bounds.width, 1100);
   third.send('canvas:resize', { width: 1100, toggleFullScreen: true, dragging: false });
-  assert.equal(third.controller.getView().bounds.width, 720);
+  assert.equal(third.controller.getView()!.bounds.width, 720);
   third.controller.destroy();
 });
 
 test('window resize clamps only the display, preserves the chosen width and mode, and never writes config', async () => {
-  const saved = [];
+  const saved: Array<[number, boolean]> = [];
   const { win, controller, render, send } = await layoutFixture({ onPanelWidthChange: (...value) => saved.push(value) });
   render('one');
   for (const width of [500, 400, 1400, 550]) {
     win.bounds.width = width;
     win.emit('resize');
-    assert.equal(controller.getView().bounds.width, Math.min(width, 531));
+    assert.equal(controller.getView()!.bounds.width, Math.min(width, 531));
     assert.equal(controller.getSnapshot().preferredWidth, 531);
     assert.equal(controller.getSnapshot().fullScreen, false);
     assert.deepEqual(saved, []);
@@ -961,18 +1022,18 @@ test('window resize clamps only the display, preserves the chosen width and mode
   for (const width of [500, 1400]) {
     win.bounds.width = width;
     win.emit('resize');
-    assert.equal(controller.getView().bounds.width, width);
+    assert.equal(controller.getView()!.bounds.width, width);
     assert.equal(controller.getSnapshot().preferredWidth, 531);
     assert.equal(controller.getSnapshot().fullScreen, true);
     assert.equal(saved.length, 1);
   }
   send('canvas:resize', { width: 1400, toggleFullScreen: true });
-  assert.equal(controller.getView().bounds.width, 531);
+  assert.equal(controller.getView()!.bounds.width, 531);
   controller.destroy();
 });
 
 test('drag previews never change the preference or full-screen mode; only the final drag end persists and snaps', async () => {
-  const saved = [];
+  const saved: Array<[number, boolean]> = [];
   const { controller, render, send } = await layoutFixture({ panelWidth: 640, onPanelWidthChange: (...value) => saved.push(value) });
   render('one');
   send('canvas:resize', { width: 800, dragging: true, dragId: 1 });
@@ -985,7 +1046,7 @@ test('drag previews never change the preference or full-screen mode; only the fi
   assert.equal(controller.getSnapshot().fullScreen, true);
   assert.deepEqual(saved, [[640, true]]);
   send('canvas:resize', { width: 1100, toggleFullScreen: true });
-  assert.equal(controller.getView().bounds.width, 640);
+  assert.equal(controller.getView()!.bounds.width, 640);
   controller.destroy();
 });
 
@@ -995,8 +1056,8 @@ test('host reload cancels capture and allows a fresh renderer to restart gesture
   send('canvas:resize', { width: 800, dragging: true, dragId: 1 });
   await controller.reloadAssets();
   assert.equal(controller.getSnapshot().dragging, false);
-  assert.equal(controller.getView().bounds.width, 531);
-  controller.getView().webContents.emit('did-finish-load');
+  assert.equal(controller.getView()!.bounds.width, 531);
+  controller.getView()!.webContents.emit('did-finish-load');
   send('canvas:resize', { width: 700, dragging: true, dragId: 1 });
   assert.equal(controller.getSnapshot().dragging, true);
   controller.destroy();
@@ -1004,12 +1065,12 @@ test('host reload cancels capture and allows a fresh renderer to restart gesture
 
 function fakeTimers() {
   let time = 0;
-  const timers = new Map();
+  const timers = new Map<number, { fn: () => void; due: number }>();
   let sequence = 0;
   return {
-    setTimer(fn, delay) { const id = ++sequence; timers.set(id, { fn, due: time + delay }); return id; },
-    clearTimer(id) { timers.delete(id); },
-    advance(delay) {
+    setTimer(fn: () => void, delay: number) { const id = ++sequence; timers.set(id, { fn, due: time + delay }); return id; },
+    clearTimer(id: number | undefined) { if (id !== undefined) timers.delete(id); },
+    advance(delay: number) {
       time += delay;
       for (const [id, timer] of [...timers]) {
         if (timer.due <= time && timers.delete(id)) timer.fn();
@@ -1022,12 +1083,12 @@ function fakeTimers() {
 for (const ending of ['blur', 'unresponsive', 'timeout', 'render-process-gone']) {
   test(`native drag capture clears on ${ending}, even when renderer cleanup cannot run`, async () => {
     const clock = fakeTimers();
-    const saved = [];
+    const saved: Array<[number, boolean]> = [];
     const { win, controller, render, send } = await layoutFixture({
       setTimer: clock.setTimer, clearTimer: clock.clearTimer, onPanelWidthChange: (...value) => saved.push(value),
     });
     render('one');
-    const view = controller.getView();
+    const view = controller.getView()!;
     send('canvas:resize', { width: 800, dragging: true, dragId: 1 });
     assert.deepEqual(view.bounds, win.voiceView.bounds);
     if (ending === 'blur') win.emit('blur');
@@ -1062,40 +1123,45 @@ for (const ending of ['blur', 'unresponsive', 'timeout', 'render-process-gone'])
 
 test('canvas-host keeps user selected tab across snapshots and recovers a dead iframe without waiting for next render', async () => {
   class FakeElement {
+    tag: string;
+    id: string;
+    className = '';
+    hidden = false;
+    textContent = '';
+    title = '';
+    src = '';
+    style: Record<string, string> = {};
+    firstElementChild = { textContent: '' };
+    attrs = new Map<string, string>();
+    children: FakeElement[] = [];
+    parentElement: FakeElement | null = null;
+    listeners = new Map<string, Array<(ev: unknown) => void>>();
+    capturedPointer: number | null = null;
+    contentWindow: { posted: Array<{ msg: unknown; target: unknown }>; postMessage(msg: unknown, target: unknown): void } | null;
     constructor(tag = 'div', id = '') {
       this.tag = tag;
       this.id = id;
-      this.className = '';
-      this.hidden = false;
-      this.textContent = '';
-      this.title = '';
-      this.src = '';
-      this.style = {};
-      this.firstElementChild = { textContent: '' };
-      this.attrs = new Map();
-      this.children = [];
-      this.listeners = new Map();
-      this.contentWindow = tag === 'iframe' ? { posted: [], postMessage(msg, target) { this.posted.push({ msg, target }); } } : null;
+      this.contentWindow = tag === 'iframe' ? { posted: [], postMessage(msg: unknown, target: unknown) { this.posted.push({ msg, target }); } } : null;
     }
-    setAttribute(k, v) { this.attrs.set(k, v); }
-    getAttribute(k) { return this.attrs.get(k) ?? null; }
-    addEventListener(type, fn) {
+    setAttribute(k: string, v: string) { this.attrs.set(k, v); }
+    getAttribute(k: string) { return this.attrs.get(k) ?? null; }
+    addEventListener(type: string, fn: (ev: unknown) => void) {
       if (!this.listeners.has(type)) this.listeners.set(type, []);
-      this.listeners.get(type).push(fn);
+      this.listeners.get(type)!.push(fn);
     }
-    emit(type, ev = {}) {
+    emit(type: string, ev: unknown = {}) {
       for (const fn of this.listeners.get(type) || []) fn(ev);
     }
-    append(...nodes) { this.children.push(...nodes); for (const node of nodes) node.parentElement = this; }
-    remove() { this.parentElement.children = this.parentElement.children.filter(node => node !== this); this.parentElement = null; }
-    replaceChildren(...nodes) { this.children = [...nodes]; }
-    setPointerCapture(id) { this.capturedPointer = id; }
-    hasPointerCapture(id) { return this.capturedPointer === id; }
-    releasePointerCapture(id) { if (this.capturedPointer === id) this.capturedPointer = null; }
+    append(...nodes: FakeElement[]) { this.children.push(...nodes); for (const node of nodes) node.parentElement = this; }
+    remove() { if (this.parentElement) this.parentElement.children = this.parentElement.children.filter(node => node !== this); this.parentElement = null; }
+    replaceChildren(...nodes: FakeElement[]) { this.children = [...nodes]; }
+    setPointerCapture(id: number) { this.capturedPointer = id; }
+    hasPointerCapture(id: number) { return this.capturedPointer === id; }
+    releasePointerCapture(id: number) { if (this.capturedPointer === id) this.capturedPointer = null; }
   }
 
   const body = new FakeElement('body');
-  const byId = new Map([
+  const byId = new Map<string, FakeElement>([
     ['panel', new FakeElement('section', 'panel')],
     ['collapsedRail', new FakeElement('div', 'collapsedRail')],
     ['railCount', new FakeElement('span', 'railCount')],
@@ -1108,11 +1174,11 @@ test('canvas-host keeps user selected tab across snapshots and recovers a dead i
     ['fullScreenButton', new FakeElement('button', 'fullScreenButton')],
     ['fullScreenIcon', new FakeElement('path', 'fullScreenIcon')],
   ]);
-  const windowListeners = new Map();
-  let updateCb;
-  const intervals = new Map();
+  const windowListeners = new Map<string, Array<(ev: unknown) => void>>();
+  let updateCb!: (update: Record<string, unknown>) => void;
+  const intervals = new Map<number, { fn: () => void; ms: number }>();
   let nextIntervalId = 0;
-  const resized = [];
+  const resized: Array<{ width: number; dragging?: boolean; dragId?: number; toggleFullScreen?: boolean }> = [];
 
   const initialSnapshot = {
     type: 'snapshot',
@@ -1129,31 +1195,31 @@ test('canvas-host keeps user selected tab across snapshots and recovers a dead i
   vm.runInNewContext(readFileSync(hostJsPath, 'utf8'), {
     document: {
       body,
-      getElementById: id => byId.get(id) || null,
-      createElement: tag => new FakeElement(tag),
+      getElementById: (id: string) => byId.get(id) || null,
+      createElement: (tag: string) => new FakeElement(tag),
     },
     window: {
       consoleCanvasHost: {
-        onCanvasUpdate: fn => { updateCb = fn; return () => {}; },
+        onCanvasUpdate: (fn: (update: Record<string, unknown>) => void) => { updateCb = fn; return () => {}; },
         getSnapshot: async () => initialSnapshot,
         setCollapsed() {},
         togglePin() {},
         closeCanvas() {},
-        setPanelWidth: (width, options) => resized.push({ width, ...options }),
+        setPanelWidth: (width: number, options?: { dragging?: boolean; dragId?: number; toggleFullScreen?: boolean }) => resized.push({ width, ...options }),
       },
       innerWidth: 531,
-      addEventListener(type, fn) {
+      addEventListener(type: string, fn: (ev: unknown) => void) {
         if (!windowListeners.has(type)) windowListeners.set(type, []);
-        windowListeners.get(type).push(fn);
+        windowListeners.get(type)!.push(fn);
       },
     },
-    setInterval: (fn, ms) => { const id = ++nextIntervalId; intervals.set(id, { fn, ms }); return id; },
-    clearInterval: id => { intervals.delete(id); },
+    setInterval: (fn: () => void, ms: number) => { const id = ++nextIntervalId; intervals.set(id, { fn, ms }); return id; },
+    clearInterval: (id: number) => { intervals.delete(id); },
   }, { filename: hostJsPath });
 
   await Promise.resolve();
-  const handle = byId.get('resizeHandle');
-  const emitWindow = (type, event = {}) => { for (const listener of windowListeners.get(type) || []) listener(event); };
+  const handle = byId.get('resizeHandle')!;
+  const emitWindow = (type: string, event: unknown = {}) => { for (const listener of windowListeners.get(type) || []) listener(event); };
   handle.emit('pointerdown', { button: 0, pointerId: 1, screenX: 100, preventDefault() {} });
   assert.equal(body.children.length, 1);
   assert.equal(body.children[0].className, 'drag-capture');
@@ -1173,10 +1239,10 @@ test('canvas-host keeps user selected tab across snapshots and recovers a dead i
     if (ending === 'lostpointercapture') handle.emit(ending, { pointerId: 1 });
     else emitWindow(ending, { relatedTarget: null });
     assert.equal(body.children.length, 0);
-    assert.equal(resized.at(-1).dragging, false);
+    assert.equal(resized.at(-1)!.dragging, false);
   }
   handle.emit('pointerdown', { button: 0, pointerId: 1, screenX: 100, preventDefault() {} });
-  const activeDragId = resized.at(-1).dragId;
+  const activeDragId = resized.at(-1)!.dragId!;
   updateCb({ type: 'layout', panelWidth: 531, windowWidth: 1100, fullScreen: false, dragging: false });
   assert.equal(body.children.length, 1, 'an earlier layout message cannot cancel a newly started drag');
   updateCb({ type: 'drag-ended', dragId: activeDragId - 1 });
@@ -1185,29 +1251,29 @@ test('canvas-host keeps user selected tab across snapshots and recovers a dead i
   updateCb({ type: 'drag-ended', dragId: activeDragId });
   assert.equal(body.children.length, 0);
   assert.equal(resized.length, beforeCancel, 'forced cleanup must not commit a stale preview');
-  const fullScreenButton = byId.get('fullScreenButton');
+  const fullScreenButton = byId.get('fullScreenButton')!;
   fullScreenButton.emit('click');
-  assert.equal(resized.at(-1).toggleFullScreen, true);
+  assert.equal((resized as Array<{ toggleFullScreen?: boolean }>).at(-1)!.toggleFullScreen, true);
   updateCb({ type: 'layout', panelWidth: 1100, windowWidth: 1100, fullScreen: true, dragging: false });
   assert.equal(fullScreenButton.getAttribute('aria-label'), 'Exit full screen');
   assert.equal(fullScreenButton.getAttribute('aria-pressed'), 'true');
-  assert.equal(byId.get('fullScreenIcon').getAttribute('d'), 'M3 8h5V3m8 0v5h5M8 21v-5H3m13 5v-5h5');
+  assert.equal(byId.get('fullScreenIcon')!.getAttribute('d'), 'M3 8h5V3m8 0v5h5M8 21v-5H3m13 5v-5h5');
   handle.emit('dblclick');
-  assert.equal(resized.at(-1).toggleFullScreen, true);
+  assert.equal((resized as Array<{ toggleFullScreen?: boolean }>).at(-1)!.toggleFullScreen, true);
   updateCb({ type: 'layout', panelWidth: 531, windowWidth: 1100, fullScreen: false, dragging: false });
   assert.equal(fullScreenButton.getAttribute('aria-label'), 'Full screen');
   assert.equal(fullScreenButton.getAttribute('aria-pressed'), 'false');
-  assert.equal(byId.get('tabBar').children[0].children.length, 3, 'active tab has pin and close');
-  assert.equal(byId.get('tabBar').children[1].children.length, 1, 'inactive tab is plain text');
-  const stage = byId.get('stage');
-  const tabBar = byId.get('tabBar');
+  assert.equal(byId.get('tabBar')!.children[0].children.length, 3, 'active tab has pin and close');
+  assert.equal(byId.get('tabBar')!.children[1].children.length, 1, 'inactive tab is plain text');
+  const stage = byId.get('stage')!;
+  const tabBar = byId.get('tabBar')!;
   assert.equal(stage.children[0].src, 'app://canvas-frame/alpha?rev=1');
 
   tabBar.children[1].children[0].emit('click');
   const betaFrame1 = stage.children[0];
   assert.equal(betaFrame1.src, 'app://canvas-frame/beta?rev=1');
   betaFrame1.emit('load');
-  assert.deepEqual(JSON.parse(JSON.stringify(betaFrame1.contentWindow.posted[0].msg)), { type: 'canvas:set-data', data: { x: 1 } });
+  assert.deepEqual(JSON.parse(JSON.stringify(betaFrame1.contentWindow!.posted[0].msg)), { type: 'canvas:set-data', data: { x: 1 } });
 
   updateCb({
     type: 'snapshot',
@@ -1228,7 +1294,7 @@ test('canvas-host keeps user selected tab across snapshots and recovers a dead i
   assert.notEqual(betaFrame2, betaFrame1, 'crashed iframe must be remounted automatically without waiting for next render');
   assert.equal(betaFrame2.src, 'app://canvas-frame/beta?rev=1');
   betaFrame2.emit('load');
-  assert.deepEqual(JSON.parse(JSON.stringify(betaFrame2.contentWindow.posted[0].msg)), { type: 'canvas:set-data', data: { x: 1 } });
+  assert.deepEqual(JSON.parse(JSON.stringify(betaFrame2.contentWindow!.posted[0].msg)), { type: 'canvas:set-data', data: { x: 1 } });
 
   updateCb({ type: 'recover-frame', id: 'beta' });
   const betaFrame3 = stage.children[0];
@@ -1248,13 +1314,13 @@ test('canvas client handles 404 endpoints quietly and syncs live HTTP + SSE upda
     res.writeHead(404, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ error: 'Not found' }));
   });
-  await new Promise(resolve => missingServer.listen(0, '127.0.0.1', resolve));
+  await new Promise<void>(resolve => { missingServer.listen(0, '127.0.0.1', () => resolve()); });
   t.after(() => missingServer.close());
-  const missingOrigin = `http://127.0.0.1:${missingServer.address().port}`;
+  const missingOrigin = `http://127.0.0.1:${(missingServer.address() as AddressInfo).port}`;
 
   let missingCount = 0;
   let errorCount = 0;
-  const missingDone = new Promise(resolve => {
+  const missingDone = new Promise<void>(resolve => {
     const client = createCanvasClient({
       origin: missingOrigin,
       missingRetryMs: 60_000,
@@ -1267,7 +1333,7 @@ test('canvas client handles 404 endpoints quietly and syncs live HTTP + SSE upda
   assert.equal(missingCount, 1);
   assert.equal(errorCount, 0, '404 must stay quiet and not trigger errors');
 
-  let sseRes;
+  let sseRes: http.ServerResponse | undefined;
   const liveServer = http.createServer((req, res) => {
     if (req.url === '/api/canvas') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -1290,18 +1356,21 @@ test('canvas client handles 404 endpoints quietly and syncs live HTTP + SSE upda
     }
     res.writeHead(404); res.end();
   });
-  await new Promise(resolve => liveServer.listen(0, '127.0.0.1', resolve));
+  await new Promise<void>(resolve => { liveServer.listen(0, '127.0.0.1', () => resolve()); });
   t.after(() => { try { sseRes?.end(); } catch {} liveServer.close(); });
-  const liveOrigin = `http://127.0.0.1:${liveServer.address().port}`;
+  const liveOrigin = `http://127.0.0.1:${(liveServer.address() as AddressInfo).port}`;
 
-  const events = [];
-  const allReceived = new Promise(resolve => {
+  const events: unknown[][] = [];
+  const allReceived = new Promise<void>(resolve => {
     const client = createCanvasClient({
       origin: liveOrigin,
-      onSnapshot: list => events.push(['snapshot', list.map(c => c.id)]),
-      onRender: c => events.push(['render', c.id]),
+      onSnapshot: list => events.push(['snapshot', (list as Array<{ id: string }>).map(c => c.id)]),
+      onRender: c => events.push(['render', (c as { id: string }).id]),
       onSetData: p => events.push(['set-data', p.id, p.data]),
-      onNavigate: p => events.push(['navigate', p.id, p.page, p.navSeq]),
+      onNavigate: p => {
+        const nav = p as { id: string; page: number; navSeq: number };
+        events.push(['navigate', nav.id, nav.page, nav.navSeq]);
+      },
       onClose: id => {
         events.push(['close', id]);
         client.stop();
@@ -1331,32 +1400,35 @@ test('canvas-host debounces integer-only canvas:page, rate-limits at 5/s, drops 
   assert.doesNotMatch(hostHtml, /narrate|readButton/i, 'PR 1b must not ship dead narration buttons');
 
   class FakeElement {
-    constructor(tag, id = '') {
+    tagName: string;
+    id: string;
+    className = '';
+    hidden = false;
+    textContent = '';
+    title = '';
+    src = '';
+    style: Record<string, string> = {};
+    attrs = new Map<string, string>();
+    listeners = new Map<string, Array<(ev: unknown) => void>>();
+    children: FakeElement[] = [];
+    contentWindow: { posted: unknown[]; postMessage(msg: unknown): void };
+    constructor(tag: string, id = '') {
       this.tagName = tag.toUpperCase();
       this.id = id;
-      this.className = '';
-      this.hidden = false;
-      this.textContent = '';
-      this.title = '';
-      this.src = '';
-      this.style = {};
-      this.attrs = new Map();
-      this.listeners = new Map();
-      this.children = [];
-      this.contentWindow = { posted: [], postMessage(msg) { this.posted.push(JSON.parse(JSON.stringify(msg))); } };
+      this.contentWindow = { posted: [], postMessage(msg: unknown) { this.posted.push(JSON.parse(JSON.stringify(msg))); } };
     }
-    setAttribute(k, v) { this.attrs.set(k, String(v)); }
-    getAttribute(k) { return this.attrs.get(k) ?? null; }
-    addEventListener(type, fn) {
+    setAttribute(k: string, v: unknown) { this.attrs.set(k, String(v)); }
+    getAttribute(k: string) { return this.attrs.get(k) ?? null; }
+    addEventListener(type: string, fn: (ev: unknown) => void) {
       if (!this.listeners.has(type)) this.listeners.set(type, []);
-      this.listeners.get(type).push(fn);
+      this.listeners.get(type)!.push(fn);
     }
-    emit(type, ev = {}) { for (const fn of this.listeners.get(type) || []) fn(ev); }
-    append(...nodes) { this.children.push(...nodes); }
-    replaceChildren(...nodes) { this.children = [...nodes]; }
+    emit(type: string, ev: unknown = {}) { for (const fn of this.listeners.get(type) || []) fn(ev); }
+    append(...nodes: FakeElement[]) { this.children.push(...nodes); }
+    replaceChildren(...nodes: FakeElement[]) { this.children = [...nodes]; }
   }
 
-  const byId = new Map([
+  const byId = new Map<string, FakeElement>([
     ['panel', new FakeElement('section', 'panel')],
     ['collapsedRail', new FakeElement('div', 'collapsedRail')],
     ['railCount', new FakeElement('span', 'railCount')],
@@ -1369,10 +1441,10 @@ test('canvas-host debounces integer-only canvas:page, rate-limits at 5/s, drops 
     ['fullScreenButton', new FakeElement('button', 'fullScreenButton')],
     ['fullScreenIcon', new FakeElement('path', 'fullScreenIcon')],
   ]);
-  const windowListeners = new Map();
-  let updateCb;
-  const reported = [];
-  const timeouts = new Map();
+  const windowListeners = new Map<string, Array<(ev: unknown) => void>>();
+  let updateCb!: (update: Record<string, unknown>) => void;
+  const reported: Array<{ id: string | null; htmlRevision: number | null; page: number | null; navSeq: number | null; autoNarrate: boolean }> = [];
+  const timeouts = new Map<number, { fn: () => void; at: number }>();
   let nextTimerId = 0;
   let fakeNow = 10_000;
 
@@ -1391,37 +1463,37 @@ test('canvas-host debounces integer-only canvas:page, rate-limits at 5/s, drops 
   vm.runInNewContext(readFileSync(hostJsPath, 'utf8'), {
     document: {
       body: new FakeElement('body'),
-      getElementById: id => byId.get(id) || null,
-      createElement: tag => new FakeElement(tag),
+      getElementById: (id: string) => byId.get(id) || null,
+      createElement: (tag: string) => new FakeElement(tag),
     },
     window: {
       consoleCanvasHost: {
-        onCanvasUpdate: fn => { updateCb = fn; return () => {}; },
+        onCanvasUpdate: (fn: (update: Record<string, unknown>) => void) => { updateCb = fn; return () => {}; },
         getSnapshot: async () => snapshot,
         setCollapsed() {},
         togglePin() {},
         closeCanvas() {},
         setPanelWidth() {},
-        reportState: state => reported.push(JSON.parse(JSON.stringify(state))),
+        reportState: (state: unknown) => reported.push(JSON.parse(JSON.stringify(state))),
       },
       innerWidth: 531,
-      addEventListener(type, fn) {
+      addEventListener(type: string, fn: (ev: unknown) => void) {
         if (!windowListeners.has(type)) windowListeners.set(type, []);
-        windowListeners.get(type).push(fn);
+        windowListeners.get(type)!.push(fn);
       },
     },
     Date: { now: () => fakeNow },
-    setTimeout: (fn, ms) => { const id = ++nextTimerId; timeouts.set(id, { fn, at: fakeNow + ms }); return id; },
-    clearTimeout: id => { timeouts.delete(id); },
+    setTimeout: (fn: () => void, ms: number) => { const id = ++nextTimerId; timeouts.set(id, { fn, at: fakeNow + ms }); return id; },
+    clearTimeout: (id: number) => { timeouts.delete(id); },
     setInterval: () => 0,
     clearInterval: () => {},
   }, { filename: hostJsPath });
 
   await Promise.resolve();
-  const emitMessage = (source, data) => {
+  const emitMessage = (source: unknown, data: unknown) => {
     for (const fn of windowListeners.get('message') || []) fn({ source, data });
   };
-  const flushTimers = advanceMs => {
+  const flushTimers = (advanceMs: number) => {
     fakeNow += advanceMs;
     for (const [id, timer] of [...timeouts.entries()]) {
       if (timer.at <= fakeNow) {
@@ -1432,7 +1504,7 @@ test('canvas-host debounces integer-only canvas:page, rate-limits at 5/s, drops 
   };
 
   assert.deepEqual(reported, [{ id: 'wt', htmlRevision: 2, page: null, navSeq: null, autoNarrate: false }]);
-  const frameWin = byId.get('stage').children[0].contentWindow;
+  const frameWin = byId.get('stage')!.children[0].contentWindow;
 
   emitMessage({ foreign: true }, { type: 'canvas:page', page: 2, total: 6, navSeq: null });
   emitMessage(frameWin, { type: 'canvas:page', page: '2', total: 6, navSeq: null });
@@ -1462,45 +1534,45 @@ test('canvas-host debounces integer-only canvas:page, rate-limits at 5/s, drops 
   flushTimers(400);
   assert.equal(reported.length - baseCount, 5, 'deferred 6th report flushes once 1s window advances');
 
-  byId.get('tabBar').children[1].children[0].emit('click');
+  byId.get('tabBar')!.children[1].children[0].emit('click');
   assert.deepEqual(reported.at(-1), { id: 'plain', htmlRevision: 1, page: null, navSeq: null, autoNarrate: false });
-  const plainWin = byId.get('stage').children[0].contentWindow;
+  const plainWin = byId.get('stage')!.children[0].contentWindow;
   emitMessage(plainWin, { type: 'canvas:page', page: 1, total: 1, navSeq: null });
   flushTimers(200);
-  assert.equal(reported.at(-1).id, 'plain');
-  assert.equal(reported.at(-1).page, null);
+  assert.equal(reported.at(-1)!.id, 'plain');
+  assert.equal(reported.at(-1)!.page, null);
 
-  byId.get('tabBar').children[0].children[0].emit('click');
-  assert.equal(reported.at(-1).id, 'wt');
-  assert.equal(reported.at(-1).page, 6);
+  byId.get('tabBar')!.children[0].children[0].emit('click');
+  assert.equal(reported.at(-1)!.id, 'wt');
+  assert.equal(reported.at(-1)!.page, 6);
 
   updateCb({ ...snapshot, collapsed: true });
   assert.deepEqual(reported.at(-1), { id: null, htmlRevision: null, page: null, navSeq: null, autoNarrate: false });
   updateCb({ ...snapshot, collapsed: false });
-  assert.equal(reported.at(-1).id, 'wt');
-  assert.equal(reported.at(-1).page, 6);
+  assert.equal(reported.at(-1)!.id, 'wt');
+  assert.equal(reported.at(-1)!.page, 6);
 
   const secondDeck = { ...snapshot.canvases[0], id: 'second', title: 'Second' };
   const nextSnapshot = { ...snapshot, canvases: [...snapshot.canvases, secondDeck] };
   updateCb({ ...nextSnapshot, collapsed: true });
   updateCb({ type: 'navigate', id: 'second', htmlRevision: 2, page: 3, navSeq: 20 });
-  assert.equal(byId.get('panel').hidden, false, 'navigation uncollapses the target');
-  let frame = byId.get('stage').children[0];
+  assert.equal(byId.get('panel')!.hidden, false, 'navigation uncollapses the target');
+  let frame = byId.get('stage')!.children[0];
   assert.match(frame.src, /second\?rev=2$/);
   assert.equal(frame.contentWindow.posted.length, 0, 'wait for frame load before delivery');
   emitMessage(frame.contentWindow, { type: 'canvas:page', page: 1, total: 6, navSeq: null });
   flushTimers(200);
-  assert.equal(reported.at(-1).id, null, 'initial default page is not an acknowledgment');
+  assert.equal(reported.at(-1)!.id, null, 'initial default page is not an acknowledgment');
   frame.emit('load');
   assert.deepEqual(frame.contentWindow.posted, [{ type: 'canvas:navigate', page: 3, navSeq: 20 }]);
   for (const bad of [{ page: '2', navSeq: 21 }, { page: 7, navSeq: 21 }, { htmlRevision: 1, navSeq: 21 }, { navSeq: 19 }]) {
-    updateCb({ type: 'navigate', id: 'second', htmlRevision: 2, page: 3, navSeq: 20, ...bad });
+    updateCb(Object.assign({ type: 'navigate', id: 'second', htmlRevision: 2, page: 3, navSeq: 20 }, bad));
   }
   assert.equal(frame.contentWindow.posted.length, 1);
   emitMessage(frame.contentWindow, { type: 'canvas:page', page: 2, total: 6, navSeq: 20 });
   emitMessage(frame.contentWindow, { type: 'canvas:page', page: 3, total: 6, navSeq: 19 });
   flushTimers(200);
-  assert.equal(reported.at(-1).id, null);
+  assert.equal(reported.at(-1)!.id, null);
   emitMessage(frame.contentWindow, { type: 'canvas:page', page: 3, total: 6, navSeq: 20 });
   emitMessage(frame.contentWindow, { type: 'canvas:page', page: 3, total: 6, navSeq: 20 });
   flushTimers(200);
@@ -1510,24 +1582,24 @@ test('canvas-host debounces integer-only canvas:page, rate-limits at 5/s, drops 
   flushTimers(1000);
   assert.equal(reported.length, count, 'duplicate acks never produce another report');
   updateCb({ type: 'navigate', id: 'wt', htmlRevision: 2, page: 2, navSeq: 21 });
-  const obsoleteFrame = byId.get('stage').children[0];
+  const obsoleteFrame = byId.get('stage')!.children[0];
   updateCb({ type: 'navigate', id: 'second', htmlRevision: 2, page: 5, navSeq: 22 });
-  frame = byId.get('stage').children[0];
+  frame = byId.get('stage')!.children[0];
   obsoleteFrame.emit('load');
   assert.equal(obsoleteFrame.contentWindow.posted.length, 0);
   frame.emit('load');
   assert.deepEqual(frame.contentWindow.posted.at(-1), { type: 'canvas:navigate', page: 5, navSeq: 22 });
-  byId.get('reloadButton').emit('click');
-  const recovered = byId.get('stage').children[0]; recovered.emit('load');
+  byId.get('reloadButton')!.emit('click');
+  const recovered = byId.get('stage')!.children[0]; recovered.emit('load');
   assert.deepEqual(recovered.contentWindow.posted.at(-1), { type: 'canvas:navigate', page: 5, navSeq: 22 });
 
-  byId.get('tabBar').children[0].children[0].emit('click');
-  frame = byId.get('stage').children[0]; frame.emit('load');
-  assert.equal(reported.at(-1).id, 'wt');
+  byId.get('tabBar')!.children[0].children[0].emit('click');
+  frame = byId.get('stage')!.children[0]; frame.emit('load');
+  assert.equal(reported.at(-1)!.id, 'wt');
   emitMessage(frame.contentWindow, { type: 'canvas:page', page: 2, total: 6, navSeq: null });
   flushTimers(1000);
-  assert.equal(reported.at(-1).page, 2);
-  assert.equal(reported.at(-1).navSeq, null);
+  assert.equal(reported.at(-1)!.page, 2);
+  assert.equal(reported.at(-1)!.navSeq, null);
 
   updateCb({ type: 'navigate', id: 'wt', htmlRevision: 2, page: 3, navSeq: 30 });
   const beforeTimeout = reported.length;
@@ -1536,42 +1608,42 @@ test('canvas-host debounces integer-only canvas:page, rate-limits at 5/s, drops 
   assert.equal(reported.length, beforeTimeout);
   flushTimers(1);
   assert.equal(reported.length, beforeTimeout + 1, 'timeout forces even the last-known state upstream to retire delivery');
-  assert.equal(reported.at(-1).page, 2);
+  assert.equal(reported.at(-1)!.page, 2);
   emitMessage(frame.contentWindow, { type: 'canvas:page', page: 4, total: 6, navSeq: null });
   flushTimers(150);
-  assert.equal(reported.at(-1).page, 4, 'manual reporting resumes on the non-acking target');
+  assert.equal(reported.at(-1)!.page, 4, 'manual reporting resumes on the non-acking target');
   emitMessage(frame.contentWindow, { type: 'canvas:page', page: 3, total: 6, navSeq: 30 });
   flushTimers(1000);
-  assert.equal(reported.at(-1).page, 4, 'late ack cannot undo the manual flip');
+  assert.equal(reported.at(-1)!.page, 4, 'late ack cannot undo the manual flip');
 
   updateCb({ type: 'navigate', id: 'wt', htmlRevision: 2, page: 3, navSeq: 31 });
   emitMessage(frame.contentWindow, { type: 'canvas:page', page: 3, total: 6, navSeq: 31 });
   flushTimers(50);
   emitMessage(frame.contentWindow, { type: 'canvas:page', page: 2, total: 6, navSeq: null });
   flushTimers(150);
-  assert.equal(reported.at(-1).page, 2);
-  assert.equal(reported.at(-1).navSeq, null);
+  assert.equal(reported.at(-1)!.page, 2);
+  assert.equal(reported.at(-1)!.navSeq, null);
 
   updateCb({ type: 'navigate', id: 'second', htmlRevision: 2, page: 4, navSeq: 32 });
   const beforeReturn = reported.length;
-  byId.get('tabBar').children[0].children[0].emit('click');
+  byId.get('tabBar')!.children[0].children[0].emit('click');
   assert.equal(reported.length, beforeReturn + 1);
   assert.deepEqual(reported.at(-1), { id: 'wt', htmlRevision: 2, page: 2, navSeq: null, autoNarrate: false });
 
   updateCb({ type: 'navigate', id: 'second', htmlRevision: 2, page: 4, navSeq: 33 });
-  frame = byId.get('stage').children[0];
+  frame = byId.get('stage')!.children[0];
   const postsBeforeTimeout = frame.contentWindow.posted.length;
   fakeNow += 2500;
   frame.emit('load');
   assert.equal(frame.contentWindow.posted.length, postsBeforeTimeout, 'expired delivery is not sent after late frame load');
   emitMessage(frame.contentWindow, { type: 'canvas:page', page: 1, total: 6, navSeq: null });
   flushTimers(150);
-  assert.equal(reported.at(-1).id, 'second');
-  assert.equal(reported.at(-1).page, 1);
+  assert.equal(reported.at(-1)!.id, 'second');
+  assert.equal(reported.at(-1)!.page, 1);
 });
 
 test('canvas view controller validates canvas:state IPC, clears on collapse/close, and canvas client posts Origin to /api/canvas/state', async t => {
-  const states = [];
+  const states: unknown[] = [];
   const { controller, ipcMain, send } = await layoutFixture({
     onStateChange: state => states.push(state),
   });
@@ -1620,11 +1692,11 @@ test('canvas view controller validates canvas:state IPC, clears on collapse/clos
   controller.applyMissing();
   assert.deepEqual(states.at(-1), { id: null, htmlRevision: null, page: null, navSeq: null, autoNarrate: false });
 
-  let receivedReq = null;
+  let receivedReq: unknown = null;
   let nextStatus = 200;
   const server = http.createServer(async (req, res) => {
-    const chunks = [];
-    for await (const chunk of req) chunks.push(chunk);
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk as Buffer);
     receivedReq = {
       method: req.method,
       url: req.url,
@@ -1634,9 +1706,9 @@ test('canvas view controller validates canvas:state IPC, clears on collapse/clos
     res.writeHead(nextStatus, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ ok: nextStatus === 200, ignored: false }));
   });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  await new Promise<void>(resolve => { server.listen(0, '127.0.0.1', () => resolve()); });
   t.after(() => server.close());
-  const origin = `http://127.0.0.1:${server.address().port}`;
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   const client = createCanvasClient({ origin });
   t.after(() => client.stop());
   const ok = await client.reportState({ id: 'wt', htmlRevision: 2, page: 3, navSeq: 1, autoNarrate: false });
@@ -1652,7 +1724,7 @@ test('canvas view controller validates canvas:state IPC, clears on collapse/clos
 });
 
 test('canvas view controller retries failed state reports (429/timeout) and re-syncs state on SSE reconnect snapshot', async () => {
-  const attempts = [];
+  const attempts: unknown[] = [];
   const outcomes = [
     () => Promise.resolve(false),
     () => Promise.reject(new Error('timeout')),
@@ -1660,7 +1732,7 @@ test('canvas view controller retries failed state reports (429/timeout) and re-s
     () => Promise.resolve(true),
     () => Promise.resolve(true),
   ];
-  const timers = new Map();
+  const timers = new Map<number, { fn: () => void; ms: number }>();
   let nextTimerId = 0;
   const { controller, send } = await layoutFixture({
     onStateChange: state => {
@@ -1670,7 +1742,7 @@ test('canvas view controller retries failed state reports (429/timeout) and re-s
     stateRetryBaseMs: 100,
     stateRetryMaxMs: 1000,
     setTimer: (fn, ms) => { const id = ++nextTimerId; timers.set(id, { fn, ms }); return id; },
-    clearTimer: id => { timers.delete(id); },
+    clearTimer: id => { if (id !== undefined) timers.delete(id); },
   });
   const canvasRecord = {
     id: 'wt', title: 'Walkthrough', html: '<p>wt</p>', data: null, pinned: false,
@@ -1724,17 +1796,17 @@ test('canvases open only on demand: load and reconnect snapshots never open unop
 
   controller.applySnapshot([old1, old2]);
   assert.equal(controller.getSnapshot().canvases.length, 0);
-  assert.equal(controller.getView().visible, false);
-  assert.equal(controller.getView().bounds.width, 0);
+  assert.equal(controller.getView()!.visible, false);
+  assert.equal(controller.getView()!.bounds.width, 0);
 
   controller.applySetData({ id: 'old-1', data: { n: 9 }, dataRevision: 1 });
   assert.equal(controller.getSnapshot().canvases.length, 0);
-  assert.equal(controller.getView().visible, false);
+  assert.equal(controller.getView()!.visible, false);
 
   const live1 = { id: 'live-1', title: 'Live One', html: '<p>live</p>', data: { n: 1 }, pinned: false, htmlRevision: 1, dataRevision: 0 };
   controller.applyRender(live1);
   assert.deepEqual(controller.getSnapshot().canvases.map(c => c.id), ['live-1']);
-  assert.equal(controller.getView().visible, true);
+  assert.equal(controller.getView()!.visible, true);
 
   controller.applySnapshot([old1, old2, { ...live1, data: { n: 2 }, dataRevision: 1 }]);
   assert.deepEqual(controller.getSnapshot().canvases.map(c => c.id), ['live-1']);
@@ -1742,18 +1814,18 @@ test('canvases open only on demand: load and reconnect snapshots never open unop
 
   send('canvas:close', { id: 'live-1' });
   assert.equal(controller.getSnapshot().canvases.length, 0);
-  assert.equal(controller.getView().visible, false);
+  assert.equal(controller.getView()!.visible, false);
   controller.applySnapshot([old1, old2, live1]);
   assert.equal(controller.getSnapshot().canvases.length, 0);
-  assert.equal(controller.getView().visible, false);
+  assert.equal(controller.getView()!.visible, false);
 
   controller.applyRender({ ...old1, htmlRevision: 2, revision: 3 });
   assert.deepEqual(controller.getSnapshot().canvases.map(c => c.id), ['old-1']);
-  assert.equal(controller.getView().visible, true);
+  assert.equal(controller.getView()!.visible, true);
 
   controller.applySnapshot([old2]);
   assert.equal(controller.getSnapshot().canvases.length, 0);
-  assert.equal(controller.getView().visible, false);
+  assert.equal(controller.getView()!.visible, false);
 
   controller.destroy();
 });
@@ -1781,7 +1853,7 @@ test('navigation selects an open tab and rejects closed or never-opened tabs unt
   assert.equal(first.activeId, 'a');
   assert.equal(first.canvases.some(c => c.id === 'a'), true);
   assert.deepEqual(first.navigation, { type: 'navigate', id: 'a', htmlRevision: 2, page: 3, navSeq: 1 });
-  const contents = controller.getView().webContents;
+  const contents = controller.getView()!.webContents;
   const count = contents.sent.length;
   for (const bad of [{ id: 'missing' }, { htmlRevision: 2 }, { page: 4 }, { page: '2' }, { navSeq: 1 }, { navSeq: 0 }, { text: 'drop' }]) {
     controller.applyNavigate({ id: 'b', htmlRevision: 1, page: 2, navSeq: 2, ...bad });
@@ -1797,17 +1869,17 @@ test('navigation selects an open tab and rejects closed or never-opened tabs unt
 });
 
 test('sandbox helper accepts only integer navigation from its parent and supports existing radio paginator change handlers', () => {
-  const listeners = new Map(), dispatched = [], posted = [];
+  const listeners = new Map<string, (ev: unknown) => void>(), dispatched: CustomEvent[] = [], posted: unknown[] = [];
   let changes = 0;
   const radios = Array.from({ length: 3 }, (_, i) => ({ checked: i === 0, dispatchEvent() { changes++; } }));
-  const parent = { postMessage: data => posted.push(JSON.parse(JSON.stringify(data))) };
-  class CustomEvent { constructor(type, options) { this.type = type; this.detail = options.detail; } }
-  class Event { constructor(type) { this.type = type; } }
+  const parent = { postMessage: (data: unknown) => posted.push(JSON.parse(JSON.stringify(data))) };
+  class CustomEvent { type: string; detail: unknown; constructor(type: string, options: { detail?: unknown }) { this.type = type; this.detail = options.detail; } }
+  class Event { type: string; constructor(type: string) { this.type = type; } }
   vm.runInNewContext(CANVAS_FRAME_HELPER_SOURCE, {
-    window: { parent, addEventListener: (type, fn) => listeners.set(type, fn), dispatchEvent: event => dispatched.push(event) },
-    document: { querySelectorAll: selector => selector === 'input.pg-r' ? radios : [] }, CustomEvent, Event,
+    window: { parent, addEventListener: (type: string, fn: (ev: unknown) => void) => listeners.set(type, fn), dispatchEvent: (event: CustomEvent) => dispatched.push(event) },
+    document: { querySelectorAll: (selector: string) => selector === 'input.pg-r' ? radios : [] }, CustomEvent, Event,
   });
-  const message = listeners.get('message');
+  const message = listeners.get('message')!;
   const navigation = { type: 'canvas:navigate', page: 2, navSeq: 3 };
   message({ source: {}, data: navigation });
   for (const bad of [{ page: '2' }, { page: 201 }, { navSeq: 0 }, { text: 'drop' }]) message({ source: parent, data: { ...navigation, ...bad } });
@@ -1826,10 +1898,10 @@ test('sandbox helper accepts only integer navigation from its parent and support
 
 test('abandoned navigation leaves no replay command after manual tab state, collapse or delivery timeout', async t => {
   let clock = 1000;
-  const timers = new Map(); let nextTimer = 0; const states = [];
+  const timers = new Map<number, { fn: () => void; at: number }>(); let nextTimer = 0; const states: Array<{ id: string | null }> = [];
   const { controller, send } = await layoutFixture({ now: () => clock,
     setTimer: (fn, ms) => { const id = ++nextTimer; timers.set(id, { fn, at: clock + ms }); return id; },
-    clearTimer: id => timers.delete(id), onStateChange: state => states.push(state) });
+    clearTimer: id => { if (id !== undefined) timers.delete(id); }, onStateChange: state => states.push(state) });
   t.after(() => controller.destroy());
   for (const id of ['a', 'b']) controller.applyRender({ id, html: '<p>Custom shell without navigation handler</p>',
     htmlRevision: 1, hasManifest: true, pageCount: 3 });
@@ -1852,15 +1924,15 @@ test('abandoned navigation leaves no replay command after manual tab state, coll
   const beforeCollapse = states.length;
   send('canvas:collapse', { collapsed: true });
   assert.equal(states.length, beforeCollapse + 1, 'a repeated collapsed state still retires a newer pending command');
-  assert.equal(states.at(-1).id, null);
+  assert.equal(states.at(-1)!.id, null);
   assert.equal(controller.getSnapshot().navigation, undefined);
 });
 
 test('desktop open inventories are serialized, bound to SSE, and refreshed after report failure without reopening closed tabs', async t => {
-  const reports = [], streams = new Set();
-  let firstResponse = null, failNext = false, streamCount = 0;
-  const record = id => ({ id, title: id, html: '<p>Synthetic canvas</p>', htmlRevision: 1, dataRevision: 0, hasManifest: true, pageCount: 3 });
-  let origin;
+  const reports: Array<{ viewId: string; canvases: Array<{ id: string; htmlRevision: number }> }> = [], streams = new Set<http.ServerResponse>();
+  let firstResponse: http.ServerResponse | null = null, failNext = false, streamCount = 0;
+  const record = (id: string) => ({ id, title: id, html: '<p>Synthetic canvas</p>', htmlRevision: 1, dataRevision: 0, hasManifest: true, pageCount: 3 });
+  let origin = '';
   const server = http.createServer((req, res) => { void (async () => {
     if (req.url === '/api/canvas') { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ canvases: [record('a'), record('b')] })); return; }
     if (req.url === '/api/canvas/events') {
@@ -1871,7 +1943,7 @@ test('desktop open inventories are serialized, bound to SSE, and refreshed after
     if (req.url === '/api/canvas/open') {
       let raw = ''; for await (const chunk of req) raw += chunk;
       assert.equal(req.headers.origin, origin);
-      const payload = JSON.parse(raw); reports.push(payload);
+      const payload = JSON.parse(raw) as { viewId: string; canvases: Array<{ id: string; htmlRevision: number }> }; reports.push(payload);
       assert.deepEqual(Object.keys(payload).sort(), ['canvases', 'viewId']);
       for (const canvas of payload.canvases) assert.deepEqual(Object.keys(canvas).sort(), ['htmlRevision', 'id']);
       if (reports.length === 1) { firstResponse = res; return; }
@@ -1879,15 +1951,15 @@ test('desktop open inventories are serialized, bound to SSE, and refreshed after
     }
     res.writeHead(404); res.end();
   })().catch(error => { if (!res.destroyed) { res.writeHead(500); res.end(); } throw error; }); });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  origin = `http://127.0.0.1:${server.address().port}`;
-  let client = null;
+  await new Promise<void>(resolve => { server.listen(0, '127.0.0.1', () => resolve()); });
+  origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  let client: ReturnType<typeof createCanvasClient> | null = null;
   const { controller, send } = await layoutFixture({ onOpenChange: canvases => { if (client) void client.reportOpenCanvases(canvases); } });
   t.after(() => { client?.stop(); controller.destroy(); firstResponse?.end('{}'); for (const res of streams) res.end(); server.close(); server.closeAllConnections(); });
   client = createCanvasClient({ origin, retryBaseMs: 10, retryMaxMs: 20,
     getOpenCanvases: () => controller.getOpenCanvases(), onSnapshot: list => controller.applySnapshot(list),
     onRender: canvas => controller.applyRender(canvas) });
-  const until = async check => {
+  const until = async (check: () => boolean) => {
     for (let i = 0; i < 400; i++) { if (check()) return; await new Promise(resolve => setTimeout(resolve, 5)); }
     assert.fail('Timed out waiting for the mock open-inventory lifecycle');
   };
@@ -1897,7 +1969,7 @@ test('desktop open inventories are serialized, bound to SSE, and refreshed after
   await until(() => controller.getOpenCanvases().some(c => c.id === 'a'));
   send('canvas:close', { id: 'a' });
   assert.equal(reports.length, 1, 'new inventory requests wait for earlier ones to complete');
-  firstResponse.writeHead(200); firstResponse.end('{}'); firstResponse = null;
+  (firstResponse as unknown as http.ServerResponse).writeHead(200); (firstResponse as unknown as http.ServerResponse).end('{}'); firstResponse = null;
   await until(() => reports.length >= 3);
   assert.deepEqual(reports.slice(0, 3).map(report => report.canvases.map(c => c.id)), [[], ['a'], []]);
   failNext = true;
@@ -1907,7 +1979,7 @@ test('desktop open inventories are serialized, bound to SSE, and refreshed after
   client.stop(); await until(() => streams.size === 0);
 });
 
-const identifiedRecord = (overrides = {}) => ({ id: 'board', instanceId: INSTANCE_A, html: '<p>Board</p>',
+const identifiedRecord = (overrides: Record<string, unknown> = {}) => ({ id: 'board', instanceId: INSTANCE_A, html: '<p>Board</p>',
   revision: 1, htmlRevision: 1, dataRevision: 0, ...overrides });
 
 test('shared manager fences instances and revisions without opening from snapshots or data', async t => {
@@ -1955,13 +2027,13 @@ test('shared protocol and IPC register once across host generations and revoke s
   manager.registerHost(sibling, { snapshot: () => 'sibling' });
   manager.registerHost(current, { snapshot: () => 'current' }, { role: 'attached' });
   revokeOld();
-  const event = wc => ({ sender: wc, senderFrame: wc.mainFrame });
+  const event = (wc: MockContents) => ({ sender: wc, senderFrame: wc.mainFrame });
   assert.throws(() => ipcMain.invoke('canvas:snapshot', event(old)), /Untrusted/);
   assert.equal(ipcMain.invoke('canvas:snapshot', event(current)), 'current');
   assert.equal(ipcMain.invoke('canvas:snapshot', event(sibling)), 'sibling');
   assert.throws(() => ipcMain.invoke('canvas:snapshot', { sender: current, senderFrame: sibling.mainFrame }), /Untrusted/);
   manager.applyRender(identifiedRecord());
-  const allowed = details => { let decision; session.webRequest.beforeRequest(details, value => { decision = value; }); return !decision.cancel; };
+  const allowed = (details: BeforeRequestDetails) => { let decision: { cancel: boolean } | undefined; session.webRequest.beforeRequest!(details, value => { decision = value; }); return !decision!.cancel; };
   assert.equal(allowed({ url: 'app://canvas-frame/board?rev=1' }), false, 'missing request context fails closed');
   assert.equal(allowed({ webContentsId: 99, url: 'app://canvas-frame/board?rev=1' }), false);
   assert.equal(allowed({ webContentsId: current.id, url: 'app://canvas-frame/board?rev=1' }), true);
@@ -1975,13 +2047,14 @@ test('shared protocol and IPC register once across host generations and revoke s
 });
 
 test('canvas client uses only stream snapshots and ignores callbacks after abort or stop', async () => {
-  let enqueue, calls = [], snapshots = [], renders = [];
+  let enqueue!: (text: string) => void;
+  const calls: string[] = [], snapshots: unknown[] = [], renders: unknown[] = [];
   const body = new ReadableStream({ start(controller) { enqueue = text => controller.enqueue(new TextEncoder().encode(text)); } });
-  let retry;
+  let retry: (() => void) | undefined;
   const client = createCanvasClient({ origin: 'http://fixture.invalid',
     fetchImpl: async (url, options) => {
-      calls.push(url);
-      if (options.method === 'POST') return new Response('', { status: 503 });
+      calls.push(String(url));
+      if (options?.method === 'POST') return new Response('', { status: 503 });
       return new Response(body);
     },
     onSnapshot: list => snapshots.push(list), onRender: record => renders.push(record),
@@ -2008,7 +2081,8 @@ test('host replacement shares the sandbox and registrations while retaining one 
   const manager = createCanvasManager({ canvasSession: session, ipcMain, loadHostAssets: loadDistHostAssets });
   let nextId = 100;
   class HostView extends FakeView {
-    constructor(options) { super(); this.options = options; this.webContents = makeMockContents(++nextId); }
+    options: { webPreferences: Record<string, unknown> };
+    constructor(options: { webPreferences: Record<string, unknown> }) { super(); this.options = options; this.webContents = makeMockContents(++nextId); }
   }
   const host = () => {
     const win = makeMockWindow();
@@ -2019,30 +2093,30 @@ test('host replacement shares the sandbox and registrations while retaining one 
   t.after(() => { first.destroy(); second.destroy(); manager.destroy(); });
   await first.init();
   manager.applyRender(identifiedRecord());
-  const generation = manager.getPresentation('board').placementGeneration;
+  const generation = manager.getPresentation('board')!.placementGeneration;
   assert.equal(first.getSnapshot().canvases.length, 1);
   await second.init();
   assert.equal(first.getSnapshot().canvases.length, 0);
-  const oldContents = first.getView().webContents;
+  const oldContents = first.getView()!.webContents;
   assert.throws(() => ipcMain.invoke('canvas:snapshot', { sender: oldContents, senderFrame: oldContents.mainFrame }), /Untrusted/);
   assert.equal(second.getSnapshot().canvases.length, 1);
   const sentBefore = oldContents.sent.length;
   manager.applySetData({ id: 'board', instanceId: INSTANCE_A, revision: 2, dataRevision: 1, data: { n: 2 } });
   assert.equal(oldContents.sent.length, sentBefore, 'data goes only to the owner');
-  assert.equal(second.getView().options.webPreferences.session, session);
-  const placement = manager.getPresentation('board');
+  assert.equal(second.getView()!.options.webPreferences.session, session);
+  const placement = manager.getPresentation('board')!;
   assert.equal(placement.instanceId, INSTANCE_A);
-  assert.equal(placement.ownerHostId, second.getView().webContents.id);
+  assert.equal(placement.ownerHostId, second.getView()!.webContents.id);
   assert.ok(placement.placementGeneration > generation);
   assert.equal(ipcMain.listenerCount('canvas:close'), 1);
   first.destroy();
-  const wc = second.getView().webContents;
-  assert.equal(ipcMain.invoke('canvas:snapshot', { sender: wc, senderFrame: wc.mainFrame }).canvases.length, 1);
+  const wc = second.getView()!.webContents;
+  assert.equal((ipcMain.invoke('canvas:snapshot', { sender: wc, senderFrame: wc.mainFrame }) as CanvasControllerSnapshot).canvases.length, 1);
 });
 
 test('a late missing-service response from a stopped canvas connection cannot clear ownership', async () => {
-  let resolveResponse, missing = 0;
-  const response = new Promise(resolve => { resolveResponse = resolve; });
+  let resolveResponse!: (res: Response) => void, missing = 0;
+  const response = new Promise<Response>(resolve => { resolveResponse = resolve; });
   const client = createCanvasClient({ origin: 'http://fixture.invalid', fetchImpl: () => response, onMissing: () => missing++ });
   client.start(); client.stop();
   resolveResponse(new Response('', { status: 404 }));
@@ -2068,7 +2142,104 @@ test('cached preseeded records never change local tab order or pin ordering', as
   assert.deepEqual(ids(), ['live', 'preseed'], 'unpin restores the original local order after reconnect');
 });
 
-async function windowedFixture(options = {}) {
+class FakeDetachedWindow extends EventEmitter {
+  options: DetachedWindowOptions;
+  bounds: RectBounds;
+  normalBounds: RectBounds;
+  title: string;
+  contentView: FakeView;
+  visible: boolean;
+  destroyed: boolean;
+  minimized: boolean;
+  maximized: boolean;
+  fullScreen: boolean;
+  focusedFlag: boolean;
+  shows: number;
+  focuses: number;
+  restores: number;
+  maximizes: number;
+  closes: number;
+  private screen: ScreenLike;
+  constructor(opts: DetachedWindowOptions, screen: ScreenLike) {
+    super();
+    this.screen = screen;
+    this.options = opts;
+    this.bounds = { x: opts.x ?? 100, y: opts.y ?? 100, width: opts.width, height: opts.height };
+    this.normalBounds = { ...this.bounds };
+    this.title = opts.title || '';
+    this.contentView = new FakeView();
+    this.visible = Boolean(opts.show);
+    this.destroyed = false;
+    this.minimized = false;
+    this.maximized = false;
+    this.fullScreen = false;
+    this.focusedFlag = false;
+    this.shows = 0;
+    this.focuses = 0;
+    this.restores = 0;
+    this.maximizes = 0;
+    this.closes = 0;
+  }
+  getBounds() { return { ...this.bounds }; }
+  getNormalBounds() { return { ...this.normalBounds }; }
+  getContentBounds() { return { ...this.bounds }; }
+  setBounds(next: RectBounds) {
+    this.bounds = { ...next };
+    if (!this.maximized && !this.fullScreen) this.normalBounds = { ...next };
+    this.emit('move');
+    this.emit('resize');
+  }
+  setTitle(t: string) { this.title = t; }
+  isDestroyed() { return this.destroyed; }
+  isVisible() { return this.visible; }
+  isMinimized() { return this.minimized; }
+  isMaximized() { return this.maximized; }
+  isFullScreen() { return this.fullScreen; }
+  isSimpleFullScreen() { return false; }
+  isFocused() { return this.focusedFlag; }
+  maximize() {
+    this.maximized = true;
+    this.maximizes++;
+    const display = this.screen.getDisplayMatching?.(this.bounds);
+    if (display?.workArea) this.bounds = { ...display.workArea };
+    this.emit('maximize');
+  }
+  unmaximize() {
+    this.maximized = false;
+    this.bounds = { ...this.normalBounds };
+    this.emit('unmaximize');
+  }
+  restore() { this.minimized = false; this.restores++; this.emit('restore'); }
+  show() { this.visible = true; this.shows++; this.emit('show'); }
+  focus() { this.focusedFlag = true; this.focuses++; this.emit('focus'); }
+  close() {
+    this.closes++;
+    let prevented = false;
+    this.emit('close', { preventDefault() { prevented = true; } });
+    if (prevented) return;
+    this.destroyed = true;
+    this.visible = false;
+    this.emit('closed');
+  }
+}
+
+class WindowedHostView extends FakeView {
+  declare options: { webPreferences: Record<string, unknown> };
+  constructor(opts: { webPreferences: Record<string, unknown> }, wc: MockContents) {
+    super();
+    this.options = opts;
+    this.webContents = wc;
+  }
+}
+
+async function windowedFixture<TControllerTimer = TimerHandle, TWindowTimer = TimerHandle>(options: {
+  win?: MockWindow;
+  screen?: ScreenLike;
+  controllerOptions?: Partial<Omit<CanvasViewControllerOptions<TControllerTimer, WindowedHostView>, 'WebContentsViewClass'>>;
+  windowOptions?: Partial<Omit<CanvasWindowManagerOptions<TWindowTimer, FakeDetachedWindow, WindowedHostView>, 'BaseWindowClass' | 'createWindow'>> & {
+    createWindow?: ((opts: DetachedWindowOptions) => FakeDetachedWindow | null) | null;
+  };
+} = {}) {
   const session = makeMockSession();
   const ipcMain = makeMockIpcMain();
   const win = options.win || makeMockWindow();
@@ -2082,79 +2253,20 @@ async function windowedFixture(options = {}) {
   win.isMinimized = () => win.minimized;
   const screen = options.screen || makeMockScreen();
   let nextWcId = 200;
-  const detachedWindows = [];
-  class FakeDetachedWindow extends EventEmitter {
-    constructor(opts) {
-      super();
-      this.options = opts;
-      this.bounds = { x: opts.x ?? 100, y: opts.y ?? 100, width: opts.width, height: opts.height };
-      this.normalBounds = { ...this.bounds };
-      this.title = opts.title || '';
-      this.contentView = new FakeView();
-      this.visible = Boolean(opts.show);
-      this.destroyed = false;
-      this.minimized = false;
-      this.maximized = false;
-      this.fullScreen = false;
-      this.focusedFlag = false;
-      this.shows = 0;
-      this.focuses = 0;
-      this.restores = 0;
-      this.maximizes = 0;
-      this.closes = 0;
+  const detachedWindows: FakeDetachedWindow[] = [];
+  class BoundDetachedWindow extends FakeDetachedWindow {
+    constructor(opts: DetachedWindowOptions) {
+      super(opts, screen);
       detachedWindows.push(this);
     }
-    getBounds() { return { ...this.bounds }; }
-    getNormalBounds() { return { ...this.normalBounds }; }
-    getContentBounds() { return { ...this.bounds }; }
-    setBounds(next) {
-      this.bounds = { ...next };
-      if (!this.maximized && !this.fullScreen) this.normalBounds = { ...next };
-      this.emit('move');
-      this.emit('resize');
-    }
-    setTitle(t) { this.title = t; }
-    isDestroyed() { return this.destroyed; }
-    isVisible() { return this.visible; }
-    isMinimized() { return this.minimized; }
-    isMaximized() { return this.maximized; }
-    isFullScreen() { return this.fullScreen; }
-    isSimpleFullScreen() { return false; }
-    isFocused() { return this.focusedFlag; }
-    maximize() {
-      this.maximized = true;
-      this.maximizes++;
-      const display = screen.getDisplayMatching?.(this.bounds);
-      if (display?.workArea) this.bounds = { ...display.workArea };
-      this.emit('maximize');
-    }
-    unmaximize() {
-      this.maximized = false;
-      this.bounds = { ...this.normalBounds };
-      this.emit('unmaximize');
-    }
-    restore() { this.minimized = false; this.restores++; this.emit('restore'); }
-    show() { this.visible = true; this.shows++; this.emit('show'); }
-    focus() { this.focusedFlag = true; this.focuses++; this.emit('focus'); }
-    close() {
-      this.closes++;
-      let prevented = false;
-      this.emit('close', { preventDefault() { prevented = true; } });
-      if (prevented) return;
-      this.destroyed = true;
-      this.visible = false;
-      this.emit('closed');
-    }
   }
-  class HostView extends FakeView {
-    constructor(opts) {
-      super();
-      this.options = opts;
-      this.webContents = makeMockContents(++nextWcId);
+  class HostView extends WindowedHostView {
+    constructor(opts: { webPreferences: Record<string, unknown> }) {
+      super(opts, makeMockContents(++nextWcId));
     }
   }
   const manager = createCanvasManager({ canvasSession: session, ipcMain, loadHostAssets: loadDistHostAssets });
-  const controller = createCanvasViewController({
+  const controller = createCanvasViewController<TControllerTimer, WindowedHostView>({
     manager,
     parentWindow: win,
     voiceView: win.voiceView,
@@ -2165,24 +2277,26 @@ async function windowedFixture(options = {}) {
     ...(options.controllerOptions || {}),
   });
   await controller.init();
-  const logs = [];
-  const windows = createCanvasWindowManager({
+  const logs: string[] = [];
+  const { createWindow: customCreateWindow, ...restWindowOptions } = options.windowOptions || {};
+  const windows = createCanvasWindowManager<TWindowTimer, FakeDetachedWindow, WindowedHostView>({
     manager,
     parentWindow: win,
-    BaseWindowClass: FakeDetachedWindow,
+    BaseWindowClass: BoundDetachedWindow,
     WebContentsViewClass: HostView,
     screen,
     preloadPath: '/fake/preload-canvas.cjs',
-    onRevealAttached: id => controller.revealCanvas(id),
-    onLog: msg => logs.push(msg),
-    ...(options.windowOptions || {}),
+    onRevealAttached: id => { controller.revealCanvas(id); },
+    onLog: msg => { logs.push(msg); },
+    ...restWindowOptions,
+    ...(customCreateWindow !== undefined ? { createWindow: customCreateWindow as ((opts: DetachedWindowOptions) => FakeDetachedWindow) | null } : {}),
   });
-  const sendFrom = (wc, channel, payload) => {
+  const sendFrom = (wc: MockContents, channel: string, payload: unknown) => {
     ipcMain.emit(channel, { sender: wc, senderFrame: wc.mainFrame }, payload);
   };
-  const completeDetach = (id, shell = windows.getShell(id)) => {
-    const wc = shell.view.webContents;
-    const snap = ipcMain.invoke('canvas:snapshot', { sender: wc, senderFrame: wc.mainFrame });
+  const completeDetach = (id: string, shell = windows.getShell(id)) => {
+    const wc = shell!.view!.webContents;
+    const snap = ipcMain.invoke('canvas:snapshot', { sender: wc, senderFrame: wc.mainFrame }) as CanvasControllerSnapshot;
     assert.equal(snap.hostRole, 'detached');
     assert.equal(snap.canvases.length, 1);
     assert.equal(snap.canvases[0].preparing, true);
@@ -2194,23 +2308,24 @@ async function windowedFixture(options = {}) {
     });
     return snap;
   };
-  const completeReattach = id => {
-    const wc = controller.getView().webContents;
-    const msg = [...wc.sent].reverse().find(([, update]) => update.type === 'prepare-attach' && update.canvas.id === id);
+  const completeReattach = (id: string) => {
+    const wc = controller.getView()!.webContents;
+    const msg = [...wc.sent].reverse().find(([, update]) => update.type === 'prepare-attach' && (update.canvas as { id?: string } | undefined)?.id === id);
     assert.ok(msg, `expected prepare-attach for ${id}`);
-    const { canvas, transferGeneration } = msg[1];
+    const payload = msg[1] as { canvas: { id: string; instanceId: string | null; htmlRevision: number }; transferGeneration: number };
+    const { canvas, transferGeneration } = payload;
     sendFrom(wc, 'canvas:transfer-ready', {
       id: canvas.id,
       instanceId: canvas.instanceId,
       htmlRevision: canvas.htmlRevision,
       transferGeneration,
     });
-    return msg[1];
+    return payload;
   };
-  const allowed = details => {
-    let decision;
-    session.webRequest.beforeRequest(details, value => { decision = value; });
-    return !decision.cancel;
+  const allowed = (details: BeforeRequestDetails) => {
+    let decision: { cancel: boolean } | undefined;
+    session.webRequest.beforeRequest!(details, value => { decision = value; });
+    return !decision!.cancel;
   };
   return {
     session, ipcMain, win, screen, manager, controller, windows, detachedWindows, logs,
@@ -2226,18 +2341,19 @@ test('detach uses hidden prepare/commit, double detach focuses existing window, 
   fx.manager.applyRender(identifiedRecord({ id: 'chess', instanceId: INSTANCE_B, title: 'Chess', data: { fen: 'start' }, dataRevision: 1, revision: 2 }));
 
   const detachPromise = fx.windows.detach('chess');
-  const shell = fx.windows.getShell('chess');
+  const shell = fx.windows.getShell('chess')!;
   assert.ok(shell, 'hidden shell created during prepare');
   assert.equal(shell.committed, false);
   assert.equal(shell.window.visible, false, 'detached window stays hidden until commit');
-  assert.equal(shell.window.options.parent, undefined, 'detached window is independent, not parent-attached');
-  assert.equal(shell.window.options.modal, undefined);
-  assert.equal(shell.window.options.alwaysOnTop, undefined);
-  assert.equal(shell.view.options.webPreferences.session, fx.session, 'reuses shared sandbox session');
-  assert.equal(shell.view.options.webPreferences.contextIsolation, true);
-  assert.equal(shell.view.options.webPreferences.sandbox, true);
-  assert.equal(shell.view.options.webPreferences.nodeIntegration, false);
-  assert.equal(fx.controller.getSnapshot().canvases.find(c => c.id === 'chess').moving, true, 'source marked moving');
+  const detachedOptions = shell.window.options as unknown as Record<string, unknown>;
+  assert.equal(detachedOptions.parent, undefined, 'detached window is independent, not parent-attached');
+  assert.equal(detachedOptions.modal, undefined);
+  assert.equal(detachedOptions.alwaysOnTop, undefined);
+  assert.equal(shell.view!.options.webPreferences.session, fx.session, 'reuses shared sandbox session');
+  assert.equal(shell.view!.options.webPreferences.contextIsolation, true);
+  assert.equal(shell.view!.options.webPreferences.sandbox, true);
+  assert.equal(shell.view!.options.webPreferences.nodeIntegration, false);
+  assert.equal(fx.controller.getSnapshot().canvases.find(c => c.id === 'chess')!.moving, true, 'source marked moving');
 
   const duplicateDuringPrepare = fx.windows.detach('chess');
   assert.equal(fx.detachedWindows.length, 1);
@@ -2247,7 +2363,7 @@ test('detach uses hidden prepare/commit, double detach focuses existing window, 
   fx.completeDetach('chess', shell);
   assert.deepEqual(await detachPromise, { ok: true, status: 'detached' });
   assert.deepEqual(await duplicateDuringPrepare, { ok: true, status: 'detached' });
-  assert.equal(fx.windows.getShell('chess').committed, true);
+  assert.equal(fx.windows.getShell('chess')!.committed, true);
   assert.equal(shell.window.visible, true, 'detached window shows on commit');
   assert.equal(shell.window.focuses, 1);
 
@@ -2256,7 +2372,7 @@ test('detach uses hidden prepare/commit, double detach focuses existing window, 
   assert.deepEqual(mainSnap.detached.map(d => d.id), ['chess']);
   assert.deepEqual(fx.manager.getOpenCanvases().map(c => c.id).sort(), ['chess', 'notes']);
 
-  const detachedSnap = fx.ipcMain.invoke('canvas:snapshot', { sender: shell.view.webContents, senderFrame: shell.view.webContents.mainFrame });
+  const detachedSnap = fx.ipcMain.invoke('canvas:snapshot', { sender: shell.view!.webContents, senderFrame: shell.view!.webContents.mainFrame }) as CanvasControllerSnapshot;
   assert.equal(detachedSnap.canvases[0].preparing, false);
   assert.deepEqual(detachedSnap.canvases[0].data, { fen: 'e2e4' });
   assert.equal(detachedSnap.canvases[0].dataRevision, 2);
@@ -2267,24 +2383,24 @@ test('detach uses hidden prepare/commit, double detach focuses existing window, 
   assert.equal(shell.window.restores, 1);
   assert.equal(shell.window.focuses, 2);
 
-  const mainSentBefore = fx.controller.getView().webContents.sent.length;
+  const mainSentBefore = fx.controller.getView()!.webContents.sent.length;
   fx.manager.applySetData({ id: 'chess', instanceId: INSTANCE_B, revision: 4, dataRevision: 3, data: { fen: 'e2e4 e7e5' } });
-  assert.equal(fx.controller.getView().webContents.sent.length, mainSentBefore, 'main host receives no data for detached canvas');
-  assert.deepEqual(shell.view.webContents.sent.at(-1)[1], {
+  assert.equal(fx.controller.getView()!.webContents.sent.length, mainSentBefore, 'main host receives no data for detached canvas');
+  assert.deepEqual(shell.view!.webContents.sent.at(-1)![1], {
     type: 'set-data', id: 'chess', instanceId: INSTANCE_B, revision: 4, data: { fen: 'e2e4 e7e5' }, dataRevision: 3,
   });
 
-  fx.sendFrom(fx.controller.getView().webContents, 'canvas:collapse', { collapsed: true });
+  fx.sendFrom(fx.controller.getView()!.webContents, 'canvas:collapse', { collapsed: true });
   const reattachPromise = fx.windows.reattach('chess', { revealMain: true });
   fx.completeReattach('chess');
   assert.deepEqual(await reattachPromise, { ok: true, status: 'reattached' });
   assert.equal(shell.window.destroyed, true, 'detached shell closes after commit');
-  assert.equal(shell.view.webContents.isDestroyed(), true, 'detached webContents disposed');
+  assert.equal(shell.view!.webContents.isDestroyed(), true, 'detached webContents disposed');
   assert.equal(shell.window.closes, 1, 'programmatic close does not trigger second reattach');
   assert.equal(fx.win.shown, 1, 'explicit reattach reveals main window');
   assert.equal(fx.controller.getSnapshot().collapsed, false, 'explicit reattach expands panel');
   assert.equal(fx.controller.getSnapshot().activeId, 'chess');
-  assert.deepEqual(fx.controller.getSnapshot().canvases.find(c => c.id === 'chess').data, { fen: 'e2e4 e7e5' });
+  assert.deepEqual(fx.controller.getSnapshot().canvases.find(c => c.id === 'chess')!.data, { fen: 'e2e4 e7e5' });
   assert.deepEqual(fx.controller.getSnapshot().detached, []);
 });
 
@@ -2296,7 +2412,7 @@ test('prepare failures roll back cleanly across window throw, load rejection, di
       setTimer: clock.setTimer,
       clearTimer: clock.clearTimer,
       transferTimeoutMs: CANVAS_TRANSFER_TIMEOUT_MS,
-      createWindow: opts => {
+      createWindow: _opts => {
         if (throwNextWindow) { throwNextWindow = false; throw new Error('synthetic window error'); }
         return null;
       },
@@ -2306,8 +2422,8 @@ test('prepare failures roll back cleanly across window throw, load rejection, di
   fx.manager.applyRender(identifiedRecord({ id: 'chess', instanceId: INSTANCE_A, title: 'Chess', data: { move: 1 }, dataRevision: 1, revision: 2 }));
 
   assert.deepEqual(await fx.windows.detach('chess'), { ok: false, status: 'rolled_back', reason: 'window_create_failed' });
-  assert.equal(fx.manager.getPresentation('chess').placement, 'attached');
-  assert.equal(fx.manager.getPresentation('chess').transfer, null);
+  assert.equal(fx.manager.getPresentation('chess')!.placement, 'attached');
+  assert.equal(fx.manager.getPresentation('chess')!.transfer, null);
   assert.equal(fx.controller.getSnapshot().canvases[0].moving, false);
 
   const clock2 = fakeTimers();
@@ -2318,40 +2434,40 @@ test('prepare failures roll back cleanly across window throw, load rejection, di
   fx2.manager.applyRender(identifiedRecord({ id: 'chess', instanceId: INSTANCE_A, title: 'Chess', data: { move: 1 }, dataRevision: 1, revision: 2 }));
 
   let p = fx2.windows.detach('chess');
-  let shell = fx2.windows.getShell('chess');
-  shell.view.webContents.emit('did-fail-load', {}, -20, 'ERR_BLOCKED_BY_CLIENT', 'app://canvas-frame/chess?rev=1', false);
+  let shell = fx2.windows.getShell('chess')!;
+  shell.view!.webContents.emit('did-fail-load', {}, -20, 'ERR_BLOCKED_BY_CLIENT', 'app://canvas-frame/chess?rev=1', false);
   assert.deepEqual(await p, { ok: false, status: 'rolled_back', reason: 'load_failed_-20' });
   assert.equal(shell.window.destroyed, true);
-  assert.equal(shell.view.webContents.isDestroyed(), true);
-  assert.equal(fx2.manager.getPresentation('chess').placement, 'attached');
+  assert.equal(shell.view!.webContents.isDestroyed(), true);
+  assert.equal(fx2.manager.getPresentation('chess')!.placement, 'attached');
 
   p = fx2.windows.detach('chess');
-  shell = fx2.windows.getShell('chess');
-  shell.view.webContents.emit('render-process-gone', {}, { reason: 'crashed' });
+  shell = fx2.windows.getShell('chess')!;
+  shell.view!.webContents.emit('render-process-gone', {}, { reason: 'crashed' });
   assert.deepEqual(await p, { ok: false, status: 'rolled_back', reason: 'renderer_gone_crashed' });
   assert.equal(shell.window.destroyed, true);
-  assert.equal(fx2.manager.getPresentation('chess').placement, 'attached');
+  assert.equal(fx2.manager.getPresentation('chess')!.placement, 'attached');
 
   p = fx2.windows.detach('chess');
-  shell = fx2.windows.getShell('chess');
+  shell = fx2.windows.getShell('chess')!;
   clock2.advance(2999);
   assert.equal(shell.window.destroyed, false);
   clock2.advance(1);
   assert.deepEqual(await p, { ok: false, status: 'rolled_back', reason: 'timeout' });
   assert.equal(shell.window.destroyed, true);
-  assert.equal(fx2.manager.getPresentation('chess').placement, 'attached');
+  assert.equal(fx2.manager.getPresentation('chess')!.placement, 'attached');
 
   p = fx2.windows.detach('chess');
-  shell = fx2.windows.getShell('chess');
+  shell = fx2.windows.getShell('chess')!;
   fx2.completeDetach('chess', shell);
   assert.deepEqual(await p, { ok: true, status: 'detached' });
 
   const rp = fx2.windows.reattach('chess');
-  fx2.controller.getView().webContents.emit('did-fail-load', {}, -6, 'ERR_FILE_NOT_FOUND', 'app://canvas-frame/chess?rev=1', false);
+  fx2.controller.getView()!.webContents.emit('did-fail-load', {}, -6, 'ERR_FILE_NOT_FOUND', 'app://canvas-frame/chess?rev=1', false);
   assert.deepEqual(await rp, { ok: false, status: 'rolled_back', reason: 'did_fail_load_-6' });
   assert.equal(shell.window.destroyed, false, 'detached window preserved on reattach rollback');
-  assert.equal(fx2.manager.getPresentation('chess').placement, 'detached');
-  assert.ok(fx2.controller.getView().webContents.sent.some(([, u]) => u.type === 'cancel-prepare' && u.id === 'chess'));
+  assert.equal(fx2.manager.getPresentation('chess')!.placement, 'detached');
+  assert.ok(fx2.controller.getView()!.webContents.sent.some(([, u]) => u.type === 'cancel-prepare' && u.id === 'chess'));
 
   const rp2 = fx2.windows.reattach('chess');
   clock2.advance(3000);
@@ -2366,19 +2482,19 @@ test('rapid detach/reattach and render/close/eviction during transfer maintain s
   fx.manager.applyRender(identifiedRecord({ id: 'chess', instanceId: INSTANCE_A, title: 'Chess', htmlRevision: 1, revision: 1 }));
 
   const d1 = fx.windows.detach('chess');
-  const shell1 = fx.windows.getShell('chess');
-  const gen1 = fx.manager.getPresentation('chess').transfer.generation;
+  const shell1 = fx.windows.getShell('chess')!;
+  const gen1 = fx.manager.getPresentation('chess')!.transfer!.generation;
   const r1 = await fx.windows.reattach('chess', { revealMain: true });
   assert.deepEqual(await d1, { ok: false, status: 'rolled_back', reason: 'cancelled_by_reattach' });
   assert.deepEqual(r1, { ok: true, status: 'reattached' });
   assert.equal(shell1.window.destroyed, true);
-  assert.equal(fx.manager.getPresentation('chess').placement, 'attached');
+  assert.equal(fx.manager.getPresentation('chess')!.placement, 'attached');
 
-  fx.sendFrom(shell1.view.webContents, 'canvas:transfer-ready', { id: 'chess', instanceId: INSTANCE_A, htmlRevision: 1, transferGeneration: gen1 });
-  assert.equal(fx.manager.getPresentation('chess').placement, 'attached');
+  fx.sendFrom(shell1.view!.webContents, 'canvas:transfer-ready', { id: 'chess', instanceId: INSTANCE_A, htmlRevision: 1, transferGeneration: gen1 });
+  assert.equal(fx.manager.getPresentation('chess')!.placement, 'attached');
 
   const d2 = fx.windows.detach('chess');
-  const shell2 = fx.windows.getShell('chess');
+  const shell2 = fx.windows.getShell('chess')!;
   fx.completeDetach('chess', shell2);
   await d2;
   const r2 = fx.windows.reattach('chess');
@@ -2386,23 +2502,23 @@ test('rapid detach/reattach and render/close/eviction during transfer maintain s
   assert.deepEqual(await r2, { ok: false, status: 'rolled_back', reason: 'superseded_by_detach' });
   assert.deepEqual(d3, { ok: true, status: 'focused' });
   assert.equal(shell2.window.destroyed, false);
-  assert.equal(fx.manager.getPresentation('chess').placement, 'detached');
+  assert.equal(fx.manager.getPresentation('chess')!.placement, 'detached');
 
-  fx.sendFrom(fx.controller.getView().webContents, 'canvas:collapse', { collapsed: true });
+  fx.sendFrom(fx.controller.getView()!.webContents, 'canvas:collapse', { collapsed: true });
   const r3 = fx.windows.reattach('chess');
   fx.manager.applyRender(identifiedRecord({ id: 'chess', instanceId: INSTANCE_A, title: 'Chess v2', html: '<p>v2</p>', htmlRevision: 2, revision: 2 }));
   assert.deepEqual(await r3, { ok: false, status: 'cancelled', reason: 'html_changed' });
-  assert.equal(fx.manager.getPresentation('chess').placement, 'detached');
+  assert.equal(fx.manager.getPresentation('chess')!.placement, 'detached');
   assert.equal(fx.controller.getSnapshot().collapsed, true, 'in-place detached render must not uncollapse main');
   assert.equal(shell2.window.title, 'Chess v2');
 
   fx.manager.applyRender(identifiedRecord({ id: 'chess', instanceId: INSTANCE_B, title: 'Chess New', html: '<p>new</p>', htmlRevision: 1, revision: 1 }));
   assert.equal(shell2.window.destroyed, true);
-  assert.equal(fx.manager.getPresentation('chess').placement, 'attached');
+  assert.equal(fx.manager.getPresentation('chess')!.placement, 'attached');
   assert.equal(fx.controller.getSnapshot().collapsed, false);
 
   const d4 = fx.windows.detach('chess');
-  const shell4 = fx.windows.getShell('chess');
+  const shell4 = fx.windows.getShell('chess')!;
   fx.manager.applyClose('chess');
   assert.deepEqual(await d4, { ok: false, status: 'cancelled', reason: 'closed' });
   assert.equal(shell4.window.destroyed, true);
@@ -2411,7 +2527,7 @@ test('rapid detach/reattach and render/close/eviction during transfer maintain s
 
   fx.manager.applyRender(identifiedRecord({ id: 'old', instanceId: INSTANCE_A, revision: 1 }));
   const d5 = fx.windows.detach('old');
-  const shell5 = fx.windows.getShell('old');
+  const shell5 = fx.windows.getShell('old')!;
   fx.manager.applyRender(identifiedRecord({ id: 'fresh', instanceId: INSTANCE_C, revision: 1 }), 'old');
   assert.deepEqual(await d5, { ok: false, status: 'cancelled', reason: 'evicted' });
   assert.equal(shell5.window.destroyed, true);
@@ -2421,7 +2537,7 @@ test('rapid detach/reattach and render/close/eviction during transfer maintain s
 test('owner-scoped frame loading enforces per-host isolation during attach, prepare, detach, and sibling windows', async t => {
   const fx = await windowedFixture();
   t.after(() => fx.cleanup());
-  const mainWc = fx.controller.getView().webContents;
+  const mainWc = fx.controller.getView()!.webContents;
   fx.manager.applyRender(identifiedRecord({ id: 'chess', instanceId: INSTANCE_A, htmlRevision: 1, revision: 1 }));
   fx.manager.applyRender(identifiedRecord({ id: 'notes', instanceId: INSTANCE_B, htmlRevision: 1, revision: 1 }));
 
@@ -2429,8 +2545,8 @@ test('owner-scoped frame loading enforces per-host isolation during attach, prep
   assert.equal(fx.allowed({ webContentsId: mainWc.id, url: 'app://canvas-frame/notes?rev=1' }), true);
 
   const dChess = fx.windows.detach('chess');
-  const chessShell = fx.windows.getShell('chess');
-  const chessWc = chessShell.view.webContents;
+  const chessShell = fx.windows.getShell('chess')!;
+  const chessWc = chessShell.view!.webContents;
   assert.equal(fx.allowed({ webContentsId: chessWc.id, url: 'app://canvas-frame/chess?rev=1' }), true);
   assert.equal(fx.allowed({ webContentsId: chessWc.id, url: 'app://canvas-frame/chess?rev=2' }), false);
   assert.equal(fx.allowed({ webContentsId: chessWc.id, url: 'app://canvas-frame/notes?rev=1' }), false);
@@ -2454,20 +2570,20 @@ test('owner-scoped frame loading enforces per-host isolation during attach, prep
   assert.equal(fx.allowed({ webContentsId: chessWc.id, url: 'app://canvas-frame/notes?rev=1' }), false);
 
   const dNotes = fx.windows.detach('notes');
-  const notesShell = fx.windows.getShell('notes');
-  const notesWc = notesShell.view.webContents;
+  const notesShell = fx.windows.getShell('notes')!;
+  const notesWc = notesShell.view!.webContents;
   fx.completeDetach('notes', notesShell);
   await dNotes;
   assert.equal(fx.allowed({ webContentsId: notesWc.id, url: 'app://canvas-frame/chess?rev=1' }), false);
   assert.equal(fx.allowed({ webContentsId: chessWc.id, url: 'app://canvas-frame/notes?rev=1' }), false);
   fx.sendFrom(notesWc, 'canvas:close', { id: 'chess' });
   fx.sendFrom(notesWc, 'canvas:reattach', { id: 'chess' });
-  assert.equal(fx.manager.getPresentation('chess').placement, 'detached');
+  assert.equal(fx.manager.getPresentation('chess')!.placement, 'detached');
   assert.equal(chessShell.window.destroyed, false);
 });
 
 test('pin/tab order and panel width/full-screen preference survive detach, all-detached rail, and reattach', async t => {
-  const savedWidths = [];
+  const savedWidths: Array<[number, boolean]> = [];
   const fx = await windowedFixture({
     controllerOptions: {
       panelWidth: 720,
@@ -2478,41 +2594,41 @@ test('pin/tab order and panel width/full-screen preference survive detach, all-d
   fx.manager.applyRender(identifiedRecord({ id: 'alpha', instanceId: INSTANCE_A, title: 'Alpha', revision: 1 }));
   fx.manager.applyRender(identifiedRecord({ id: 'beta', instanceId: INSTANCE_B, title: 'Beta', revision: 1 }));
   fx.manager.applyRender(identifiedRecord({ id: 'gamma', instanceId: INSTANCE_C, title: 'Gamma', revision: 1 }));
-  fx.sendFrom(fx.controller.getView().webContents, 'canvas:pin', { id: 'gamma' });
+  fx.sendFrom(fx.controller.getView()!.webContents, 'canvas:pin', { id: 'gamma' });
   assert.deepEqual(fx.controller.getSnapshot().canvases.map(c => c.id), ['gamma', 'alpha', 'beta']);
-  assert.equal(fx.controller.getView().bounds.width, 720);
+  assert.equal(fx.controller.getView()!.bounds.width, 720);
 
   const dAlpha = fx.windows.detach('alpha');
   fx.completeDetach('alpha');
   await dAlpha;
   assert.deepEqual(fx.controller.getSnapshot().canvases.map(c => c.id), ['gamma', 'beta']);
-  assert.equal(fx.controller.getView().bounds.width, 720);
+  assert.equal(fx.controller.getView()!.bounds.width, 720);
   assert.deepEqual(savedWidths, []);
 
   const dBeta = fx.windows.detach('beta');
   fx.completeDetach('beta');
   await dBeta;
   const dGamma = fx.windows.detach('gamma');
-  const gammaShell = fx.windows.getShell('gamma');
+  const gammaShell = fx.windows.getShell('gamma')!;
   fx.completeDetach('gamma', gammaShell);
   await dGamma;
   await Promise.resolve();
   assert.equal(fx.controller.getSnapshot().canvases.length, 0);
   assert.equal(fx.controller.getSnapshot().detached.length, 3);
-  assert.equal(fx.controller.getView().visible, true);
-  assert.equal(fx.controller.getView().bounds.width, DETACHED_RAIL_WIDTH);
+  assert.equal(fx.controller.getView()!.visible, true);
+  assert.equal(fx.controller.getView()!.bounds.width, DETACHED_RAIL_WIDTH);
   assert.equal(fx.win.webContents.insertedCss.size, 0, 'all-detached rail must not dim dashboard');
   assert.equal(fx.controller.getSnapshot().preferredWidth, 720);
   assert.deepEqual(savedWidths, []);
 
-  fx.sendFrom(gammaShell.view.webContents, 'canvas:pin', { id: 'gamma' });
+  fx.sendFrom(gammaShell.view!.webContents, 'canvas:pin', { id: 'gamma' });
   for (const id of ['beta', 'alpha', 'gamma']) {
     const rp = fx.windows.reattach(id, { revealMain: true });
     fx.completeReattach(id);
     await rp;
   }
   assert.deepEqual(fx.controller.getSnapshot().canvases.map(c => c.id), ['alpha', 'beta', 'gamma'], 'remembered tab order restored with updated pin');
-  assert.equal(fx.controller.getView().bounds.width, 720);
+  assert.equal(fx.controller.getView()!.bounds.width, 720);
   assert.equal(fx.controller.getSnapshot().preferredWidth, 720);
   assert.deepEqual(savedWidths, []);
 });
@@ -2524,11 +2640,11 @@ test('native close returns without surfacing hidden main, explicit Close canvas 
   fx.manager.applyRender(identifiedRecord({ id: 'notes', instanceId: INSTANCE_B, title: 'Notes', revision: 1 }));
 
   const dChess = fx.windows.detach('chess');
-  const chessShell = fx.windows.getShell('chess');
+  const chessShell = fx.windows.getShell('chess')!;
   fx.completeDetach('chess', chessShell);
   await dChess;
   const dNotes = fx.windows.detach('notes');
-  const notesShell = fx.windows.getShell('notes');
+  const notesShell = fx.windows.getShell('notes')!;
   fx.completeDetach('notes', notesShell);
   await dNotes;
 
@@ -2538,10 +2654,10 @@ test('native close returns without surfacing hidden main, explicit Close canvas 
   fx.completeReattach('chess');
   assert.equal(chessShell.window.destroyed, true, 'shell closes after commit');
   assert.equal(fx.win.shown, shownBefore, 'native close must respect hidden main window');
-  assert.equal(fx.manager.getPresentation('chess').placement, 'attached');
-  assert.deepEqual(fx.controller.getSnapshot().canvases.find(c => c.id === 'chess').data, { turn: 'w' });
+  assert.equal(fx.manager.getPresentation('chess')!.placement, 'attached');
+  assert.deepEqual(fx.controller.getSnapshot().canvases.find(c => c.id === 'chess')!.data, { turn: 'w' });
 
-  fx.sendFrom(notesShell.view.webContents, 'canvas:close', { id: 'notes' });
+  fx.sendFrom(notesShell.view!.webContents, 'canvas:close', { id: 'notes' });
   assert.equal(notesShell.window.destroyed, true);
   assert.equal(fx.manager.getPresentation('notes'), null);
   assert.equal(fx.controller.getSnapshot().canvases.some(c => c.id === 'notes'), false);
@@ -2552,13 +2668,13 @@ test('native close returns without surfacing hidden main, explicit Close canvas 
   assert.equal(fx.manager.getPresentation('notes'), null);
 
   const dChess2 = fx.windows.detach('chess');
-  const chessShell2 = fx.windows.getShell('chess');
+  const chessShell2 = fx.windows.getShell('chess')!;
   fx.completeDetach('chess', chessShell2);
   await dChess2;
   fx.windows.destroy();
   assert.equal(chessShell2.window.destroyed, true);
-  assert.equal(chessShell2.view.webContents.isDestroyed(), true);
-  assert.equal(fx.manager.getPresentation('chess').placement, 'detached', 'destroy suppresses reattach');
+  assert.equal(chessShell2.view!.webContents.isDestroyed(), true);
+  assert.equal(fx.manager.getPresentation('chess')!.placement, 'detached', 'destroy suppresses reattach');
 });
 
 test('computeDetachedInitialBounds clamps to work area and falls back cleanly without screen', () => {
@@ -2576,47 +2692,50 @@ test('computeDetachedInitialBounds clamps to work area and falls back cleanly wi
 
 test('canvas-host supports detach toolbar, detached placeholders, detached host prepare/commit, and in-place reattach promotion', async () => {
   class HostElement {
+    tag: string;
+    id: string;
+    className = '';
+    hidden = false;
+    disabled = false;
+    inert = false;
+    textContent = '';
+    title = '';
+    src = '';
+    style: Record<string, string> = {};
+    attrs = new Map<string, string>();
+    children: HostElement[] = [];
+    listeners = new Map<string, Array<(ev: unknown) => void>>();
+    parentElement: HostElement | null = null;
+    contentWindow: { posted: Array<{ msg: unknown; target: unknown }>; postMessage(msg: unknown, target: unknown): void } | null;
     constructor(tag = 'div', id = '') {
       this.tag = tag;
       this.id = id;
-      this.className = '';
-      this.hidden = false;
-      this.disabled = false;
-      this.inert = false;
-      this.textContent = '';
-      this.title = '';
-      this.src = '';
-      this.style = {};
-      this.attrs = new Map();
-      this.children = [];
-      this.listeners = new Map();
-      this.parentElement = null;
-      this.contentWindow = tag === 'iframe' ? { posted: [], postMessage(msg, target) { this.posted.push({ msg, target }); } } : null;
+      this.contentWindow = tag === 'iframe' ? { posted: [], postMessage(msg: unknown, target: unknown) { this.posted.push({ msg, target }); } } : null;
     }
-    setAttribute(k, v) { this.attrs.set(k, String(v)); }
-    getAttribute(k) { return this.attrs.get(k) ?? null; }
-    removeAttribute(k) { this.attrs.delete(k); }
-    addEventListener(type, fn) {
+    setAttribute(k: string, v: unknown) { this.attrs.set(k, String(v)); }
+    getAttribute(k: string) { return this.attrs.get(k) ?? null; }
+    removeAttribute(k: string) { this.attrs.delete(k); }
+    addEventListener(type: string, fn: (ev: unknown) => void) {
       if (!this.listeners.has(type)) this.listeners.set(type, []);
-      this.listeners.get(type).push(fn);
+      this.listeners.get(type)!.push(fn);
     }
-    emit(type, ev = {}) { for (const fn of this.listeners.get(type) || []) fn(ev); }
-    append(...nodes) { this.children.push(...nodes); for (const node of nodes) node.parentElement = this; }
+    emit(type: string, ev: unknown = {}) { for (const fn of this.listeners.get(type) || []) fn(ev); }
+    append(...nodes: HostElement[]) { this.children.push(...nodes); for (const node of nodes) node.parentElement = this; }
     remove() {
       if (this.parentElement) {
         this.parentElement.children = this.parentElement.children.filter(node => node !== this);
         this.parentElement = null;
       }
     }
-    replaceChildren(...nodes) {
+    replaceChildren(...nodes: HostElement[]) {
       for (const child of this.children) child.parentElement = null;
       this.children = [...nodes];
       for (const node of nodes) node.parentElement = this;
     }
   }
 
-  function runHost(initialSnapshot) {
-    const byId = new Map([
+  function runHost(initialSnapshot: Record<string, unknown>) {
+    const byId = new Map<string, HostElement>([
       ['panel', new HostElement('section', 'panel')],
       ['collapsedRail', new HostElement('div', 'collapsedRail')],
       ['railCount', new HostElement('span', 'railCount')],
@@ -2632,28 +2751,28 @@ test('canvas-host supports detach toolbar, detached placeholders, detached host 
       ['fullScreenButton', new HostElement('button', 'fullScreenButton')],
       ['fullScreenIcon', new HostElement('path', 'fullScreenIcon')],
     ]);
-    let updateCb;
-    const calls = [];
+    let updateCb!: (u: Record<string, unknown>) => void;
+    const calls: unknown[][] = [];
     const hostJsPath = fileURLToPath(new URL('../dist/canvas-host.js', import.meta.url));
     vm.runInNewContext(readFileSync(hostJsPath, 'utf8'), {
       document: {
         body: new HostElement('body'),
-        getElementById: id => byId.get(id) || null,
-        createElement: tag => new HostElement(tag),
+        getElementById: (id: string) => byId.get(id) || null,
+        createElement: (tag: string) => new HostElement(tag),
       },
       window: {
         consoleCanvasHost: {
-          onCanvasUpdate: fn => { updateCb = fn; return () => {}; },
+          onCanvasUpdate: (fn: (u: Record<string, unknown>) => void) => { updateCb = fn; return () => {}; },
           getSnapshot: async () => initialSnapshot,
-          setCollapsed: v => calls.push(['collapse', v]),
-          togglePin: id => calls.push(['pin', id]),
-          closeCanvas: id => calls.push(['close', id]),
+          setCollapsed: (v: unknown) => calls.push(['collapse', v]),
+          togglePin: (id: unknown) => calls.push(['pin', id]),
+          closeCanvas: (id: unknown) => calls.push(['close', id]),
           setPanelWidth: () => {},
-          detachCanvas: id => calls.push(['detach', id]),
-          reattachCanvas: id => calls.push(['reattach', id]),
-          focusCanvas: id => calls.push(['focus', id]),
-          reportTransferReady: p => calls.push(['ready', JSON.parse(JSON.stringify(p))]),
-          reportState: s => calls.push(['state', JSON.parse(JSON.stringify(s))]),
+          detachCanvas: (id: unknown) => calls.push(['detach', id]),
+          reattachCanvas: (id: unknown) => calls.push(['reattach', id]),
+          focusCanvas: (id: unknown) => calls.push(['focus', id]),
+          reportTransferReady: (p: unknown) => calls.push(['ready', JSON.parse(JSON.stringify(p))]),
+          reportState: (s: unknown) => calls.push(['state', JSON.parse(JSON.stringify(s))]),
         },
         innerWidth: 531,
         addEventListener() {},
@@ -2663,7 +2782,7 @@ test('canvas-host supports detach toolbar, detached placeholders, detached host 
       setTimeout: () => 0,
       clearTimeout: () => {},
     }, { filename: hostJsPath });
-    return { byId, calls, send: u => updateCb(u) };
+    return { byId, calls, send: (u: Record<string, unknown>) => updateCb(u) };
   }
 
   const attached = runHost({
@@ -2679,7 +2798,7 @@ test('canvas-host supports detach toolbar, detached placeholders, detached host 
     panelWidth: 531, windowWidth: 1100, fullScreen: false, dragging: false,
   });
   await Promise.resolve();
-  attached.byId.get('detachButton').emit('click');
+  attached.byId.get('detachButton')!.emit('click');
   assert.deepEqual(attached.calls.find(([type]) => type === 'detach'), ['detach', 'chess']);
 
   attached.send({
@@ -2693,7 +2812,7 @@ test('canvas-host supports detach toolbar, detached placeholders, detached host 
     collapsed: false,
     panelWidth: 531, windowWidth: 1100, fullScreen: false, dragging: false,
   });
-  const list = attached.byId.get('detachedList');
+  const list = attached.byId.get('detachedList')!;
   assert.equal(list.hidden, false);
   assert.equal(list.children.length, 1);
   assert.match(list.children[0].children[0].textContent, /Chess ↗ · Open in another window/);
@@ -2702,7 +2821,7 @@ test('canvas-host supports detach toolbar, detached placeholders, detached host 
   assert.ok(attached.calls.some(([t, id]) => t === 'focus' && id === 'chess'));
   assert.ok(attached.calls.some(([t, id]) => t === 'reattach' && id === 'chess'));
 
-  const stage = attached.byId.get('stage');
+  const stage = attached.byId.get('stage')!;
   const notesFrame = stage.children[0];
   attached.send({
     type: 'prepare-attach',
@@ -2734,7 +2853,7 @@ test('canvas-host supports detach toolbar, detached placeholders, detached host 
   assert.notEqual(stage.children[0], notesFrame);
   assert.equal(preparingChessFrame.inert, false);
   assert.equal(preparingChessFrame.getAttribute('data-preparing'), null);
-  assert.deepEqual(JSON.parse(JSON.stringify(preparingChessFrame.contentWindow.posted.at(-1).msg)), { type: 'canvas:set-data', data: { fen: 'e2e4 e7e5' } });
+  assert.deepEqual(JSON.parse(JSON.stringify(preparingChessFrame.contentWindow!.posted.at(-1)!.msg)), { type: 'canvas:set-data', data: { fen: 'e2e4 e7e5' } });
 
   attached.send({
     type: 'prepare-attach',
@@ -2756,14 +2875,14 @@ test('canvas-host supports detach toolbar, detached placeholders, detached host 
     panelWidth: 640, windowWidth: 640, fullScreen: false, dragging: false,
   });
   await Promise.resolve();
-  assert.equal(detachedHost.byId.get('detachButton').hidden, true);
-  assert.equal(detachedHost.byId.get('reattachButton').hidden, false);
-  assert.equal(detachedHost.byId.get('reattachButton').disabled, true, 'disabled while preparing');
-  assert.equal(detachedHost.byId.get('resizeHandle').hidden, true);
-  assert.equal(detachedHost.byId.get('fullScreenButton').hidden, true);
-  assert.equal(detachedHost.byId.get('collapseButton').hidden, true);
+  assert.equal(detachedHost.byId.get('detachButton')!.hidden, true);
+  assert.equal(detachedHost.byId.get('reattachButton')!.hidden, false);
+  assert.equal(detachedHost.byId.get('reattachButton')!.disabled, true, 'disabled while preparing');
+  assert.equal(detachedHost.byId.get('resizeHandle')!.hidden, true);
+  assert.equal(detachedHost.byId.get('fullScreenButton')!.hidden, true);
+  assert.equal(detachedHost.byId.get('collapseButton')!.hidden, true);
   assert.equal(detachedHost.calls.some(([t]) => t === 'state'), false, 'detached host does not stomp global state');
-  const detachedFrame = detachedHost.byId.get('stage').children[0];
+  const detachedFrame = detachedHost.byId.get('stage')!.children[0];
   assert.equal(detachedFrame.inert, true);
   detachedFrame.emit('load');
   assert.deepEqual(detachedHost.calls.at(-1), ['ready', { id: 'chess', instanceId: INSTANCE_B, htmlRevision: 1, transferGeneration: 4 }]);
@@ -2778,44 +2897,44 @@ test('canvas-host supports detach toolbar, detached placeholders, detached host 
     panelWidth: 640, windowWidth: 640, fullScreen: false, dragging: false,
   });
   assert.equal(detachedFrame.inert, false);
-  assert.equal(detachedHost.byId.get('reattachButton').disabled, false);
-  detachedHost.byId.get('reattachButton').emit('click');
+  assert.equal(detachedHost.byId.get('reattachButton')!.disabled, false);
+  detachedHost.byId.get('reattachButton')!.emit('click');
   assert.deepEqual(detachedHost.calls.at(-1), ['reattach', 'chess']);
 });
 
 test('detached window lifecycle covers IPC role guards, resize, subframe recovery, load rejection, host crash rollback, and missing service', async t => {
   const fx = await windowedFixture();
   t.after(() => fx.cleanup());
-  const mainWc = fx.controller.getView().webContents;
+  const mainWc = fx.controller.getView()!.webContents;
   fx.manager.applyRender(identifiedRecord({ id: 'chess', instanceId: INSTANCE_A, title: 'Chess', revision: 1 }));
 
   fx.sendFrom(mainWc, 'canvas:detach', { id: 'chess' });
-  const shell = fx.windows.getShell('chess');
+  const shell = fx.windows.getShell('chess')!;
   assert.ok(shell);
-  shell.view.webContents.emit('did-finish-load');
+  shell.view!.webContents.emit('did-finish-load');
   fx.completeDetach('chess', shell);
   assert.deepEqual(fx.windows.getDetachedIds(), ['chess']);
   assert.equal(fx.windows.getFocusedCanvasId(), 'chess');
 
   const focusesBefore = shell.window.focuses;
-  fx.sendFrom(shell.view.webContents, 'canvas:detach', { id: 'chess' });
+  fx.sendFrom(shell.view!.webContents, 'canvas:detach', { id: 'chess' });
   assert.equal(shell.window.focuses, focusesBefore);
-  fx.sendFrom(shell.view.webContents, 'canvas:focus', { id: 'chess' });
+  fx.sendFrom(shell.view!.webContents, 'canvas:focus', { id: 'chess' });
   assert.equal(shell.window.focuses, focusesBefore);
   fx.sendFrom(mainWc, 'canvas:focus', { id: 'chess' });
   assert.equal(shell.window.focuses, focusesBefore + 1);
 
   shell.window.bounds = { x: 100, y: 100, width: 800, height: 650 };
   shell.window.emit('resize');
-  assert.deepEqual(shell.view.bounds, { x: 0, y: 0, width: 800, height: 650 });
-  assert.equal(shell.view.webContents.sent.at(-1)[1].type, 'layout');
+  assert.deepEqual(shell.view!.bounds, { x: 0, y: 0, width: 800, height: 650 });
+  assert.equal(shell.view!.webContents.sent.at(-1)![1].type, 'layout');
   fx.windows.reloadAssets();
-  assert.equal(shell.view.webContents.reloaded, 1);
+  assert.equal(shell.view!.webContents.reloaded, 1);
 
   for (let i = 0; i < 4; i++) {
-    shell.view.webContents.emit('did-fail-load', {}, -2, 'ERR_FAILED', 'app://canvas-frame/chess?rev=1', false);
+    shell.view!.webContents.emit('did-fail-load', {}, -2, 'ERR_FAILED', 'app://canvas-frame/chess?rev=1', false);
   }
-  const recoveries = shell.view.webContents.sent.filter(([, u]) => u.type === 'recover-frame' && u.id === 'chess');
+  const recoveries = shell.view!.webContents.sent.filter(([, u]) => u.type === 'recover-frame' && u.id === 'chess');
   assert.equal(recoveries.length, 3);
 
   const rp = fx.windows.reattach('chess');
@@ -2836,12 +2955,11 @@ test('detached window lifecycle covers IPC role guards, resize, subframe recover
   assert.equal(fx2.win.shown, 1);
   const fx3 = await windowedFixture({
     windowOptions: {
-      WebContentsViewClass: class RejectingView extends FakeView {
-        constructor(opts) {
-          super();
-          this.options = opts;
-          this.webContents = makeMockContents(999);
-          this.webContents.loadURL = () => Promise.reject(new Error('ERR_BLOCKED'));
+      WebContentsViewClass: class RejectingView extends WindowedHostView {
+        constructor(opts: { webPreferences: Record<string, unknown> }) {
+          const wc = makeMockContents(999);
+          wc.loadURL = () => Promise.reject(new Error('ERR_BLOCKED'));
+          super(opts, wc);
         }
       },
     },
@@ -2849,7 +2967,7 @@ test('detached window lifecycle covers IPC role guards, resize, subframe recover
   t.after(() => fx3.cleanup());
   fx3.manager.applyRender(identifiedRecord({ id: 'board', instanceId: INSTANCE_B, title: 'Board', revision: 1 }));
   assert.deepEqual(await fx3.windows.detach('board'), { ok: false, status: 'rolled_back', reason: 'load_rejected' });
-  assert.equal(fx3.manager.getPresentation('board').placement, 'attached');
+  assert.equal(fx3.manager.getPresentation('board')!.placement, 'attached');
 });
 
 test('display clamp with fake screen API relocates off-screen windows, keeps preferred geometry across transient shrinks, and debounces user saves', async t => {
@@ -2858,13 +2976,13 @@ test('display clamp with fake screen API relocates off-screen windows, keeps pre
     { id: 1, workArea: { x: 0, y: 25, width: 1440, height: 875 } },
     { id: 2, workArea: { x: 1440, y: 25, width: 1920, height: 1055 } },
   ];
-  const fakeScreen = Object.assign(new EventEmitter(), {
+  const fakeScreen: EventEmitter & ScreenLike = Object.assign(new EventEmitter(), {
     getAllDisplays: () => displays,
     getPrimaryDisplay: () => displays[0],
-    getDisplayMatching: bounds => resolveTargetDisplay({ screen: { getAllDisplays: () => displays }, bounds }),
+    getDisplayMatching: (bounds: RectBounds) => resolveTargetDisplay({ screen: { getAllDisplays: () => displays }, bounds }),
   });
   const powerMonitor = new EventEmitter();
-  const saved = [];
+  const saved: unknown[] = [];
   const savedGeometryById = new Map([
     ['chess', { x: 1800, y: 120, width: 760, height: 820, displayId: 2, maximized: true }],
   ]);
@@ -2886,7 +3004,7 @@ test('display clamp with fake screen API relocates off-screen windows, keeps pre
 
   fx.manager.applyRender(identifiedRecord({ id: 'chess', instanceId: INSTANCE_A, title: 'Chess', htmlRevision: 2, revision: 2 }));
   const dp = fx.windows.detach('chess');
-  const shell = fx.windows.getShell('chess');
+  const shell = fx.windows.getShell('chess')!;
   assert.equal(shell.window.bounds.x, 1800);
   assert.equal(shell.window.bounds.width, 760);
   fx.completeDetach('chess', shell);
@@ -2908,7 +3026,7 @@ test('display clamp with fake screen API relocates off-screen windows, keeps pre
   fakeScreen.emit('display-removed');
   const relocatedMax = shell.window.getBounds();
   assert.ok(relocatedMax.x >= 0 && relocatedMax.x + relocatedMax.width <= 1440, 'off-screen maximized window relocated to remaining display');
-  assert.equal(fx.windows.getShell('chess').preferredGeometry.maximized, true, 'preferred maximized preserved across display-removal clamp');
+  assert.equal(fx.windows.getShell('chess')!.preferredGeometry!.maximized, true, 'preferred maximized preserved across display-removal clamp');
   displays = [
     { id: 1, workArea: { x: 0, y: 25, width: 1440, height: 875 } },
     { id: 2, workArea: { x: 1440, y: 25, width: 1920, height: 1055 } },
@@ -2937,7 +3055,7 @@ test('display clamp with fake screen API relocates off-screen windows, keeps pre
   assert.ok(clamped.x >= 0 && clamped.x + clamped.width <= 1000, 'relocated horizontally within remaining display');
   assert.ok(clamped.y >= 25 && clamped.y + clamped.height <= 625, 'relocated vertically within remaining display');
   assert.equal(clamped.height, 600, 'transiently clamped to smaller display height');
-  assert.equal(fx.windows.getShell('chess').preferredGeometry.height, 750, 'preferred height preserved across transient shrink');
+  assert.equal(fx.windows.getShell('chess')!.preferredGeometry!.height, 750, 'preferred height preserved across transient shrink');
   assert.equal(saved.length, 1, 'display clamp must not overwrite persisted user preference');
 
   shell.window.fullScreen = true;
@@ -2969,86 +3087,86 @@ test('detached renderer crash recovery uses bounded backoff and shows trusted Re
   fx.completeDetach('chess');
   await dp;
 
-  let oldWc = fx.windows.getShell('chess').view.webContents;
+  let oldWc = fx.windows.getShell('chess')!.view!.webContents;
   oldWc.emit('render-process-gone', {}, { reason: 'crashed' });
   assert.equal(oldWc.isDestroyed(), true);
   assert.throws(() => fx.ipcMain.invoke('canvas:snapshot', { sender: oldWc, senderFrame: oldWc.mainFrame }), /Untrusted/);
   clock.advance(0);
-  let currentWc = fx.windows.getShell('chess').view.webContents;
+  let currentWc = fx.windows.getShell('chess')!.view!.webContents;
   assert.notEqual(currentWc, oldWc);
-  assert.equal(fx.windows.getShell('chess').crashedFallback, false);
+  assert.equal(fx.windows.getShell('chess')!.crashedFallback, false);
 
   fakeNow += 1000;
   currentWc.emit('render-process-gone', {}, { reason: 'crashed' });
   clock.advance(250);
-  assert.equal(fx.windows.getShell('chess').view, null);
+  assert.equal(fx.windows.getShell('chess')!.view, null);
   fx.manager.applySnapshot([identifiedRecord({ id: 'chess', instanceId: INSTANCE_A, title: 'Chess', revision: 1 })]);
   assert.ok(fx.windows.getShell('chess'), 'reconnect snapshot during crash-recovery backoff must not close detached shell');
-  assert.equal(fx.windows.getShell('chess').window.destroyed, false);
+  assert.equal(fx.windows.getShell('chess')!.window.destroyed, false);
   clock.advance(249);
-  assert.equal(fx.windows.getShell('chess').view, null);
+  assert.equal(fx.windows.getShell('chess')!.view, null);
   clock.advance(1);
-  currentWc = fx.windows.getShell('chess').view.webContents;
+  currentWc = fx.windows.getShell('chess')!.view!.webContents;
   assert.ok(currentWc);
 
   fakeNow += 1000;
   currentWc.emit('render-process-gone', {}, { reason: 'crashed' });
   clock.advance(999);
-  assert.equal(fx.windows.getShell('chess').view, null);
+  assert.equal(fx.windows.getShell('chess')!.view, null);
   clock.advance(1);
-  currentWc = fx.windows.getShell('chess').view.webContents;
+  currentWc = fx.windows.getShell('chess')!.view!.webContents;
   assert.ok(currentWc);
-  assert.equal(fx.windows.getShell('chess').crashedFallback, false);
+  assert.equal(fx.windows.getShell('chess')!.crashedFallback, false);
 
   fakeNow += 1000;
   currentWc.emit('render-process-gone', {}, { reason: 'crashed' });
-  assert.equal(fx.windows.getShell('chess').crashedFallback, true);
-  let fallbackWc = fx.windows.getShell('chess').view.webContents;
-  const fallbackSnap = fx.ipcMain.invoke('canvas:snapshot', { sender: fallbackWc, senderFrame: fallbackWc.mainFrame });
+  assert.equal(fx.windows.getShell('chess')!.crashedFallback, true);
+  let fallbackWc = fx.windows.getShell('chess')!.view!.webContents;
+  const fallbackSnap = fx.ipcMain.invoke('canvas:snapshot', { sender: fallbackWc, senderFrame: fallbackWc.mainFrame }) as CanvasControllerSnapshot;
   assert.equal(fallbackSnap.crashed, true);
   assert.equal(fx.allowed({ webContentsId: fallbackWc.id, url: 'app://canvas-frame/chess?rev=1' }), false, 'fallback mode blocks frame reload until user retries');
 
   fakeNow += DETACHED_CRASH_WINDOW_MS + 1000;
   fallbackWc.emit('render-process-gone', {}, { reason: 'crashed' });
-  assert.equal(fx.windows.getShell('chess').view, null, 'fallback respawn backs off instead of tight-looping');
-  assert.equal(fx.windows.getShell('chess').crashedFallback, true);
+  assert.equal(fx.windows.getShell('chess')!.view, null, 'fallback respawn backs off instead of tight-looping');
+  assert.equal(fx.windows.getShell('chess')!.crashedFallback, true);
   clock.advance(499);
-  assert.equal(fx.windows.getShell('chess').view, null);
+  assert.equal(fx.windows.getShell('chess')!.view, null);
   clock.advance(1);
-  fallbackWc = fx.windows.getShell('chess').view.webContents;
+  fallbackWc = fx.windows.getShell('chess')!.view!.webContents;
   assert.ok(fallbackWc);
-  assert.equal(fx.windows.getShell('chess').crashedFallback, true, 'fallback remains sticky after 30 s until explicit Retry');
+  assert.equal(fx.windows.getShell('chess')!.crashedFallback, true, 'fallback remains sticky after 30 s until explicit Retry');
   assert.equal(fx.allowed({ webContentsId: fallbackWc.id, url: 'app://canvas-frame/chess?rev=1' }), false, 'frames stay blocked after fallback respawn');
 
   fx.sendFrom(fallbackWc, 'canvas:retry', { id: 'chess' });
-  assert.equal(fx.windows.getShell('chess').crashedFallback, false);
-  const retriedSnap = fx.ipcMain.invoke('canvas:snapshot', { sender: fallbackWc, senderFrame: fallbackWc.mainFrame });
+  assert.equal(fx.windows.getShell('chess')!.crashedFallback, false);
+  const retriedSnap = fx.ipcMain.invoke('canvas:snapshot', { sender: fallbackWc, senderFrame: fallbackWc.mainFrame }) as CanvasControllerSnapshot;
   assert.equal(retriedSnap.crashed, false);
   assert.equal(fx.allowed({ webContentsId: fallbackWc.id, url: 'app://canvas-frame/chess?rev=1' }), true);
 
   for (let i = 0; i < 4; i++) {
-    const wc = fx.windows.getShell('chess').view.webContents;
+    const wc = fx.windows.getShell('chess')!.view!.webContents;
     wc.emit('render-process-gone', {}, { reason: 'crashed' });
     clock.advance(5000);
   }
-  assert.equal(fx.windows.getShell('chess').crashedFallback, true);
+  assert.equal(fx.windows.getShell('chess')!.crashedFallback, true);
   for (let i = 0; i < 4; i++) {
-    const wc = fx.windows.getShell('chess').view?.webContents;
+    const wc = fx.windows.getShell('chess')!.view?.webContents;
     if (wc) wc.emit('render-process-gone', {}, { reason: 'crashed' });
     clock.advance(5000);
   }
-  assert.equal(fx.windows.getShell('chess').view, null, 'fallback stops respawning once fallback crash cap is reached');
+  assert.equal(fx.windows.getShell('chess')!.view, null, 'fallback stops respawning once fallback crash cap is reached');
   fx.manager.applySnapshot([]);
   assert.equal(fx.windows.getShell('chess'), null);
 });
 
 test('focus and narration arbitration tracks native focus, retains target on dashboard focus, ignores background nulls, and caches pages per instance/rev', async t => {
-  const emitted = [];
+  const emitted: Array<{ id: string | null; htmlRevision: number | null; page: number | null; navSeq: number | null; autoNarrate: boolean }> = [];
   const fx = await windowedFixture({
     controllerOptions: { onStateChange: s => emitted.push(JSON.parse(JSON.stringify(s))) },
   });
   t.after(() => fx.cleanup());
-  const mainWc = fx.controller.getView().webContents;
+  const mainWc = fx.controller.getView()!.webContents;
   fx.manager.applyRender(identifiedRecord({ id: 'notes', instanceId: INSTANCE_A, title: 'Notes', htmlRevision: 1, revision: 1, hasManifest: true, pageCount: 5 }));
   fx.manager.applyRender(identifiedRecord({ id: 'chess', instanceId: INSTANCE_B, title: 'Chess', htmlRevision: 1, revision: 1, hasManifest: true, pageCount: 6 }));
 
@@ -3056,26 +3174,26 @@ test('focus and narration arbitration tracks native focus, retains target on das
   assert.deepEqual(emitted.at(-1), { id: 'notes', htmlRevision: 1, page: 2, navSeq: null, autoNarrate: false });
 
   const dp = fx.windows.detach('chess');
-  const chessShell = fx.windows.getShell('chess');
+  const chessShell = fx.windows.getShell('chess')!;
   fx.completeDetach('chess', chessShell);
   await dp;
-  assert.equal(emitted.at(-1).id, 'chess');
+  assert.equal(emitted.at(-1)!.id, 'chess');
 
-  fx.sendFrom(chessShell.view.webContents, 'canvas:state', { id: 'chess', htmlRevision: 1, page: 4, navSeq: null, autoNarrate: false });
+  fx.sendFrom(chessShell.view!.webContents, 'canvas:state', { id: 'chess', htmlRevision: 1, page: 4, navSeq: null, autoNarrate: false });
   assert.deepEqual(emitted.at(-1), { id: 'chess', htmlRevision: 1, page: 4, navSeq: null, autoNarrate: false });
 
   const beforeBgNull = emitted.length;
   fx.sendFrom(mainWc, 'canvas:state', { id: null, htmlRevision: null, page: null, navSeq: null, autoNarrate: false });
   assert.equal(emitted.length, beforeBgNull, 'background host null must not clear active detached target');
 
-  fx.sendFrom(chessShell.view.webContents, 'canvas:state', { id: null, htmlRevision: null, page: null, navSeq: null, autoNarrate: false });
+  fx.sendFrom(chessShell.view!.webContents, 'canvas:state', { id: null, htmlRevision: null, page: null, navSeq: null, autoNarrate: false });
   assert.equal(emitted.length, beforeBgNull);
 
   fx.win.emit('focus');
   assert.deepEqual(emitted.at(-1), { id: 'notes', htmlRevision: 1, page: 2, navSeq: null, autoNarrate: false });
 
   const beforeBgPage = emitted.length;
-  fx.sendFrom(chessShell.view.webContents, 'canvas:state', { id: 'chess', htmlRevision: 1, page: 5, navSeq: null, autoNarrate: false });
+  fx.sendFrom(chessShell.view!.webContents, 'canvas:state', { id: 'chess', htmlRevision: 1, page: 5, navSeq: null, autoNarrate: false });
   assert.equal(emitted.length, beforeBgPage, 'background detached page flip must not overwrite focused main');
 
   chessShell.window.focus();
@@ -3101,7 +3219,7 @@ test('focus and narration arbitration tracks native focus, retains target on das
   fx.controller.clearStateForShutdown();
   fx.controller.clearStateForShutdown();
   assert.equal(emitted.length, beforeShutdown + 1, 'shutdown clears active target once');
-  assert.equal(emitted.at(-1).id, null);
+  assert.equal(emitted.at(-1)!.id, null);
 });
 
 test('navigate rejects closed/never-opened canvases with canvas_not_open and routes to detached owner without stealing focus', async t => {
@@ -3116,27 +3234,27 @@ test('navigate rejects closed/never-opened canvases with canvas_not_open and rou
 
   fx.manager.applyRender(identifiedRecord({ id: 'deck', instanceId: INSTANCE_B, title: 'Deck', htmlRevision: 1, revision: 1, hasManifest: true, pageCount: 4 }));
   const dp = fx.windows.detach('deck');
-  const shell = fx.windows.getShell('deck');
+  const shell = fx.windows.getShell('deck')!;
   fx.completeDetach('deck', shell);
   await dp;
   const focusesBefore = shell.window.focuses;
   const navResult = fx.controller.applyNavigate({ id: 'deck', htmlRevision: 1, page: 3, navSeq: 1 });
   assert.deepEqual(navResult, { ok: true, placement: 'detached' });
   assert.equal(shell.window.focuses, focusesBefore, 'navigate must not steal native focus');
-  assert.deepEqual(shell.view.webContents.sent.at(-1)[1], { type: 'navigate', id: 'deck', htmlRevision: 1, page: 3, navSeq: 1 });
+  assert.deepEqual(shell.view!.webContents.sent.at(-1)![1], { type: 'navigate', id: 'deck', htmlRevision: 1, page: 3, navSeq: 1 });
 
-  fx.sendFrom(shell.view.webContents, 'canvas:close', { id: 'deck' });
+  fx.sendFrom(shell.view!.webContents, 'canvas:close', { id: 'deck' });
   assert.deepEqual(fx.controller.applyNavigate({ id: 'deck', htmlRevision: 1, page: 2, navSeq: 2 }), { ok: false, error: 'canvas_not_open' });
   assert.deepEqual(fx.manager.getOpenCanvases(), []);
 
   let openPosts = 0;
-  let enqueueSse;
+  let enqueueSse!: (txt: string) => void;
   const sseBody = new ReadableStream({ start(c) { enqueueSse = txt => c.enqueue(new TextEncoder().encode(txt)); } });
   let navRejectedCount = 0;
   const client = createCanvasClient({
     origin: 'http://fixture.invalid',
     fetchImpl: async (url, opts) => {
-      if (url.endsWith('/api/canvas/open') && opts.method === 'POST') {
+      if (url.endsWith('/api/canvas/open') && opts?.method === 'POST') {
         openPosts++;
         return new Response(JSON.stringify({ ok: true }), { status: 200 });
       }
@@ -3145,7 +3263,7 @@ test('navigate rejects closed/never-opened canvases with canvas_not_open and rou
     getOpenCanvases: () => fx.manager.getOpenCanvases(),
     onNavigate: payload => {
       const result = fx.controller.applyNavigate(payload);
-      if (result?.error === 'canvas_not_open') {
+      if (!result.ok && result.error === 'canvas_not_open') {
         navRejectedCount++;
         void client.reportOpenCanvases(fx.manager.getOpenCanvases(), { force: true });
       }
@@ -3195,35 +3313,36 @@ test('carry-over fixes: Cmd-W during main recovery, host replacement rollback, d
   assert.equal(clock.size, 0, 'rolled back immediately without waiting for 3 s timeout');
 
   replacementWc.setURL('about:blank');
-  const chessShell = fx.windows.getShell('chess');
+  const chessShell = fx.windows.getShell('chess')!;
   chessShell.window.close();
   assert.equal(chessShell.window.destroyed, true, 'detached window closes immediately during main recovery');
-  assert.equal(fx.manager.getPresentation('chess').placement, 'attached', 'canvas safely returned to attached placement');
+  assert.equal(fx.manager.getPresentation('chess')!.placement, 'attached', 'canvas safely returned to attached placement');
   revokeReplacement();
 
-  const notesShell = fx.windows.getShell('notes');
+  const notesShell = fx.windows.getShell('notes')!;
   notesShell.window.destroyed = true;
   notesShell.window.emit('closed');
-  assert.equal(fx.manager.getPresentation('notes').placement, 'attached', 'orphaned window destruction returns canvas');
+  assert.equal(fx.manager.getPresentation('notes')!.placement, 'attached', 'orphaned window destruction returns canvas');
   assert.equal(fx.windows.getShell('notes'), null);
 });
 
 test('canvas-host crash fallback mounts no iframe and wires trusted Retry, Reattach, and Close controls', async () => {
   class SimpleEl {
+    tag: string; id: string; className = ''; hidden = false; disabled = false;
+    inert = false; textContent = ''; title = ''; src = ''; style: Record<string, string> = {};
+    attrs = new Map<string, string>(); children: SimpleEl[] = []; listeners = new Map<string, Array<(ev: unknown) => void>>();
     constructor(tag = 'div', id = '') {
-      this.tag = tag; this.id = id; this.className = ''; this.hidden = false; this.disabled = false;
-      this.inert = false; this.textContent = ''; this.title = ''; this.src = ''; this.style = {};
-      this.attrs = new Map(); this.children = []; this.listeners = new Map();
+      this.tag = tag; this.id = id;
     }
-    setAttribute(k, v) { this.attrs.set(k, String(v)); }
-    getAttribute(k) { return this.attrs.get(k) ?? null; }
-    removeAttribute(k) { this.attrs.delete(k); }
-    addEventListener(type, fn) { if (!this.listeners.has(type)) this.listeners.set(type, []); this.listeners.get(type).push(fn); }
-    emit(type, ev = {}) { for (const fn of this.listeners.get(type) || []) fn(ev); }
-    append(...nodes) { this.children.push(...nodes); }
-    replaceChildren(...nodes) { this.children = [...nodes]; }
+    setAttribute(k: string, v: unknown) { this.attrs.set(k, String(v)); }
+    getAttribute(k: string) { return this.attrs.get(k) ?? null; }
+    removeAttribute(k: string) { this.attrs.delete(k); }
+    addEventListener(type: string, fn: (ev: unknown) => void) { if (!this.listeners.has(type)) this.listeners.set(type, []); this.listeners.get(type)!.push(fn); }
+    emit(type: string, ev: unknown = {}) { for (const fn of this.listeners.get(type) || []) fn(ev); }
+    append(...nodes: SimpleEl[]) { this.children.push(...nodes); }
+    replaceChildren(...nodes: SimpleEl[]) { this.children = [...nodes]; }
   }
-  const byId = new Map([
+  const byId = new Map<string, SimpleEl>([
     ['panel', new SimpleEl('section', 'panel')],
     ['collapsedRail', new SimpleEl('div', 'collapsedRail')],
     ['railCount', new SimpleEl('span', 'railCount')],
@@ -3243,10 +3362,10 @@ test('canvas-host crash fallback mounts no iframe and wires trusted Retry, Reatt
     ['fullScreenButton', new SimpleEl('button', 'fullScreenButton')],
     ['fullScreenIcon', new SimpleEl('path', 'fullScreenIcon')],
   ]);
-  const calls = [];
+  const calls: unknown[][] = [];
   const hostJsPath = fileURLToPath(new URL('../dist/canvas-host.js', import.meta.url));
   vm.runInNewContext(readFileSync(hostJsPath, 'utf8'), {
-    document: { body: new SimpleEl('body'), getElementById: id => byId.get(id) || null, createElement: tag => new SimpleEl(tag) },
+    document: { body: new SimpleEl('body'), getElementById: (id: string) => byId.get(id) || null, createElement: (tag: string) => new SimpleEl(tag) },
     window: {
       consoleCanvasHost: {
         onCanvasUpdate: () => () => {},
@@ -3256,23 +3375,23 @@ test('canvas-host crash fallback mounts no iframe and wires trusted Retry, Reatt
           detached: [], activeId: 'chess', collapsed: false, panelWidth: 640, windowWidth: 640, fullScreen: false, dragging: false,
         }),
         setCollapsed() {}, togglePin() {}, setPanelWidth() {},
-        retryCanvas: id => calls.push(['retry', id]),
-        reattachCanvas: id => calls.push(['reattach', id]),
-        closeCanvas: id => calls.push(['close', id]),
-        reportState: s => calls.push(['state', s]),
+        retryCanvas: (id: unknown) => calls.push(['retry', id]),
+        reattachCanvas: (id: unknown) => calls.push(['reattach', id]),
+        closeCanvas: (id: unknown) => calls.push(['close', id]),
+        reportState: (s: unknown) => calls.push(['state', s]),
       },
       innerWidth: 640, addEventListener() {},
     },
     setInterval: () => 0, clearInterval: () => {}, setTimeout: () => 0, clearTimeout: () => {},
   }, { filename: hostJsPath });
   await Promise.resolve();
-  assert.equal(byId.get('crashFallback').hidden, false);
-  assert.equal(byId.get('stage').hidden, true);
-  assert.equal(byId.get('stage').children.length, 0, 'no iframe mounted during crash fallback');
+  assert.equal(byId.get('crashFallback')!.hidden, false);
+  assert.equal(byId.get('stage')!.hidden, true);
+  assert.equal(byId.get('stage')!.children.length, 0, 'no iframe mounted during crash fallback');
   assert.equal(calls.some(([t]) => t === 'state'), false);
-  byId.get('crashRetryButton').emit('click');
-  byId.get('crashReattachButton').emit('click');
-  byId.get('crashCloseButton').emit('click');
+  byId.get('crashRetryButton')!.emit('click');
+  byId.get('crashReattachButton')!.emit('click');
+  byId.get('crashCloseButton')!.emit('click');
   assert.deepEqual(calls, [['retry', 'chess'], ['reattach', 'chess'], ['close', 'chess']]);
 });
 
@@ -3282,12 +3401,12 @@ test('detached window edge cases cover display fallbacks, navigation ack/timeout
     { id: 1, workArea: { x: 0, y: 0, width: 1000, height: 800 } },
     { id: 2, workArea: { x: 1000, y: 0, width: 1000, height: 800 } },
   ];
-  assert.equal(resolveTargetDisplay({ screen: { getAllDisplays: () => twoDisplays }, bounds: { x: 1100, y: 50, width: 500, height: 500 } }).id, 2);
-  assert.equal(resolveTargetDisplay({ screen: { getAllDisplays: () => twoDisplays }, bounds: { x: 2500, y: 50, width: 500, height: 500 } }).id, 2);
-  assert.equal(resolveTargetDisplay({ screen: { getAllDisplays: () => [], getPrimaryDisplay: () => twoDisplays[0] } }).id, 1);
+  assert.equal(resolveTargetDisplay({ screen: { getAllDisplays: () => twoDisplays }, bounds: { x: 1100, y: 50, width: 500, height: 500 } })!.id, 2);
+  assert.equal(resolveTargetDisplay({ screen: { getAllDisplays: () => twoDisplays }, bounds: { x: 2500, y: 50, width: 500, height: 500 } })!.id, 2);
+  assert.equal(resolveTargetDisplay({ screen: { getAllDisplays: () => [], getPrimaryDisplay: () => twoDisplays[0] } })!.id, 1);
 
   const clock = fakeTimers();
-  const saved = [];
+  const saved: unknown[] = [];
   let windowsChanges = 0;
   const fx = await windowedFixture({
     windowOptions: {
@@ -3299,7 +3418,7 @@ test('detached window edge cases cover display fallbacks, navigation ack/timeout
     },
   });
   t.after(() => fx.cleanup());
-  const mainWc = fx.controller.getView().webContents;
+  const mainWc = fx.controller.getView()!.webContents;
 
   assert.deepEqual(await fx.windows.detach('BAD'), { ok: false, status: 'rejected', reason: 'invalid_id' });
   assert.deepEqual(await fx.windows.detach('missing'), { ok: false, status: 'rejected', reason: 'not_open' });
@@ -3310,15 +3429,15 @@ test('detached window edge cases cover display fallbacks, navigation ack/timeout
   fx.manager.applyRender(identifiedRecord({ id: 'deck', instanceId: INSTANCE_A, title: 'Deck', htmlRevision: 1, revision: 1, hasManifest: true, pageCount: 4 }));
 
   let p = fx.windows.detach('deck');
-  fx.windows.getShell('deck').window.close();
+  fx.windows.getShell('deck')!.window.close();
   assert.deepEqual(await p, { ok: false, status: 'rolled_back', reason: 'window_closed' });
 
   p = fx.windows.detach('deck');
-  fx.windows.getShell('deck').window.emit('closed');
+  fx.windows.getShell('deck')!.window.emit('closed');
   assert.deepEqual(await p, { ok: false, status: 'rolled_back', reason: 'window_destroyed' });
 
   p = fx.windows.detach('deck');
-  const shell = fx.windows.getShell('deck');
+  const shell = fx.windows.getShell('deck')!;
   fx.completeDetach('deck', shell);
   await p;
   assert.deepEqual(fx.windows.getDetachedWindows(), [{ id: 'deck', title: 'Deck', focused: true }]);
@@ -3345,7 +3464,7 @@ test('detached window edge cases cover display fallbacks, navigation ack/timeout
   assert.equal(fx.manager.getNarrationState().id, 'deck');
 
   shell.window.maximize();
-  assert.equal(fx.windows.getShell('deck').preferredGeometry.maximized, true);
+  assert.equal(fx.windows.getShell('deck')!.preferredGeometry!.maximized, true);
   assert.deepEqual(shell.window.getBounds(), { x: 0, y: 0, width: 2400, height: 1400 });
 
   shell.window.bounds = { x: 9999, y: 9999, width: 640, height: 700 };
@@ -3355,12 +3474,12 @@ test('detached window edge cases cover display fallbacks, navigation ack/timeout
   assert.ok(clampedAfterLeave.y >= 0 && clampedAfterLeave.y + clampedAfterLeave.height <= 1400);
 
   const shellSnapshot = () => fx.ipcMain.invoke('canvas:snapshot', {
-    sender: shell.view.webContents,
-    senderFrame: shell.view.webContents.mainFrame,
-  });
+    sender: shell.view!.webContents,
+    senderFrame: shell.view!.webContents.mainFrame,
+  }) as CanvasControllerSnapshot;
   assert.deepEqual(fx.controller.applyNavigate({ id: 'deck', htmlRevision: 1, page: 2, navSeq: 1 }), { ok: true, placement: 'detached' });
   assert.deepEqual(shellSnapshot().navigation, { type: 'navigate', id: 'deck', htmlRevision: 1, page: 2, navSeq: 1 });
-  fx.sendFrom(shell.view.webContents, 'canvas:state', { id: 'deck', htmlRevision: 1, page: 2, navSeq: 1, autoNarrate: false });
+  fx.sendFrom(shell.view!.webContents, 'canvas:state', { id: 'deck', htmlRevision: 1, page: 2, navSeq: 1, autoNarrate: false });
   assert.equal(shellSnapshot().navigation, undefined);
 
   assert.deepEqual(fx.controller.applyNavigate({ id: 'deck', htmlRevision: 1, page: 3, navSeq: 2 }), { ok: true, placement: 'detached' });
@@ -3384,7 +3503,7 @@ test('detached window edge cases cover display fallbacks, navigation ack/timeout
 
   fx.manager.applyRender(identifiedRecord({ id: 'board', instanceId: INSTANCE_B, title: 'Board', revision: 1 }));
   const dp2 = fx.windows.detach('board');
-  const boardShell = fx.windows.getShell('board');
+  const boardShell = fx.windows.getShell('board')!;
   fx.completeDetach('board', boardShell);
   await dp2;
   mainWc.setURL('about:blank');
@@ -3398,19 +3517,24 @@ test('detached window edge cases cover display fallbacks, navigation ack/timeout
   const dp3 = fx2.windows.detach('board');
   fx2.completeDetach('board');
   await dp3;
-  fx2.sendFrom(fx2.controller.getView().webContents, 'canvas:reattach', { id: 'board' });
+  fx2.sendFrom(fx2.controller.getView()!.webContents, 'canvas:reattach', { id: 'board' });
   fx2.completeReattach('board');
-  assert.equal(fx2.manager.getPresentation('board').placement, 'attached');
+  assert.equal(fx2.manager.getPresentation('board')!.placement, 'attached');
 });
 
 test('frame helper exposes frozen window.consoleCanvas.emit and validates typed events and parent-only action-status', () => {
-  const listeners = new Map(), posted = [], dispatched = [];
-  const parent = { postMessage: (msg, target) => posted.push({ msg: JSON.parse(JSON.stringify(msg)), target }) };
-  class CustomEvent { constructor(type, opts) { this.type = type; this.detail = opts.detail; } }
-  const sandboxWindow = {
+  const listeners = new Map<string, (ev: unknown) => void>(), posted: unknown[] = [], dispatched: CustomEvent[] = [];
+  const parent = { postMessage: (msg: unknown, target: unknown) => posted.push({ msg: JSON.parse(JSON.stringify(msg)), target }) };
+  class CustomEvent { type: string; detail: unknown; constructor(type: string, opts: { detail?: unknown }) { this.type = type; this.detail = opts.detail; } }
+  const sandboxWindow: {
+    parent: typeof parent;
+    addEventListener: (type: string, fn: (ev: unknown) => void) => void;
+    dispatchEvent: (ev: CustomEvent) => void;
+    consoleCanvas?: { emit(event: unknown): boolean };
+  } = {
     parent,
-    addEventListener: (type, fn) => listeners.set(type, fn),
-    dispatchEvent: ev => dispatched.push(ev),
+    addEventListener: (type, fn) => { listeners.set(type, fn); },
+    dispatchEvent: ev => { dispatched.push(ev); },
   };
   vm.runInNewContext(CANVAS_FRAME_HELPER_SOURCE, {
     window: sandboxWindow,
@@ -3418,8 +3542,8 @@ test('frame helper exposes frozen window.consoleCanvas.emit and validates typed 
     CustomEvent,
   });
   assert.equal(Object.isFrozen(sandboxWindow.consoleCanvas), true);
-  assert.equal(sandboxWindow.consoleCanvas.emit({ v: 1, type: 'shell.exec' }), false);
-  assert.equal(sandboxWindow.consoleCanvas.emit({
+  assert.equal(sandboxWindow.consoleCanvas!.emit({ v: 1, type: 'shell.exec' }), false);
+  assert.equal(sandboxWindow.consoleCanvas!.emit({
     v: 1, type: 'chess.move', eventId: INSTANCE_A, gameId: 'game-1', ply: 0, baseDataRevision: 1, from: 'e2', to: 'e2', promotion: null,
   }), false);
   assert.equal(posted.length, 0);
@@ -3427,10 +3551,10 @@ test('frame helper exposes frozen window.consoleCanvas.emit and validates typed 
   const valid = {
     v: 1, type: 'chess.move', eventId: INSTANCE_A, gameId: 'game-1', ply: 0, baseDataRevision: 1, from: 'e2', to: 'e4', promotion: null,
   };
-  assert.equal(sandboxWindow.consoleCanvas.emit(valid), true);
+  assert.equal(sandboxWindow.consoleCanvas!.emit(valid), true);
   assert.deepEqual(posted, [{ msg: { type: 'canvas:interaction', event: valid }, target: '*' }]);
 
-  const onMessage = listeners.get('message');
+  const onMessage = listeners.get('message')!;
   onMessage({ source: {}, data: { type: 'canvas:action-status', status: { canvasId: 'chess', status: 'delivered' } } });
   assert.equal(dispatched.length, 0, 'foreign action-status ignored');
   onMessage({ source: parent, data: { type: 'canvas:action-status', status: { canvasId: 'chess', status: 'delivered' } } });
@@ -3438,19 +3562,19 @@ test('frame helper exposes frozen window.consoleCanvas.emit and validates typed 
   assert.equal(dispatched[0].type, 'canvas:action-status');
   assert.deepEqual(JSON.parse(JSON.stringify(dispatched[0].detail)), { canvasId: 'chess', status: 'delivered' });
 
-  assert.equal(validateCanvasInteractionsMeta({ enabled: true, allowedTypes: ['chess.move'], mode: 'single_pending' }).enabled, true);
+  assert.equal(validateCanvasInteractionsMeta({ enabled: true, allowedTypes: ['chess.move'], mode: 'single_pending' })!.enabled, true);
   for (const badMeta of [null, [], { enabled: false, allowedTypes: ['chess.move'] }, { enabled: true, allowedTypes: [] },
     { enabled: true, allowedTypes: ['bad.op'] }, { enabled: true, allowedTypes: ['chess.move', 'chess.move'] },
     { enabled: true, allowedTypes: ['chess.move'], mode: 'multi' }]) {
     assert.equal(validateCanvasInteractionsMeta(badMeta), null);
   }
-  assert.equal(validateCanvasInteractionEvent(valid).from, 'e2');
+  assert.equal(validateCanvasInteractionEvent(valid)!.from, 'e2');
   for (const badEv of [null, [], { ...valid, v: 2 }, { ...valid, type: 'bad' }, { ...valid, eventId: 'bad' },
     { ...valid, gameId: 'bad space' }, { ...valid, ply: -1 }, { ...valid, baseDataRevision: -1 },
     { ...valid, from: 'z9' }, { ...valid, from: 'e2', to: 'e2' }, { ...valid, promotion: 'k' }, { ...valid, extra: 'no' }]) {
     assert.equal(validateCanvasInteractionEvent(badEv), null);
   }
-  assert.equal(validateCanvasActionStatus({ canvasId: 'chess', status: 'queued', actionId: `ca_${INSTANCE_A}`, eventId: INSTANCE_A, reason: 'ok' }).status, 'queued');
+  assert.equal(validateCanvasActionStatus({ canvasId: 'chess', status: 'queued', actionId: `ca_${INSTANCE_A}`, eventId: INSTANCE_A, reason: 'ok' })!.status, 'queued');
   for (const badSt of [null, [], { canvasId: 'BAD', status: 'queued' }, { canvasId: 'chess', status: 'bogus' },
     { canvasId: 'chess', status: 'queued', actionId: 'bad' }, { canvasId: 'chess', status: 'queued', eventId: 'bad' },
     { canvasId: 'chess', status: 'queued', reason: 'a\nb' }, { canvasId: 'chess', status: 'queued', extra: 1 }]) {
@@ -3461,7 +3585,7 @@ test('frame helper exposes frozen window.consoleCanvas.emit and validates typed 
 test('typed interaction IPC enforces sender/owner/capability/moving/rate bounds and relays action-status only to owner', async t => {
   const fx = await windowedFixture();
   t.after(() => fx.cleanup());
-  const mainWc = fx.controller.getView().webContents;
+  const mainWc = fx.controller.getView()!.webContents;
 
   fx.manager.applyRender(identifiedRecord({ id: 'notes', instanceId: INSTANCE_A, title: 'Notes', revision: 1 }));
   fx.manager.applyRender(identifiedRecord({
@@ -3475,26 +3599,27 @@ test('typed interaction IPC enforces sender/owner/capability/moving/rate bounds 
     interactions: { enabled: true, allowedTypes: ['chess.move'], mode: 'single_pending' },
   }));
 
-  const move = (overrides = {}) => ({
+  const move = (overrides: Record<string, unknown> = {}) => ({
     v: 1, type: 'chess.move', eventId: INSTANCE_C, gameId: 'game-7', ply: 0, baseDataRevision: 1, from: 'e2', to: 'e4', promotion: null, ...overrides,
   });
+  type InteractionReceipt = { ok: boolean; status: string; canvasId?: string; reason?: string };
 
   await assert.rejects(
-    fx.ipcMain.invoke('canvas:interaction', { sender: { id: 999 }, senderFrame: null }, move()),
+    fx.ipcMain.invoke('canvas:interaction', { sender: { id: 999, mainFrame: null, getURL: () => '', isDestroyed: () => false }, senderFrame: null }, move()) as Promise<unknown>,
     /Untrusted/,
   );
 
   const unavail = await fx.ipcMain.invoke('canvas:interaction', { sender: mainWc, senderFrame: mainWc.mainFrame }, move());
   assert.deepEqual(unavail, { ok: false, status: 'unavailable', canvasId: 'chess', eventId: INSTANCE_C, reason: 'spool_unavailable' });
 
-  const submitted = [];
-  let resolveFirst;
+  const submitted: Array<{ canvasId: string; body: { action: string; htmlRevision: number; nonce: string; payload: { instanceId: string } } }> = [];
+  let resolveFirst!: (res: { ok: boolean; status: string; actionId?: string }) => void;
   fx.manager.setActionSubmitter(({ canvasId, body }) => {
     submitted.push({ canvasId, body });
     return new Promise(resolve => { resolveFirst = resolve; });
   });
-  const firstPromise = fx.ipcMain.invoke('canvas:interaction', { sender: mainWc, senderFrame: mainWc.mainFrame }, move());
-  const concurrent = await fx.ipcMain.invoke('canvas:interaction', { sender: mainWc, senderFrame: mainWc.mainFrame }, move({ from: 'd2', to: 'd4' }));
+  const firstPromise = fx.ipcMain.invoke('canvas:interaction', { sender: mainWc, senderFrame: mainWc.mainFrame }, move()) as Promise<InteractionReceipt>;
+  const concurrent = await fx.ipcMain.invoke('canvas:interaction', { sender: mainWc, senderFrame: mainWc.mainFrame }, move({ from: 'd2', to: 'd4' })) as InteractionReceipt;
   assert.equal(concurrent.ok, false);
   assert.equal(concurrent.reason, 'move_pending');
   assert.equal(submitted.length, 1);
@@ -3509,41 +3634,42 @@ test('typed interaction IPC enforces sender/owner/capability/moving/rate bounds 
   assert.equal(firstReceipt.status, 'queued');
 
   fx.sendFrom(mainWc, 'canvas:state', { id: 'notes', htmlRevision: 1, page: null, navSeq: null, autoNarrate: false });
-  const onNotes = await fx.ipcMain.invoke('canvas:interaction', { sender: mainWc, senderFrame: mainWc.mainFrame }, move());
+  const onNotes = await fx.ipcMain.invoke('canvas:interaction', { sender: mainWc, senderFrame: mainWc.mainFrame }, move()) as InteractionReceipt;
   assert.equal(onNotes.ok, false);
   assert.equal(onNotes.reason, 'interactions_disabled');
 
   const dp = fx.windows.detach('chess');
-  const chessShell = fx.windows.getShell('chess');
-  const duringMove = await fx.ipcMain.invoke('canvas:interaction', { sender: chessShell.view.webContents, senderFrame: chessShell.view.webContents.mainFrame }, move());
+  const chessShell = fx.windows.getShell('chess')!;
+  const duringMove = await fx.ipcMain.invoke('canvas:interaction', { sender: chessShell.view!.webContents, senderFrame: chessShell.view!.webContents.mainFrame }, move()) as InteractionReceipt;
   assert.equal(duringMove.ok, false);
   assert.equal(duringMove.reason, 'not_owner');
   fx.completeDetach('chess', chessShell);
   await dp;
 
   fx.manager.setActionSubmitter(async ({ canvasId }) => ({ ok: true, status: 'queued', actionId: `ca_${INSTANCE_B}`, canvasId }));
-  const fromDetached = await fx.ipcMain.invoke('canvas:interaction', { sender: chessShell.view.webContents, senderFrame: chessShell.view.webContents.mainFrame }, move());
+  const fromDetached = await fx.ipcMain.invoke('canvas:interaction', { sender: chessShell.view!.webContents, senderFrame: chessShell.view!.webContents.mainFrame }, move()) as InteractionReceipt;
   assert.equal(fromDetached.ok, true);
   assert.equal(fromDetached.canvasId, 'chess');
 
   const mainSentBefore = mainWc.sent.length;
   fx.manager.applyActionStatus({ canvasId: 'chess', actionId: `ca_${INSTANCE_B}`, eventId: INSTANCE_C, status: 'delivered' });
   assert.equal(mainWc.sent.length, mainSentBefore, 'non-owner main host receives no action-status for detached chess');
-  assert.deepEqual(chessShell.view.webContents.sent.at(-1)[1], {
+  assert.deepEqual(chessShell.view!.webContents.sent.at(-1)![1], {
     type: 'action-status', canvasId: 'chess', actionId: `ca_${INSTANCE_B}`, eventId: INSTANCE_C, status: 'delivered',
   });
 
   fx.manager.applyActionStatus({ canvasId: 'closed-one', actionId: `ca_${INSTANCE_A}`, status: 'queued' });
   assert.equal(fx.manager.getPresentation('closed-one'), null);
 
-  const clientCalls = [];
-  const sseStatuses = [];
-  let enqueue;
+  const clientCalls: Array<{ url: string; method?: string; origin?: string }> = [];
+  const sseStatuses: unknown[] = [];
+  let enqueue!: (txt: string) => void;
   const bodyStream = new ReadableStream({ start(c) { enqueue = txt => c.enqueue(new TextEncoder().encode(txt)); } });
   const client = createCanvasClient({
     origin: 'http://127.0.0.1:4799',
     fetchImpl: async (url, opts) => {
-      clientCalls.push({ url, method: opts.method, origin: opts.headers?.Origin });
+      const headers = opts?.headers as Record<string, string> | undefined;
+      clientCalls.push({ url, method: opts?.method, origin: headers?.Origin });
       if (url.endsWith('/action')) {
         return new Response(JSON.stringify({ ok: true, status: 'queued', actionId: `ca_${INSTANCE_A}`, canvasId: 'chess' }), { status: 200 });
       }
@@ -3559,27 +3685,30 @@ test('typed interaction IPC enforces sender/owner/capability/moving/rate bounds 
   assert.deepEqual(sseStatuses, [{ actionId: `ca_${INSTANCE_A}`, canvasId: 'chess', status: 'delivered' }]);
   const postRes = await client.submitAction('chess', { action: 'send_to_orch', htmlRevision: 1, nonce: INSTANCE_A, payload: move() });
   assert.equal(postRes.ok, true);
-  assert.equal(clientCalls.at(-1).url, 'http://127.0.0.1:4799/api/canvas/chess/action');
-  assert.equal(clientCalls.at(-1).origin, 'http://127.0.0.1:4799');
+  assert.equal(clientCalls.at(-1)!.url, 'http://127.0.0.1:4799/api/canvas/chess/action');
+  assert.equal(clientCalls.at(-1)!.origin, 'http://127.0.0.1:4799');
 });
 
 test('canvas-host validates frame interactions, rejects foreign/disabled frames, rate-limits at 5/10s, and relays action-status', async () => {
+  interface PostedFrameMsg { msg: { type?: string; status?: { reason?: string; actionId?: string } }; target: unknown }
   class SimpleEl {
+    tag: string; id: string; className = ''; hidden = false; disabled = false;
+    inert = false; textContent = ''; title = ''; src = ''; style: Record<string, string> = {};
+    attrs = new Map<string, string>(); children: SimpleEl[] = []; listeners = new Map<string, Array<(ev: unknown) => void>>();
+    contentWindow: { posted: PostedFrameMsg[]; postMessage(msg: unknown, target: unknown): void } | null;
     constructor(tag = 'div', id = '') {
-      this.tag = tag; this.id = id; this.className = ''; this.hidden = false; this.disabled = false;
-      this.inert = false; this.textContent = ''; this.title = ''; this.src = ''; this.style = {};
-      this.attrs = new Map(); this.children = []; this.listeners = new Map();
-      this.contentWindow = tag === 'iframe' ? { posted: [], postMessage(msg, target) { this.posted.push({ msg: JSON.parse(JSON.stringify(msg)), target }); } } : null;
+      this.tag = tag; this.id = id;
+      this.contentWindow = tag === 'iframe' ? { posted: [], postMessage(msg: unknown, target: unknown) { this.posted.push({ msg: JSON.parse(JSON.stringify(msg)), target }); } } : null;
     }
-    setAttribute(k, v) { this.attrs.set(k, String(v)); }
-    getAttribute(k) { return this.attrs.get(k) ?? null; }
-    removeAttribute(k) { this.attrs.delete(k); }
-    addEventListener(type, fn) { if (!this.listeners.has(type)) this.listeners.set(type, []); this.listeners.get(type).push(fn); }
-    emit(type, ev = {}) { for (const fn of this.listeners.get(type) || []) fn(ev); }
-    append(...nodes) { this.children.push(...nodes); }
-    replaceChildren(...nodes) { this.children = [...nodes]; }
+    setAttribute(k: string, v: unknown) { this.attrs.set(k, String(v)); }
+    getAttribute(k: string) { return this.attrs.get(k) ?? null; }
+    removeAttribute(k: string) { this.attrs.delete(k); }
+    addEventListener(type: string, fn: (ev: unknown) => void) { if (!this.listeners.has(type)) this.listeners.set(type, []); this.listeners.get(type)!.push(fn); }
+    emit(type: string, ev: unknown = {}) { for (const fn of this.listeners.get(type) || []) fn(ev); }
+    append(...nodes: SimpleEl[]) { this.children.push(...nodes); }
+    replaceChildren(...nodes: SimpleEl[]) { this.children = [...nodes]; }
   }
-  const byId = new Map([
+  const byId = new Map<string, SimpleEl>([
     ['panel', new SimpleEl('section', 'panel')],
     ['collapsedRail', new SimpleEl('div', 'collapsedRail')],
     ['railCount', new SimpleEl('span', 'railCount')],
@@ -3596,16 +3725,16 @@ test('canvas-host validates frame interactions, rejects foreign/disabled frames,
     ['fullScreenButton', new SimpleEl('button', 'fullScreenButton')],
     ['fullScreenIcon', new SimpleEl('path', 'fullScreenIcon')],
   ]);
-  const windowListeners = new Map();
-  let updateCb;
+  const windowListeners = new Map<string, Array<(ev: unknown) => void>>();
+  let updateCb!: (u: Record<string, unknown>) => void;
   let fakeNow = 50_000;
-  const submitted = [];
+  const submitted: unknown[] = [];
   const hostJsPath = fileURLToPath(new URL('../dist/canvas-host.js', import.meta.url));
   vm.runInNewContext(readFileSync(hostJsPath, 'utf8'), {
-    document: { body: new SimpleEl('body'), getElementById: id => byId.get(id) || null, createElement: tag => new SimpleEl(tag) },
+    document: { body: new SimpleEl('body'), getElementById: (id: string) => byId.get(id) || null, createElement: (tag: string) => new SimpleEl(tag) },
     window: {
       consoleCanvasHost: {
-        onCanvasUpdate: fn => { updateCb = fn; return () => {}; },
+        onCanvasUpdate: (fn: (u: Record<string, unknown>) => void) => { updateCb = fn; return () => {}; },
         getSnapshot: async () => ({
           type: 'snapshot', hostRole: 'attached',
           canvases: [{
@@ -3615,18 +3744,18 @@ test('canvas-host validates frame interactions, rejects foreign/disabled frames,
           detached: [], activeId: 'chess', collapsed: false, panelWidth: 531, windowWidth: 1100, fullScreen: false, dragging: false,
         }),
         setCollapsed() {}, togglePin() {}, closeCanvas() {}, setPanelWidth() {},
-        submitInteraction: async ev => { submitted.push(ev); return { ok: true, status: 'queued', canvasId: 'chess', eventId: ev.eventId }; },
+        submitInteraction: async (ev: { eventId?: string }) => { submitted.push(ev); return { ok: true, status: 'queued', canvasId: 'chess', eventId: ev.eventId }; },
       },
       innerWidth: 531,
-      addEventListener(type, fn) { if (!windowListeners.has(type)) windowListeners.set(type, []); windowListeners.get(type).push(fn); },
+      addEventListener(type: string, fn: (ev: unknown) => void) { if (!windowListeners.has(type)) windowListeners.set(type, []); windowListeners.get(type)!.push(fn); },
     },
     Date: { now: () => fakeNow },
     setInterval: () => 0, clearInterval: () => {}, setTimeout: () => 0, clearTimeout: () => {},
   }, { filename: hostJsPath });
   await Promise.resolve();
-  const frame = byId.get('stage').children[0];
+  const frame = byId.get('stage')!.children[0];
   frame.emit('load');
-  const emitMsg = (source, data) => { for (const fn of windowListeners.get('message') || []) fn({ source, data }); };
+  const emitMsg = (source: unknown, data: unknown) => { for (const fn of windowListeners.get('message') || []) fn({ source, data }); };
   const validMove = {
     v: 1, type: 'chess.move', eventId: INSTANCE_B, gameId: 'g1', ply: 0, baseDataRevision: 1, from: 'e2', to: 'e4', promotion: null,
   };
@@ -3647,7 +3776,7 @@ test('canvas-host validates frame interactions, rejects foreign/disabled frames,
 
   emitMsg(frame.contentWindow, { type: 'canvas:interaction', event: validMove });
   emitMsg(frame.contentWindow, { type: 'canvas:interaction', event: validMove });
-  assert.equal(frame.contentWindow.posted.at(-1).msg.status.reason, 'move_pending');
+  assert.equal(frame.contentWindow!.posted.at(-1)!.msg.status!.reason, 'move_pending');
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(submitted.length, 1);
 
@@ -3657,16 +3786,16 @@ test('canvas-host validates frame interactions, rejects foreign/disabled frames,
   }
   assert.equal(submitted.length, 4, 'concurrent in-flight rejected move_pending already consumed 1 token; 4 more fill 5-burst');
   emitMsg(frame.contentWindow, { type: 'canvas:interaction', event: validMove });
-  assert.equal(frame.contentWindow.posted.at(-1).msg.status.reason, 'rate_limited');
+  assert.equal(frame.contentWindow!.posted.at(-1)!.msg.status!.reason, 'rate_limited');
   fakeNow += 10_000;
   emitMsg(frame.contentWindow, { type: 'canvas:interaction', event: validMove });
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(submitted.length, 5);
 
   updateCb({ type: 'action-status', canvasId: 'chess', instanceId: INSTANCE_B, actionId: `ca_${INSTANCE_A}`, status: 'delivered' });
-  assert.notEqual(frame.contentWindow.posted.at(-1).msg.status?.actionId, `ca_${INSTANCE_A}`, 'foreign instanceId status is dropped');
+  assert.notEqual(frame.contentWindow!.posted.at(-1)!.msg.status?.actionId, `ca_${INSTANCE_A}`, 'foreign instanceId status is dropped');
   updateCb({ type: 'action-status', canvasId: 'chess', instanceId: INSTANCE_A, actionId: `ca_${INSTANCE_A}`, status: 'delivered' });
-  assert.deepEqual(frame.contentWindow.posted.at(-1).msg, {
+  assert.deepEqual(frame.contentWindow!.posted.at(-1)!.msg, {
     type: 'canvas:action-status', status: { canvasId: 'chess', instanceId: INSTANCE_A, actionId: `ca_${INSTANCE_A}`, status: 'delivered' },
   });
 });
@@ -3674,7 +3803,7 @@ test('canvas-host validates frame interactions, rejects foreign/disabled frames,
 test('PR 5 desktop interaction checks mounted htmlRevision, propagates uncertain network drops, and replays snapshot actionStatuses', async t => {
   const fx = await windowedFixture();
   t.after(() => fx.cleanup());
-  const mainWc = fx.controller.getView().webContents;
+  const mainWc = fx.controller.getView()!.webContents;
   fx.manager.applyRender(identifiedRecord({
     id: 'chess', instanceId: INSTANCE_A, revision: 3, htmlRevision: 2, dataRevision: 1,
     title: 'Chess', html: '<p>Chess</p>', pinned: false, data: { gameId: 'g1', ply: 0 },
@@ -3684,20 +3813,21 @@ test('PR 5 desktop interaction checks mounted htmlRevision, propagates uncertain
   const move = {
     v: 1, type: 'chess.move', eventId: INSTANCE_B, gameId: 'g1', ply: 0, baseDataRevision: 1, from: 'e2', to: 'e4', promotion: null,
   };
-  const staleRev = await fx.ipcMain.invoke('canvas:interaction', { sender: mainWc, senderFrame: mainWc.mainFrame }, move, { htmlRevision: 1, instanceId: INSTANCE_A });
+  type InteractionReceipt = { ok: boolean; status: string; reason?: string };
+  const staleRev = await fx.ipcMain.invoke('canvas:interaction', { sender: mainWc, senderFrame: mainWc.mainFrame }, move, { htmlRevision: 1, instanceId: INSTANCE_A }) as InteractionReceipt;
   assert.equal(staleRev.ok, false);
   assert.equal(staleRev.reason, 'stale_revision');
-  const staleInst = await fx.ipcMain.invoke('canvas:interaction', { sender: mainWc, senderFrame: mainWc.mainFrame }, move, { htmlRevision: 2, instanceId: INSTANCE_C });
+  const staleInst = await fx.ipcMain.invoke('canvas:interaction', { sender: mainWc, senderFrame: mainWc.mainFrame }, move, { htmlRevision: 2, instanceId: INSTANCE_C }) as InteractionReceipt;
   assert.equal(staleInst.ok, false);
   assert.equal(staleInst.reason, 'stale_instance');
-  const okRes = await fx.ipcMain.invoke('canvas:interaction', { sender: mainWc, senderFrame: mainWc.mainFrame }, move, { htmlRevision: 2, instanceId: INSTANCE_A });
+  const okRes = await fx.ipcMain.invoke('canvas:interaction', { sender: mainWc, senderFrame: mainWc.mainFrame }, move, { htmlRevision: 2, instanceId: INSTANCE_A }) as InteractionReceipt;
   assert.equal(okRes.ok, true);
   assert.equal(fx.manager.getActionStatus('chess')?.status, 'queued');
-  const badMeta = await fx.ipcMain.invoke('canvas:interaction', { sender: mainWc, senderFrame: mainWc.mainFrame }, move, { htmlRevision: 0, extra: 1 });
+  const badMeta = await fx.ipcMain.invoke('canvas:interaction', { sender: mainWc, senderFrame: mainWc.mainFrame }, move, { htmlRevision: 0, extra: 1 }) as InteractionReceipt;
   assert.equal(badMeta.ok, false);
   assert.equal(badMeta.reason, 'invalid_interaction');
   fx.manager.setActionSubmitter(async () => { throw new Error('boom'); });
-  const thrown = await fx.ipcMain.invoke('canvas:interaction', { sender: mainWc, senderFrame: mainWc.mainFrame }, move, { htmlRevision: 2, instanceId: INSTANCE_A });
+  const thrown = await fx.ipcMain.invoke('canvas:interaction', { sender: mainWc, senderFrame: mainWc.mainFrame }, move, { htmlRevision: 2, instanceId: INSTANCE_A }) as InteractionReceipt;
   assert.equal(thrown.ok, false);
   assert.equal(thrown.status, 'uncertain');
   assert.equal(fx.manager.getActionStatus('chess')?.status, 'uncertain');
@@ -3714,18 +3844,18 @@ test('PR 5 desktop interaction checks mounted htmlRevision, propagates uncertain
   fx.manager.applyActionStatus({ canvasId: 'chess', instanceId: INSTANCE_A, actionId: `ca_${INSTANCE_A}`, eventId: INSTANCE_B, status: 'queued' });
   fx.manager.applySetData({ id: 'chess', instanceId: INSTANCE_A, dataRevision: 3, revision: 5, data: { gameId: 'g1', ply: 3, lastEventId: INSTANCE_B } });
   assert.equal(fx.manager.getActionStatus('chess'), null, 'correlated set-data clears cached actionStatus');
-  let preloadMeta = null;
-  let bridge = null;
+  let preloadMeta: unknown = null;
+  let bridge!: { submitInteraction(ev: unknown, meta?: unknown): Promise<InteractionReceipt> };
   const preloadPath = fileURLToPath(new URL('../dist/preload-canvas.cjs', import.meta.url));
   vm.runInNewContext(readFileSync(preloadPath, 'utf8'), {
     require() {
       return {
-        contextBridge: { exposeInMainWorld(_key, value) { bridge = value; } },
+        contextBridge: { exposeInMainWorld(_key: string, value: typeof bridge) { bridge = value; } },
         ipcRenderer: {
           on() {},
           removeListener() {},
           send() {},
-          async invoke(_ch, ev, meta) {
+          async invoke(_ch: string, ev: { from?: string; eventId?: string }, meta: unknown) {
             preloadMeta = meta;
             if (ev.from === 'd2') throw new Error('ipc_down');
             return { ok: true, status: 'uncertain', canvasId: 'chess', instanceId: INSTANCE_A, eventId: ev.eventId, reason: 'sink_timeout' };
@@ -3747,8 +3877,8 @@ test('PR 5 desktop interaction checks mounted htmlRevision, propagates uncertain
   assert.equal(rFail.status, 'uncertain');
   assert.equal(rFail.reason, 'interaction_failed');
 
-  const replayed = [];
-  let enqueue;
+  const replayed: Array<{ status: string }> = [];
+  let enqueue!: (txt: string) => void;
   const stream = new ReadableStream({ start(c) { enqueue = txt => c.enqueue(new TextEncoder().encode(txt)); } });
   const client = createCanvasClient({
     origin: 'http://127.0.0.1:4799',
@@ -3756,7 +3886,7 @@ test('PR 5 desktop interaction checks mounted htmlRevision, propagates uncertain
       if (url.endsWith('/action')) throw new Error('ECONNRESET');
       return new Response(stream, { status: 200 });
     },
-    onActionStatus: st => replayed.push(st),
+    onActionStatus: st => replayed.push(st as { status: string }),
     onSnapshot: () => {},
   });
   const dropped = await client.submitAction('chess', { action: 'send_to_orch', htmlRevision: 2, nonce: INSTANCE_B, payload: move });
@@ -3778,9 +3908,9 @@ test('PR 5 desktop interaction checks mounted htmlRevision, propagates uncertain
 });
 
 test('canvas controller, detached windows, and SSE client report canvas telemetry client events', async t => {
-  const events = [];
+  const events: string[] = [];
   let fakeNow = 1000;
-  const timers = [];
+  const timers: Array<{ fn: () => void; ms: number }> = [];
   const { win, controller } = await layoutFixture({
     onClientEvent: errorClass => events.push(errorClass),
     now: () => fakeNow,
@@ -3796,23 +3926,23 @@ test('canvas controller, detached windows, and SSE client report canvas telemetr
     htmlRevision: 1,
     dataRevision: 0,
   });
-  const currentView = () => win.contentView.children.at(-1);
+  const currentView = () => win.contentView.children.at(-1) as FakeView;
   currentView().webContents.emit('render-process-gone', {}, { reason: 'clean-exit' });
-  while (timers.length) timers.shift().fn();
+  while (timers.length) timers.shift()!.fn();
   assert.deepEqual(events, []);
   for (let i = 0; i < 4; i++) {
     fakeNow += 1000;
     currentView().webContents.emit('render-process-gone', {}, { reason: 'crashed' });
-    while (timers.length) timers.shift().fn();
+    while (timers.length) timers.shift()!.fn();
   }
-  assert.equal(events.filter(e => e === 'canvas_renderer_gone').length, 4);
-  assert.equal(events.filter(e => e === 'canvas_crash_loop').length, 1);
+  assert.equal((events as string[]).filter(e => e === 'canvas_renderer_gone').length, 4);
+  assert.equal((events as string[]).filter(e => e === 'canvas_crash_loop').length, 1);
 
   currentView().webContents.emit('did-fail-load', {}, -100, 'err', 'app://canvas-frame/telemetry-tab', false);
-  assert.ok(events.includes('canvas_subframe_recovery'));
+  assert.ok((events as string[]).includes('canvas_subframe_recovery'));
   controller.destroy();
 
-  const detachedEvents = [];
+  const detachedEvents: string[] = [];
   let detachedNow = 10_000;
   const detachedClock = fakeTimers();
   const fx = await windowedFixture({
@@ -3829,23 +3959,23 @@ test('canvas controller, detached windows, and SSE client report canvas telemetr
   fx.completeDetach('detached-telemetry');
   await dp;
 
-  fx.windows.getShell('detached-telemetry').view.webContents.emit('did-fail-load', {}, -100, 'err', 'app://canvas-frame/detached-telemetry?rev=1', false);
+  fx.windows.getShell('detached-telemetry')!.view!.webContents.emit('did-fail-load', {}, -100, 'err', 'app://canvas-frame/detached-telemetry?rev=1', false);
   assert.deepEqual(detachedEvents, ['canvas_subframe_recovery']);
 
-  fx.windows.getShell('detached-telemetry').view.webContents.emit('render-process-gone', {}, { reason: 'clean-exit' });
+  fx.windows.getShell('detached-telemetry')!.view!.webContents.emit('render-process-gone', {}, { reason: 'clean-exit' });
   detachedClock.advance(0);
   assert.equal(detachedEvents.includes('canvas_renderer_gone'), false);
 
   detachedNow += DETACHED_CRASH_WINDOW_MS + 1000;
   for (let i = 0; i < 4; i++) {
     detachedNow += 1000;
-    fx.windows.getShell('detached-telemetry').view.webContents.emit('render-process-gone', {}, { reason: 'crashed' });
+    fx.windows.getShell('detached-telemetry')!.view!.webContents.emit('render-process-gone', {}, { reason: 'crashed' });
     detachedClock.advance(5000);
   }
   assert.equal(detachedEvents.filter(e => e === 'canvas_renderer_gone').length, 4);
   assert.equal(detachedEvents.filter(e => e === 'canvas_crash_loop').length, 1);
 
-  const sseErrors = [];
+  const sseErrors: unknown[] = [];
   const sseClient = createCanvasClient({
     origin: 'http://127.0.0.1:4799',
     fetchImpl: async () => { throw new Error('sse down'); },
@@ -3860,7 +3990,7 @@ test('canvas controller, detached windows, and SSE client report canvas telemetr
   assert.ok(sseErrors[0] instanceof Error);
   assert.equal(sseErrors[0].message, 'sse down');
 
-  const statusErrors = [];
+  const statusErrors: unknown[] = [];
   const statusClient = createCanvasClient({
     origin: 'http://127.0.0.1:4799',
     fetchImpl: async () => new Response('boom', { status: 503 }),
@@ -3872,6 +4002,7 @@ test('canvas controller, detached windows, and SSE client report canvas telemetr
   await new Promise(resolve => setImmediate(resolve));
   statusClient.stop();
   assert.equal(statusErrors.length, 1);
+  assert.ok(statusErrors[0] instanceof Error);
   assert.match(statusErrors[0].message, /503/);
 });
 
@@ -3896,7 +4027,7 @@ test('SSE dismiss checks canvas identity/revision, re-arbitrates detached narrat
   ]);
   assert.equal(fx.manager.getOpenCanvases().some(c => c.id === 'beta'), false);
 
-  const dismissed = [];
+  const dismissed: unknown[] = [];
   let chirps = 0;
   const sseBody = [
     'event: dismiss\ndata: {"id":"alpha","instanceId":"' + INSTANCE_A + '","htmlRevision":1}\n\n',

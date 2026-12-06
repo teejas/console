@@ -11,7 +11,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { CANVAS_HOST_ORIGIN, CANVAS_HOST_URL } from '../desktop/src/canvas-security.ts';
-import { createCanvasClient, createCanvasViewController, loadCanvasHostAssets } from '../desktop/src/canvas-view.mjs';
+import { createCanvasClient, createCanvasViewController, loadCanvasHostAssets } from '../desktop/src/canvas-view.ts';
 
 const execFileAsync = promisify(execFile);
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');

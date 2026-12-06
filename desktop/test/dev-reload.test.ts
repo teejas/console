@@ -5,24 +5,31 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { classifyChange, createDevReloader, DEFAULT_DEBOUNCE_MS, isDevReloadEnabled, loadWindowBounds, saveWindowBounds } from '../src/dev-reload.ts';
+import type { DevReloadAction, DevReloadLogEntry } from '../src/types.d.ts';
+
+interface FakeWatcher extends EventEmitter {
+  closed: boolean;
+  close(): void;
+  emitChange(filename: string): void;
+}
 
 function watcherFixture({ busy = false, debounceMs = DEFAULT_DEBOUNCE_MS } = {}) {
   let isBusyFlag = busy;
   let seq = 0;
-  const timers = new Map();
-  const watchers = new Map();
-  const actions = [];
-  const deferredEvents = [];
-  const logs = [];
+  const timers = new Map<number, { fn: () => void; ms: number }>();
+  const watchers = new Map<string, FakeWatcher>();
+  const actions: DevReloadAction[] = [];
+  const deferredEvents: boolean[] = [];
+  const logs: DevReloadLogEntry[] = [];
   const reloader = createDevReloader({
     appDir: '/fake/desktop',
     debounceMs,
     existsImpl: dir => ['/fake/desktop', '/fake/desktop/dist', '/fake/desktop/build'].includes(dir),
     watchImpl: (dir, _opts, listener) => {
-      const emitter = Object.assign(new EventEmitter(), {
+      const emitter: FakeWatcher = Object.assign(new EventEmitter(), {
         closed: false,
         close() { this.closed = true; },
-        emitChange(filename) { listener('change', filename); },
+        emitChange(filename: string) { listener('change', filename); },
       });
       watchers.set(dir, emitter);
       return emitter;
@@ -34,16 +41,16 @@ function watcherFixture({ busy = false, debounceMs = DEFAULT_DEBOUNCE_MS } = {})
     onDeferred: value => deferredEvents.push(value),
     onLog: entry => logs.push(entry),
     setTimer: (fn, ms) => { timers.set(++seq, { fn, ms }); return seq; },
-    clearTimer: id => timers.delete(id),
+    clearTimer: id => { if (typeof id === 'number') timers.delete(id); },
   });
-  const fireNext = () => {
+  const fireNext = (): void => {
     const [id, entry] = [...timers.entries()][0];
     timers.delete(id);
     entry.fn();
   };
   return {
     reloader, watchers, timers, actions, deferredEvents, logs,
-    setBusy(value) { isBusyFlag = value; },
+    setBusy(value: boolean) { isBusyFlag = value; },
     fireNext,
   };
 }
@@ -80,37 +87,37 @@ test('file classification maps main, preload/UI and helper binary accurately and
 test('tar-extract bursts debounce for 1.5 s and apply the highest-priority action once', async () => {
   const { watchers, timers, actions, fireNext, reloader } = watcherFixture();
   assert.deepEqual([...watchers.keys()].sort(), ['/fake/desktop', '/fake/desktop/build', '/fake/desktop/dist']);
-  watchers.get('/fake/desktop/dist').emitChange('preload.cjs');
+  watchers.get('/fake/desktop/dist')!.emitChange('preload.cjs');
   assert.equal(timers.size, 1);
   assert.equal([...timers.values()][0].ms, 1500);
-  watchers.get('/fake/desktop/build').emitChange('ptt-helper');
+  watchers.get('/fake/desktop/build')!.emitChange('ptt-helper');
   assert.equal(timers.size, 1, 'subsequent event resets debounce timer');
-  watchers.get('/fake/desktop/dist').emitChange('main.mjs');
+  watchers.get('/fake/desktop/dist')!.emitChange('main.mjs');
   assert.equal(timers.size, 1);
   assert.deepEqual(actions, []);
   fireNext();
   await Promise.resolve();
   assert.deepEqual(actions, ['relaunch']);
-  assert.equal(watchers.get('/fake/desktop/dist').closed, true);
+  assert.equal(watchers.get('/fake/desktop/dist')!.closed, true);
   reloader.stop();
 });
 
-const tick = () => new Promise(resolve => setImmediate(resolve));
+const tick = (): Promise<void> => new Promise(resolve => setImmediate(resolve));
 
 test('preload and helper changes dispatch reload and respawn-helper without relaunch', async () => {
   const { watchers, actions, fireNext, reloader } = watcherFixture();
-  watchers.get('/fake/desktop/dist').emitChange('preload.cjs');
+  watchers.get('/fake/desktop/dist')!.emitChange('preload.cjs');
   fireNext();
   await tick();
   assert.deepEqual(actions, ['reload']);
 
-  watchers.get('/fake/desktop/build').emitChange('ptt-helper');
+  watchers.get('/fake/desktop/build')!.emitChange('ptt-helper');
   fireNext();
   await tick();
   assert.deepEqual(actions, ['reload', 'respawn-helper']);
 
-  watchers.get('/fake/desktop/dist').emitChange('settings.css');
-  watchers.get('/fake/desktop/build').emitChange('ptt-helper');
+  watchers.get('/fake/desktop/dist')!.emitChange('settings.css');
+  watchers.get('/fake/desktop/build')!.emitChange('ptt-helper');
   fireNext();
   await tick();
   assert.deepEqual(actions, ['reload', 'respawn-helper', 'respawn-helper', 'reload']);
@@ -119,7 +126,7 @@ test('preload and helper changes dispatch reload and respawn-helper without rela
 
 test('updates defer while a call or PTT hold is active, notify user, and flush once idle', async () => {
   const { watchers, actions, deferredEvents, setBusy, fireNext, reloader } = watcherFixture({ busy: true });
-  watchers.get('/fake/desktop/dist').emitChange('main.mjs');
+  watchers.get('/fake/desktop/dist')!.emitChange('main.mjs');
   fireNext();
   assert.deepEqual(actions, []);
   assert.deepEqual(deferredEvents, [true]);

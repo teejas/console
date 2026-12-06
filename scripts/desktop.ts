@@ -27,7 +27,7 @@ const steps: Record<string, () => void> = {
     if (VOICE_CANVAS_SUITES.some(suite => existsSync(path.join(root, suite)))) return run('make', ['test-canvas']);
     console.log(`SKIP ${VOICE_CANVAS_SUITES[1]}: file absent; running desktop canvas suite only.`);
     run('make', ['build-desktop']);
-    run(process.execPath, ['--test', 'test/canvas.test.{mjs,ts}']);
+    run(process.execPath, ['--test', 'test/canvas.test.ts']);
   },
   coverage() {
     const reports = path.join(root, 'coverage/desktop');

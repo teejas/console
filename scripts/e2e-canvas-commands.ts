@@ -16,8 +16,8 @@ import { promisify } from 'node:util';
 import { loadApiKey, loadConfig } from '../voice/src/config.ts';
 import { createAppServer } from '../voice/src/server.mjs';
 import { CanvasStore } from '../voice/src/canvas.mjs';
-import { createPttController } from '../desktop/src/ptt-controller.mjs';
-import { createCanvasClient } from '../desktop/src/canvas-view.mjs';
+import { createPttController } from '../desktop/src/ptt-controller.ts';
+import { createCanvasClient } from '../desktop/src/canvas-view.ts';
 import { wrapCanvasFrameHtml } from '../desktop/src/canvas-security.ts';
 import { connectCdp, makeHarnessController, waitFor } from './e2e-canvas-on-demand.ts';
 

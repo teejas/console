@@ -4,48 +4,98 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
-import { sanitizeMicrophones } from '../src/microphone-devices.mjs';
+import { sanitizeMicrophones } from '../src/microphone-devices.ts';
 import { isTrustedIpc, isTrustedSettingsIpc, SETTINGS_ORIGIN, SETTINGS_URL } from '../src/security.ts';
-import { registerVoiceAndSettingsIpc } from '../src/trusted-ipc.mjs';
+import { registerVoiceAndSettingsIpc } from '../src/trusted-ipc.ts';
+import type {
+  DesktopSettingsPatch,
+  DesktopSettingsSnapshot,
+  GuardIpcEvent,
+  IpcMainLike,
+  VoiceDesktopMicrophoneDevice,
+} from '../src/types.d.ts';
 
-const plain = value => JSON.parse(JSON.stringify(value));
-const flush = async () => { for(let i=0;i<8;i++) await Promise.resolve(); };
-function fixture(settings = {}, extraGlobals = {}) {
-  class Element {
-    value='';textContent='';children=[];listeners={};disabled=false;
-    append(...children){this.children.push(...children);}replaceChildren(...children){this.children=[...children];}
-    addEventListener(name,fn){this.listeners[name]=fn;}
-    set innerHTML(_value){throw new Error('device labels must remain text');}
-  }
-  const nodes = new Map(), get=id=>{if(!nodes.has(id))nodes.set(id,new Element());return nodes.get(id);};
-  const patches=[],previews=[];let listener;
-  let saved={appearance:{translucency:0.7},ptt:{modifier:'either',holdDelayMs:180,doubleTapMs:300,maxHoldMs:60000},muteShortcut:'Control+Alt+M',microphone:{deviceId:'default'},microphones:[],...settings};
-  const api={load:async()=>saved,save:async patch=>{patches.push(plain(patch));saved={...saved,...patch};return saved;},previewAppearance:v=>previews.push(v),onMicrophones:fn=>{listener=fn;}};
-  const context=vm.createContext({window:{consoleDesktopSettings:api},document:{getElementById:get,createElement:()=>new Element(),documentElement:{style:{setProperty(){}}}},...extraGlobals});
-  vm.runInContext(readFileSync(new URL('../dist/settings.js',import.meta.url),'utf8'),context,{filename:fileURLToPath(new URL('../dist/settings.js',import.meta.url))});
-  return{get,patches,previews,context,update(devices){listener(devices);}};
+const plain = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+const flush = async (): Promise<void> => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
+
+class FakeElement {
+  value = '';
+  textContent = '';
+  children: FakeElement[] = [];
+  listeners: Record<string, (event?: unknown) => void> = {};
+  disabled = false;
+  append(...children: FakeElement[]): void { this.children.push(...children); }
+  replaceChildren(...children: FakeElement[]): void { this.children = [...children]; }
+  addEventListener(name: string, fn: (event?: unknown) => void): void { this.listeners[name] = fn; }
+  set innerHTML(_value: string) { throw new Error('device labels must remain text'); }
 }
 
-test('Settings renders System default first, uses literal labels, and persists the selected input on save',async()=>{
-  const f=fixture({microphone:{deviceId:'usb'},microphones:[{deviceId:'usb',label:'USB <b>input</b>'},{deviceId:'builtin',label:'Built-in input'}]});await flush();
-  const select=f.get('microphone');assert.deepEqual(select.children.map(n=>n.value),['default','usb','builtin']);
-  assert.equal(select.children[0].textContent,'System default');assert.equal(select.children[1].textContent,'USB <b>input</b>');assert.equal(select.value,'usb');
-  select.value='builtin';f.get('settingsForm').listeners.submit({preventDefault(){}});await flush();
-  assert.deepEqual(f.patches[0].microphone,{deviceId:'builtin'});
+function fixture(settings: DesktopSettingsSnapshot = {}, extraGlobals: Record<string, unknown> = {}) {
+  const nodes = new Map<string, FakeElement>();
+  const get = (id: string): FakeElement => {
+    if (!nodes.has(id)) nodes.set(id, new FakeElement());
+    return nodes.get(id)!;
+  };
+  const patches: DesktopSettingsPatch[] = [];
+  const previews: unknown[] = [];
+  let listener: ((devices: VoiceDesktopMicrophoneDevice[]) => void) | undefined;
+  let saved: DesktopSettingsSnapshot = {
+    appearance: { translucency: 0.7 },
+    ptt: { modifier: 'either', holdDelayMs: 180, doubleTapMs: 300, maxHoldMs: 60000 },
+    muteShortcut: 'Control+Alt+M',
+    microphone: { deviceId: 'default' },
+    microphones: [],
+    ...settings,
+  };
+  const api = {
+    load: async () => saved,
+    save: async (patch: DesktopSettingsPatch) => {
+      patches.push(plain(patch));
+      saved = { ...saved, ...(patch as Partial<DesktopSettingsSnapshot>) };
+      return saved;
+    },
+    previewAppearance: (v: unknown) => { previews.push(v); },
+    onMicrophones: (fn: (devices: VoiceDesktopMicrophoneDevice[]) => void) => { listener = fn; },
+  };
+  const context = vm.createContext({
+    window: { consoleDesktopSettings: api },
+    document: { getElementById: get, createElement: () => new FakeElement(), documentElement: { style: { setProperty() {} } } },
+    ...extraGlobals,
+  });
+  vm.runInContext(
+    readFileSync(new URL('../dist/settings.js', import.meta.url), 'utf8'),
+    context,
+    { filename: fileURLToPath(new URL('../dist/settings.js', import.meta.url)) },
+  );
+  return {
+    get,
+    patches,
+    previews,
+    context,
+    update(devices: VoiceDesktopMicrophoneDevice[]) { listener?.(devices); },
+  };
+}
+
+test('Settings renders System default first, uses literal labels, and persists the selected input on save', async () => {
+  const f = fixture({ microphone: { deviceId: 'usb' }, microphones: [{ deviceId: 'usb', label: 'USB <b>input</b>' }, { deviceId: 'builtin', label: 'Built-in input' }] }); await flush();
+  const select = f.get('microphone'); assert.deepEqual(select.children.map(n => n.value), ['default', 'usb', 'builtin']);
+  assert.equal(select.children[0].textContent, 'System default'); assert.equal(select.children[1].textContent, 'USB <b>input</b>'); assert.equal(select.value, 'usb');
+  select.value = 'builtin'; f.get('settingsForm').listeners.submit({ preventDefault() {} }); await flush();
+  assert.deepEqual(f.patches[0].microphone, { deviceId: 'builtin' });
 });
-test('device list changes preserve the saved preference and unsaved settings while explaining a missing microphone',async()=>{
-  const f=fixture({microphone:{deviceId:'usb'},microphones:[{deviceId:'usb',label:'USB input'}]});await flush();
-  f.get('modifier').value='left';f.get('holdDelayMs').value='250';
-  f.update([{deviceId:'builtin',label:'Built-in input'}]);
-  assert.equal(f.get('microphone').value,'usb');assert.match(f.get('microphoneHint').textContent,/unavailable.*System default/);
-  assert.equal(f.get('modifier').value,'left');assert.equal(f.get('holdDelayMs').value,'250');
-  f.update([{deviceId:'usb',label:'USB input'}]);assert.doesNotMatch(f.get('microphoneHint').textContent,/unavailable/);
-  f.get('resetButton').listeners.click();await flush();assert.deepEqual(f.patches.at(-1).microphone,{deviceId:'default'});
+test('device list changes preserve the saved preference and unsaved settings while explaining a missing microphone', async () => {
+  const f = fixture({ microphone: { deviceId: 'usb' }, microphones: [{ deviceId: 'usb', label: 'USB input' }] }); await flush();
+  f.get('modifier').value = 'left'; f.get('holdDelayMs').value = '250';
+  f.update([{ deviceId: 'builtin', label: 'Built-in input' }]);
+  assert.equal(f.get('microphone').value, 'usb'); assert.match(f.get('microphoneHint').textContent, /unavailable.*System default/);
+  assert.equal(f.get('modifier').value, 'left'); assert.equal(f.get('holdDelayMs').value, '250');
+  f.update([{ deviceId: 'usb', label: 'USB input' }]); assert.doesNotMatch(f.get('microphoneHint').textContent, /unavailable/);
+  f.get('resetButton').listeners.click(); await flush(); assert.deepEqual(f.patches.at(-1)!.microphone, { deviceId: 'default' });
 });
-test('local device reports are bounded, copied, deduplicated, and contain no extra hardware metadata',()=>{
-  const input=[{deviceId:'default',label:'Default'},{deviceId:'usb',label:'USB\ninput',groupId:'private-group'},{deviceId:'usb',label:'duplicate'}];
-  const clean=sanitizeMicrophones(input);assert.deepEqual(clean,[{deviceId:'usb',label:'USBinput'}]);input[1].label='changed';assert.equal(clean[0].label,'USBinput');
-  for(const value of [null,{},Array.from({length:65},()=>({deviceId:'id',label:''})),[{deviceId:'',label:'bad'}],[{deviceId:'id',label:42}],[{deviceId:'id',label:'x'.repeat(201)}]]) assert.equal(sanitizeMicrophones(value),null);
+test('local device reports are bounded, copied, deduplicated, and contain no extra hardware metadata', () => {
+  const input = [{ deviceId: 'default', label: 'Default' }, { deviceId: 'usb', label: 'USB\ninput', groupId: 'private-group' }, { deviceId: 'usb', label: 'duplicate' }];
+  const clean = sanitizeMicrophones(input)!; assert.deepEqual(clean, [{ deviceId: 'usb', label: 'USBinput' }]); input[1].label = 'changed'; assert.equal(clean[0].label, 'USBinput');
+  for (const value of [null, {}, Array.from({ length: 65 }, () => ({ deviceId: 'id', label: '' })), [{ deviceId: '', label: 'bad' }], [{ deviceId: 'id', label: 42 }], [{ deviceId: 'id', label: 'x'.repeat(201) }]]) assert.equal(sanitizeMicrophones(value), null);
 });
 test('new device IPC retains the existing trusted-frame guards and Settings never requests media itself', async () => {
   const origin = 'https://voice.example';
@@ -53,23 +103,23 @@ test('new device IPC retains the existing trusted-frame guards and Settings neve
   const voiceContents = { id: 10, mainFrame: voiceFrame, getURL: () => `${origin}/`, isDestroyed: () => false };
   const settingsFrame = { origin: SETTINGS_ORIGIN, url: SETTINGS_URL };
   const settingsContents = { id: 20, mainFrame: settingsFrame, getURL: () => SETTINGS_URL, isDestroyed: () => false };
-  const handlers = new Map();
-  const ipcMain = Object.assign(new EventEmitter(), {
-    handle(channel, fn) { handlers.set(channel, fn); },
-    invoke(channel, event, ...args) { return handlers.get(channel)(event, ...args); },
+  const handlers = new Map<string, (event: GuardIpcEvent, ...args: unknown[]) => unknown>();
+  const ipcMain: EventEmitter & IpcMainLike & { invoke(channel: string, event: GuardIpcEvent, ...args: unknown[]): unknown } = Object.assign(new EventEmitter(), {
+    handle(channel: string, fn: (event: GuardIpcEvent, ...args: unknown[]) => unknown) { handlers.set(channel, fn); },
+    invoke(channel: string, event: GuardIpcEvent, ...args: unknown[]) { return handlers.get(channel)!(event, ...args); },
   });
 
   const calls = {
     capabilities: 0,
     appearance: 0,
     microphone: 0,
-    microphones: [],
-    states: [],
-    clientEvents: [],
-    commandResults: [],
+    microphones: [] as VoiceDesktopMicrophoneDevice[][],
+    states: [] as unknown[],
+    clientEvents: [] as unknown[],
+    commandResults: [] as unknown[],
     loaded: 0,
-    previews: [],
-    saved: [],
+    previews: [] as number[],
+    saved: [] as unknown[],
   };
   registerVoiceAndSettingsIpc({
     ipcMain,
@@ -78,24 +128,24 @@ test('new device IPC retains the existing trusted-frame guards and Settings neve
     getCapabilities: () => { calls.capabilities++; return { pushToTalk: true }; },
     getAppearance: () => { calls.appearance++; return { translucency: 0.7 }; },
     getMicrophone: () => { calls.microphone++; return { deviceId: 'usb' }; },
-    onMicrophones: devices => calls.microphones.push(devices),
-    onState: value => calls.states.push(value),
-    onClientEvent: value => calls.clientEvents.push(value),
-    onCommandResult: value => calls.commandResults.push(value),
+    onMicrophones: devices => { calls.microphones.push(devices); },
+    onState: value => { calls.states.push(value); },
+    onClientEvent: value => { calls.clientEvents.push(value); },
+    onCommandResult: value => { calls.commandResults.push(value); },
     loadSettings: () => { calls.loaded++; return { microphone: { deviceId: 'usb' } }; },
-    previewAppearance: translucency => calls.previews.push(translucency),
+    previewAppearance: translucency => { calls.previews.push(translucency); },
     saveSettings: patch => { calls.saved.push(patch); return patch; },
   });
 
-  const trustedVoiceEvent = { sender: voiceContents, senderFrame: voiceFrame };
-  const trustedSettingsEvent = { sender: settingsContents, senderFrame: settingsFrame };
-  const untrustedVoiceEvents = [
+  const trustedVoiceEvent: GuardIpcEvent = { sender: voiceContents, senderFrame: voiceFrame };
+  const trustedSettingsEvent: GuardIpcEvent = { sender: settingsContents, senderFrame: settingsFrame };
+  const untrustedVoiceEvents: GuardIpcEvent[] = [
     { sender: settingsContents, senderFrame: settingsFrame },
     { sender: { ...voiceContents }, senderFrame: voiceFrame },
     { sender: voiceContents, senderFrame: { origin } },
     { sender: voiceContents, senderFrame: null },
   ];
-  const untrustedSettingsEvents = [
+  const untrustedSettingsEvents: GuardIpcEvent[] = [
     { sender: voiceContents, senderFrame: voiceFrame },
     { sender: { ...settingsContents }, senderFrame: settingsFrame },
     { sender: settingsContents, senderFrame: { origin: SETTINGS_ORIGIN, url: SETTINGS_URL } },

@@ -6,7 +6,31 @@ import {
   isValidCanvasInstanceId,
   parseCanvasFrameUrl,
 } from './canvas-security.ts';
-import { CANVAS_NAVIGATION_TIMEOUT_MS, validateCanvasStatePayload } from './canvas-view.mjs';
+import { CANVAS_NAVIGATION_TIMEOUT_MS, validateCanvasStatePayload } from './canvas-view.ts';
+import type {
+  CanvasControllerSnapshot,
+  CanvasHostWebContents,
+  CanvasNavigatePayload,
+  CanvasRecord,
+  CanvasRegisteredHost,
+  CanvasSessionLike,
+  CanvasSnapshotItem,
+  CanvasTransferDirection,
+  CanvasTransferResult,
+  CanvasWebContentsViewLike,
+  CanvasWindowGeometryEntry,
+  CanvasWindowManager,
+  CanvasWindowManagerOptions,
+  DetachedInitialBounds,
+  DetachedPreferredGeometry,
+  DetachedWindowLike,
+  DetachedWindowOptions,
+  DisplayLike,
+  PreventableEvent,
+  RectBounds,
+  ScreenLike,
+  TimerHandle,
+} from './types.d.ts';
 
 export const DEFAULT_DETACHED_WIDTH = 640;
 export const DEFAULT_DETACHED_HEIGHT = 700;
@@ -17,19 +41,69 @@ export const DETACHED_CRASH_WINDOW_MS = 30_000;
 export const MAX_DETACHED_CRASH_RECOVERIES = 3;
 export const GEOMETRY_SAVE_DEBOUNCE_MS = 400;
 
-function isValidWorkArea(workArea) {
+interface ValidDisplay extends DisplayLike {
+  workArea: RectBounds;
+}
+
+interface DetachedShell<
+  TTimer,
+  TWindow extends DetachedWindowLike = DetachedWindowLike,
+  TView extends CanvasWebContentsViewLike = CanvasWebContentsViewLike,
+> {
+  canvasId: string;
+  window: TWindow;
+  view: TView | null;
+  webContents: CanvasHostWebContents | null;
+  unregisterHost: () => void;
+  windowListeners: Array<[string, (...args: unknown[]) => void]>;
+  closingProgrammatically: boolean;
+  committed: boolean;
+  transferGeneration: number | null;
+  destroyed: boolean;
+  applyingClamp: boolean;
+  preferredGeometry: DetachedPreferredGeometry | null;
+  restoreMaximized: boolean;
+  geometryDirty: boolean;
+  geometryTimer: TTimer | undefined;
+  crashTimestamps: number[];
+  fallbackCrashCount: number;
+  recoveryTimer: TTimer | undefined;
+  crashedFallback: boolean;
+  pendingNavigation: CanvasNavigatePayload | null;
+  navigationTimer: TTimer | undefined;
+}
+
+interface ActiveTransfer<TTimer> {
+  generation: number;
+  direction: CanvasTransferDirection;
+  timer: TTimer | undefined;
+  resolve: (result: CanvasTransferResult) => void;
+  promise: Promise<CanvasTransferResult>;
+}
+
+function unrefTimer(handle: unknown): void {
+  if (handle && typeof handle === 'object' && 'unref' in handle && typeof handle.unref === 'function') {
+    handle.unref();
+  }
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
+function isValidWorkArea(workArea: RectBounds | null | undefined): workArea is RectBounds {
   return !!workArea && Number.isFinite(workArea.x) && Number.isFinite(workArea.y)
     && Number.isFinite(workArea.width) && Number.isFinite(workArea.height)
     && workArea.width > 0 && workArea.height > 0;
 }
 
-export function clampDetachedBounds(bounds, workArea) {
+export function clampDetachedBounds(bounds: Partial<RectBounds> | null | undefined, workArea: RectBounds | null | undefined): RectBounds {
   if (!isValidWorkArea(workArea)) {
     return {
-      x: Number.isFinite(bounds?.x) ? Math.round(bounds.x) : 0,
-      y: Number.isFinite(bounds?.y) ? Math.round(bounds.y) : 0,
-      width: Number.isFinite(bounds?.width) ? Math.max(MIN_DETACHED_WIDTH, Math.round(bounds.width)) : DEFAULT_DETACHED_WIDTH,
-      height: Number.isFinite(bounds?.height) ? Math.max(MIN_DETACHED_HEIGHT, Math.round(bounds.height)) : DEFAULT_DETACHED_HEIGHT,
+      x: typeof bounds?.x === 'number' && Number.isFinite(bounds.x) ? Math.round(bounds.x) : 0,
+      y: typeof bounds?.y === 'number' && Number.isFinite(bounds.y) ? Math.round(bounds.y) : 0,
+      width: typeof bounds?.width === 'number' && Number.isFinite(bounds.width) ? Math.max(MIN_DETACHED_WIDTH, Math.round(bounds.width)) : DEFAULT_DETACHED_WIDTH,
+      height: typeof bounds?.height === 'number' && Number.isFinite(bounds.height) ? Math.max(MIN_DETACHED_HEIGHT, Math.round(bounds.height)) : DEFAULT_DETACHED_HEIGHT,
     };
   }
   const areaX = Math.floor(workArea.x);
@@ -38,14 +112,14 @@ export function clampDetachedBounds(bounds, workArea) {
   const areaH = Math.max(1, Math.floor(workArea.height));
   const minW = Math.min(MIN_DETACHED_WIDTH, areaW);
   const minH = Math.min(MIN_DETACHED_HEIGHT, areaH);
-  const reqW = Number.isFinite(bounds?.width) ? Math.round(bounds.width) : DEFAULT_DETACHED_WIDTH;
-  const reqH = Number.isFinite(bounds?.height) ? Math.round(bounds.height) : DEFAULT_DETACHED_HEIGHT;
+  const reqW = typeof bounds?.width === 'number' && Number.isFinite(bounds.width) ? Math.round(bounds.width) : DEFAULT_DETACHED_WIDTH;
+  const reqH = typeof bounds?.height === 'number' && Number.isFinite(bounds.height) ? Math.round(bounds.height) : DEFAULT_DETACHED_HEIGHT;
   const width = Math.min(areaW, Math.max(minW, reqW));
   const height = Math.min(areaH, Math.max(minH, reqH));
   const maxX = areaX + Math.max(0, areaW - width);
   const maxY = areaY + Math.max(0, areaH - height);
-  const reqX = Number.isFinite(bounds?.x) ? Math.round(bounds.x) : Math.round(areaX + (areaW - width) / 2);
-  const reqY = Number.isFinite(bounds?.y) ? Math.round(bounds.y) : Math.round(areaY + (areaH - height) / 2);
+  const reqX = typeof bounds?.x === 'number' && Number.isFinite(bounds.x) ? Math.round(bounds.x) : Math.round(areaX + (areaW - width) / 2);
+  const reqY = typeof bounds?.y === 'number' && Number.isFinite(bounds.y) ? Math.round(bounds.y) : Math.round(areaY + (areaH - height) / 2);
   return {
     x: Math.min(maxX, Math.max(areaX, reqX)),
     y: Math.min(maxY, Math.max(areaY, reqY)),
@@ -54,7 +128,7 @@ export function clampDetachedBounds(bounds, workArea) {
   };
 }
 
-function overlapArea(a, b) {
+function overlapArea(a: RectBounds, b: RectBounds): number {
   const x1 = Math.max(a.x, b.x);
   const y1 = Math.max(a.y, b.y);
   const x2 = Math.min(a.x + a.width, b.x + b.width);
@@ -62,7 +136,7 @@ function overlapArea(a, b) {
   return x2 > x1 && y2 > y1 ? (x2 - x1) * (y2 - y1) : 0;
 }
 
-function centerDistanceSq(a, b) {
+function centerDistanceSq(a: RectBounds, b: RectBounds): number {
   const ax = a.x + a.width / 2;
   const ay = a.y + a.height / 2;
   const bx = b.x + b.width / 2;
@@ -70,13 +144,25 @@ function centerDistanceSq(a, b) {
   return (ax - bx) ** 2 + (ay - by) ** 2;
 }
 
-export function resolveTargetDisplay({ screen = null, savedDisplayId = null, bounds = null, parentWindow = null } = {}) {
+type DisplayLookupScreen = Pick<ScreenLike, 'getAllDisplays' | 'getDisplayMatching' | 'getPrimaryDisplay'>;
+
+export function resolveTargetDisplay({
+  screen = null,
+  savedDisplayId = null,
+  bounds = null,
+  parentWindow = null,
+}: {
+  screen?: DisplayLookupScreen | null;
+  savedDisplayId?: number | null;
+  bounds?: RectBounds | null;
+  parentWindow?: DetachedWindowLike | null;
+} = {}): ValidDisplay | null {
   if (!screen) return null;
-  let allDisplays = null;
+  let allDisplays: ValidDisplay[] | null = null;
   try {
     const raw = screen.getAllDisplays?.();
     if (Array.isArray(raw)) {
-      allDisplays = raw.filter(display => isValidWorkArea(display?.workArea));
+      allDisplays = raw.filter((display): display is ValidDisplay => isValidWorkArea(display?.workArea));
     }
   } catch {}
   if (allDisplays && allDisplays.length > 0) {
@@ -86,7 +172,7 @@ export function resolveTargetDisplay({ screen = null, savedDisplayId = null, bou
     }
     if (bounds && Number.isFinite(bounds.x) && Number.isFinite(bounds.y)
         && Number.isFinite(bounds.width) && Number.isFinite(bounds.height)) {
-      let bestOverlap = null;
+      let bestOverlap: ValidDisplay | null = null;
       let bestArea = 0;
       for (const display of allDisplays) {
         const area = overlapArea(bounds, display.workArea);
@@ -105,16 +191,26 @@ export function resolveTargetDisplay({ screen = null, savedDisplayId = null, bou
   try {
     if (parentWindow && !parentWindow.isDestroyed?.() && typeof parentWindow.getBounds === 'function') {
       const match = screen.getDisplayMatching?.(parentWindow.getBounds());
-      if (isValidWorkArea(match?.workArea)) return match;
+      if (match && isValidWorkArea(match.workArea)) return { ...match, workArea: match.workArea };
     }
     const primary = screen.getPrimaryDisplay?.();
-    if (isValidWorkArea(primary?.workArea)) return primary;
+    if (primary && isValidWorkArea(primary.workArea)) return { ...primary, workArea: primary.workArea };
   } catch {}
   return allDisplays?.[0] ?? null;
 }
 
-export function computeDetachedInitialBounds({ parentWindow = null, screen = null, savedGeometry = null, offsetIndex = 0 } = {}) {
-  let parentBounds = null;
+export function computeDetachedInitialBounds({
+  parentWindow = null,
+  screen = null,
+  savedGeometry = null,
+  offsetIndex = 0,
+}: {
+  parentWindow?: DetachedWindowLike | null;
+  screen?: DisplayLookupScreen | null;
+  savedGeometry?: CanvasWindowGeometryEntry | DetachedPreferredGeometry | null;
+  offsetIndex?: number;
+} = {}): DetachedInitialBounds {
+  let parentBounds: RectBounds | null = null;
   try {
     if (parentWindow && !parentWindow.isDestroyed?.() && typeof parentWindow.getBounds === 'function') {
       parentBounds = parentWindow.getBounds();
@@ -131,9 +227,12 @@ export function computeDetachedInitialBounds({ parentWindow = null, screen = nul
     const clamped = targetDisplay?.workArea
       ? clampDetachedBounds(savedGeometry, targetDisplay.workArea)
       : { x: savedGeometry.x, y: savedGeometry.y, width: savedGeometry.width, height: savedGeometry.height };
+    const displayId = typeof targetDisplay?.id === 'number' && Number.isSafeInteger(targetDisplay.id)
+      ? targetDisplay.id
+      : (savedGeometry.displayId ?? null);
     return {
       ...clamped,
-      displayId: Number.isSafeInteger(targetDisplay?.id) ? targetDisplay.id : (savedGeometry.displayId ?? null),
+      displayId,
       maximized: savedGeometry.maximized === true,
       preferred: {
         x: savedGeometry.x,
@@ -161,20 +260,23 @@ export function computeDetachedInitialBounds({ parentWindow = null, screen = nul
     ? Math.round(parentBounds.y + 36 + step)
     : Math.round(workArea.y + (workArea.height - height) / 2 + step);
   const clamped = clampDetachedBounds({ x: preferredX, y: preferredY, width, height }, workArea);
+  const displayId = typeof targetDisplay?.id === 'number' && Number.isSafeInteger(targetDisplay.id)
+    ? targetDisplay.id
+    : null;
   return {
     ...clamped,
-    displayId: Number.isSafeInteger(targetDisplay?.id) ? targetDisplay.id : null,
+    displayId,
     maximized: false,
-    preferred: { ...clamped, displayId: Number.isSafeInteger(targetDisplay?.id) ? targetDisplay.id : null, maximized: false },
+    preferred: { ...clamped, displayId, maximized: false },
   };
 }
 
-function stripHtml(record) {
+function stripHtml(record: CanvasRecord): Omit<CanvasRecord, 'html'> {
   const { html: _html, ...rest } = record;
   return rest;
 }
 
-function getWindowDimensions(win) {
+function getWindowDimensions(win: DetachedWindowLike | null | undefined): { width: number; height: number } {
   const bounds = win?.getContentBounds?.() || win?.getBounds?.() || { width: DEFAULT_DETACHED_WIDTH, height: DEFAULT_DETACHED_HEIGHT };
   return {
     width: Number.isFinite(bounds.width) ? Math.max(0, Math.floor(bounds.width)) : DEFAULT_DETACHED_WIDTH,
@@ -182,13 +284,18 @@ function getWindowDimensions(win) {
   };
 }
 
-function sendHostUpdate(wc, payload) {
+function sendHostUpdate(wc: CanvasHostWebContents | null | undefined, payload: unknown): boolean {
   if (!wc || wc.isDestroyed?.() || wc.getURL?.() !== CANVAS_HOST_URL) return false;
   wc.send('canvas:update', payload);
   return true;
 }
 
-export function createCanvasWindowManager({
+export function createCanvasWindowManager<
+  TTimer = TimerHandle,
+  TWindow extends DetachedWindowLike = DetachedWindowLike,
+  TView extends CanvasWebContentsViewLike = CanvasWebContentsViewLike,
+  TSession extends CanvasSessionLike = CanvasSessionLike,
+>({
   manager,
   parentWindow = null,
   BaseWindowClass,
@@ -200,28 +307,28 @@ export function createCanvasWindowManager({
   crashWindowMs = DETACHED_CRASH_WINDOW_MS,
   maxCrashRecoveries = MAX_DETACHED_CRASH_RECOVERIES,
   geometrySaveDebounceMs = GEOMETRY_SAVE_DEBOUNCE_MS,
-  getSavedGeometry = /** @type {((id: string) => any) | null} */ (null),
-  onSaveGeometry = /** @type {((entry: any) => void) | null} */ (null),
-  onWindowsChange = /** @type {(() => void) | null} */ (null),
+  getSavedGeometry = null,
+  onSaveGeometry = null,
+  onWindowsChange = null,
   createWindow = null,
   onRevealAttached = null,
-  onLog = /** @type {(entry: string) => void} */ (_entry => {}),
-  onClientEvent = /** @type {(errorClass: string) => void} */ (_errorClass => {}),
+  onLog = _entry => {},
+  onClientEvent = _errorClass => {},
   now = Date.now,
-  setTimer = setTimeout,
-  clearTimer = clearTimeout,
-}) {
-  const shells = new Map();
-  const activeTransfers = new Map();
-  const subframeRecoveries = new Map();
+  setTimer = setTimeout as unknown as (fn: () => void, ms: number) => TTimer,
+  clearTimer = clearTimeout as unknown as (timer: TTimer | undefined) => void,
+}: CanvasWindowManagerOptions<TTimer, TWindow, TView, TSession>): CanvasWindowManager<TWindow, TView> {
+  const shells = new Map<string, DetachedShell<TTimer, TWindow, TView>>();
+  const activeTransfers = new Map<string, ActiveTransfer<TTimer>>();
+  const subframeRecoveries = new Map<string, number>();
   let destroyed = false;
 
-  function resolvePinned(id, fallback) {
+  function resolvePinned(id: string, fallback: boolean): boolean {
     const match = manager.visibleCanvases().find(item => item.id === id);
     return match ? match.pinned : fallback;
   }
 
-  function isShellEligible(shell) {
+  function isShellEligible(shell: DetachedShell<TTimer, TWindow, TView> | null | undefined): boolean {
     if (!shell || shell.destroyed || !shell.committed || shell.crashedFallback) return false;
     const win = shell.window;
     if (!win || win.isDestroyed?.() || win.isMinimized?.()) return false;
@@ -229,14 +336,14 @@ export function createCanvasWindowManager({
     return manager.isOwner(shell.webContents, shell.canvasId);
   }
 
-  function clearShellPendingNavigation(shell) {
+  function clearShellPendingNavigation(shell: DetachedShell<TTimer, TWindow, TView> | null | undefined): void {
     if (!shell) return;
     clearTimer(shell.navigationTimer);
     shell.navigationTimer = undefined;
     shell.pendingNavigation = null;
   }
 
-  function flushGeometrySave(shell) {
+  function flushGeometrySave(shell: DetachedShell<TTimer, TWindow, TView> | null | undefined): void {
     if (!shell || !shell.geometryDirty) return;
     clearTimer(shell.geometryTimer);
     shell.geometryTimer = undefined;
@@ -248,13 +355,13 @@ export function createCanvasWindowManager({
       onSaveGeometry({
         id: shell.canvasId,
         bounds: { x: Math.round(x), y: Math.round(y), width: Math.round(width), height: Math.round(height) },
-        displayId: Number.isSafeInteger(displayId) ? displayId : null,
+        displayId: typeof displayId === 'number' && Number.isSafeInteger(displayId) ? displayId : null,
         maximized: Boolean(maximized),
       });
     } catch {}
   }
 
-  function scheduleGeometrySave(shell) {
+  function scheduleGeometrySave(shell: DetachedShell<TTimer, TWindow, TView> | null | undefined): void {
     if (!shell || shell.destroyed || !shell.committed || typeof onSaveGeometry !== 'function') return;
     shell.geometryDirty = true;
     clearTimer(shell.geometryTimer);
@@ -262,17 +369,17 @@ export function createCanvasWindowManager({
       shell.geometryTimer = undefined;
       flushGeometrySave(shell);
     }, geometrySaveDebounceMs);
-    shell.geometryTimer?.unref?.();
+    unrefTimer(shell.geometryTimer);
   }
 
-  function shellSnapshotPayload(shell) {
+  function shellSnapshotPayload(shell: DetachedShell<TTimer, TWindow, TView>): CanvasControllerSnapshot {
     const record = manager.getRecord(shell.canvasId);
     const presentation = manager.getPresentation(shell.canvasId);
     const bounds = getWindowDimensions(shell.window);
     const preparing = !shell.committed && presentation?.transfer?.generation === shell.transferGeneration
       && manager.isTransferTarget(shell.webContents, shell.canvasId);
     const owned = shell.committed && manager.isOwner(shell.webContents, shell.canvasId);
-    const list = record && (owned || preparing) ? [{
+    const list: CanvasSnapshotItem[] = record && (owned || preparing) ? [{
       ...stripHtml(record),
       pinned: resolvePinned(shell.canvasId, record.pinned),
       moving: owned && Boolean(presentation?.transfer),
@@ -281,7 +388,7 @@ export function createCanvasWindowManager({
       pendingActionStatus: manager.getActionStatus?.(shell.canvasId) ?? null,
     }] : [];
     const nav = shell.pendingNavigation && record && shell.pendingNavigation.htmlRevision === record.htmlRevision
-      ? { navigation: { type: 'navigate', ...shell.pendingNavigation } } : {};
+      ? { navigation: { type: 'navigate' as const, ...shell.pendingNavigation } } : {};
     return {
       type: 'snapshot',
       hostRole: 'detached',
@@ -299,19 +406,19 @@ export function createCanvasWindowManager({
     };
   }
 
-  function publishShellSnapshot(shell) {
+  function publishShellSnapshot(shell: DetachedShell<TTimer, TWindow, TView> | null | undefined): boolean {
     if (!shell || shell.destroyed) return false;
     return sendHostUpdate(shell.webContents, shellSnapshotPayload(shell));
   }
 
-  function clearSubframeRecoveriesFor(id) {
+  function clearSubframeRecoveriesFor(id: string): void {
     const prefix = `${id}:`;
     for (const key of [...subframeRecoveries.keys()]) {
       if (key.startsWith(prefix)) subframeRecoveries.delete(key);
     }
   }
 
-  function detachShellView(shell) {
+  function detachShellView(shell: DetachedShell<TTimer, TWindow, TView> | null | undefined): void {
     if (!shell?.view) return;
     const oldView = shell.view;
     const oldWc = shell.webContents;
@@ -329,7 +436,7 @@ export function createCanvasWindowManager({
     } catch {}
   }
 
-  function destroyShell(shell) {
+  function destroyShell(shell: DetachedShell<TTimer, TWindow, TView> | null | undefined): void {
     if (!shell || shell.destroyed) return;
     flushGeometrySave(shell);
     clearTimer(shell.geometryTimer);
@@ -357,7 +464,7 @@ export function createCanvasWindowManager({
     }
   }
 
-  function clearActiveTransfer(id, generation = null) {
+  function clearActiveTransfer(id: string, generation: number | null = null): ActiveTransfer<TTimer> | null {
     const entry = activeTransfers.get(id);
     if (!entry) return null;
     if (generation !== null && entry.generation !== generation) return null;
@@ -366,13 +473,13 @@ export function createCanvasWindowManager({
     return entry;
   }
 
-  function cancelPrepareOnAttached(id, generation) {
+  function cancelPrepareOnAttached(id: string, generation: number): void {
     const attached = manager.getAttachedHost();
     if (!attached) return;
     sendHostUpdate(attached.contents, { type: 'cancel-prepare', id, transferGeneration: generation });
   }
 
-  function abortLocalTransfer(id, generation, status, reason) {
+  function abortLocalTransfer(id: string, generation: number | null, status: string, reason: string): boolean {
     const entry = clearActiveTransfer(id, generation);
     if (!entry) return false;
     if (entry.direction === 'detach') {
@@ -385,7 +492,7 @@ export function createCanvasWindowManager({
     return true;
   }
 
-  function rollbackTransfer(id, generation, reason) {
+  function rollbackTransfer(id: string, generation: number | null, reason: string): boolean {
     const entry = clearActiveTransfer(id, generation);
     if (!entry) return false;
     onLog(`canvas transfer rollback id=${id} direction=${entry.direction} reason=${reason}`);
@@ -400,7 +507,7 @@ export function createCanvasWindowManager({
     return true;
   }
 
-  function focusShell(shell) {
+  function focusShell(shell: DetachedShell<TTimer, TWindow, TView> | null | undefined): boolean {
     if (!shell || shell.destroyed || !shell.committed || shell.window.isDestroyed?.()) return false;
     if (shell.window.isMinimized?.()) shell.window.restore?.();
     shell.window.show?.();
@@ -410,14 +517,14 @@ export function createCanvasWindowManager({
     return true;
   }
 
-  function focus(id) {
+  function focus(id: string): boolean {
     if (destroyed || !isValidCanvasId(id)) return false;
     const presentation = manager.getPresentation(id);
     if (presentation?.placement !== 'detached') return false;
     return focusShell(shells.get(id));
   }
 
-  function requestDetachedSubframeRecovery(shell, reason) {
+  function requestDetachedSubframeRecovery(shell: DetachedShell<TTimer, TWindow, TView>, reason: string): boolean {
     const record = manager.getRecord(shell.canvasId);
     if (!record || !manager.isOwner(shell.webContents, shell.canvasId)) return false;
     const key = `${record.id}:${record.instanceId}:${record.htmlRevision}`;
@@ -429,7 +536,10 @@ export function createCanvasWindowManager({
     return sendHostUpdate(shell.webContents, { type: 'recover-frame', id: shell.canvasId });
   }
 
-  function mountDetachedView(shell, { crashed = false, isInitialPrepare = false } = {}) {
+  function mountDetachedView(
+    shell: DetachedShell<TTimer, TWindow, TView>,
+    { crashed = false, isInitialPrepare = false }: { crashed?: boolean; isInitialPrepare?: boolean } = {},
+  ): CanvasHostWebContents | null {
     if (shell.destroyed || destroyed || shell.window.isDestroyed?.()) return null;
     detachShellView(shell);
     const id = shell.canvasId;
@@ -459,11 +569,13 @@ export function createCanvasWindowManager({
         return shellSnapshotPayload(shell);
       },
       pin: (event, payload) => {
-        if (!isTrustedCanvasIpc(event, wc) || payload?.id !== id || !manager.isOwner(wc, id)) return;
+        const rec = asRecord(payload);
+        if (!isTrustedCanvasIpc(event, wc) || rec?.id !== id || !manager.isOwner(wc, id)) return;
         manager.togglePin(id);
       },
       close: (event, payload) => {
-        if (!isTrustedCanvasIpc(event, wc) || payload?.id !== id || !manager.isOwner(wc, id)) return;
+        const rec = asRecord(payload);
+        if (!isTrustedCanvasIpc(event, wc) || rec?.id !== id || !manager.isOwner(wc, id)) return;
         manager.dismiss(id);
       },
       collapse: () => {},
@@ -511,17 +623,18 @@ export function createCanvasWindowManager({
     wc.on('did-fail-load', (_event, code, _description, validatedURL, isMainFrame) => {
       if (shell.destroyed || destroyed || shell.webContents !== wc || code === -3) return;
       if (!shell.committed) {
-        rollbackTransfer(id, shell.transferGeneration, `load_failed_${code}`);
+        rollbackTransfer(id, shell.transferGeneration, `load_failed_${String(code)}`);
         return;
       }
       if (!isMainFrame) {
-        const parsed = parseCanvasFrameUrl(validatedURL);
-        if (parsed?.id === id) requestDetachedSubframeRecovery(shell, `did_fail_load_${code}`);
+        const parsed = parseCanvasFrameUrl(typeof validatedURL === 'string' ? validatedURL : '');
+        if (parsed?.id === id) requestDetachedSubframeRecovery(shell, `did_fail_load_${String(code)}`);
       }
     });
     wc.on('render-process-gone', (_event, details) => {
       if (shell.destroyed || destroyed || shell.webContents !== wc) return;
-      const reason = details?.reason || 'unknown';
+      const detailRecord = asRecord(details);
+      const reason = typeof detailRecord?.reason === 'string' && detailRecord.reason ? detailRecord.reason : 'unknown';
       onLog(`canvas detached renderer gone id=${id} reason=${reason}`);
       if (reason !== 'clean-exit') onClientEvent('canvas_renderer_gone');
       if (!shell.committed) {
@@ -544,7 +657,7 @@ export function createCanvasWindowManager({
           shell.recoveryTimer = undefined;
           if (!shell.destroyed && !destroyed) mountDetachedView(shell, { crashed: true });
         }, fallbackDelayMs);
-        shell.recoveryTimer?.unref?.();
+        unrefTimer(shell.recoveryTimer);
         return;
       }
       shell.crashTimestamps = shell.crashTimestamps.filter(t => ts - t <= crashWindowMs);
@@ -563,7 +676,7 @@ export function createCanvasWindowManager({
         shell.recoveryTimer = undefined;
         if (!shell.destroyed && !destroyed) mountDetachedView(shell, { crashed: false });
       }, delayMs);
-      shell.recoveryTimer?.unref?.();
+      unrefTimer(shell.recoveryTimer);
     });
 
     void Promise.resolve(wc.loadURL(CANVAS_HOST_URL)).catch(() => {
@@ -574,21 +687,24 @@ export function createCanvasWindowManager({
     return wc;
   }
 
-  function reconcileShellBounds(shell) {
+  function reconcileShellBounds(shell: DetachedShell<TTimer, TWindow, TView> | null | undefined): boolean {
     if (!shell || shell.destroyed || !shell.committed || shell.window.isDestroyed?.()) return false;
     const win = shell.window;
     if (win.isFullScreen?.() || win.isSimpleFullScreen?.()) return false;
     const current = win.getBounds?.();
     const preferred = shell.preferredGeometry || win.getNormalBounds?.() || current;
     if (!preferred) return false;
-    let allDisplays = null;
+    let allDisplays: ValidDisplay[] | null = null;
     try {
       const raw = screen?.getAllDisplays?.();
-      if (Array.isArray(raw)) allDisplays = raw.filter(display => isValidWorkArea(display?.workArea));
+      if (Array.isArray(raw)) {
+        allDisplays = raw.filter((display): display is ValidDisplay => isValidWorkArea(display?.workArea));
+      }
     } catch {}
+    const savedDisplayId = 'displayId' in preferred && typeof preferred.displayId === 'number' ? preferred.displayId : null;
     const targetDisplay = resolveTargetDisplay({
       screen,
-      savedDisplayId: preferred.displayId ?? null,
+      savedDisplayId,
       bounds: win.isMaximized?.() && current ? current : preferred,
       parentWindow,
     });
@@ -615,7 +731,7 @@ export function createCanvasWindowManager({
     return true;
   }
 
-  function reconcileDisplayBounds() {
+  function reconcileDisplayBounds(): number {
     if (destroyed) return 0;
     let moved = 0;
     for (const shell of shells.values()) {
@@ -624,14 +740,14 @@ export function createCanvasWindowManager({
     return moved;
   }
 
-  const onDisplayEvent = () => { reconcileDisplayBounds(); };
-  const displayEvents = ['display-removed', 'display-metrics-changed', 'display-added'];
+  const onDisplayEvent = (): void => { reconcileDisplayBounds(); };
+  const displayEvents = ['display-removed', 'display-metrics-changed', 'display-added'] as const;
   if (screen) {
     for (const name of displayEvents) screen.on?.(name, onDisplayEvent);
   }
   powerMonitor?.on?.('resume', onDisplayEvent);
 
-  function detach(id) {
+  function detach(id: string): Promise<CanvasTransferResult> {
     if (destroyed || !isValidCanvasId(id)) return Promise.resolve({ ok: false, status: 'rejected', reason: 'invalid_id' });
     const presentation = manager.getPresentation(id);
     const record = manager.getRecord(id);
@@ -654,23 +770,24 @@ export function createCanvasWindowManager({
     const transfer = manager.beginTransfer(id, { direction: 'detach' });
     if (!transfer) return Promise.resolve({ ok: false, status: 'rejected', reason: 'begin_failed' });
 
-    let resolveTransfer;
-    const promise = new Promise(resolve => { resolveTransfer = resolve; });
+    let resolveTransfer!: (result: CanvasTransferResult) => void;
+    const promise = new Promise<CanvasTransferResult>(resolve => { resolveTransfer = resolve; });
     const timer = setTimer(() => {
       rollbackTransfer(id, transfer.generation, 'timeout');
     }, transferTimeoutMs);
-    timer?.unref?.();
+    unrefTimer(timer);
     activeTransfers.set(id, { generation: transfer.generation, direction: 'detach', timer, resolve: resolveTransfer, promise });
 
-    let win = null;
-    let shell = null;
+    let win: TWindow | null = null;
+    let shell: DetachedShell<TTimer, TWindow, TView> | null = null;
     try {
       const savedGeometry = typeof getSavedGeometry === 'function' ? getSavedGeometry(id) : null;
-      const bounds = /** @type {any} */ (computeDetachedInitialBounds({ parentWindow, screen, savedGeometry, offsetIndex: shells.size }));
-      const windowOptions = {
+      const bounds = computeDetachedInitialBounds({ parentWindow, screen, savedGeometry, offsetIndex: shells.size });
+      const windowOptions: DetachedWindowOptions = {
         width: bounds.width,
         height: bounds.height,
-        ...(Number.isFinite(bounds.x) && Number.isFinite(bounds.y) ? { x: bounds.x, y: bounds.y } : {}),
+        ...(typeof bounds.x === 'number' && Number.isFinite(bounds.x) && typeof bounds.y === 'number' && Number.isFinite(bounds.y)
+          ? { x: bounds.x, y: bounds.y } : {}),
         minWidth: MIN_DETACHED_WIDTH,
         minHeight: MIN_DETACHED_HEIGHT,
         title: record.title,
@@ -678,17 +795,17 @@ export function createCanvasWindowManager({
         backgroundColor: '#0f151e',
         titleBarStyle: 'hiddenInset',
       };
-      win = createWindow ? createWindow(windowOptions) : new BaseWindowClass(windowOptions);
+      win = createWindow ? createWindow(windowOptions) : new BaseWindowClass!(windowOptions);
 
-      const preferred = bounds.preferred || {
-        x: Number.isFinite(bounds.x) ? bounds.x : 0,
-        y: Number.isFinite(bounds.y) ? bounds.y : 0,
+      const preferred: DetachedPreferredGeometry = bounds.preferred || {
+        x: typeof bounds.x === 'number' && Number.isFinite(bounds.x) ? bounds.x : 0,
+        y: typeof bounds.y === 'number' && Number.isFinite(bounds.y) ? bounds.y : 0,
         width: bounds.width,
         height: bounds.height,
         displayId: bounds.displayId ?? null,
         maximized: false,
       };
-      shell = {
+      const createdShell: DetachedShell<TTimer, TWindow, TView> = {
         canvasId: id,
         window: win,
         view: null,
@@ -711,22 +828,24 @@ export function createCanvasWindowManager({
         pendingNavigation: null,
         navigationTimer: undefined,
       };
+      shell = createdShell;
+      const createdWin = win;
 
-      const recordUserGeometry = (maximized) => {
-        if (shell.applyingClamp || !shell.committed || shell.destroyed || destroyed) return;
-        if (win.isMinimized?.() || win.isFullScreen?.() || win.isSimpleFullScreen?.()) return;
-        if (maximized === undefined && win.isMaximized?.()) return;
-        const normal = win.getNormalBounds?.() || win.getBounds?.();
+      const recordUserGeometry = (maximized?: boolean): void => {
+        if (createdShell.applyingClamp || !createdShell.committed || createdShell.destroyed || destroyed) return;
+        if (createdWin.isMinimized?.() || createdWin.isFullScreen?.() || createdWin.isSimpleFullScreen?.()) return;
+        if (maximized === undefined && createdWin.isMaximized?.()) return;
+        const normal = createdWin.getNormalBounds?.() || createdWin.getBounds?.();
         if (!normal || ![normal.x, normal.y, normal.width, normal.height].every(Number.isFinite)) return;
-        const displayId = resolveTargetDisplay({ screen, bounds: normal })?.id ?? shell.preferredGeometry?.displayId ?? null;
+        const displayId = resolveTargetDisplay({ screen, bounds: normal })?.id ?? createdShell.preferredGeometry?.displayId ?? null;
         if (maximized === true) {
-          shell.preferredGeometry = {
-            ...(shell.preferredGeometry || { x: normal.x, y: normal.y, width: normal.width, height: normal.height }),
+          createdShell.preferredGeometry = {
+            ...(createdShell.preferredGeometry || { x: normal.x, y: normal.y, width: normal.width, height: normal.height }),
             displayId,
             maximized: true,
           };
         } else {
-          shell.preferredGeometry = {
+          createdShell.preferredGeometry = {
             x: Math.round(normal.x),
             y: Math.round(normal.y),
             width: Math.round(normal.width),
@@ -735,19 +854,19 @@ export function createCanvasWindowManager({
             maximized: false,
           };
         }
-        scheduleGeometrySave(shell);
+        scheduleGeometrySave(createdShell);
       };
 
-      const listenWin = (eventName, fn) => {
-        shell.windowListeners.push([eventName, fn]);
-        win.on?.(eventName, fn);
+      const listenWin = (eventName: string, fn: (...args: unknown[]) => void): void => {
+        createdShell.windowListeners.push([eventName, fn]);
+        createdWin.on?.(eventName, fn);
       };
 
       listenWin('resize', () => {
-        if (shell.destroyed || win.isDestroyed?.()) return;
-        const size = getWindowDimensions(win);
-        shell.view?.setBounds?.({ x: 0, y: 0, width: size.width, height: size.height });
-        sendHostUpdate(shell.webContents, {
+        if (createdShell.destroyed || createdWin.isDestroyed?.()) return;
+        const size = getWindowDimensions(createdWin);
+        createdShell.view?.setBounds?.({ x: 0, y: 0, width: size.width, height: size.height });
+        sendHostUpdate(createdShell.webContents, {
           type: 'layout',
           panelWidth: size.width,
           preferredWidth: size.width,
@@ -760,65 +879,65 @@ export function createCanvasWindowManager({
       listenWin('move', () => { recordUserGeometry(); });
       listenWin('maximize', () => { recordUserGeometry(true); });
       listenWin('unmaximize', () => { recordUserGeometry(false); });
-      listenWin('leave-full-screen', () => { reconcileShellBounds(shell); });
+      listenWin('leave-full-screen', () => { reconcileShellBounds(createdShell); });
       listenWin('focus', () => {
-        if (shell.destroyed || !shell.committed || destroyed) return;
-        manager.reportDetachedState(id, { eligible: isShellEligible(shell), focused: true });
+        if (createdShell.destroyed || !createdShell.committed || destroyed) return;
+        manager.reportDetachedState(id, { eligible: isShellEligible(createdShell), focused: true });
         onWindowsChange?.();
       });
       listenWin('blur', () => {
-        if (!shell.destroyed && shell.committed && !destroyed) onWindowsChange?.();
+        if (!createdShell.destroyed && createdShell.committed && !destroyed) onWindowsChange?.();
       });
       listenWin('minimize', () => {
-        if (shell.destroyed || !shell.committed || destroyed) return;
+        if (createdShell.destroyed || !createdShell.committed || destroyed) return;
         manager.reportDetachedState(id, { eligible: false });
         onWindowsChange?.();
       });
       listenWin('hide', () => {
-        if (shell.destroyed || !shell.committed || destroyed) return;
+        if (createdShell.destroyed || !createdShell.committed || destroyed) return;
         manager.reportDetachedState(id, { eligible: false });
         onWindowsChange?.();
       });
       listenWin('restore', () => {
-        if (shell.destroyed || !shell.committed || destroyed) return;
-        manager.reportDetachedState(id, { eligible: isShellEligible(shell) });
+        if (createdShell.destroyed || !createdShell.committed || destroyed) return;
+        manager.reportDetachedState(id, { eligible: isShellEligible(createdShell) });
         onWindowsChange?.();
       });
       listenWin('show', () => {
-        if (shell.destroyed || !shell.committed || destroyed) return;
-        manager.reportDetachedState(id, { eligible: isShellEligible(shell) });
+        if (createdShell.destroyed || !createdShell.committed || destroyed) return;
+        manager.reportDetachedState(id, { eligible: isShellEligible(createdShell) });
         onWindowsChange?.();
       });
       listenWin('close', event => {
-        if (shell.closingProgrammatically || destroyed) return;
-        if (!shell.committed) {
-          rollbackTransfer(id, shell.transferGeneration, 'window_closed');
+        if (createdShell.closingProgrammatically || destroyed) return;
+        if (!createdShell.committed) {
+          rollbackTransfer(id, createdShell.transferGeneration, 'window_closed');
           return;
         }
-        event?.preventDefault?.();
+        (event as PreventableEvent | undefined)?.preventDefault?.();
         const attached = manager.getAttachedHost();
         if (!attached || attached.contents.getURL?.() !== CANVAS_HOST_URL) {
           manager.attachDirect(id, { revealMain: false });
-          destroyShell(shell);
+          destroyShell(createdShell);
           return;
         }
         void reattach(id, { revealMain: false });
       });
       listenWin('closed', () => {
-        if (shell.destroyed) return;
-        flushGeometrySave(shell);
-        clearTimer(shell.geometryTimer);
-        shell.geometryTimer = undefined;
-        clearTimer(shell.recoveryTimer);
-        shell.recoveryTimer = undefined;
-        clearShellPendingNavigation(shell);
+        if (createdShell.destroyed) return;
+        flushGeometrySave(createdShell);
+        clearTimer(createdShell.geometryTimer);
+        createdShell.geometryTimer = undefined;
+        clearTimer(createdShell.recoveryTimer);
+        createdShell.recoveryTimer = undefined;
+        clearShellPendingNavigation(createdShell);
         clearSubframeRecoveriesFor(id);
-        const wasCommitted = shell.committed;
-        const pendingGen = shell.transferGeneration;
-        const wasProgrammatic = shell.closingProgrammatically;
-        shell.destroyed = true;
-        if (shells.get(id) === shell) shells.delete(id);
-        detachShellView(shell);
+        const wasCommitted = createdShell.committed;
+        const pendingGen = createdShell.transferGeneration;
+        const wasProgrammatic = createdShell.closingProgrammatically;
+        createdShell.destroyed = true;
+        if (shells.get(id) === createdShell) shells.delete(id);
+        detachShellView(createdShell);
         if (destroyed || wasProgrammatic) return;
         if (!wasCommitted && pendingGen) {
           rollbackTransfer(id, pendingGen, 'window_destroyed');
@@ -828,11 +947,11 @@ export function createCanvasWindowManager({
         onWindowsChange?.();
       });
 
-      shells.set(id, shell);
-      const wc = mountDetachedView(shell, { crashed: false, isInitialPrepare: true });
+      shells.set(id, createdShell);
+      const wc = mountDetachedView(createdShell, { crashed: false, isInitialPrepare: true });
       const hostGeneration = manager.getHostGeneration(wc);
       if (!wc || !manager.setTransferTarget(id, transfer.generation, { targetHostId: wc.id, targetGeneration: hostGeneration })) {
-        destroyShell(shell);
+        destroyShell(createdShell);
         rollbackTransfer(id, transfer.generation, 'stale_transfer');
         return promise;
       }
@@ -846,7 +965,7 @@ export function createCanvasWindowManager({
     return promise;
   }
 
-  function reattach(id, { revealMain = true } = {}) {
+  function reattach(id: string, { revealMain = true }: { revealMain?: boolean } = {}): Promise<CanvasTransferResult> {
     if (destroyed || !isValidCanvasId(id)) return Promise.resolve({ ok: false, status: 'rejected', reason: 'invalid_id' });
     const presentation = manager.getPresentation(id);
     const record = manager.getRecord(id);
@@ -879,12 +998,12 @@ export function createCanvasWindowManager({
     });
     if (!transfer) return Promise.resolve({ ok: false, status: 'rejected', reason: 'begin_failed' });
 
-    let resolveTransfer;
-    const promise = new Promise(resolve => { resolveTransfer = resolve; });
+    let resolveTransfer!: (result: CanvasTransferResult) => void;
+    const promise = new Promise<CanvasTransferResult>(resolve => { resolveTransfer = resolve; });
     const timer = setTimer(() => {
       rollbackTransfer(id, transfer.generation, 'timeout');
     }, transferTimeoutMs);
-    timer?.unref?.();
+    unrefTimer(timer);
     activeTransfers.set(id, { generation: transfer.generation, direction: 'reattach', timer, resolve: resolveTransfer, promise });
 
     const preparedRecord = {
@@ -905,33 +1024,34 @@ export function createCanvasWindowManager({
     return promise;
   }
 
-  function handleTransferReady(host, payload) {
-    if (destroyed || !payload || typeof payload !== 'object' || Array.isArray(payload)) return;
-    for (const key of Object.keys(payload)) {
+  function handleTransferReady(host: CanvasRegisteredHost, payload: unknown): void {
+    const rec = asRecord(payload);
+    if (destroyed || !rec) return;
+    for (const key of Object.keys(rec)) {
       if (key !== 'id' && key !== 'instanceId' && key !== 'htmlRevision' && key !== 'transferGeneration') return;
     }
-    if (!isValidCanvasId(payload.id)) return;
-    if (payload.instanceId !== null && !isValidCanvasInstanceId(payload.instanceId)) return;
-    if (!Number.isSafeInteger(payload.htmlRevision) || payload.htmlRevision < 1) return;
-    if (!Number.isSafeInteger(payload.transferGeneration) || payload.transferGeneration < 1) return;
+    if (!isValidCanvasId(rec.id)) return;
+    if (rec.instanceId !== null && !isValidCanvasInstanceId(rec.instanceId)) return;
+    if (typeof rec.htmlRevision !== 'number' || !Number.isSafeInteger(rec.htmlRevision) || rec.htmlRevision < 1) return;
+    if (typeof rec.transferGeneration !== 'number' || !Number.isSafeInteger(rec.transferGeneration) || rec.transferGeneration < 1) return;
 
-    const presentation = manager.getPresentation(payload.id);
-    const record = manager.getRecord(payload.id);
+    const presentation = manager.getPresentation(rec.id);
+    const record = manager.getRecord(rec.id);
     const transfer = presentation?.transfer;
     if (!record || !transfer || transfer.phase !== 'preparing') return;
-    if (transfer.generation !== payload.transferGeneration) return;
+    if (transfer.generation !== rec.transferGeneration) return;
     if (transfer.targetHostId !== host.contents.id || transfer.targetGeneration !== host.generation) return;
-    if (record.instanceId !== payload.instanceId || record.htmlRevision !== payload.htmlRevision) return;
+    if (record.instanceId !== rec.instanceId || record.htmlRevision !== rec.htmlRevision) return;
 
-    const entry = clearActiveTransfer(payload.id, transfer.generation);
-    const committed = manager.commitTransfer(payload.id, transfer.generation);
+    const entry = clearActiveTransfer(rec.id, transfer.generation);
+    const committed = manager.commitTransfer(rec.id, transfer.generation);
     if (!committed?.ok) {
       if (entry) {
         if (entry.direction === 'detach') {
-          const shell = shells.get(payload.id);
+          const shell = shells.get(rec.id);
           if (shell && !shell.committed) destroyShell(shell);
         } else {
-          cancelPrepareOnAttached(payload.id, entry.generation);
+          cancelPrepareOnAttached(rec.id, entry.generation);
         }
         entry.resolve({ ok: false, status: 'rolled_back', reason: committed?.reason || 'commit_failed' });
       }
@@ -939,11 +1059,11 @@ export function createCanvasWindowManager({
     }
 
     if (committed.direction === 'detach') {
-      const shell = shells.get(payload.id);
+      const shell = shells.get(rec.id);
       if (shell && !shell.destroyed) {
         shell.committed = true;
         shell.transferGeneration = null;
-        shell.window.setTitle?.(committed.record.title);
+        if (committed.record) shell.window.setTitle?.(committed.record.title);
         publishShellSnapshot(shell);
         if (shell.restoreMaximized) {
           shell.applyingClamp = true;
@@ -953,13 +1073,13 @@ export function createCanvasWindowManager({
       }
       entry?.resolve({ ok: true, status: 'detached' });
     } else {
-      const shell = shells.get(payload.id);
+      const shell = shells.get(rec.id);
       if (shell) destroyShell(shell);
       entry?.resolve({ ok: true, status: 'reattached' });
     }
   }
 
-  function applyDetachedNavigate(payload) {
+  function applyDetachedNavigate(payload: CanvasNavigatePayload): boolean {
     if (destroyed || !isValidCanvasId(payload?.id)) return false;
     const shell = shells.get(payload.id);
     if (!shell || shell.destroyed || !shell.committed || shell.crashedFallback) return false;
@@ -967,7 +1087,7 @@ export function createCanvasWindowManager({
     clearShellPendingNavigation(shell);
     shell.pendingNavigation = { id: payload.id, htmlRevision: payload.htmlRevision, page: payload.page, navSeq: payload.navSeq };
     shell.navigationTimer = setTimer(() => { clearShellPendingNavigation(shell); }, CANVAS_NAVIGATION_TIMEOUT_MS);
-    shell.navigationTimer?.unref?.();
+    unrefTimer(shell.navigationTimer);
     sendHostUpdate(shell.webContents, { type: 'navigate', ...shell.pendingNavigation });
     return true;
   }
@@ -976,33 +1096,37 @@ export function createCanvasWindowManager({
 
   manager.setPlacementHandlers({
     detach(host, payload) {
-      if (host.role !== 'attached' || !isValidCanvasId(payload?.id)) return;
-      void detach(payload.id);
+      const rec = asRecord(payload);
+      if (host.role !== 'attached' || !isValidCanvasId(rec?.id)) return;
+      void detach(rec.id);
     },
     reattach(host, payload) {
-      if (!isValidCanvasId(payload?.id)) return;
-      if (host.role === 'detached' && host.canvasId !== payload.id) return;
+      const rec = asRecord(payload);
+      if (!isValidCanvasId(rec?.id)) return;
+      if (host.role === 'detached' && host.canvasId !== rec.id) return;
       if (host.role === 'attached') {
-        const presentation = manager.getPresentation(payload.id);
+        const presentation = manager.getPresentation(rec.id);
         if (!presentation || (presentation.placement !== 'detached' && presentation.transfer?.direction !== 'detach')) return;
       }
-      void reattach(payload.id, { revealMain: true });
+      void reattach(rec.id, { revealMain: true });
     },
     focus(host, payload) {
-      if (host.role !== 'attached' || !isValidCanvasId(payload?.id)) return;
-      focus(payload.id);
+      const rec = asRecord(payload);
+      if (host.role !== 'attached' || !isValidCanvasId(rec?.id)) return;
+      focus(rec.id);
     },
     retry(host, payload) {
-      if (host.role !== 'detached' || !isValidCanvasId(payload?.id) || host.canvasId !== payload.id) return;
-      const shell = shells.get(payload.id);
+      const rec = asRecord(payload);
+      if (host.role !== 'detached' || !isValidCanvasId(rec?.id) || host.canvasId !== rec.id) return;
+      const shell = shells.get(rec.id);
       if (!shell || shell.destroyed || !shell.committed || !shell.crashedFallback) return;
-      if (!manager.isOwner(host.contents, payload.id)) return;
+      if (!manager.isOwner(host.contents, rec.id)) return;
       shell.crashTimestamps = [];
       shell.fallbackCrashCount = 0;
       shell.crashedFallback = false;
       manager.setHostFrameBlocked(host.contents, false);
       publishShellSnapshot(shell);
-      manager.reportDetachedState(payload.id, { eligible: isShellEligible(shell) });
+      manager.reportDetachedState(rec.id, { eligible: isShellEligible(shell) });
     },
     'transfer-ready': handleTransferReady,
     prepareFailed(host, id, reason) {
@@ -1137,7 +1261,7 @@ export function createCanvasWindowManager({
           focused: Boolean(shell.window.isFocused?.()),
         }));
     },
-    getShell(id) {
+    getShell(id: string) {
       const shell = shells.get(id);
       return shell && !shell.destroyed
         ? {

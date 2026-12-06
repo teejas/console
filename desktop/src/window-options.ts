@@ -1,12 +1,24 @@
 import { installGuards, installSettingsWindowGuards, SETTINGS_URL } from './security.ts';
+import type {
+  BootstrapVoiceWindowOptions,
+  CreateSettingsWindowOptions,
+  GuardSession,
+  MainWindowOptions,
+  RectBounds,
+  SettingsWindowLike,
+  SettingsWindowOptions,
+  VoiceViewLike,
+  VoiceViewOptions,
+  VoiceWindowLike,
+} from './types.d.ts';
 
 const WINDOW_STYLE = Object.freeze({
-  transparent: true,
-  backgroundColor: '#00000000',
-  titleBarStyle: 'hiddenInset',
+  transparent: true as const,
+  backgroundColor: '#00000000' as const,
+  titleBarStyle: 'hiddenInset' as const,
 });
 
-export function createMainWindowOptions(savedBounds = null) {
+export function createMainWindowOptions(savedBounds: RectBounds | null = null): MainWindowOptions {
   return {
     width: savedBounds?.width ?? 1100,
     height: savedBounds?.height ?? 800,
@@ -16,7 +28,7 @@ export function createMainWindowOptions(savedBounds = null) {
   };
 }
 
-export function createVoiceViewOptions({ session, preload }) {
+export function createVoiceViewOptions<TSession>({ session, preload }: { session: TSession; preload: string }): VoiceViewOptions<TSession> {
   return {
     webPreferences: {
       session,
@@ -32,7 +44,7 @@ export function createVoiceViewOptions({ session, preload }) {
   };
 }
 
-export function createSettingsWindowOptions({ session, preload }) {
+export function createSettingsWindowOptions<TSession>({ session, preload }: { session: TSession; preload: string }): SettingsWindowOptions<TSession> {
   return {
     width: 540,
     height: 660,
@@ -53,14 +65,14 @@ export function createSettingsWindowOptions({ session, preload }) {
   };
 }
 
-export function createSettingsWindow({
+export function createSettingsWindow<TSession, TWindow extends SettingsWindowLike = SettingsWindowLike>({
   BrowserWindowClass,
   settingsSession,
   preload,
   settingsUrl = SETTINGS_URL,
   installWindowGuards = installSettingsWindowGuards,
   onClosed = () => {},
-}) {
+}: CreateSettingsWindowOptions<TSession, TWindow>): TWindow {
   const settingsWindow = new BrowserWindowClass(createSettingsWindowOptions({ session: settingsSession, preload }));
   installWindowGuards(settingsWindow.webContents);
   settingsWindow.on('closed', onClosed);
@@ -68,7 +80,11 @@ export function createSettingsWindow({
   return settingsWindow;
 }
 
-export async function bootstrapVoiceWindow({
+export async function bootstrapVoiceWindow<
+  TSession extends GuardSession = GuardSession,
+  TWindow extends VoiceWindowLike = VoiceWindowLike,
+  TView extends VoiceViewLike = VoiceViewLike,
+>({
   BaseWindowClass,
   WebContentsViewClass,
   savedBounds = null,
@@ -80,7 +96,7 @@ export async function bootstrapVoiceWindow({
   onDidFinishLoad = () => {},
   afterGuards = async _ctx => {},
   loadInitialPage,
-}) {
+}: BootstrapVoiceWindowOptions<TSession, TWindow, TView>): Promise<{ window: TWindow; voiceView: TView }> {
   const window = new BaseWindowClass(createMainWindowOptions(savedBounds));
   const voiceView = new WebContentsViewClass(createVoiceViewOptions({ session: voiceSession, preload }));
   voiceView.setBackgroundColor('#00000000');

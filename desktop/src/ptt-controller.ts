@@ -1,16 +1,37 @@
 import { initialPttState, micState, transitionPtt } from './ptt.ts';
+import type {
+  PttController,
+  PttControllerOptions,
+  PttEvent,
+  PttHelperEventType,
+  PttState,
+  TimerHandle,
+} from './types.d.ts';
 
-export function createPttController({ settings, isConnected, applyMicState, onDisconnectedHold,
-  now = () => performance.now(), setTimer = setTimeout, clearTimer = clearTimeout }) {
-  let state = initialPttState();
-  let timer;
-  let disconnectedTimer;
-  const clearDisconnectedTimer = () => {
+type ControllerStepEvent =
+  | { type: PttHelperEventType }
+  | { type: 'tick' }
+  | { type: 'reset' }
+  | { type: 'toggle-latch'; muted?: boolean };
+
+export function createPttController({
+  settings,
+  isConnected,
+  applyMicState,
+  onDisconnectedHold,
+  now = () => performance.now(),
+  setTimer = setTimeout,
+  clearTimer = clearTimeout,
+}: PttControllerOptions): PttController {
+  let state: PttState = initialPttState();
+  let timer: TimerHandle;
+  let disconnectedTimer: TimerHandle;
+  const clearDisconnectedTimer = (): void => {
     if (disconnectedTimer === undefined) return;
     clearTimer(disconnectedTimer);
     disconnectedTimer = undefined;
   };
-  const step = event => {
+  const step = (event: ControllerStepEvent): void => {
     if (event.type === 'reset') clearDisconnectedTimer();
     if (!isConnected() && event.type !== 'reset') {
       if (!onDisconnectedHold) return;
@@ -27,21 +48,22 @@ export function createPttController({ settings, isConnected, applyMicState, onDi
       return;
     }
     clearDisconnectedTimer();
-    const next = transitionPtt(state, { ...event, now: now() }, settings);
+    const pttEvent: PttEvent = { ...event, now: now() };
+    const next = transitionPtt(state, pttEvent, settings);
     const changed = next !== state;
     if (!changed && event.type !== 'tick') return;
     state = next;
     clearTimer(timer);
     timer = undefined;
-    if (state.held && !state.blocked) {
+    if (state.held && !state.blocked && state.downAt !== null) {
       const deadline = state.downAt + (state.active ? settings.maxHoldMs : Math.min(settings.holdDelayMs, settings.maxHoldMs));
       timer = setTimer(() => step({ type: 'tick' }), Math.max(1, Math.ceil(deadline - now())));
     }
     if (changed) applyMicState(micState(state));
   };
   return Object.freeze({
-    handle: type => step({ type }),
-    toggle: muted => step({ type: 'toggle-latch', muted }),
+    handle: (type: PttHelperEventType) => step({ type }),
+    toggle: (muted?: boolean) => step({ type: 'toggle-latch', muted }),
     reset: () => step({ type: 'reset' }),
     snapshot: () => ({ ...state }),
   });
