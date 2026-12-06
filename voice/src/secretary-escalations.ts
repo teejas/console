@@ -153,11 +153,11 @@ export function escalationTimingDetails(stateDir: string, id: string, now = Date
   } catch { return {}; }
 }
 
-export function escalationHandbackTiming(stateDir: string, id: string, now = Date.now(), ttlMs = SENT_TTL_MS, observedHandbackAtMs: number | undefined = undefined) {
+export function escalationHandbackTiming(stateDir: string, id: string, now = Date.now(), ttlMs = SENT_TTL_MS, observedHandbackAtMs: number | undefined = undefined, createdAtMs = NaN) {
   const details = escalationTimingDetails(stateDir, id, now, ttlMs, observedHandbackAtMs);
   if (!Number.isFinite(details.handbackAtMs)) return {};
   return {
-    orch_handback_ms: details.handbackAtMs,
+    ...(Number.isFinite(createdAtMs) ? { orch_handback_ms: Math.max(0, details.handbackAtMs! - createdAtMs) } : {}),
     orch_work_ms: details.orch_work_ms,
     secretary_return_ms: details.secretary_return_ms,
   };

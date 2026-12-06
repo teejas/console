@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { ALERT_ROUTING_POLICY } from './alert-policy.ts';
 import type { Alert } from './monitoring-coverage.ts';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -382,4 +383,13 @@ test('OpenObserve dashboards and alerts use only allowlisted flattened columns, 
   }
   const planned = JSON.parse(readFileSync(path.join(dir, 'definitions', 'alerts.planned.json'), 'utf8'));
   assert.ok(Array.isArray(planned) && planned.length >= 2);
+});
+
+test('every alert has exactly one explicit routing policy and only urgent classes are spoken', () => {
+  const alerts: Alert[] = JSON.parse(readFileSync(path.join(dir, 'definitions', 'alerts.json'), 'utf8'));
+  assert.deepEqual(ALERT_ROUTING_POLICY.map(policy => policy.name).sort(), alerts.map(alert => alert.name).sort());
+  for (const policy of ALERT_ROUTING_POLICY) {
+    assert.equal(policy.route, policy.class === 'routine' ? 'orch' : 'spoken');
+    assert.ok(policy.reason.trim());
+  }
 });

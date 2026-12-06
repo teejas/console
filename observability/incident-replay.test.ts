@@ -638,7 +638,7 @@ test('Incident #5: AirPods / CoreAudio client errors correlate with zero_input_a
   assertPrivacyAndCardinality(receiver);
 });
 
-test('Incident #6: escalation e2e waterfall shares one trace_id and triggers voice_escalation_latency_high', async t => {
+test('Incident #6: escalation waterfall shares one trace_id without alerting on healthy orch work', async t => {
   const receiver = await startOtlpReceiver(t);
   const dir = mkdtempSync(path.join(os.tmpdir(), 'console-replay-inc6-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -778,8 +778,7 @@ test('Incident #6: escalation e2e waterfall shares one trace_id and triggers voi
   assert.equal(completed.escalation_e2e_ms, 132_000);
 
   const latencyHits = runAlertSql('voice_escalation_latency_high', receiver.logs);
-  assert.equal(latencyHits.length, 1);
-  assert.equal(latencyHits[0].voice_request_id, req.requestId);
+  assert.equal(latencyHits.length, 0);
   assertPrivacyAndCardinality(receiver);
 });
 
@@ -799,4 +798,15 @@ test('daily voice spend counts cumulative snapshots once and applies final usage
   assert.ok(Math.abs(Number(result[1].billed_minutes) - 20 / 60) < 1e-10);
   assert.ok(Math.abs(Number(result[1].estimated_usd) - 20 / 60 * 0.05) < 1e-10);
   assert.ok(Math.abs(Number(result[1].idle_share_pct) - 50) < 1e-10);
+});
+
+test('escalation latency excludes orch work while retaining missing-work, return and dispatch thresholds', () => {
+  const row = { service_name: 'console-voice', event_name: 'escalation.completed', voice_request_id: 'v-latency',
+    escalation_e2e_ms: 200_000, secretary_return_ms: 0, escalation_dispatch_ms: 0 };
+  for (const [orch_work_ms, expected] of [[150_000, 0], [10_000, 1], [null, 1], [80_000, 0]] as const) {
+    assert.equal(runAlertSql('voice_escalation_latency_high', [{ ...row, orch_work_ms }]).length, expected);
+  }
+  for (const patch of [{ secretary_return_ms: 15_001 }, { escalation_dispatch_ms: 20_001 }]) {
+    assert.equal(runAlertSql('voice_escalation_latency_high', [{ ...row, orch_work_ms: 150_000, ...patch }]).length, 1);
+  }
 });

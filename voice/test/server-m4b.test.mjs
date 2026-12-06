@@ -630,7 +630,6 @@ test('an unconfirmed end with no upstream usage records measured wall time as an
   assert.equal(usage[0].close_reason, 'server_shutdown'); assert.ok(Number.isFinite(usage[0].estUsd));
 });
 
-
 test('blocked voice notices occur once on entry, once per new delegation, and once on clear without instruction appends', async t => {
   let state = { state: 'blocked', kind: 'question', text: 'private dialog text' };
   let blockedPolls = 0, workingPolls = 0;
@@ -1424,7 +1423,6 @@ test('SIGTERM exits within ~2.5 s when the OTLP sink hangs', async t => {
   assert.ok(elapsed >= 120 && elapsed < 1500, `expected bounded SIGTERM exit near ${telemetryCloseTimeoutMs} ms on hung sink, got ${Math.round(elapsed)} ms`);
 });
 
-
 test('phase2 terminal authority ignores foreign hooks and re-resolves a restarted secretary', async t => {
   let time = Date.now();
   let address = 'term-secretary';
@@ -1503,7 +1501,6 @@ test('phase2 state lazily registers a socket after startup classification races'
       sessionId: 'lazy-session', terminalId: 'fake-orch', interactivePid: process.pid, hookEvent: 'PostToolUse', socketPath: sock }) });
   assert.equal(response.status, 200); assert.equal(JSON.parse(readFileSync(path.join(f.stateDir, 'secretary-socket.json'), 'utf8')).sessionId, 'lazy-session');
 });
-
 
 test('phase27 one batched Stop answers the active turn and records only sent escalation updates', async t => {
   let time = Date.now();
@@ -1613,7 +1610,6 @@ test('managed worker blocks are wired to spoken commentary without changing targ
   assert.equal(f.requests.length, 0); assert.ok(!JSON.stringify([client.received, f.logs]).includes('private'));
 });
 
-
 test('successful orch handback reaches safe OTLP timing on the first accepted update only', async t => {
   const sink = await mockTelemetry(t);
   let time = 10000;
@@ -1632,18 +1628,17 @@ test('successful orch handback reaches safe OTLP timing on the first accepted up
   assert.equal((await f.hook({ id: request.requestId, message: 'Another synthetic result.', update: true })).status, 200);
   const records = f.logs.filter(row => row.event === 'escalation.handback');
   assert.equal(records.length, 1);
-  assert.equal(records[0].orch_handback_ms, 16000);
+  assert.equal(records[0].orch_handback_ms, 6000);
   assert.equal(records[0].orch_work_ms, 6000);
   assert.equal(records[0].secretary_return_ms, 2500);
   await sink.flush();
   const log = sink.logs.find(row => row.attributes?.some(a => a.key === 'event.name' && a.value?.stringValue === 'escalation.handback'));
   assert.ok(log);
   const attrs = Object.fromEntries(log.attributes.map(a => [a.key, a.value.stringValue ?? Number(a.value.intValue ?? a.value.doubleValue)]));
-  assert.equal(attrs.orch_work_ms, 6000); assert.equal(attrs.secretary_return_ms, 2500);
+  assert.equal(attrs.orch_handback_ms, 6000); assert.equal(attrs.orch_work_ms, 6000); assert.equal(attrs.secretary_return_ms, 2500);
   assert.ok(!JSON.stringify(log).includes('Synthetic'));
   assert.equal(f.logs.find(row => row.event === 'reply_draining').input_mode, 'ptt');
 });
-
 
 test('upstream expiration keeps its safe close reason for desktop status polling', async t => {
   const f = await fixture(t); await f.create();
@@ -1708,7 +1703,7 @@ test('direct escalation result authenticates and validates before accepting only
   const row = readInbox(f.stateDir).get(request.requestId);
   assert.equal(row.updates.length, 1); assert.equal(row.updates[0].replyText, value.message);
   const timing = f.logs.find(entry => entry.event === 'escalation.handback');
-  assert.equal(timing.orch_handback_ms, 10_100); assert.equal(timing.orch_work_ms, 100); assert.equal(timing.secretary_return_ms, 0);
+  assert.equal(timing.orch_handback_ms, 100); assert.equal(timing.orch_work_ms, 100); assert.equal(timing.secretary_return_ms, 0);
   assert.ok(!JSON.stringify(f.logs).includes(value.message));
   assert.equal(f.requests.length, 1);
 });
@@ -1773,7 +1768,6 @@ test('direct results reject sent records belonging to another configured target'
     body: JSON.stringify({ id: 'v-other-target', message: 'Synthetic outcome.' }) });
   assert.equal(response.status, 409);
 });
-
 
 test('blocked orch alerts remain independent of the secretary delivery target', async t => {
   const reads = [];
@@ -2552,4 +2546,30 @@ test('client server owns alert polling, routes notices directly, reads the live 
 test('responses-mode server does not create an alert poller', async t => {
   const f = await fixture(t, { env: { VOICE_MODE: 'responses' }, alertPollerFactory: () => assert.fail('responses mode started alert polling') });
   assert.equal((await fetch(`${f.url}/api/health`)).status, 200);
+});
+
+test('alert orch delivery uses the configured terminal and hc safety failures remain retryable', async t => {
+  let pollerOptions, state = 'working', sendFails = false;
+  const commands = [];
+  const f = await fixture(t, { env: { VOICE_ORCH_TERMINAL: 'secretary', VOICE_BLOCKED_TERMINAL: 'controller', VOICE_HC_BIN: 'fake-hc' },
+    hcExecFileImpl: (bin, args, _options, callback) => {
+      commands.push({ bin, args });
+      if (args[0] === 'get') callback(null, JSON.stringify({ state: 'live', status: { app: 'claude-code', state } }), '');
+      else if (sendFails) callback(new Error('hc failure'), '', '');
+      else callback(null, JSON.stringify({ turn: 1 }), '');
+    },
+    alertPollerFactory: options => { pollerOptions = options; return { start() {}, async close() {} }; },
+  });
+  const notice = { key: 'alert-test', text: 'Console alert voice_telemetry_export_gap fired. Check local OpenObserve Alert History.' };
+  const options = { signal: new AbortController().signal };
+  for (const blocked of ['working', 'blocked']) {
+    state = blocked; assert.equal((await pollerOptions.routeOrch(notice, options)).status, 503);
+  }
+  assert.equal(commands.filter(command => command.args[0] === 'send').length, 0);
+  state = 'idle'; sendFails = true;
+  assert.equal((await pollerOptions.routeOrch(notice, options)).status, 503);
+  sendFails = false; assert.equal((await pollerOptions.routeOrch(notice, options)).status, 200);
+  assert.ok(commands.every(command => command.bin === 'fake-hc' && command.args[1] === 'controller'));
+  assert.deepEqual(commands.at(-1).args, ['send', 'controller', '--if', 'idle', '--json', notice.text]);
+  assert.equal(f.fetchCalls.length, 0);
 });

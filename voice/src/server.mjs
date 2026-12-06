@@ -211,9 +211,18 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
         && wasEscalationSent(stateDir, id, now(), config.escalationUpdateTtlMs));
     } });
   const clientEventRateLimiter = createClientEventRateLimiter({ now });
+  const alertOrchestrator = clientMode ? new OrchestratorTransport({
+    hcBin: config.hcBin, terminal: config.blockedTerminal || 'orch',
+    redactValues: [apiKey, token, resolvedCanvasToken, stateDir],
+    ...(hcExecFileImpl ? { execFileImpl: hcExecFileImpl } : {}),
+  }) : null;
   const alertPoller = clientMode ? alertPollerFactory({ stateDir, now,
     enabled: () => !stopping && getSettings().alertNoticesEnabled,
-    routeNotice: notice => notices.route(notice), log: entry => log({ ts: new Date().toISOString(), ...entry }) }) : null;
+    routeNotice: notice => notices.route(notice),
+    routeOrch: async (notice, { signal }) => {
+      const result = await alertOrchestrator.send({ requestId: notice.key, text: notice.text, signal, retry: false });
+      return { status: result.status === 'sent' ? 200 : 503 };
+    }, log: entry => log({ ts: new Date().toISOString(), ...entry }) }) : null;
   const separateTypedTarget = config.orchestratorTerminal !== 'orch';
   const turnStateByTerminal = new Map();
   const idleSettleTimers = new Map();
@@ -484,7 +493,8 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     const timingDetails = isFirstUpdate
       ? escalationTimingDetails(stateDir, id, update.queuedAtMs, config.escalationUpdateTtlMs, direct ? receivedAtMs : undefined) : {};
     const timing = Number.isFinite(timingDetails.handbackAtMs) ? {
-      orch_handback_ms: timingDetails.handbackAtMs,
+      ...(Number.isFinite(entry.createdAtMs)
+        ? { orch_handback_ms: Math.max(0, timingDetails.handbackAtMs - entry.createdAtMs) } : {}),
       orch_work_ms: timingDetails.orch_work_ms,
       secretary_return_ms: timingDetails.secretary_return_ms,
     } : {};
@@ -944,6 +954,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     shutdownPromise ??= (async () => {
       stopping = true;
       await alertPoller?.close();
+      alertOrchestrator?.close();
       clearInterval(expiryTimer);
       clearInterval(heartbeatTimer); heartbeatTimer = null;
       whois?.clearCache();

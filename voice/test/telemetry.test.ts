@@ -512,7 +512,7 @@ test('idle provider timers and keep-alive sockets do not keep a child Node proce
 
 test('wait and handback attributes accept only known enums and finite nonnegative numbers', () => {
   const valid = { floor_blocked_reason: 'user_transcript', input_mode: 'ptt', outbox_depth: 2,
-    ms_since_draining: 40, orch_handback_ms: 123456, orch_work_ms: 5000, secretary_return_ms: 2500 };
+    ms_since_draining: 40, orch_handback_ms: 6500, orch_work_ms: 5000, secretary_return_ms: 2500 };
   assert.deepEqual(safeAttributes(valid), valid);
   for (const value of ['PRIVATE_OUTCOME', true, {}, -1, Infinity, NaN]) {
     for (const key of Object.keys(valid)) assert.deepEqual(safeAttributes({ [key]: value }), {});

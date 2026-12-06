@@ -8,7 +8,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { AlertPoller, loadAlertAuthorization } from '../src/alert-poller.ts';
 
-const name = 'voice_escalation_latency_high';
+const name = 'voice_routing_target_wrong';
 const now = 1_800_000_000_000;
 const firing = (timestamp: number, patch: Record<string, unknown> = {}) => ({ timestamp, alert_name: name, org: 'default', status: 'firing', is_silenced: false, ...patch });
 
@@ -17,16 +17,18 @@ function fixture(t: TestContext, options: Partial<AlertPollerOptions> = {}) {
   const credentialsFile = path.join(stateDir, 'openobserve.env');
   writeFileSync(credentialsFile, 'ZO_ROOT_USER_EMAIL=fixture@example.invalid\nZO_ROOT_USER_PASSWORD=obviously-fake-local-password\n', { mode: 0o600 });
   let hits: ReturnType<typeof firing>[] = [], status = 200, deliveryStatus = 200, enabled = true;
-  const calls: { url: URL; init: RequestInit }[] = [], notices: Notice[] = [], logs: Record<string, unknown>[] = [];
+  const calls: { url: URL; init: RequestInit }[] = [], notices: Notice[] = [], spoken: Notice[] = [], orch: Notice[] = [], logs: Record<string, unknown>[] = [];
   const defaults: AlertPollerOptions = { stateDir, credentialsFile, now: () => now, enabled: () => enabled,
-    log: entry => logs.push(entry), routeNotice: notice => { notices.push(notice); return { status: deliveryStatus }; },
+    log: entry => logs.push(entry),
+    routeNotice: notice => { notices.push(notice); spoken.push(notice); return { status: deliveryStatus }; },
+    routeOrch: async notice => { notices.push(notice); orch.push(notice); return { status: deliveryStatus }; },
     fetchImpl: async (url, init) => {
       calls.push({ url, init });
       return new Response(JSON.stringify({ total: hits.length, hits }), { status });
     } };
   const poller = new AlertPoller({ ...defaults, ...options });
   t.after(async () => { await poller.close(); rmSync(stateDir, { recursive: true, force: true }); });
-  return { poller, defaults, stateDir, credentialsFile, calls, notices, logs,
+  return { poller, defaults, stateDir, credentialsFile, calls, notices, spoken, orch, logs,
     setHits: (value: typeof hits) => { hits = value; }, setStatus: (value: number) => { status = value; },
     setDelivery: (value: number) => { deliveryStatus = value; }, setEnabled: (value: boolean) => { enabled = value; } };
 }
@@ -50,19 +52,21 @@ test('polls only host loopback with private Basic auth and persists dedupe acros
   const restarted = new AlertPoller(f.defaults);
   try { await restarted.poll(); assert.equal(f.notices.length, 1); } finally { await restarted.close(); }
   assert.match(f.notices[0].key, /^alert-[a-f0-9]{64}$/);
-  assert.match(f.notices[0].text, /voice_escalation_latency_high/);
+  assert.match(f.notices[0].text, /voice_routing_target_wrong/);
+  assert.equal(f.spoken.length, 1); assert.equal(f.orch.length, 0);
   assert.doesNotMatch(JSON.stringify([f.logs, JSON.parse(readFileSync(stateFile) as unknown as string)]), /password|Authorization|fixture@example/);
 });
 
-test('filters held, foreign, silenced and non-firing events and never includes source error/row text', async t => {
+test('filters foreign, silenced and non-firing events and never includes source error/row text', async t => {
   const f = fixture(t), ts = now * 1000 - 1000;
   f.setHits([
     firing(ts, { status: 'normal' }), firing(ts, { status: 'error' }), firing(ts, { status: 'suppressed' }),
     firing(ts, { is_silenced: true }), firing(ts, { org: '_meta' }),
     firing(ts, { alert_name: 'voice_duplicate_spoken_reply' }), firing(ts, { alert_name: 'unknown secret text' }),
+    firing(ts, { alert_name: 'unknown_alert\n' }), firing(ts, { alert_name: 'x'.repeat(129) }),
     firing(ts, { error: 'PRIVATE PAYLOAD', success_response: 'PRIVATE RESPONSE' }),
   ]);
-  await f.poller.poll(); assert.equal(f.notices.length, 1);
+  await f.poller.poll(); assert.equal(f.spoken.length, 1); assert.equal(f.orch.length, 1);
   assert.doesNotMatch(JSON.stringify([f.notices, f.logs]), /PRIVATE|secret text/);
 });
 
@@ -71,7 +75,7 @@ test('caps catch-up to five admissions per poll and preserves different alerts a
   f.setHits(Array.from({ length: 7 }, (_, i) => firing(ts + i)));
   await f.poller.poll(); assert.equal(f.notices.length, 5);
   await f.poller.poll(); assert.equal(f.notices.length, 7);
-  f.setHits([firing(ts + 6), firing(ts + 6, { alert_name: 'voice_routing_target_wrong' })]);
+  f.setHits([firing(ts + 6), firing(ts + 6, { alert_name: 'voice_escalation_latency_high' })]);
   await f.poller.poll(); assert.equal(f.notices.length, 8);
   assert.notEqual(f.notices[6].key, f.notices[7].key);
 });
@@ -86,7 +90,7 @@ test('no-session and rate-limit failures remain eligible until admitted', async 
 
 test('full history pages advance through irrelevant rows and retain the next firing for the next tick', async t => {
   const rows = Array.from({ length: 1001 }, (_, i) => firing(now * 1000 - (1001 - i) * 60_000_000,
-    i === 1000 ? {} : { alert_name: 'unreviewed_alert' }));
+    i === 1000 ? {} : { org: 'foreign' }));
   const starts: number[] = [];
   const f = fixture(t, { fetchImpl: async url => {
     const start = Number(new URL(url).searchParams.get('start_time'));
@@ -162,4 +166,52 @@ test('one minute interval is unreferenced, overlapping ticks coalesce, shutdown 
   await f.poller.close(); await first;
   assert.equal(cleared, true); assert.equal(f.notices.length, 0);
   await f.poller.poll(); assert.equal(existsSync(path.join(f.stateDir, 'alert-poller.json')), false);
+});
+
+test('routine alerts go only to orch with fixed wording and a routing log', async t => {
+  const f = fixture(t), alert_name = 'voice_escalation_latency_high';
+  f.setHits([firing(now * 1000 - 1000, { alert_name, row: 'PRIVATE_QUERY_ROW' })]);
+  await f.poller.poll();
+  assert.equal(f.spoken.length, 0); assert.equal(f.orch.length, 1);
+  assert.equal(f.orch[0].text, `Console alert ${alert_name} fired. Check local OpenObserve Alert History.`);
+  assert.deepEqual(f.logs, [{ event: 'alert.routed', name: alert_name, route: 'orch', status: 200 }]);
+  assert.doesNotMatch(JSON.stringify([f.orch, f.logs]), /PRIVATE_QUERY_ROW/);
+});
+
+test('orch failures retain the firing and cursor, retry next tick and stop before later rows', async t => {
+  const f = fixture(t), timestamp = now * 1000 - 1000;
+  f.setHits([firing(timestamp, { alert_name: 'voice_escalation_latency_high' }), firing(timestamp + 1)]);
+  for (const status of [409, 503]) {
+    f.setDelivery(status); await f.poller.poll();
+    const state = JSON.parse(readFileSync(path.join(f.stateDir, 'alert-poller.json'), 'utf8'));
+    assert.equal(state.delivered.length, 0); assert.ok(state.cursorUs < timestamp);
+    assert.equal(f.spoken.length, 0);
+    assert.equal(f.logs.at(-1).status, status);
+  }
+  f.setDelivery(200); await f.poller.poll(); await f.poller.poll();
+  assert.equal(f.orch.length, 3); assert.equal(f.spoken.length, 1);
+  assert.equal(new Set(f.orch.map(notice => notice.key)).size, 1);
+});
+
+test('unknown safe names default to orch and dedupe survives restart', async t => {
+  const f = fixture(t);
+  f.setHits([firing(now * 1000 - 1000, { alert_name: 'new_unclassified_alert' })]);
+  await f.poller.poll();
+  const restarted = new AlertPoller(f.defaults);
+  try { await restarted.poll(); } finally { await restarted.close(); }
+  assert.equal(f.orch.length, 1); assert.equal(f.spoken.length, 0);
+  assert.equal(f.logs[0].route, 'orch');
+});
+
+test('shutdown cancels an in-flight orch delivery and leaves the firing undelivered', async t => {
+  let entered: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const f = fixture(t, { routeOrch: async (_notice, { signal }) => {
+    entered();
+    return new Promise(resolve => signal.addEventListener('abort', () => resolve({ status: 503 }), { once: true }));
+  } });
+  f.setHits([firing(now * 1000 - 1000, { alert_name: 'voice_telemetry_export_gap' })]);
+  const pending = f.poller.poll(); await started;
+  await f.poller.close(); await pending;
+  assert.equal(f.poller.state!.delivered.length, 0);
 });

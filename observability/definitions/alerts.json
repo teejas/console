@@ -382,7 +382,7 @@
     "query_condition": {
       "type": "sql",
       "conditions": null,
-      "sql": "SELECT voice_request_id, escalation_dispatch_ms, orch_work_ms, secretary_return_ms, escalation_e2e_ms FROM console WHERE service_name = 'console-voice' AND event_name = 'escalation.completed' AND (escalation_e2e_ms > 120000 OR secretary_return_ms > 15000 OR escalation_dispatch_ms > 20000)",
+      "sql": "SELECT voice_request_id, escalation_dispatch_ms, orch_work_ms, secretary_return_ms, escalation_e2e_ms FROM console WHERE service_name = 'console-voice' AND event_name = 'escalation.completed' AND ((escalation_e2e_ms - coalesce(orch_work_ms, 0)) > 120000 OR secretary_return_ms > 15000 OR escalation_dispatch_ms > 20000)",
       "promql": null,
       "promql_condition": null,
       "aggregation": null,
@@ -403,7 +403,7 @@
     "destinations": [],
     "context_attributes": {},
     "row_template": "",
-    "description": "Voice escalation exceeded latency budget (e2e > 120 s, secretary return > 15 s, or dispatch > 20 s).",
+    "description": "Voice escalation exceeded latency budget (e2e minus orch work > 120 s, secretary return > 15 s, or dispatch > 20 s).",
     "enabled": true,
     "tz_offset": 0
   }

@@ -24,7 +24,8 @@ all existing hooks. This template does not install or modify live settings.
 
 The hook records the first successful `[voice-escalation-result:<id>]` send to
 secretary for an already sent escalation. It stores only its timestamp. The first
-accepted secretary update logs `orch_handback_ms` (epoch milliseconds),
+accepted secretary update logs `orch_handback_ms` (milliseconds from voice request creation to orch handback,
+omitted when request creation time is unknown),
 `orch_work_ms` (successful escalation send to successful handback send), and
 `secretary_return_ms` (handback send to update queue). No hook or a racing update
 means no measured handback fields; no estimated zero is emitted. Sender success

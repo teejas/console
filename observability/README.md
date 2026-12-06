@@ -477,7 +477,7 @@ SQL or deploying against a fresh stream schema.
 | `voice_announcer_poll_unavailable` | 5 minutes / at least three failed status polls |
 | `voice_announcer_notice_dropped` | 15 minutes / blocked notice dropped |
 | `voice_telemetry_export_gap` | 24 hours / heartbeat gap over five minutes without clean stop |
-| `voice_escalation_latency_high` | 15 minutes / escalation exceeds its latency budget |
+| `voice_escalation_latency_high` | 15 minutes / e2e minus orch work >120 s, secretary return >15 s, or dispatch >20 s |
 
 | Held alert | Why it stays disabled |
 | --- | --- |
@@ -489,9 +489,15 @@ SQL or deploying against a fresh stream schema.
 All twelve rules use `destinations: []`. No destination or template needs to be
 created. OpenObserve evaluates the alerts and records firings in its own history;
 the client-mode voice server polls
-`GET http://127.0.0.1:5080/api/v2/default/alerts/history` once per minute and calls
-its existing `VoiceNotices.route` directly. This avoids the Docker/Colima outbound
-loopback boundary. Nothing sends a webhook or makes an HTTP request back to the
+`GET http://127.0.0.1:5080/api/v2/default/alerts/history` once per minute and routes
+each firing using `ALERT_ROUTING_POLICY` in `alert-policy.ts`. Only explicit
+`spoken` entries call the existing `VoiceNotices.route`: a currently broken
+voice-to-orch path, security, or spend. Today only `voice_routing_target_wrong`
+is spoken; the disabled spend alert is classified for later enablement. All
+routine alerts and unknown safe names go to `VOICE_BLOCKED_TERMINAL` (default
+`orch`) through the existing `OrchestratorTransport`, with poller-owned retries
+and an `alert.routed` log containing name, route, and status. This avoids the
+Docker/Colima outbound loopback boundary. Nothing sends a webhook or makes an HTTP request back to the
 voice server. History recording is independent of usage reporting in the pinned
 [v1.2.0 source](https://github.com/openobserve/openobserve/blob/v1.2.0/src/usage_reporting/src/lib.rs).
 
@@ -512,18 +518,21 @@ There is no separate service or launchd job.
 The private `VOICE_STATE_DIR/alert-poller.json` stores an atomic mode-0600 cursor
 and dedupe entries keyed by alert name plus trigger timestamp. Each tick reads
 at most 1,000 history rows / 1 MiB, with a three-second timeout, and admits at most
-five notices, retaining the rest for later ticks. Catch-up covers at most the last
-24 hours; a five-minute overlap catches delayed history ingestion. Records arriving
+five deliveries across both routes, retaining the rest for later ticks. Catch-up
+covers at most the last 24 hours; a five-minute overlap catches delayed history ingestion. Records arriving
 later than that overlap, older downtime, and sustained history volume exceeding
 the page/catch-up limits are outside the delivery guarantee. Dedupe state is bounded
-to 1,000 entries and pruned behind the overlap. Only the eight reviewed names in the
+to 1,000 entries and pruned behind the overlap. Only bounded alert identifiers
+(lowercase letters, digits and underscores) in the
 `default` organization with `status: firing` and `is_silenced: false` are admitted.
+Unknown names always go to orch. This does not enable any disabled definition.
 
 No active call (`409`) or a full notice rate limit (`429`) leaves the firing
-eligible for a later tick. Other notice admission failures also retain it. Normal,
-error, suppressed, held, and foreign events do not generate notices. Only fixed
-wording and a reviewed alert name are spoken; query rows, response/error content,
-and secrets are excluded. Successful queue admission is the receipt: the existing
+eligible for a later tick. Other notice admission failures and non-success orch
+deliveries (busy, blocked, or hc failure) retain it and stop the cursor before the firing for retry next tick.
+Normal, error, suppressed, silenced, malformed-name, and foreign events do not
+generate deliveries. Both routes use the same fixed wording and alert name only;
+query rows, response/error content, and secrets are excluded. Successful queue admission is the receipt: the existing
 floor gate can still drop an accepted notice, and a crash between admission and
 cursor persistence can replay it. Corrupt/unsafe state or credentials fail closed
 with a fixed local `alert.poll_failed` log and never silently reset the cursor.

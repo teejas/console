@@ -14,6 +14,7 @@ type PollerTimer = { unref?: () => void };
 export interface AlertPollerOptions {
   stateDir: string;
   routeNotice: (notice: Notice) => { status: number };
+  routeOrch: (notice: Notice, options: { signal: AbortSignal }) => Promise<{ status: number }>;
   enabled?: () => boolean;
   credentialsFile?: string;
   fetchImpl?: (url: URL, init: RequestInit) => Promise<Response>;
@@ -27,11 +28,12 @@ import { createHash } from 'node:crypto';
 import { lstatSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { ENABLED_ALERT_NAMES } from '../../observability/alert-policy.ts';
+import { ALERT_ROUTING_POLICY } from '../../observability/alert-policy.ts';
 import { loadPrivateFile } from './config.ts';
 import { ensureStateDirectory, writePrivateJson } from './private-state.ts';
 
-const allowedNames = new Set(ENABLED_ALERT_NAMES);
+const routes = new Map<string, 'spoken' | 'orch'>(ALERT_ROUTING_POLICY.map(policy => [policy.name, policy.route]));
+const validName = (value: unknown) => typeof value === 'string' && /^[a-z][a-z0-9_]{0,127}(?![\s\S])/.test(value);
 const lookbackUs = 24 * 60 * 60 * 1_000_000;
 const overlapUs = 5 * 60 * 1_000_000;
 const maxRows = 1000;
@@ -89,6 +91,7 @@ export class AlertPoller {
   declare stateDir: string;
   declare stateFile: string;
   declare routeNotice: AlertPollerOptions['routeNotice'];
+  declare routeOrch: AlertPollerOptions['routeOrch'];
   declare enabled: () => boolean;
   declare credentialsFile: string;
   declare fetch: NonNullable<AlertPollerOptions['fetchImpl']>;
@@ -101,12 +104,13 @@ export class AlertPoller {
   declare running: Promise<void> | null;
   declare timer: PollerTimer | null;
   declare state: AlertState | null;
-  constructor({ stateDir, routeNotice, enabled = () => true, credentialsFile = defaultCredentialsFile,
+  constructor({ stateDir, routeNotice, routeOrch, enabled = () => true, credentialsFile = defaultCredentialsFile,
     fetchImpl = fetch, now = Date.now, setIntervalImpl = setInterval, clearIntervalImpl = clearInterval as NonNullable<AlertPollerOptions['clearIntervalImpl']>,
     log = (_entry) => {} }: AlertPollerOptions) {
     this.stateDir = stateDir;
     this.stateFile = path.join(stateDir, 'alert-poller.json');
     this.routeNotice = routeNotice;
+    this.routeOrch = routeOrch;
     this.enabled = enabled;
     this.credentialsFile = credentialsFile;
     this.fetch = fetchImpl;
@@ -141,7 +145,7 @@ export class AlertPoller {
     const state = JSON.parse(loadPrivateFile(this.stateFile, { exactMode: 0o600, requireOwner: true }));
     if (state.version !== 1 || !validTime(state.cursorUs) || state.cursorUs > nowUs
         || !Array.isArray(state.delivered) || state.delivered.length > maxRows
-        || state.delivered.some((item: DeliveredAlert) => !allowedNames.has(item?.name) || !validTime(item?.timestamp)
+        || state.delivered.some((item: DeliveredAlert) => !validName(item?.name) || !validTime(item?.timestamp)
           || item.timestamp > state.cursorUs)) throw new Error();
     this.state = state;
   }
@@ -181,13 +185,17 @@ export class AlertPoller {
     let admitted = 0;
     for (const row of body.hits) {
       if (this.closed || !this.enabled()) return;
-      if (row.org === 'default' && allowedNames.has(row.alert_name) && row.status === 'firing' && row.is_silenced === false) {
+      if (row.org === 'default' && validName(row.alert_name) && row.status === 'firing' && row.is_silenced === false) {
         const key = eventKey(row.alert_name, row.timestamp);
         if (!seen.has(key)) {
           if (admitted >= maxNotices) { this.persist(); return; }
           if (this.state!.delivered.length >= maxRows) throw new Error();
-          const result = this.routeNotice({ key, priority: 'normal',
-            text: `Console alert ${row.alert_name} fired. Check local OpenObserve Alert History.` });
+          const route = routes.get(row.alert_name) ?? 'orch';
+          const notice: Notice = { key, priority: 'normal',
+            text: `Console alert ${row.alert_name} fired. Check local OpenObserve Alert History.` };
+          const result = route === 'spoken' ? this.routeNotice(notice)
+            : await this.routeOrch(notice, { signal: this.controller.signal });
+          this.log({ event: 'alert.routed', name: row.alert_name, route, status: result.status });
           if (result.status !== 200) { this.persist(); return; }
           admitted++;
           seen.add(key);
