@@ -9,7 +9,6 @@ import { fileURLToPath } from 'node:url';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 process.chdir(root);
 const baselinePath = 'scripts/typecheck-baseline.json';
-const desktopBaselinePath = 'scripts/typecheck-desktop-baseline.json';
 const tscBin = path.join(root, 'node_modules/.bin/tsc');
 
 function parseConfig(configPath: string) {
@@ -137,8 +136,5 @@ if (!existsSync('desktop')) {
 } else {
   if (!existsSync('desktop/node_modules/electron/electron.d.ts')) throw new Error('Missing desktop types: run node scripts/desktop.ts setup');
   regressions += runStrictTsconfigs(['desktop/tsconfig.json']);
-  const desktop = typescriptDiagnostics(['scripts/desktop-jsconfig.json']);
-  regressions += ratchet('Desktop', desktop, desktopBaselinePath, ['desktop/src/', 'desktop/scripts/', 'desktop/forge.config.cjs'],
-    process.argv.includes('--update-desktop-baseline'));
 }
 process.exitCode = regressions ? 1 : 0;

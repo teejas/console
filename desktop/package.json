@@ -10,8 +10,8 @@
   "scripts": {
     "start": "electron-forge start",
     "build:js": "node scripts/build.ts",
-    "test": "node scripts/build.ts && node --test 'test/*.test.{mjs,ts}'",
-    "test:canvas-e2e": "node e2e/canvas.mjs",
+    "test": "node scripts/build.ts && node --test 'test/*.test.ts'",
+    "test:canvas-e2e": "node e2e/canvas.ts",
     "lint": "node scripts/check.ts",
     "check": "npm run lint && npm test",
     "package": "electron-forge package --platform=darwin --arch=arm64",

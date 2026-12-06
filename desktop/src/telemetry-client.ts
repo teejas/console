@@ -1,3 +1,10 @@
+import type {
+  ChildProcessGoneDetails,
+  RenderProcessGoneDetails,
+  TelemetryClient,
+  TelemetryClientOptions,
+} from './types.d.ts';
+
 export const CLIENT_ERROR_CLASSES = Object.freeze([
   'audio_service_gone',
   'mic_os_permission_denied',
@@ -32,9 +39,9 @@ export const CLIENT_ERROR_CLASSES = Object.freeze([
   'ptt_helper_timeout',
   'ptt_helper_unavailable',
   'ptt_input_monitoring_required',
-]);
+] as const);
 
-export const RENDERER_CLIENT_ERROR_CLASSES = Object.freeze(new Set([
+export const RENDERER_CLIENT_ERROR_CLASSES: ReadonlySet<string> = Object.freeze(new Set([
   'audio_device_not_found',
   'audio_device_not_readable',
   'audio_device_overconstrained',
@@ -54,16 +61,14 @@ export const RENDERER_CLIENT_ERROR_CLASSES = Object.freeze(new Set([
   'close_unconfirmed',
 ]));
 
-const CLIENT_ERROR_SET = new Set(CLIENT_ERROR_CLASSES);
+const CLIENT_ERROR_SET = new Set<string>(CLIENT_ERROR_CLASSES);
 const SESSION_ID_PATTERN = /^[a-zA-Z0-9_.:-]{1,128}$/;
 
-/** @param {unknown} value */
-function cleanSessionId(value) {
+function cleanSessionId(value: unknown): string | null {
   return typeof value === 'string' && SESSION_ID_PATTERN.test(value) ? value : null;
 }
 
-/** @param {{ serviceName?: string, name?: string, reason?: string } | null | undefined} details */
-export function classifyChildProcessGone(details) {
+export function classifyChildProcessGone(details: ChildProcessGoneDetails | null | undefined): string | null {
   if (!details || details.reason === 'clean-exit') return null;
   const serviceName = typeof details.serviceName === 'string' ? details.serviceName : '';
   const name = typeof details.name === 'string' ? details.name : '';
@@ -73,8 +78,7 @@ export function classifyChildProcessGone(details) {
   return 'child_process_gone';
 }
 
-/** @param {{ reason?: string } | null | undefined} details */
-export function classifyRenderProcessGone(details) {
+export function classifyRenderProcessGone(details: RenderProcessGoneDetails | null | undefined): string | null {
   const reason = typeof details?.reason === 'string' ? details.reason : '';
   if (reason === 'clean-exit') return null;
   if (reason === 'crashed' || reason === 'launch-failed') return 'renderer_gone_crashed';
@@ -83,8 +87,7 @@ export function classifyRenderProcessGone(details) {
   return 'renderer_gone_other';
 }
 
-/** @param {string | null | undefined} reason */
-export function classifyPttHelperReason(reason) {
+export function classifyPttHelperReason(reason: string | null | undefined): string | null {
   if (reason === 'helper_stopped') return 'ptt_helper_stopped';
   if (reason === 'helper_timeout') return 'ptt_helper_timeout';
   if (reason === 'helper_unavailable') return 'ptt_helper_unavailable';
@@ -92,16 +95,13 @@ export function classifyPttHelperReason(reason) {
   return null;
 }
 
-/**
- * @param {{ origin: string, fetchImpl: typeof fetch, timeoutMs?: number, onWarn?: (message: string) => void }} options
- */
-export function createTelemetryClient({ origin, fetchImpl, timeoutMs = 1500, onWarn = () => {} }) {
-  /**
-   * @param {string} errorClass
-   * @param {'desktop_main' | 'desktop_renderer'} source
-   * @param {unknown} sessionId
-   */
-  async function send(errorClass, source, sessionId) {
+export function createTelemetryClient({
+  origin,
+  fetchImpl,
+  timeoutMs = 1500,
+  onWarn = () => {},
+}: TelemetryClientOptions): TelemetryClient {
+  async function send(errorClass: string, source: 'desktop_main' | 'desktop_renderer', sessionId: unknown): Promise<boolean> {
     const cleanSid = cleanSessionId(sessionId);
     const body = { errorClass, source, ...(cleanSid ? { sessionId: cleanSid } : {}) };
     try {
@@ -116,7 +116,9 @@ export function createTelemetryClient({ origin, fetchImpl, timeoutMs = 1500, onW
         cache: 'no-store',
         signal: AbortSignal.timeout(timeoutMs),
       });
-      void res.body?.cancel?.().catch(() => {});
+      if (res.body && 'cancel' in res.body && typeof res.body.cancel === 'function') {
+        void res.body.cancel().catch(() => {});
+      }
       if (!res.ok) {
         onWarn(`[telemetry] client-event status=${res.status}`);
         return false;
@@ -128,15 +130,13 @@ export function createTelemetryClient({ origin, fetchImpl, timeoutMs = 1500, onW
   }
 
   return Object.freeze({
-    /** @param {string} errorClass @param {string | null} [sessionId] */
-    report(errorClass, sessionId = null) {
+    report(errorClass: string, sessionId: string | null = null): Promise<boolean> {
       if (typeof errorClass !== 'string' || !CLIENT_ERROR_SET.has(errorClass)) return Promise.resolve(false);
       return send(errorClass, 'desktop_main', sessionId);
     },
-    /** @param {unknown} payload */
-    reportFromRenderer(payload) {
+    reportFromRenderer(payload: unknown): Promise<boolean> {
       if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return Promise.resolve(false);
-      const record = /** @type {Record<string, unknown>} */ (payload);
+      const record = payload as Record<string, unknown>;
       if (typeof record.errorClass !== 'string' || !RENDERER_CLIENT_ERROR_CLASSES.has(record.errorClass)) {
         return Promise.resolve(false);
       }

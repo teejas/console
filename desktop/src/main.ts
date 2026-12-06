@@ -1,4 +1,5 @@
 import { app, BaseWindow, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, nativeTheme, powerMonitor, protocol, screen, session, systemPreferences, Tray, WebContentsView } from 'electron';
+import type { MenuItemConstructorOptions, Session, WebContents } from 'electron';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,50 +17,70 @@ import { createShutdown } from './shutdown.ts';
 import { createAvailabilityCheck } from './availability.ts';
 import { createPttController } from './ptt-controller.ts';
 import { helperPath, startHelper } from './ptt-helper.ts';
-import { classifyChildProcessGone, classifyPttHelperReason, classifyRenderProcessGone, createTelemetryClient } from './telemetry-client.mjs';
+import { classifyChildProcessGone, classifyPttHelperReason, classifyRenderProcessGone, createTelemetryClient } from './telemetry-client.ts';
+import type {
+  CanvasClient,
+  CanvasManager,
+  CanvasViewController,
+  CanvasWindowManager,
+  DesktopConfig,
+  DesktopSettingsSnapshot,
+  DevReloader,
+  GuardIpcEvent,
+  PendingCloseState,
+  PttController,
+  PttHelperUnavailableReason,
+  SettingsAssetEntry,
+  TelemetryClient,
+  VoiceCapabilities,
+  VoiceDesktopAppearance,
+  VoiceDesktopCommandName,
+  VoiceDesktopMicrophoneDevice,
+  VoiceState,
+  VoiceStateEvent,
+} from './types.d.ts';
 
 protocol.registerSchemesAsPrivileged([{ scheme: 'app', privileges: { standard: true, secure: true } }]);
 
-let window;
-let voiceView;
-let settingsWindow;
-let settingsSession;
-let tray;
-let config;
-let configPath;
-let boundsPath;
-let state = initialState;
+let window: BaseWindow | undefined;
+let voiceView: WebContentsView | undefined;
+let settingsWindow: BrowserWindow | null | undefined;
+let settingsSession: Session | undefined;
+let tray: Tray | undefined;
+let config!: DesktopConfig;
+let configPath = '';
+let boundsPath = '';
+let state: VoiceState = initialState;
 let readyToQuit = false;
-let pendingClose;
-let availabilityTimer;
-let offlineLoading;
+let pendingClose: PendingCloseState | null = null;
+let availabilityTimer: ReturnType<typeof setInterval> | undefined;
+let offlineLoading: Promise<void> | null = null;
 let offlineHtml = '';
-let settingsAssets = new Map();
-let microphoneDevices = [];
-let ptt;
-let stopHelper;
-let helperReason = 'starting';
+let settingsAssets = new Map<string, SettingsAssetEntry>();
+let microphoneDevices: VoiceDesktopMicrophoneDevice[] = [];
+let ptt: PttController | undefined;
+let stopHelper: (() => void) | undefined;
+let helperReason: PttHelperUnavailableReason | 'starting' | null = 'starting';
 let helperGeneration = 0;
-let lastLoggedMic = null;
+let lastLoggedMic: 'muted' | 'latched' | 'live' | null = null;
 let pttHint = '';
-let pttHintTimer;
+let pttHintTimer: ReturnType<typeof setTimeout> | undefined;
 let updatePendingNotice = '';
-let devReloader;
-let canvasController;
-let canvasWindows;
-let canvasManager;
-let canvasClient;
-let telemetryClient;
-/** @type {Promise<unknown>} */
-let saveQueue = Promise.resolve();
+let devReloader: DevReloader | undefined;
+let canvasController: CanvasViewController<WebContentsView> | undefined;
+let canvasWindows: CanvasWindowManager<BaseWindow, WebContentsView> | undefined;
+let canvasManager: CanvasManager<Session> | undefined;
+let canvasClient: CanvasClient | undefined;
+let telemetryClient: TelemetryClient | undefined;
+let saveQueue: Promise<unknown> = Promise.resolve();
 
-function contents() { return window && !window.isDestroyed() ? voiceView.webContents : null; }
-function settingsContents() { return settingsWindow && !settingsWindow.isDestroyed() ? settingsWindow.webContents : null; }
-function trusted(event) { return isTrustedIpc(event, contents(), config.allowedOrigin); }
-function trustedSettings(event) { return isTrustedSettingsIpc(event, settingsContents()); }
-function show() { window.show(); window.focus(); }
-function appearance(translucency = config.appearance.translucency) { return appearanceMetrics(translucency); }
-function settingsSnapshot() {
+function contents(): WebContents | null { return window && !window.isDestroyed() && voiceView ? voiceView.webContents : null; }
+function settingsContents(): WebContents | null { return settingsWindow && !settingsWindow.isDestroyed() ? settingsWindow.webContents : null; }
+function trusted(event: GuardIpcEvent): boolean { return isTrustedIpc(event, contents(), config.allowedOrigin); }
+function trustedSettings(event: GuardIpcEvent): boolean { return isTrustedSettingsIpc(event, settingsContents()); }
+function show(): void { window?.show(); window?.focus(); }
+function appearance(translucency: unknown = config.appearance.translucency): VoiceDesktopAppearance { return appearanceMetrics(translucency); }
+function settingsSnapshot(): DesktopSettingsSnapshot {
   return {
     appearance: { translucency: config.appearance.translucency },
     ptt: {
@@ -73,20 +94,20 @@ function settingsSnapshot() {
     microphones: microphoneDevices,
   };
 }
-function applyAppearance(translucency = config.appearance.translucency) {
+function applyAppearance(translucency: unknown = config.appearance.translucency): void {
   const metrics = appearance(translucency);
   const wc = contents();
   if (wc && !wc.isDestroyed() && isAllowedUrl(wc.getURL(), config.allowedOrigin)) {
     wc.send('voice:appearance', metrics);
   }
 }
-function send(command, id, detail = {}) {
+function send(command: VoiceDesktopCommandName, id?: string, detail: object = {}): boolean {
   const wc = contents();
   if (!wc || wc.isDestroyed() || !isAllowedUrl(wc.getURL(), config.allowedOrigin)) return false;
   wc.send('voice:command', { command, ...detail, ...(id ? { id } : {}) });
   return true;
 }
-function clearPttHint({ publish = true } = {}) {
+function clearPttHint({ publish = true }: { publish?: boolean } = {}): void {
   clearTimeout(pttHintTimer);
   pttHintTimer = undefined;
   if (!pttHint) return;
@@ -96,7 +117,7 @@ function clearPttHint({ publish = true } = {}) {
     send('capabilities', undefined, capabilities());
   }
 }
-function showDisconnectedHint() {
+function showDisconnectedHint(): void {
   if (state.phase === 'connected' || state.quitting) return;
   pttHint = 'Connect first to use push-to-talk';
   clearTimeout(pttHintTimer);
@@ -104,15 +125,15 @@ function showDisconnectedHint() {
   renderTray();
   send('capabilities', undefined, capabilities());
 }
-function isBusyForReload() {
+function isBusyForReload(): boolean {
   const snap = ptt?.snapshot();
   return state.quitting || state.phase !== 'idle' || state.latched || state.pttActive
     || snap?.held === true || snap?.active === true || snap?.latched === true;
 }
-function flushDevReload() {
+function flushDevReload(): void {
   devReloader?.flush();
 }
-async function loadLocalAssets() {
+async function loadLocalAssets(): Promise<void> {
   const [rawOffline, settingsHtml, settingsCss, settingsJs] = await Promise.all([
     readFile(new URL('./offline.html', import.meta.url), 'utf8'),
     readFile(new URL('./settings.html', import.meta.url), 'utf8'),
@@ -120,13 +141,13 @@ async function loadLocalAssets() {
     readFile(new URL('./settings.js', import.meta.url), 'utf8'),
   ]);
   offlineHtml = rawOffline.replace('{{DASHBOARD_URL}}', escapeHtml(`${config.allowedOrigin}/`));
-  settingsAssets = new Map([
+  settingsAssets = new Map<string, SettingsAssetEntry>([
     [SETTINGS_URL, { body: settingsHtml, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': SETTINGS_CSP, 'X-Content-Type-Options': 'nosniff' } }],
     [`${SETTINGS_URL}settings.css`, { body: settingsCss, headers: { 'Content-Type': 'text/css; charset=utf-8', 'X-Content-Type-Options': 'nosniff' } }],
     [`${SETTINGS_URL}settings.js`, { body: settingsJs, headers: { 'Content-Type': 'text/javascript; charset=utf-8', 'X-Content-Type-Options': 'nosniff' } }],
   ]);
 }
-function respawnPttHelper() {
+function respawnPttHelper(): void {
   ptt?.handle('cancel');
   ptt?.handle('up');
   ptt?.reset();
@@ -134,7 +155,7 @@ function respawnPttHelper() {
   state = { ...state, shortcutRegistered: false };
   startPttHelper({ restarted: true });
 }
-async function reloadLocalWindows() {
+async function reloadLocalWindows(): Promise<void> {
   await loadLocalAssets();
   const wc = contents();
   if (wc && !wc.isDestroyed()) wc.reloadIgnoringCache();
@@ -143,7 +164,7 @@ async function reloadLocalWindows() {
   await canvasController?.reloadAssets();
   canvasWindows?.reloadAssets();
 }
-function relaunchForDevUpdate() {
+function relaunchForDevUpdate(): void {
   state = transition(state, { type: 'quit' }).state;
   clearPttHint({ publish: false });
   clearInterval(availabilityTimer);
@@ -162,7 +183,7 @@ function relaunchForDevUpdate() {
   app.relaunch();
   app.exit(0);
 }
-function dispatch(event) {
+function dispatch(event: VoiceStateEvent): void {
   const previousPhase = state.phase;
   const next = transition(state, event);
   state = next.state;
@@ -179,7 +200,7 @@ function dispatch(event) {
   if (previousPhase !== state.phase && state.phase === 'connected') send('capabilities', undefined, capabilities());
   if (state.phase === 'idle') flushDevReload();
 }
-function capabilities() {
+function capabilities(): VoiceCapabilities {
   const fallbackWarning = helperReason === 'starting' ? '' : shortcutWarning(state, config.muteShortcut);
   const reason = state.pttAvailable ? '' : helperReason === 'starting' ? 'Option control is starting.'
     : helperReason === 'input_monitoring_required' ? 'Option control unavailable. Enable Input Monitoring for Console Desktop in System Settings, then reopen the app.'
@@ -189,7 +210,7 @@ function capabilities() {
     shortcutRegistered: state.shortcutRegistered, startMuted: true,
     warning: [reason, fallbackWarning, hint, updatePendingNotice].filter(Boolean).join(' ') };
 }
-function reconcileFallbackShortcut() {
+function reconcileFallbackShortcut(): void {
   globalShortcut.unregisterAll();
   let registered = false;
   if (!state.pttAvailable && config.muteShortcut) {
@@ -197,7 +218,7 @@ function reconcileFallbackShortcut() {
   }
   dispatch({ type: 'shortcut', registered });
 }
-function installPttController() {
+function installPttController(): void {
   ptt?.reset();
   lastLoggedMic = null;
   ptt = createPttController({ settings: config.ptt,
@@ -216,7 +237,7 @@ function installPttController() {
     },
   });
 }
-function startPttHelper({ restarted = false } = {}) {
+function startPttHelper({ restarted = false }: { restarted?: boolean } = {}): void {
   const generation = ++helperGeneration;
   stopHelper?.();
   helperReason = 'starting';
@@ -245,7 +266,7 @@ function startPttHelper({ restarted = false } = {}) {
     },
   });
 }
-function applyLiveConfig(previous, next) {
+function applyLiveConfig(previous: DesktopConfig, next: DesktopConfig): void {
   config = next;
   applyAppearance(config.appearance.translucency);
   if (previous.microphone.deviceId !== next.microphone.deviceId) send('microphone', undefined, next.microphone);
@@ -269,7 +290,7 @@ function applyLiveConfig(previous, next) {
     renderTray();
   }
 }
-function openSettings() {
+function openSettings(): void {
   if (state.quitting || !settingsSession) return;
   send('refresh-microphones', undefined);
   if (settingsWindow && !settingsWindow.isDestroyed()) {
@@ -288,7 +309,7 @@ function openSettings() {
     },
   });
 }
-function renderTray() {
+function renderTray(): void {
   if (!tray) return;
   const label = trayState(state);
   const icon = label === 'Latched' ? 'latched' : label === 'Live Mic' ? 'live' : label === 'Muted' ? 'muted' : 'off';
@@ -298,11 +319,11 @@ function renderTray() {
   const warning = capabilities().warning;
   tray.setTitle(label === 'Disconnected' ? 'Off' : label);
   tray.setToolTip(`Console Voice · ${label}${warning ? ` · ${warning}` : ''}`);
-  tray.setContextMenu(Menu.buildFromTemplate([
+  const menuItems: MenuItemConstructorOptions[] = [
     { label: `Console Voice · ${label}${state.quitting ? ' · Quitting…' : ''}`, enabled: false },
     ...(warning ? [{ label: warning, enabled: false }] : []),
     { type: 'separator' },
-    { label: window.isVisible() ? 'Hide' : 'Show', click: () => { window.isVisible() ? window.hide() : show(); } },
+    { label: window?.isVisible() ? 'Hide' : 'Show', click: () => { window?.isVisible() ? window.hide() : show(); } },
     { label: 'Open dashboard / Connect…', enabled: state.phase === 'idle' && !state.quitting, click: () => { show(); void loadDashboard(); } },
     { label: 'Disconnect', enabled: state.phase !== 'idle' && !state.quitting, click: () => dispatch({ type: 'disconnect' }) },
     { label: state.muted ? 'Unmute Mic' : 'Mute Mic', enabled: state.phase === 'connected' && !state.quitting,
@@ -311,33 +332,41 @@ function renderTray() {
     { label: 'Settings…', enabled: !state.quitting, click: openSettings },
     { type: 'separator' },
     { label: 'Quit Console Desktop', click: () => app.quit() },
-  ]));
+  ];
+  tray.setContextMenu(Menu.buildFromTemplate(menuItems));
 }
-async function offline() {
-  if (state.quitting || !contents()) return;
+async function offline(): Promise<void> {
+  const wc = contents();
+  if (state.quitting || !wc) return;
   dispatch({ type: 'unavailable' });
-  if (!offlineLoading) offlineLoading = contents().loadURL(OFFLINE_URL).catch(() => {}).finally(() => { offlineLoading = null; });
+  if (!offlineLoading) offlineLoading = wc.loadURL(OFFLINE_URL).catch(() => {}).finally(() => { offlineLoading = null; });
   await offlineLoading;
 }
-async function loadDashboard() {
+async function loadDashboard(): Promise<void> {
   if (state.quitting || state.phase !== 'idle') return;
   const url = `${config.allowedOrigin}/`;
   if (!isAllowedUrl(url, config.allowedOrigin)) throw new Error('Invalid dashboard destination');
-  try { await contents().loadURL(url); } catch { await offline(); }
+  try {
+    const wc = contents();
+    if (!wc) throw new Error('Missing voice contents');
+    await wc.loadURL(url);
+  } catch {
+    await offline();
+  }
 }
-async function requestMicrophone() {
+async function requestMicrophone(): Promise<boolean> {
   const status = systemPreferences.getMediaAccessStatus('microphone');
   const granted = status === 'granted' || (status === 'not-determined' && await systemPreferences.askForMediaAccess('microphone'));
   if (!granted) void telemetryClient?.report('mic_os_permission_denied');
   return granted;
 }
 
-function requestClose() {
+function requestClose(): Promise<boolean> {
   if (pendingClose) return pendingClose.promise;
   if (state.phase === 'idle') return Promise.resolve(true);
   const id = randomUUID();
-  let resolve;
-  const acknowledgement = new Promise(done => { resolve = done; });
+  let resolve!: (confirmed: boolean) => void;
+  const acknowledgement = new Promise<boolean>(done => { resolve = done; });
   const promise = createShutdown({ disconnect: () => acknowledgement })().finally(() => {
     if (pendingClose?.id === id) pendingClose = null;
   });
@@ -420,19 +449,20 @@ if (!app.requestSingleInstanceLock()) {
       afterGuards: async ({ window: createdWindow, voiceView: createdVoiceView }) => {
         window = createdWindow;
         voiceView = createdVoiceView;
+        const wc = createdVoiceView.webContents;
         applyAppearance(config.appearance.translucency);
-        window.on('close', event => { if (!readyToQuit) { event.preventDefault(); window.hide(); renderTray(); } });
-        contents().on('did-navigate', () => {
+        createdWindow.on('close', event => { if (!readyToQuit) { event.preventDefault(); createdWindow.hide(); renderTray(); } });
+        wc.on('did-navigate', () => {
           pendingClose?.resolve(false);
           dispatch({ type: 'unavailable' });
         });
-        contents().on('render-process-gone', (_event, details) => {
+        wc.on('render-process-gone', (_event, details) => {
           const errorClass = classifyRenderProcessGone(details);
           if (errorClass) void telemetryClient?.report(errorClass);
           pendingClose?.resolve(false);
           void offline();
         });
-        contents().on('did-fail-load', (_event, code, _description, url, isMainFrame) => {
+        wc.on('did-fail-load', (_event, code, _description, url, isMainFrame) => {
           if (isMainFrame && code !== -3 && isAllowedUrl(url, config.allowedOrigin)) void offline();
         });
         registerVoiceAndSettingsIpc({
@@ -450,7 +480,7 @@ if (!app.requestSingleInstanceLock()) {
           onState: value => dispatch({ type: 'report', value }),
           onClientEvent: value => { void telemetryClient?.reportFromRenderer(value); },
           onCommandResult: value => {
-            if (!pendingClose || value?.id !== pendingClose.id) return;
+            if (!pendingClose || !value || value.id !== pendingClose.id) return;
             pendingClose.resolve(value.confirmed === true);
           },
           loadSettings: settingsSnapshot,
@@ -467,15 +497,15 @@ if (!app.requestSingleInstanceLock()) {
             return job;
           },
         });
-        const refreshApplicationMenu = () => {
+        const refreshApplicationMenu = (): void => {
           if (state.quitting) return;
           const activeAttachedId = canvasController?.getSnapshot().activeId || null;
           const focusedDetachedId = canvasWindows?.getFocusedCanvasId() || null;
-          const detachedItems = (canvasWindows?.getDetachedWindows() || []).map(item => ({
+          const detachedItems: MenuItemConstructorOptions[] = (canvasWindows?.getDetachedWindows() || []).map(item => ({
             label: item.title,
             click: () => { canvasWindows?.focus(item.id); },
           }));
-          Menu.setApplicationMenu(Menu.buildFromTemplate([
+          const appMenu: MenuItemConstructorOptions[] = [
             { label: 'Console Desktop', submenu: [
               { role: 'about' }, { type: 'separator' },
               { label: 'Settings…', accelerator: 'CommandOrControl+,', click: openSettings },
@@ -497,13 +527,14 @@ if (!app.requestSingleInstanceLock()) {
               { label: 'Show Console Voice', click: show },
               { role: 'minimize' },
               { role: 'close' },
-              ...(detachedItems.length ? [{ type: 'separator' }, ...detachedItems] : []),
+              ...(detachedItems.length ? [{ type: 'separator' as const }, ...detachedItems] : []),
             ] },
-          ]));
+          ];
+          Menu.setApplicationMenu(Menu.buildFromTemplate(appMenu));
         };
         refreshApplicationMenu();
-        window.on('focus', refreshApplicationMenu);
-        window.on('blur', refreshApplicationMenu);
+        createdWindow.on('focus', refreshApplicationMenu);
+        createdWindow.on('blur', refreshApplicationMenu);
         tray = new Tray(nativeImage.createFromPath(fileURLToPath(new URL('../assets/mic-offTemplate.png', import.meta.url))));
         installPttController();
         startPttHelper();
@@ -524,23 +555,27 @@ if (!app.requestSingleInstanceLock()) {
           });
         }
         const checkAvailability = createAvailabilityCheck({
-          shouldCheck: () => !state.quitting && !!contents() && isAllowedUrl(contents().getURL(), config.allowedOrigin),
+          shouldCheck: () => {
+            const current = contents();
+            return !state.quitting && !!current && isAllowedUrl(current.getURL(), config.allowedOrigin);
+          },
           check: async () => {
             const response = await voiceSession.fetch(`${config.allowedOrigin}/api/health`, { redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(3000) });
-            const health = response.ok ? await response.json() : null;
+            const health = response.ok ? await response.json() as { ok?: unknown } : null;
             return health?.ok === true;
           },
           disconnect: requestClose, offline,
         });
         availabilityTimer = setInterval(() => { void checkAvailability().catch(() => {}); }, 5000);
         const canvasSession = session.fromPartition(CANVAS_PARTITION);
-        canvasManager = createCanvasManager({ canvasSession, ipcMain });
-        canvasController = createCanvasViewController({
-          manager: canvasManager,
-          parentWindow: window,
+        const manager = createCanvasManager({ canvasSession, ipcMain });
+        canvasManager = manager;
+        const controller = createCanvasViewController({
+          manager,
+          parentWindow: createdWindow,
           canvasSession,
           WebContentsViewClass: WebContentsView,
-          voiceView,
+          voiceView: createdVoiceView,
           screen,
           panelWidth: config.canvas.restoreWidth ?? config.canvas.panelWidth,
           fullScreen: config.canvas.fullScreen,
@@ -557,9 +592,9 @@ if (!app.requestSingleInstanceLock()) {
             });
             saveQueue = job.catch(() => console.warn('[canvas] Could not save panel width.'));
           },
-          onStateChange: state => (canvasClient ? canvasClient.reportState(state) : true),
+          onStateChange: nextState => (canvasClient ? canvasClient.reportState(nextState) : true),
           onOpenChange: () => {
-            if (canvasClient) void canvasClient.reportOpenCanvases(canvasManager.getOpenCanvases());
+            if (canvasClient) void canvasClient.reportOpenCanvases(manager.getOpenCanvases());
             refreshApplicationMenu();
           },
           preloadPath: fileURLToPath(new URL('./preload-canvas.cjs', import.meta.url)),
@@ -568,10 +603,11 @@ if (!app.requestSingleInstanceLock()) {
           onLog: entry => console.warn(`[canvas] ${entry}`),
           onClientEvent: errorClass => { void telemetryClient?.report(errorClass); },
         });
-        await canvasController.init();
+        canvasController = controller;
+        await controller.init();
         canvasWindows = createCanvasWindowManager({
-          manager: canvasManager,
-          parentWindow: window,
+          manager,
+          parentWindow: createdWindow,
           BaseWindowClass: BaseWindow,
           WebContentsViewClass: WebContentsView,
           screen,
@@ -579,7 +615,7 @@ if (!app.requestSingleInstanceLock()) {
           preloadPath: fileURLToPath(new URL('./preload-canvas.cjs', import.meta.url)),
           getSavedGeometry: id => getCanvasWindowGeometry(config.canvas.windowGeometry, { origin: config.allowedOrigin, canvasId: id }),
           onSaveGeometry: entry => {
-            const persist = () => {
+            const persist = (): void => {
               const windowGeometry = upsertCanvasWindowGeometry(config.canvas.windowGeometry, {
                 origin: config.allowedOrigin,
                 canvasId: entry.id,
@@ -597,40 +633,41 @@ if (!app.requestSingleInstanceLock()) {
             saveQueue = job.catch(() => console.warn('[canvas] Could not save window geometry.'));
           },
           onWindowsChange: refreshApplicationMenu,
-          onRevealAttached: id => canvasController.revealCanvas(id),
+          onRevealAttached: id => controller.revealCanvas(id),
           onLog: entry => console.warn(`[canvas] ${entry}`),
           onClientEvent: errorClass => { void telemetryClient?.report(errorClass); },
         });
-        canvasManager.setActionSubmitter(({ canvasId, body }) => (canvasClient
+        manager.setActionSubmitter(({ canvasId, body }) => (canvasClient
           ? canvasClient.submitAction(canvasId, body)
           : Promise.resolve({ ok: false, status: 'unavailable', canvasId, reason: 'spool_unavailable' })));
-        canvasClient = createCanvasClient({
+        const client = createCanvasClient({
           origin: config.allowedOrigin,
           fetchImpl: (...args) => voiceSession.fetch(...args),
-          onSnapshot: (list, statuses) => canvasManager.applySnapshot(list, statuses),
-          getOpenCanvases: () => canvasManager.getOpenCanvases(),
-          onRender: (canvas, evicted) => canvasManager.applyRender(canvas, evicted),
-          onSetData: payload => canvasManager.applySetData(payload),
-          onActionStatus: payload => canvasManager.applyActionStatus(payload),
+          onSnapshot: (list, statuses) => manager.applySnapshot(list, statuses),
+          getOpenCanvases: () => manager.getOpenCanvases(),
+          onRender: (canvas, evicted) => manager.applyRender(canvas, evicted),
+          onSetData: payload => manager.applySetData(payload),
+          onActionStatus: payload => manager.applyActionStatus(payload),
           onNavigate: payload => {
-            const result = canvasController.applyNavigate(payload);
-            if (result?.error === 'canvas_not_open') {
-              void canvasClient.reportOpenCanvases(canvasManager.getOpenCanvases(), { force: true });
+            const result = controller.applyNavigate(payload);
+            if (!result.ok && result.error === 'canvas_not_open') {
+              void client.reportOpenCanvases(manager.getOpenCanvases(), { force: true });
             }
           },
-          onDismiss: payload => canvasManager.applyDismiss(payload),
+          onDismiss: payload => manager.applyDismiss(payload),
           onChirp: () => send('chirp'),
-          onClose: id => canvasManager.applyClose(id),
-          onMissing: () => canvasManager.applyMissing(),
+          onClose: id => manager.applyClose(id),
+          onMissing: () => manager.applyMissing(),
           onError: () => { void telemetryClient?.report('canvas_sse_error'); },
         });
-        canvasClient.start();
+        canvasClient = client;
+        client.start();
       },
       loadInitialPage: () => loadDashboard(),
     });
-  }).catch(error => {
+  }).catch((error: unknown) => {
     void telemetryClient?.report('app_start_failed');
-    dialog.showErrorBox('Console Desktop could not start', error.message);
+    dialog.showErrorBox('Console Desktop could not start', error instanceof Error ? error.message : String(error));
     readyToQuit = true;
     app.quit();
   });

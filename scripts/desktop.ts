@@ -33,16 +33,21 @@ const steps: Record<string, () => void> = {
     const reports = path.join(root, 'coverage/desktop');
     rmSync(reports, { recursive: true, force: true });
     mkdirSync(reports, { recursive: true });
-    run('make', ['build-desktop', 'swift-helper']);
-    run(path.join(root, 'node_modules/.bin/c8'), [
-      '--all',
-      ...['src/**/*.mjs', 'src/**/*.cjs', 'src/**/*.js', 'src/**/*.ts', 'scripts/**/*.mjs', 'scripts/**/*.cjs', 'scripts/**/*.ts', 'forge.config.cjs']
-        .flatMap(glob => ['--include', glob]),
-      '--exclude', '**/*.d.ts', '--exclude', 'dist/**',
-      '--reporter=text', '--reporter=json-summary', '--reports-dir', reports,
-      '--temp-directory', path.join(reports, 'tmp'),
-      process.execPath, '--test', 'test/*.test.{mjs,ts}',
-    ]);
+    run(process.execPath, ['scripts/build.ts', '--sourcemap']);
+    run('make', ['swift-helper']);
+    try {
+      run(path.join(root, 'node_modules/.bin/c8'), [
+        '--all', '--exclude-after-remap',
+        ...['src/**/*.ts', 'scripts/**/*.ts', 'forge.config.cjs']
+          .flatMap(glob => ['--include', glob]),
+        '--exclude', '**/*.d.ts', '--exclude', 'dist/**',
+        '--reporter=text', '--reporter=json-summary', '--reports-dir', reports,
+        '--temp-directory', path.join(reports, 'tmp'),
+        process.execPath, '--test', 'test/*.test.ts',
+      ]);
+    } finally {
+      run(process.execPath, ['scripts/build.ts']);
+    }
     run(process.execPath, [path.join(root, 'scripts/check-coverage.ts'), 'desktop'], { cwd: root });
   },
 };

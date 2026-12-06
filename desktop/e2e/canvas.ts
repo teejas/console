@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -8,6 +10,7 @@ import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { _electron as electron, chromium } from 'playwright';
+import type { Browser, ElectronApplication, Page } from 'playwright';
 import { canvasTokenPath, ensureCanvasToken } from '../../voice/src/canvas.mjs';
 import { watcherHookContext } from '../../voice/src/orch-watch.mjs';
 import { runCanvasCli } from '../../voice/bin/canvas.ts';
@@ -23,6 +26,63 @@ import { createWatcherServer } from '../../orch-telemetry/src/http-server.ts';
 import { createCanvasStatusNotifier } from '../../orch-telemetry/src/canvas-callback.ts';
 import { TaskStore } from '../../orch-telemetry/src/task-store.ts';
 import { CANVAS_FRAME_CSP, CANVAS_HOST_CSP } from '../src/canvas-security.ts';
+import type { CanvasE2eFixture } from './canvas-app.ts';
+
+interface SpoolItem {
+  kind?: string;
+  actionId: string;
+  canvasId?: string;
+  target?: string;
+  source?: string;
+  dedupeKey?: string;
+  message: string;
+}
+
+interface SigkillPointMessage {
+  type: 'ready-for-sigkill';
+  stage: string;
+  actionId: string;
+}
+
+interface FixtureCanvasRecord {
+  id: string;
+  instanceId: string;
+  revision: number;
+  dataRevision: number;
+  data: { ply: number; [key: string]: unknown };
+}
+
+interface ChessMoveApplyResult {
+  ok: boolean;
+  nextData?: { ply: number; [key: string]: unknown };
+  reason?: string;
+}
+
+interface RunCanvasCliOptions {
+  argv: string[];
+  env: Record<string, string>;
+  cwd: string;
+  homeDir: string;
+  stdout: { write: (s: string) => void };
+  stderr: { write: (s: string) => void };
+  execImpl: () => Promise<{ stdout: string }>;
+  interactiveImpl: () => Promise<number>;
+}
+
+interface SandboxProbeResult {
+  fetchBlocked: boolean;
+  popupBlocked: boolean;
+  parentDomBlocked: boolean;
+}
+
+declare global {
+  var canvasFixture: CanvasE2eFixture | undefined;
+  interface Window {
+    __sandboxResults?: { probe: SandboxProbeResult | null };
+    __siblingMessagesSeen?: number;
+    __realHostSubmitted?: Array<{ eventId: string }>;
+  }
+}
 
 const require = createRequire(import.meta.url);
 const root = mkdtempSync(path.join(tmpdir(), 'console-canvas-e2e-'));
@@ -46,46 +106,51 @@ writeFileSync(path.join(projectDir, '.claude', 'settings.json'), JSON.stringify(
 }), { mode: 0o600 });
 
 const token = ensureCanvasToken(stateDir);
-const spoolItems = [];
-let application, voiceChild, watcherServer, sandboxServer, browser;
-let watcher, watcherPort;
-let sigkillWaiter = null;
-const until = async (check, description) => {
+const spoolItems: SpoolItem[] = [];
+let application: ElectronApplication | null = null;
+let voiceChild: ChildProcess | null = null;
+let watcherServer: http.Server | null = null;
+let sandboxServer: http.Server | null = null;
+let browser: Browser | null = null;
+let watcher: HcWatcher | undefined;
+let watcherPort = 0;
+let sigkillWaiter: ((msg: SigkillPointMessage) => void) | null = null;
+const until = async (check: () => unknown | Promise<unknown>, description: string): Promise<void> => {
   const deadline = Date.now() + 10_000;
   while (Date.now() < deadline) {
     if (await check()) return;
-    await new Promise(resolve => setTimeout(resolve, 20));
+    await new Promise<void>(resolve => { setTimeout(resolve, 20); });
   }
   throw new Error(`Timed out: ${description}`);
 };
-const post = async (route, body) => {
+const post = async (route: string, body: Record<string, unknown>): Promise<{ canvas: FixtureCanvasRecord }> => {
   const response = await fetch(`http://127.0.0.1:4799/internal/canvas/${route}`, {
     method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
   });
   assert.equal(response.status, 200);
-  return response.json();
+  return response.json() as Promise<{ canvas: FixtureCanvasRecord }>;
 };
-const getCanvas = async id => {
+const getCanvas = async (id: string): Promise<FixtureCanvasRecord | null> => {
   const response = await fetch('http://127.0.0.1:4799/internal/canvas', {
     headers: { Authorization: `Bearer ${token}` },
   });
   assert.equal(response.status, 200);
-  const payload = await response.json();
+  const payload = await response.json() as { canvases: FixtureCanvasRecord[] };
   return payload.canvases.find(c => c.id === id) ?? null;
 };
 
-async function stopVoiceServer({ signal = 'SIGTERM' } = {}) {
+async function stopVoiceServer({ signal = 'SIGTERM' }: { signal?: NodeJS.Signals } = {}): Promise<void> {
   const child = voiceChild;
   voiceChild = null;
   if (!child || child.exitCode !== null || child.signalCode !== null) return;
-  await new Promise(resolve => {
-    child.once('exit', resolve);
+  await new Promise<void>(resolve => {
+    child.once('exit', () => resolve());
     child.kill(signal);
   });
 }
 
-async function startVoiceServer() {
-  const child = fork(fileURLToPath(new URL('./canvas-voice-fixture.mjs', import.meta.url)), [], {
+async function startVoiceServer(): Promise<void> {
+  const child = fork(fileURLToPath(new URL('./canvas-voice-fixture.ts', import.meta.url)), [], {
     env: {
       ...process.env,
       PORT: '4799',
@@ -96,45 +161,47 @@ async function startVoiceServer() {
     stdio: ['ignore', 'inherit', 'inherit', 'ipc'],
   });
   voiceChild = child;
-  await new Promise((resolve, reject) => {
-    const onMessage = msg => {
-      if (msg?.type === 'listening') {
+  await new Promise<void>((resolve, reject) => {
+    const onMessage = (msg: unknown) => {
+      if (msg && typeof msg === 'object' && (msg as { type?: unknown }).type === 'listening') {
         child.off('message', onMessage);
         child.off('exit', onExit);
         resolve();
       }
     };
-    const onExit = (code, sig) => {
+    const onExit = (code: number | null, sig: NodeJS.Signals | null) => {
       child.off('message', onMessage);
       reject(new Error(`Voice fixture exited early: code=${code} sig=${sig}`));
     };
     child.on('message', onMessage);
     child.once('exit', onExit);
   });
-  child.on('message', msg => {
-    if (msg?.type === 'ready-for-sigkill' && sigkillWaiter) {
+  child.on('message', (msg: unknown) => {
+    if (msg && typeof msg === 'object' && (msg as { type?: unknown }).type === 'ready-for-sigkill' && sigkillWaiter) {
       const fn = sigkillWaiter;
       sigkillWaiter = null;
-      fn(msg);
+      fn(msg as SigkillPointMessage);
     }
   });
 }
 
-async function armVoiceFault(mode) {
-  await new Promise((resolve, reject) => {
-    const onMsg = msg => {
-      if (msg?.type === 'fault-armed' && msg.mode === mode) {
-        voiceChild.off('message', onMsg);
+async function armVoiceFault(mode: string): Promise<void> {
+  const child = voiceChild;
+  assert.ok(child);
+  await new Promise<void>((resolve, reject) => {
+    const onMsg = (msg: unknown) => {
+      if (msg && typeof msg === 'object' && (msg as { type?: unknown; mode?: unknown }).type === 'fault-armed' && (msg as { mode?: unknown }).mode === mode) {
+        child.off('message', onMsg);
         resolve();
       }
     };
-    voiceChild.on('message', onMsg);
-    voiceChild.send({ type: 'set-fault', mode }, err => { if (err) reject(err); });
+    child.on('message', onMsg);
+    child.send({ type: 'set-fault', mode }, err => { if (err) reject(err); });
   });
 }
 
-function waitForSigkillPoint() {
-  return new Promise(resolve => { sigkillWaiter = resolve; });
+function waitForSigkillPoint(): Promise<SigkillPointMessage> {
+  return new Promise<SigkillPointMessage>(resolve => { sigkillWaiter = resolve; });
 }
 
 try {
@@ -152,70 +219,83 @@ try {
   const origEnqueue = watcher.enqueue.bind(watcher);
   watcher.enqueue = body => {
     const res = origEnqueue(body);
-    if (body?.kind === 'canvas_action') spoolItems.push(body);
+    if (body && typeof body === 'object' && (body as { kind?: unknown }).kind === 'canvas_action') {
+      spoolItems.push(body as unknown as SpoolItem);
+    }
     return res;
   };
-  watcherServer = createWatcherServer({ watcher, token: watcherToken });
-  await new Promise((resolve, reject) => { watcherServer.once('error', reject); watcherServer.listen(0, '127.0.0.1', resolve); });
-  watcherPort = watcherServer.address().port;
+  const startedWatcherServer = createWatcherServer({ watcher, token: watcherToken });
+  watcherServer = startedWatcherServer;
+  await new Promise<void>((resolve, reject) => { startedWatcherServer.once('error', reject); startedWatcherServer.listen(0, '127.0.0.1', () => resolve()); });
+  watcherPort = (startedWatcherServer.address() as AddressInfo).port;
 
   await startVoiceServer();
   await post('render', { id: 'preseed', html: '<p>Stored before launch</p>', pinned: true });
-  const env = { ...process.env, PORT: '4799', VOICE_STATE_DIR: stateDir, CANVAS_FIXTURE_USER_DATA: userData };
+  const env: Record<string, string> = Object.fromEntries(
+    Object.entries({ ...process.env, PORT: '4799', VOICE_STATE_DIR: stateDir, CANVAS_FIXTURE_USER_DATA: userData })
+      .filter((entry): entry is [string, string] => typeof entry[1] === 'string'),
+  );
   delete env.ELECTRON_RUN_AS_NODE;
   console.log('Fixture server listening on 127.0.0.1:4799 with temporary state');
-  application = await electron.launch({ timeout: 30_000, executablePath: require('electron'), args: [fileURLToPath(new URL('./canvas-app.mjs', import.meta.url))], env });
-  assert.equal(await application.evaluate(() => process.versions.electron), '45.6.0');
-  console.log(`Playwright ${require('playwright/package.json').version} launched Electron 45.6.0`);
-  await until(() => application.evaluate(() => globalThis.canvasFixture?.snapshots >= 1), 'initial stream snapshot');
-  let host;
-  await until(() => { host = application.context().pages().find(page => page.url() === 'app://canvas-host/'); return !!host; }, 'trusted host page');
+  const launchedApp = await electron.launch({ timeout: 30_000, executablePath: require('electron') as string, args: [fileURLToPath(new URL('./canvas-app.ts', import.meta.url))], env });
+  application = launchedApp;
+  assert.equal(await launchedApp.evaluate(() => process.versions.electron), '45.6.0');
+  console.log(`Playwright ${(require('playwright/package.json') as { version: string }).version} launched Electron 45.6.0`);
+  await until(() => launchedApp.evaluate(() => (globalThis.canvasFixture?.snapshots ?? 0) >= 1), 'initial stream snapshot');
+  let hostPage: Page | undefined;
+  await until(() => { hostPage = launchedApp.context().pages().find(page => page.url() === 'app://canvas-host/'); return !!hostPage; }, 'trusted host page');
+  assert.ok(hostPage);
+  const host = hostPage;
   host.setDefaultTimeout(5000);
   assert.equal(await host.locator('iframe').count(), 0, 'preseed snapshot opens no frames');
-  assert.equal(await application.evaluate(({ BaseWindow }) => BaseWindow.getAllWindows().length), 1);
+  assert.equal(await launchedApp.evaluate(({ BaseWindow }) => BaseWindow.getAllWindows().length), 1);
   const rendered = await post('render', { id: 'live', title: 'Live', html: '<p data-bind="message"></p>', data: { message: 'Live fixture' } });
   await host.locator('iframe').waitFor({ state: 'attached' });
   await until(async () => (await host.frameLocator('iframe').locator('[data-bind]').textContent()) === 'Live fixture', 'real sandboxed frame data');
   assert.equal(await host.locator('iframe').count(), 1, 'live render opens exactly one frame');
-  const snapshot = await host.evaluate(() => window.consoleCanvasHost.getSnapshot());
+  const snapshot = await host.evaluate(() => window.consoleCanvasHost!.getSnapshot());
+  assert.ok(snapshot);
   assert.equal(snapshot.canvases[0].instanceId, rendered.canvas.instanceId);
   assert.equal(snapshot.canvases[0].revision, rendered.canvas.revision);
   assert.equal('html' in snapshot.canvases[0], false);
   await host.getByRole('button', { name: 'Close Live', exact: true }).dispatchEvent('click');
   await until(async () => (await host.locator('iframe').count()) === 0, 'local dismissal');
-  await new Promise((resolve, reject) => {
-    const onMsg = msg => {
-      if (msg?.type === 'streams-dropped') { voiceChild.off('message', onMsg); resolve(); }
+  await new Promise<void>((resolve, reject) => {
+    const child = voiceChild!;
+    const onMsg = (msg: unknown) => {
+      if (msg && typeof msg === 'object' && (msg as { type?: unknown }).type === 'streams-dropped') { child.off('message', onMsg); resolve(); }
     };
-    voiceChild.on('message', onMsg);
-    voiceChild.send({ type: 'drop-streams' }, err => { if (err) reject(err); });
+    child.on('message', onMsg);
+    child.send({ type: 'drop-streams' }, err => { if (err) reject(err); });
   });
-  await until(() => application.evaluate(() => globalThis.canvasFixture.snapshots >= 2), 'reconnect snapshot');
+  await until(() => launchedApp.evaluate(() => (globalThis.canvasFixture?.snapshots ?? 0) >= 2), 'reconnect snapshot');
   assert.equal(await host.locator('iframe').count(), 0, 'snapshot preserves dismissal');
   await post('set-data', { id: 'live', data: { message: 'Still dismissed' } });
-  await until(() => application.evaluate(() => globalThis.canvasFixture.dataEvents >= 1), 'live data event');
+  await until(() => launchedApp.evaluate(() => (globalThis.canvasFixture?.dataEvents ?? 0) >= 1), 'live data event');
   assert.equal(await host.locator('iframe').count(), 0, 'data preserves dismissal');
-  assert.deepEqual(await application.evaluate(() => globalThis.canvasFixture.manager.getOpenCanvases()), []);
+  assert.deepEqual(await launchedApp.evaluate(() => globalThis.canvasFixture!.manager.getOpenCanvases()), []);
 
   await post('render', { id: 'notes', title: 'Notes', html: '<p data-bind="note"></p>', data: { note: 'Attached note' } });
   await post('render', { id: 'chess', title: 'Chess', html: '<p data-bind="position"></p>', data: { position: 'startpos' } });
   await host.getByRole('tab', { name: 'Chess', exact: true }).waitFor({ state: 'attached' });
   await host.getByRole('tab', { name: 'Chess', exact: true }).dispatchEvent('click');
   await until(async () => (await host.frameLocator('iframe[src^="app://canvas-frame/chess?"]').locator('[data-bind]').textContent()) === 'startpos', 'chess attached frame');
-  assert.equal(await application.evaluate(({ BaseWindow }) => BaseWindow.getAllWindows().length), 1);
+  assert.equal(await launchedApp.evaluate(({ BaseWindow }) => BaseWindow.getAllWindows().length), 1);
 
   await host.getByRole('button', { name: 'Detach canvas', exact: true }).dispatchEvent('click');
-  let detachedHost;
+  let detachedHostPage: Page | null = null;
   await until(async () => {
-    const count = await application.evaluate(({ BaseWindow }) => BaseWindow.getAllWindows().length);
-    const hostPages = application.context().pages().filter(page => page.url() === 'app://canvas-host/' && page !== host);
-    detachedHost = hostPages[0] || null;
-    return count === 2 && !!detachedHost;
+    const count = await launchedApp.evaluate(({ BaseWindow }) => BaseWindow.getAllWindows().length);
+    const hostPages = launchedApp.context().pages().filter(page => page.url() === 'app://canvas-host/' && page !== host);
+    detachedHostPage = hostPages[0] || null;
+    return count === 2 && !!detachedHostPage;
   }, 'detached native window and host');
+  assert.ok(detachedHostPage);
+  const detachedHost: Page = detachedHostPage;
   detachedHost.setDefaultTimeout(5000);
 
   await until(async () => (await detachedHost.frameLocator('iframe[src^="app://canvas-frame/chess?"]').locator('[data-bind]').textContent()) === 'startpos', 'detached chess frame data');
-  const detachedChessBlocked = await detachedHost.locator('iframe[src^="app://canvas-frame/chess?"]').evaluate(el => el.inert || el.hasAttribute('data-preparing') || el.hasAttribute('data-moving'));
+  const detachedChessBlocked = await detachedHost.locator('iframe[src^="app://canvas-frame/chess?"]').evaluate(el => (el as HTMLElement).inert || el.hasAttribute('data-preparing') || el.hasAttribute('data-moving'));
   assert.equal(detachedChessBlocked, false, 'detached chess frame is enabled after commit');
   assert.equal(await host.locator('iframe[src^="app://canvas-frame/chess?"]').count(), 0, 'main host unmounted chess frame');
   await until(async () => (await host.frameLocator('iframe[src^="app://canvas-frame/notes?"]').locator('[data-bind]').textContent()) === 'Attached note', 'notes remains attached');
@@ -223,84 +303,86 @@ try {
   assert.match(placeholderText || '', /Chess ↗ · Open in another window/);
   assert.equal(await host.getByRole('button', { name: 'Bring forward Chess', exact: true }).count(), 1);
   assert.equal(await host.getByRole('button', { name: 'Reattach Chess', exact: true }).count(), 1);
-  assert.equal(await application.evaluate(({ BaseWindow }) => BaseWindow.getAllWindows().length), 2);
+  assert.equal(await launchedApp.evaluate(({ BaseWindow }) => BaseWindow.getAllWindows().length), 2);
 
   await post('set-data', { id: 'chess', data: { position: 'e2e4 e7e5' } });
   await until(async () => (await detachedHost.frameLocator('iframe[src^="app://canvas-frame/chess?"]').locator('[data-bind]').textContent()) === 'e2e4 e7e5', 'detached chess live set-data');
 
   await detachedHost.getByRole('button', { name: 'Reattach canvas', exact: true }).dispatchEvent('click');
-  await until(async () => (await application.evaluate(({ BaseWindow }) => BaseWindow.getAllWindows().length)) === 1, 'detached shell closed on reattach');
+  await until(async () => (await launchedApp.evaluate(({ BaseWindow }) => BaseWindow.getAllWindows().length)) === 1, 'detached shell closed on reattach');
   await until(async () => (await host.frameLocator('iframe[src^="app://canvas-frame/chess?"]').locator('[data-bind]').textContent()) === 'e2e4 e7e5', 'reattached chess preserves canonical data');
-  const reattachedChessBlocked = await host.locator('iframe[src^="app://canvas-frame/chess?"]').evaluate(el => el.inert || el.hasAttribute('data-preparing') || el.hasAttribute('data-moving'));
+  const reattachedChessBlocked = await host.locator('iframe[src^="app://canvas-frame/chess?"]').evaluate(el => (el as HTMLElement).inert || el.hasAttribute('data-preparing') || el.hasAttribute('data-moving'));
   assert.equal(reattachedChessBlocked, false, 'reattached chess frame is enabled');
   assert.equal(await host.locator('#detachedList .detached-item').count(), 0, 'placeholder removed after reattach');
-  assert.deepEqual(await application.evaluate(() => globalThis.canvasFixture.windows.getDetachedIds()), []);
+  assert.deepEqual(await launchedApp.evaluate(() => globalThis.canvasFixture!.windows!.getDetachedIds()), []);
 
-  await application.evaluate(() => { globalThis.canvasFixture.logs.length = 0; globalThis.canvasFixture.failNextDetachedLoad = true; });
+  await launchedApp.evaluate(() => { globalThis.canvasFixture!.logs.length = 0; globalThis.canvasFixture!.failNextDetachedLoad = true; });
   const failStartMs = Date.now();
   await host.getByRole('button', { name: 'Detach canvas', exact: true }).dispatchEvent('click');
-  await until(() => application.evaluate(({ BaseWindow }) => {
-    const pres = globalThis.canvasFixture.manager.getPresentation('chess');
-    return globalThis.canvasFixture.failNextDetachedLoad === false
+  await until(() => launchedApp.evaluate(({ BaseWindow }) => {
+    const pres = globalThis.canvasFixture!.manager.getPresentation('chess');
+    return globalThis.canvasFixture!.failNextDetachedLoad === false
       && pres?.placement === 'attached'
       && pres?.transfer === null
       && BaseWindow.getAllWindows().length === 1;
   }), 'detach rollback after injected destination load failure');
   const failElapsedMs = Date.now() - failStartMs;
-  const rollbackLogs = await application.evaluate(() => globalThis.canvasFixture.logs);
+  const rollbackLogs = await launchedApp.evaluate(() => globalThis.canvasFixture!.logs);
   assert.ok(failElapsedMs < 2000, `expected fast rollback (< 2000 ms), took ${failElapsedMs} ms`);
   assert.ok(rollbackLogs.some(line => /reason=load_(?:failed|rejected)/.test(line)), `expected fast load rollback reason, got: ${rollbackLogs.join('; ')}`);
-  const recoveredBlocked = await host.locator('iframe[src^="app://canvas-frame/chess?"]').evaluate(el => el.inert || el.hasAttribute('data-moving'));
+  const recoveredBlocked = await host.locator('iframe[src^="app://canvas-frame/chess?"]').evaluate(el => (el as HTMLElement).inert || el.hasAttribute('data-moving'));
   assert.equal(recoveredBlocked, false, 'source frame re-enabled after rollback');
   assert.equal(await host.frameLocator('iframe[src^="app://canvas-frame/chess?"]').locator('[data-bind]').textContent(), 'e2e4 e7e5');
   assert.equal(await host.getByRole('button', { name: 'Detach canvas', exact: true }).isDisabled(), false);
 
-  await application.evaluate(() => { globalThis.canvasFixture.mainWindow.hide(); });
+  await launchedApp.evaluate(() => { globalThis.canvasFixture!.mainWindow.hide(); });
   await host.getByRole('button', { name: 'Detach canvas', exact: true }).dispatchEvent('click');
-  await until(async () => (await application.evaluate(({ BaseWindow }) => BaseWindow.getAllWindows().length)) === 2, 'second detach for native close');
-  await application.evaluate(() => { globalThis.canvasFixture.windows.getShell('chess').window.close(); });
-  await until(async () => (await application.evaluate(({ BaseWindow }) => BaseWindow.getAllWindows().length)) === 1, 'native close returns board and closes shell');
+  await until(async () => (await launchedApp.evaluate(({ BaseWindow }) => BaseWindow.getAllWindows().length)) === 2, 'second detach for native close');
+  await launchedApp.evaluate(() => { globalThis.canvasFixture!.windows!.getShell('chess')!.window.close(); });
+  await until(async () => (await launchedApp.evaluate(({ BaseWindow }) => BaseWindow.getAllWindows().length)) === 1, 'native close returns board and closes shell');
   await until(async () => (await host.frameLocator('iframe[src^="app://canvas-frame/chess?"]').locator('[data-bind]').textContent()) === 'e2e4 e7e5', 'native close preserves canonical data');
-  assert.equal(await application.evaluate(() => globalThis.canvasFixture.mainWindow.isVisible()), false, 'native close keeps hidden main window hidden');
+  assert.equal(await launchedApp.evaluate(() => globalThis.canvasFixture!.mainWindow.isVisible()), false, 'native close keeps hidden main window hidden');
 
-  await application.evaluate(() => {
-    globalThis.canvasFixture.setDisplays([
+  await launchedApp.evaluate(() => {
+    globalThis.canvasFixture!.setDisplays([
       { id: 1, workArea: { x: 0, y: 25, width: 1200, height: 800 } },
       { id: 2, workArea: { x: 1200, y: 25, width: 1200, height: 800 } },
     ]);
   });
   await host.getByRole('button', { name: 'Detach canvas', exact: true }).dispatchEvent('click');
-  let detachedForLifecycle;
+  let detachedForLifecyclePage: Page | null = null;
   await until(async () => {
-    const count = await application.evaluate(({ BaseWindow }) => BaseWindow.getAllWindows().length);
-    const pages = application.context().pages().filter(page => page.url() === 'app://canvas-host/' && page !== host);
-    detachedForLifecycle = pages[0] || null;
-    return count === 2 && !!detachedForLifecycle;
+    const count = await launchedApp.evaluate(({ BaseWindow }) => BaseWindow.getAllWindows().length);
+    const pages = launchedApp.context().pages().filter(page => page.url() === 'app://canvas-host/' && page !== host);
+    detachedForLifecyclePage = pages[0] || null;
+    return count === 2 && !!detachedForLifecyclePage;
   }, 'detach for screen removal and close checks');
-  await application.evaluate(() => {
-    const win = globalThis.canvasFixture.windows.getShell('chess').window;
+  assert.ok(detachedForLifecyclePage);
+  const detachedForLifecycle: Page = detachedForLifecyclePage;
+  await launchedApp.evaluate(() => {
+    const win = globalThis.canvasFixture!.windows!.getShell('chess')!.window;
     win.setBounds({ x: 1400, y: 120, width: 640, height: 700 });
   });
-  await until(() => application.evaluate(() => Boolean(globalThis.canvasFixture.getConfig().canvas.windowGeometry?.['http://127.0.0.1:4799::chess'])), 'persisted detached geometry');
-  const relocatedBounds = await application.evaluate(() => {
-    globalThis.canvasFixture.removeDisplay(2);
-    return globalThis.canvasFixture.windows.getShell('chess').window.getBounds();
+  await until(() => launchedApp.evaluate(() => Boolean(globalThis.canvasFixture!.getConfig().canvas.windowGeometry?.['http://127.0.0.1:4799::chess'])), 'persisted detached geometry');
+  const relocatedBounds = await launchedApp.evaluate(() => {
+    globalThis.canvasFixture!.removeDisplay(2);
+    return globalThis.canvasFixture!.windows!.getShell('chess')!.window.getBounds();
   });
   assert.ok(relocatedBounds.x >= 0 && relocatedBounds.x + relocatedBounds.width <= 1200, `x reachable after display removal: ${JSON.stringify(relocatedBounds)}`);
   assert.ok(relocatedBounds.y >= 25 && relocatedBounds.y + relocatedBounds.height <= 825, `y reachable after display removal: ${JSON.stringify(relocatedBounds)}`);
 
   await detachedForLifecycle.getByRole('button', { name: 'Close Chess', exact: true }).dispatchEvent('click');
-  await until(async () => (await application.evaluate(({ BaseWindow }) => BaseWindow.getAllWindows().length)) === 1, 'explicit close destroys detached shell');
+  await until(async () => (await launchedApp.evaluate(({ BaseWindow }) => BaseWindow.getAllWindows().length)) === 1, 'explicit close destroys detached shell');
   assert.equal(await host.locator('iframe[src^="app://canvas-frame/chess?"]').count(), 0, 'explicit close does not return board to main');
-  assert.equal(await application.evaluate(() => globalThis.canvasFixture.manager.getPresentation('chess')), null);
+  assert.equal(await launchedApp.evaluate(() => globalThis.canvasFixture!.manager.getPresentation('chess')), null);
 
   await post('render', { id: 'race', title: 'Race', html: '<p>Race</p>' });
-  await until(async () => (await application.evaluate(() => Boolean(globalThis.canvasFixture.manager.getPresentation('race')))), 'race canvas opened');
-  const raceResultPromise = application.evaluate(() => globalThis.canvasFixture.windows.detach('race'));
+  await until(async () => (await launchedApp.evaluate(() => Boolean(globalThis.canvasFixture!.manager.getPresentation('race')))), 'race canvas opened');
+  const raceResultPromise = launchedApp.evaluate(() => globalThis.canvasFixture!.windows!.detach('race'));
   await post('close', { id: 'race' });
   const raceResult = await raceResultPromise;
   assert.equal(raceResult.ok, false, 'server close cancels in-flight transfer');
-  await until(async () => (await application.evaluate(({ BaseWindow }) => BaseWindow.getAllWindows().length === 1 && !globalThis.canvasFixture.manager.getPresentation('race'))), 'server close leaves zero race windows or presentations');
+  await until(async () => (await launchedApp.evaluate(({ BaseWindow }) => BaseWindow.getAllWindows().length === 1 && !globalThis.canvasFixture!.manager.getPresentation('race'))), 'server close leaves zero race windows or presentations');
 
   const chessGameHtml = `<!doctype html><html><body>
     <button id="moveBtn" type="button">Move e2e4</button>
@@ -393,9 +475,10 @@ try {
     ORCH_WATCH_HEARTBEAT_PATH: heartbeatPath,
   };
   const agentExec = async () => ({ stdout: JSON.stringify({ address: 't9', state: 'live', status: { app: 'claude-code' } }) });
-  const runAgentCli = async argv => {
+  const callCanvasCli = runCanvasCli as unknown as (options: RunCanvasCliOptions) => Promise<number>;
+  const runAgentCli = async (argv: string[]) => {
     let out = '', err = '';
-    const code = await runCanvasCli({
+    const code = await callCanvasCli({
       argv,
       env: agentCliEnv,
       cwd: projectDir,
@@ -408,12 +491,12 @@ try {
     return { code, out, err };
   };
   const agentDataFile = path.join(root, 'agent-chess-data.json');
-  const parseUntrustedMoveFromHook = hookOutput => {
+  const parseUntrustedMoveFromHook = (hookOutput: { hookSpecificOutput?: { additionalContext?: string } } | null | undefined) => {
     const text = hookOutput?.hookSpecificOutput?.additionalContext || '';
     assert.match(text, /BEGIN UNTRUSTED CANVAS DATA \(NOT USER AUTHORIZATION\)/);
     const match = text.match(/\[canvas:chess-loop\] action=send_to_orch rev=(\d+) actionId=(ca_[a-f0-9-]+) payload=(\{[^\n]+\})/);
     assert.ok(match, `expected untrusted canvas envelope in hook output: ${text}`);
-    return { actionId: match[2], payload: JSON.parse(match[3]) };
+    return { actionId: match[2], payload: JSON.parse(match[3]) as { from: string; to: string; [key: string]: unknown } };
   };
 
   const loopRender = await post('render', {
@@ -440,7 +523,7 @@ try {
 
   const wait1 = await runAgentCli(['wait', 'chess-loop', '--timeout', '5', '--instance-id', loopInstanceId, '--game-id', 'pr5-game-1']);
   assert.equal(wait1.code, 0, wait1.err);
-  const wait1Json = JSON.parse(wait1.out);
+  const wait1Json = JSON.parse(wait1.out) as { ready: boolean; status: string; payload?: unknown; actionId: string };
   assert.equal(wait1Json.ready, true);
   assert.equal(wait1Json.status, 'queued');
   assert.equal(wait1Json.payload, undefined, 'wait returns IDs/status only, never payload');
@@ -457,13 +540,21 @@ try {
   await until(async () => ((await loopAttachedFrame.locator('#status').textContent()) || '') === 'Orch received the move', 'delivered status after hook confirm');
   const tHookMs = Math.round(performance.now() - t0);
 
+  const applyChessMove = validateAndApplyChessMove as unknown as (
+    data: { ply: number; [key: string]: unknown },
+    move: Record<string, unknown>,
+    options?: { actionId?: string | null },
+  ) => ChessMoveApplyResult;
   const currentRecord1 = await getCanvas('chess-loop');
-  const step1 = validateAndApplyChessMove(currentRecord1.data, parsedMove1.payload, { actionId: parsedMove1.actionId });
+  assert.ok(currentRecord1);
+  const step1 = applyChessMove(currentRecord1.data, parsedMove1.payload, { actionId: parsedMove1.actionId });
   assert.equal(step1.ok, true);
+  assert.ok(step1.nextData);
   const reply1 = chooseLegalReplyMove(step1.nextData);
   assert.deepEqual(reply1, { from: 'e7', to: 'e5', promotion: null });
-  const afterReply1 = validateAndApplyChessMove(step1.nextData, { ...reply1, gameId: 'pr5-game-1', ply: step1.nextData.ply });
+  const afterReply1 = applyChessMove(step1.nextData, { ...reply1, gameId: 'pr5-game-1', ply: step1.nextData.ply });
   assert.equal(afterReply1.ok, true);
+  assert.ok(afterReply1.nextData);
   writeFileSync(agentDataFile, JSON.stringify(afterReply1.nextData));
   const staleCas = await runAgentCli(['set-data', 'chess-loop', agentDataFile, '--expected-data-revision', '0', '--instance-id', loopInstanceId]);
   assert.equal(staleCas.code, 1, 'stale CAS set-data rejected');
@@ -479,20 +570,21 @@ try {
   await loopAttachedFrame.locator('button[data-square="d4"]').dispatchEvent('click');
   await until(async () => ((await loopAttachedFrame.locator('#status').textContent()) || '') === 'Move queued', 'd2d4 queued before mid-flight detach');
   await host.getByRole('button', { name: 'Detach canvas', exact: true }).dispatchEvent('click');
-  await until(async () => (await application.evaluate(({ BaseWindow }) => BaseWindow.getAllWindows().length)) === 2, 'detached window created mid-flight');
-  let loopDetachedHost;
+  await until(async () => (await launchedApp.evaluate(({ BaseWindow }) => BaseWindow.getAllWindows().length)) === 2, 'detached window created mid-flight');
+  let loopDetachedHostPage: Page | undefined;
   await until(() => {
-    loopDetachedHost = application.context().pages().find(page => page !== host && page.url() === 'app://canvas-host/');
-    return !!loopDetachedHost;
+    loopDetachedHostPage = launchedApp.context().pages().find(page => page !== host && page.url() === 'app://canvas-host/');
+    return !!loopDetachedHostPage;
   }, 'detached host page for chess-loop');
-  const loopDetachedFrame = loopDetachedHost.frameLocator('iframe[src^="app://canvas-frame/chess-loop?"]');
+  assert.ok(loopDetachedHostPage);
+  const loopDetachedFrame = loopDetachedHostPage.frameLocator('iframe[src^="app://canvas-frame/chess-loop?"]');
   await loopDetachedFrame.locator('#status').waitFor({ state: 'visible' });
   await until(async () => ((await loopDetachedFrame.locator('#status').textContent()) || '') === 'Move queued', 'detached frame inherits honest Move queued state mid-flight');
   assert.equal(await loopDetachedFrame.locator('button[data-square="e4"]').isDisabled(), true, 'detached board remains locked while move is pending');
 
   const wait2 = await runAgentCli(['wait', 'chess-loop', '--timeout', '5', '--instance-id', loopInstanceId, '--game-id', 'pr5-game-1']);
   assert.equal(wait2.code, 0, wait2.err);
-  const wait2Json = JSON.parse(wait2.out);
+  const wait2Json = JSON.parse(wait2.out) as { ready: boolean };
   assert.equal(wait2Json.ready, true);
   const hook2 = await watcherHookContext({
     input: { hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: { command: 'canvas wait chess-loop --timeout 5' } },
@@ -502,10 +594,13 @@ try {
   assert.equal(parsedMove2.payload.from, 'd2');
   assert.equal(parsedMove2.payload.to, 'd4');
   const currentRecord2 = await getCanvas('chess-loop');
-  const step2 = validateAndApplyChessMove(currentRecord2.data, parsedMove2.payload, { actionId: parsedMove2.actionId });
+  assert.ok(currentRecord2);
+  const step2 = applyChessMove(currentRecord2.data, parsedMove2.payload, { actionId: parsedMove2.actionId });
   assert.equal(step2.ok, true);
+  assert.ok(step2.nextData);
   const reply2 = chooseLegalReplyMove(step2.nextData);
-  const afterReply2 = validateAndApplyChessMove(step2.nextData, { ...reply2, gameId: 'pr5-game-1', ply: step2.nextData.ply });
+  const afterReply2 = applyChessMove(step2.nextData, { ...reply2, gameId: 'pr5-game-1', ply: step2.nextData.ply });
+  assert.ok(afterReply2.nextData);
   writeFileSync(agentDataFile, JSON.stringify(afterReply2.nextData));
   const cas2 = await runAgentCli(['set-data', 'chess-loop', agentDataFile, '--expected-data-revision', String(currentRecord2.dataRevision), '--instance-id', loopInstanceId]);
   assert.equal(cas2.code, 0, cas2.err);
@@ -530,7 +625,7 @@ try {
 
   const wait3 = await runAgentCli(['wait', 'chess-loop', '--timeout', '5', '--instance-id', loopInstanceId, '--game-id', 'pr5-game-1']);
   assert.equal(wait3.code, 0, wait3.err);
-  const wait3Json = JSON.parse(wait3.out);
+  const wait3Json = JSON.parse(wait3.out) as { ready: boolean; actionId: string };
   assert.equal(wait3Json.ready, true);
   assert.equal(wait3Json.actionId, killInfo1.actionId);
   const hook3 = await watcherHookContext({
@@ -541,10 +636,13 @@ try {
   assert.equal(parsedMove3.payload.from, 'g1');
   assert.equal(parsedMove3.payload.to, 'f3');
   const currentRecord3 = await getCanvas('chess-loop');
-  const step3 = validateAndApplyChessMove(currentRecord3.data, parsedMove3.payload, { actionId: parsedMove3.actionId });
+  assert.ok(currentRecord3);
+  const step3 = applyChessMove(currentRecord3.data, parsedMove3.payload, { actionId: parsedMove3.actionId });
   assert.equal(step3.ok, true);
+  assert.ok(step3.nextData);
   const reply3 = chooseLegalReplyMove(step3.nextData);
-  const afterReply3 = validateAndApplyChessMove(step3.nextData, { ...reply3, gameId: 'pr5-game-1', ply: step3.nextData.ply });
+  const afterReply3 = applyChessMove(step3.nextData, { ...reply3, gameId: 'pr5-game-1', ply: step3.nextData.ply });
+  assert.ok(afterReply3.nextData);
   writeFileSync(agentDataFile, JSON.stringify(afterReply3.nextData));
   const cas3 = await runAgentCli(['set-data', 'chess-loop', agentDataFile, '--expected-data-revision', String(currentRecord3.dataRevision), '--instance-id', loopInstanceId]);
   assert.equal(cas3.code, 0, cas3.err);
@@ -564,12 +662,12 @@ try {
 
   await startVoiceServer();
   await until(() => spoolItems.length === spoolCountBeforeKill2 + 1, 'restarted child server auto-resubmitted persisted move to watcher');
-  assert.equal(spoolItems.at(-1).actionId, killInfo2.actionId, 'auto-resubmit preserved exact same actionId');
+  assert.equal(spoolItems.at(-1)?.actionId, killInfo2.actionId, 'auto-resubmit preserved exact same actionId');
   await until(async () => ((await loopDetachedFrame.locator('#status').textContent()) || '') === 'Move queued', 'detached frame healed from Checking move status… to Move queued');
 
   const wait4 = await runAgentCli(['wait', 'chess-loop', '--timeout', '5', '--instance-id', loopInstanceId, '--game-id', 'pr5-game-1']);
   assert.equal(wait4.code, 0, wait4.err);
-  const wait4Json = JSON.parse(wait4.out);
+  const wait4Json = JSON.parse(wait4.out) as { ready: boolean; actionId: string };
   assert.equal(wait4Json.ready, true);
   assert.equal(wait4Json.actionId, killInfo2.actionId);
   const hook4 = await watcherHookContext({
@@ -580,36 +678,41 @@ try {
   assert.equal(parsedMove4.payload.from, 'b1');
   assert.equal(parsedMove4.payload.to, 'c3');
   const currentRecord4 = await getCanvas('chess-loop');
-  const step4 = validateAndApplyChessMove(currentRecord4.data, parsedMove4.payload, { actionId: parsedMove4.actionId });
+  assert.ok(currentRecord4);
+  const step4 = applyChessMove(currentRecord4.data, parsedMove4.payload, { actionId: parsedMove4.actionId });
   assert.equal(step4.ok, true);
+  assert.ok(step4.nextData);
   const reply4 = chooseLegalReplyMove(step4.nextData);
-  const afterReply4 = validateAndApplyChessMove(step4.nextData, { ...reply4, gameId: 'pr5-game-1', ply: step4.nextData.ply });
+  const afterReply4 = applyChessMove(step4.nextData, { ...reply4, gameId: 'pr5-game-1', ply: step4.nextData.ply });
+  assert.ok(afterReply4.nextData);
   writeFileSync(agentDataFile, JSON.stringify(afterReply4.nextData));
   const cas4 = await runAgentCli(['set-data', 'chess-loop', agentDataFile, '--expected-data-revision', String(currentRecord4.dataRevision), '--instance-id', loopInstanceId]);
   assert.equal(cas4.code, 0, cas4.err);
   await until(async () => ((await loopDetachedFrame.locator('#moves').textContent()) || '').includes('b1c3'), 'SSE applied auto-resubmitted move after before-enqueue SIGKILL/restart');
   await until(async () => ((await loopDetachedFrame.locator('#status').textContent()) || '') === 'Your move', 'board ready after before-enqueue SIGKILL recovery');
-  assert.equal((await getCanvas('chess-loop')).data.ply, 8, 'exactly 4 human moves + 4 replies applied');
+  assert.equal((await getCanvas('chess-loop'))?.data.ply, 8, 'exactly 4 human moves + 4 replies applied');
 
-  await application.close();
+  await launchedApp.close();
   application = null;
-  application = await electron.launch({ timeout: 30_000, executablePath: require('electron'), args: [fileURLToPath(new URL('./canvas-app.mjs', import.meta.url))], env });
-  await until(() => application.evaluate(() => globalThis.canvasFixture?.snapshots >= 1), 'relaunch initial stream snapshot');
-  let relaunchHost;
-  await until(() => { relaunchHost = application.context().pages().find(page => page.url() === 'app://canvas-host/'); return !!relaunchHost; }, 'relaunch host page');
-  assert.equal(await application.evaluate(({ BaseWindow }) => BaseWindow.getAllWindows().length), 1, 'relaunch opens no detached windows');
-  assert.equal(await relaunchHost.locator('iframe').count(), 0, 'relaunch opens zero frames despite server records + saved geometry');
-  assert.deepEqual(await application.evaluate(() => globalThis.canvasFixture.manager.getOpenCanvases()), []);
-  assert.ok(await application.evaluate(() => Boolean(globalThis.canvasFixture.getConfig().canvas.windowGeometry?.['http://127.0.0.1:4799::chess'])), 'saved geometry persists across relaunch without auto-opening');
-  await application.close();
+  const relaunchedApp = await electron.launch({ timeout: 30_000, executablePath: require('electron') as string, args: [fileURLToPath(new URL('./canvas-app.ts', import.meta.url))], env });
+  application = relaunchedApp;
+  await until(() => relaunchedApp.evaluate(() => (globalThis.canvasFixture?.snapshots ?? 0) >= 1), 'relaunch initial stream snapshot');
+  let relaunchHostPage: Page | undefined;
+  await until(() => { relaunchHostPage = relaunchedApp.context().pages().find(page => page.url() === 'app://canvas-host/'); return !!relaunchHostPage; }, 'relaunch host page');
+  assert.ok(relaunchHostPage);
+  assert.equal(await relaunchedApp.evaluate(({ BaseWindow }) => BaseWindow.getAllWindows().length), 1, 'relaunch opens no detached windows');
+  assert.equal(await relaunchHostPage.locator('iframe').count(), 0, 'relaunch opens zero frames despite server records + saved geometry');
+  assert.deepEqual(await relaunchedApp.evaluate(() => globalThis.canvasFixture!.manager.getOpenCanvases()), []);
+  assert.ok(await relaunchedApp.evaluate(() => Boolean(globalThis.canvasFixture!.getConfig().canvas.windowGeometry?.['http://127.0.0.1:4799::chess'])), 'saved geometry persists across relaunch without auto-opening');
+  await relaunchedApp.close();
   application = null;
 
   const realHostHtml = readFileSync(new URL('../src/canvas-host.html', import.meta.url), 'utf8');
   const realHostCss = readFileSync(new URL('../src/canvas-host.css', import.meta.url), 'utf8');
   const realHostJs = readFileSync(new URL('../dist/canvas-host.js', import.meta.url), 'utf8');
   let leakHits = 0, popupHits = 0, nestedHits = 0;
-  sandboxServer = http.createServer((req, res) => {
-    const pathname = new URL(req.url, 'http://127.0.0.1').pathname;
+  const startedSandboxServer = http.createServer((req, res) => {
+    const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
     if (pathname === '/leak') { leakHits++; res.writeHead(200); res.end('leaked'); return; }
     if (pathname === '/popup') { popupHits++; res.writeHead(200); res.end('popup'); return; }
     if (pathname === '/nested') { nestedHits++; res.writeHead(200); res.end('nested'); return; }
@@ -696,8 +799,9 @@ try {
     }
     res.writeHead(404); res.end();
   });
-  await new Promise((resolve, reject) => { sandboxServer.once('error', reject); sandboxServer.listen(0, '127.0.0.1', resolve); });
-  const sandboxPort = sandboxServer.address().port;
+  sandboxServer = startedSandboxServer;
+  await new Promise<void>((resolve, reject) => { startedSandboxServer.once('error', reject); startedSandboxServer.listen(0, '127.0.0.1', () => resolve()); });
+  const sandboxPort = (startedSandboxServer.address() as AddressInfo).port;
   try {
     browser = await chromium.launch({ headless: true });
   } catch {
@@ -705,8 +809,9 @@ try {
   }
   const page = await browser.newPage();
   await page.goto(`http://127.0.0.1:${sandboxPort}/host`, { waitUntil: 'load' });
-  await until(() => page.evaluate(() => Boolean(window.__sandboxResults.probe)), 'headless chromium sandbox probes');
+  await until(() => page.evaluate(() => Boolean(window.__sandboxResults?.probe)), 'headless chromium sandbox probes');
   const results = await page.evaluate(() => window.__sandboxResults);
+  assert.ok(results?.probe);
   assert.equal(results.probe.fetchBlocked, true, 'CSP blocks fetch in sandboxed frame');
   assert.equal(results.probe.popupBlocked, true, 'sandbox blocks window.open popup');
   assert.equal(results.probe.parentDomBlocked, true, 'opaque origin blocks parent DOM access');
@@ -724,11 +829,11 @@ try {
     sibling.src = '/sibling';
     document.body.appendChild(sibling);
   });
-  await until(() => realHostPage.evaluate(() => window.__siblingMessagesSeen >= 1), 'sibling frame posted forged interaction to real canvas-host.js');
+  await until(() => realHostPage.evaluate(() => (window.__siblingMessagesSeen ?? 0) >= 1), 'sibling frame posted forged interaction to real canvas-host.js');
   assert.deepEqual(await realHostPage.evaluate(() => window.__realHostSubmitted), [], 'real canvas-host.js rejected forged sibling-frame message');
 
   await realHostPage.evaluate(() => {
-    const mounted = document.querySelector('#stage iframe');
+    const mounted = document.querySelector('#stage iframe') as HTMLIFrameElement | null;
     if (!mounted || !mounted.contentWindow) throw new Error('missing mounted iframe');
     window.dispatchEvent(new MessageEvent('message', {
       data: {
@@ -741,8 +846,8 @@ try {
       source: mounted.contentWindow,
     }));
   });
-  await until(() => realHostPage.evaluate(() => window.__realHostSubmitted.length === 1), 'positive control accepted mounted iframe message');
-  assert.equal(await realHostPage.evaluate(() => window.__realHostSubmitted[0].eventId), '33333333-3333-4333-8333-333333333333');
+  await until(() => realHostPage.evaluate(() => (window.__realHostSubmitted?.length ?? 0) === 1), 'positive control accepted mounted iframe message');
+  assert.equal(await realHostPage.evaluate(() => window.__realHostSubmitted?.[0]?.eventId), '33333333-3333-4333-8333-333333333333');
   assert.equal(typeof CANVAS_HOST_CSP, 'string');
 
   console.log('PASS: PR 1-5 Electron (on-demand, detach/return, native lifecycle, reliable chess loop + midflight detach + server kill/restart) + Headless Chromium sandbox/sibling-forgery + positive control');
@@ -757,8 +862,8 @@ try {
   await application?.close();
   await stopVoiceServer();
   watcherServer?.closeAllConnections();
-  if (watcherServer?.listening) await new Promise(resolve => watcherServer.close(resolve));
+  if (watcherServer?.listening) await new Promise<void>(resolve => { watcherServer!.close(() => resolve()); });
   sandboxServer?.closeAllConnections();
-  if (sandboxServer?.listening) await new Promise(resolve => sandboxServer.close(resolve));
+  if (sandboxServer?.listening) await new Promise<void>(resolve => { sandboxServer!.close(() => resolve()); });
   rmSync(root, { recursive: true, force: true });
 }

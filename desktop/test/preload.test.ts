@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
-import { CLIENT_ERROR_CLASSES, RENDERER_CLIENT_ERROR_CLASSES } from '../src/telemetry-client.mjs';
+import { CLIENT_ERROR_CLASSES, RENDERER_CLIENT_ERROR_CLASSES } from '../src/telemetry-client.ts';
 import type { ConsoleDesktopSettingsBridge, VoiceDesktopBridge } from '../src/types.d.ts';
 
 function fixture() {

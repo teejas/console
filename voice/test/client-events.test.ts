@@ -9,7 +9,7 @@ import {
 import {
   CLIENT_ERROR_CLASSES as DESKTOP_CLIENT_ERROR_CLASSES,
   RENDERER_CLIENT_ERROR_CLASSES,
-} from '../../desktop/src/telemetry-client.mjs';
+} from '../../desktop/src/telemetry-client.ts';
 
 test('CLIENT_ERROR_CLASSES has unique closed enums with 1:1 desktop parity', () => {
   assert.ok(CLIENT_ERROR_CLASSES.length > 0);

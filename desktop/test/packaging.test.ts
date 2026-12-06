@@ -3,17 +3,50 @@ import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { existsSync, readFileSync, mkdtempSync, mkdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import vm from 'node:vm';
 import { FuseV1Options } from '@electron/fuses';
 import { SETTINGS_CSP, SETTINGS_URL } from '../src/security.ts';
 import { bootstrapVoiceWindow, createMainWindowOptions, createSettingsWindow, createSettingsWindowOptions, createVoiceViewOptions } from '../src/window-options.ts';
+import type {
+  GuardSession,
+  GuardWebContents,
+  MainWindowOptions,
+  SettingsWindowLike,
+  SettingsWindowOptions,
+  VoiceViewLike,
+  VoiceViewOptions,
+  VoiceWindowLike,
+  VoiceWindowWebContentsLike,
+} from '../src/types.d.ts';
+
+interface ForgeConfigLike {
+  packagerConfig: {
+    asar: boolean;
+    extendInfo: { NSMicrophoneUsageDescription: string };
+    ignore: RegExp[];
+    osxSign?: {
+      identity: string;
+      identityValidation: boolean;
+      optionsForFile: (filePath: string) => {
+        hardenedRuntime: boolean;
+        entitlements: string | string[];
+        timestamp: string;
+      };
+    };
+  };
+  hooks: {
+    generateAssets: (config: unknown, platform: string, arch: string) => Promise<unknown>;
+    packageAfterCopy: (config: unknown, buildPath: string, version: string, platform: string, arch: string) => Promise<void>;
+  };
+  plugins: Array<{ config: Record<number, boolean> }>;
+}
 
 const require = createRequire(import.meta.url);
 test('packaging enforces asar, all seven fuses, mic usage text and exact dependency pins', () => {
-  const config = require('../forge.config.cjs');
+  const config = require('../forge.config.cjs') as ForgeConfigLike;
   assert.equal(config.packagerConfig.asar, true);
   assert.ok(config.packagerConfig.extendInfo.NSMicrophoneUsageDescription);
   const fuses = config.plugins[0].config;
@@ -23,7 +56,7 @@ test('packaging enforces asar, all seven fuses, mic usage text and exact depende
   for (const fuse of [FuseV1Options.OnlyLoadAppFromAsar, FuseV1Options.EnableEmbeddedAsarIntegrityValidation, FuseV1Options.EnableCookieEncryption]) {
     assert.equal(fuses[fuse], true);
   }
-  const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url)));
+  const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { devDependencies: Record<string, string> };
   for (const version of Object.values(pkg.devDependencies)) assert.match(version, /^\d+\.\d+\.\d+$/);
 });
 
@@ -33,14 +66,14 @@ test('local signing uses per-file hardened runtime, audio/JIT entitlements and n
   try {
     process.env.CONSOLE_DESKTOP_SIGN_IDENTITY = 'Fake Local Test Signing';
     delete require.cache[filename];
-    const config = require(filename);
-    const signing = config.packagerConfig.osxSign;
+    const config = require(filename) as ForgeConfigLike;
+    const signing = config.packagerConfig.osxSign!;
     assert.equal(signing.identity, 'Fake Local Test Signing');
     assert.equal(signing.identityValidation, false);
     const file = signing.optionsForFile('fake-binary');
     assert.equal(file.hardenedRuntime, true);
     assert.equal(file.timestamp, 'none');
-    const plist = readFileSync(file.entitlements, 'utf8');
+    const plist = readFileSync(file.entitlements as string, 'utf8');
     for (const entitlement of ['com.apple.security.device.audio-input', 'com.apple.security.cs.allow-jit', 'com.apple.security.cs.allow-unsigned-executable-memory']) {
       assert.ok(plist.includes(`<key>${entitlement}</key><true/>`));
     }
@@ -99,17 +132,19 @@ test('main and settings windows declare all renderer isolation and content secur
     webviewTag: false,
   });
 
-  const order = [];
-  const createdWindows = [];
+  const order: string[] = [];
+  const createdWindows: FakeBrowserWindow[] = [];
   let closedCalls = 0;
-  class FakeBrowserWindow extends EventEmitter {
-    constructor(options) {
+  class FakeBrowserWindow extends EventEmitter implements SettingsWindowLike {
+    options: SettingsWindowOptions<typeof settingsSession>;
+    webContents: GuardWebContents;
+    constructor(options: SettingsWindowOptions<typeof settingsSession>) {
       super();
       this.options = options;
-      this.webContents = new EventEmitter();
+      this.webContents = new EventEmitter() as unknown as GuardWebContents;
       createdWindows.push(this);
     }
-    loadURL(url) {
+    loadURL(url: string): Promise<void> {
       order.push(`load:${url}`);
       return Promise.resolve();
     }
@@ -119,7 +154,7 @@ test('main and settings windows declare all renderer isolation and content secur
     settingsSession,
     preload: '/fake/settings-preload.cjs',
     installWindowGuards: wc => {
-      assert.equal(wc, createdWindows.at(-1).webContents);
+      assert.equal(wc, createdWindows.at(-1)?.webContents);
       order.push('install-settings-guards');
     },
     onClosed: () => { closedCalls++; },
@@ -131,18 +166,31 @@ test('main and settings windows declare all renderer isolation and content secur
 });
 
 test('startup installs Voice guards before any page load or loading callback', async () => {
-  const order = [];
+  const order: string[] = [];
   const origin = 'https://voice.example';
-  const voiceSession = { id: 'voice-session' };
+  const voiceSession = { id: 'voice-session' } as unknown as GuardSession;
   const requestMicrophone = async () => true;
-  let guardArgs = null;
+  let guardArgs: {
+    sess: GuardSession;
+    wc: GuardWebContents | null;
+    allowedOrigin: string;
+    reqMic: () => Promise<boolean> | boolean;
+  } | null = null;
   let didFinishLoadCalls = 0;
-  let loadedUrl = null;
+  let loadedUrl: string | null = null;
   let wcDestroyed = false;
   let wcCloseCalls = 0;
 
-  class FakeBaseWindow extends EventEmitter {
-    constructor(options) {
+  interface FakeVoiceWebContents extends VoiceWindowWebContentsLike {
+    loadURL(url: string): Promise<void>;
+    emit(eventName: string | symbol, ...args: unknown[]): boolean;
+  }
+
+  class FakeBaseWindow extends EventEmitter implements VoiceWindowLike {
+    options: MainWindowOptions;
+    children: unknown[];
+    contentView: { addChildView(view: unknown): void };
+    constructor(options: MainWindowOptions) {
       super();
       this.options = options;
       this.children = [];
@@ -155,26 +203,29 @@ test('startup installs Voice guards before any page load or loading callback', a
       order.push('create-window');
     }
   }
-  class FakeWebContentsView {
-    constructor(options) {
+  class FakeWebContentsView implements VoiceViewLike {
+    options: VoiceViewOptions<GuardSession>;
+    backgroundColor: string | null;
+    webContents: FakeVoiceWebContents;
+    constructor(options: VoiceViewOptions<GuardSession>) {
       this.options = options;
       this.backgroundColor = null;
       const emitter = new EventEmitter();
       this.webContents = Object.assign(emitter, {
         isDestroyed: () => wcDestroyed,
         close: () => { wcCloseCalls++; wcDestroyed = true; },
-        on(eventName, fn) {
+        on(this: EventEmitter, eventName: string, fn: (...args: unknown[]) => void) {
           if (eventName === 'did-finish-load') order.push('register-did-finish-load');
           return EventEmitter.prototype.on.call(this, eventName, fn);
         },
-        loadURL: async url => {
+        loadURL: async (url: string) => {
           order.push('load-url');
           loadedUrl = url;
         },
-      });
+      }) as unknown as FakeVoiceWebContents;
       order.push('create-view');
     }
-    setBackgroundColor(color) { this.backgroundColor = color; }
+    setBackgroundColor(color: string): void { this.backgroundColor = color; }
   }
 
   const { window, voiceView } = await bootstrapVoiceWindow({
@@ -207,10 +258,17 @@ test('startup installs Voice guards before any page load or loading callback', a
     'after-guards',
     'load-url',
   ]);
-  assert.equal(guardArgs.sess, voiceSession);
-  assert.equal(guardArgs.wc, voiceView.webContents);
-  assert.equal(guardArgs.allowedOrigin, origin);
-  assert.equal(guardArgs.reqMic, requestMicrophone);
+  assert.ok(guardArgs);
+  const capturedGuards = guardArgs as {
+    sess: GuardSession;
+    wc: GuardWebContents | null;
+    allowedOrigin: string;
+    reqMic: () => Promise<boolean> | boolean;
+  };
+  assert.equal(capturedGuards.sess, voiceSession);
+  assert.equal(capturedGuards.wc, voiceView.webContents);
+  assert.equal(capturedGuards.allowedOrigin, origin);
+  assert.equal(capturedGuards.reqMic, requestMicrophone);
   assert.equal(loadedUrl, `${origin}/`);
   assert.equal(voiceView.backgroundColor, '#00000000');
 
@@ -245,7 +303,7 @@ test('Settings UI has strict local CSP, no inline script/style, Cmd+, entry, and
 
 
 test('Forge installs the executable helper under Contents/Helpers before bundle signing', async t => {
-  const config = require('../forge.config.cjs');
+  const config = require('../forge.config.cjs') as ForgeConfigLike;
   const dir = mkdtempSync(join(tmpdir(), 'console-ptt-package-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const appSource = join(dir, 'Test.app', 'Contents', 'Resources', 'app');
@@ -394,14 +452,14 @@ test('buildDesktop produces complete dist/ output, bundles dependencies, and mat
   ]) {
     const code = readFileSync(join(tmpDir, preload), 'utf8');
     assert.doesNotMatch(code, /\b(?:module|exports)\b/, `${preload} must not reference module or exports`);
-    let exposedName = null;
-    let exposedBridge = null;
+    let exposedName: string | null = null;
+    let exposedBridge: unknown = null;
     vm.runInNewContext(code, {
-      require(name) {
+      require(name: string) {
         assert.equal(name, 'electron', `${preload} must only require electron`);
         return {
           contextBridge: {
-            exposeInMainWorld(key, value) {
+            exposeInMainWorld(key: string, value: unknown) {
               exposedName = key;
               exposedBridge = value;
             },
@@ -412,6 +470,18 @@ test('buildDesktop produces complete dist/ output, bundles dependencies, and mat
     }, { filename: join(tmpDir, preload) });
     assert.equal(exposedName, globalName, `${preload} must expose ${globalName}`);
     assert.equal(Object.isFrozen(exposedBridge), true, `${preload} bridge must be frozen`);
+  }
+
+  await buildDesktop({ outDir: tmpDir, sourcemap: true });
+  for (const bundle of ['main.mjs', 'preload.cjs', 'preload-canvas.cjs', 'settings-preload.cjs', 'settings.js', 'canvas-host.js']) {
+    const mapFile = join(tmpDir, `${bundle}.map`);
+    assert.equal(existsSync(mapFile), true, `missing ${bundle}.map with sourcemap: true`);
+    const parsedMap = JSON.parse(readFileSync(mapFile, 'utf8')) as { sources: string[] };
+    assert.ok(parsedMap.sources.length > 0 && parsedMap.sources.every(source => isAbsolute(source)), `${bundle}.map sources must be absolute`);
+  }
+  await buildDesktop({ outDir: tmpDir });
+  for (const bundle of ['main.mjs', 'preload.cjs', 'preload-canvas.cjs', 'settings-preload.cjs', 'settings.js', 'canvas-host.js']) {
+    assert.equal(existsSync(join(tmpDir, `${bundle}.map`)), false, `stale ${bundle}.map must be removed when sourcemap is disabled`);
   }
 
   const watchDir = mkdtempSync(join(tmpdir(), 'console-desktop-watch-'));
@@ -430,11 +500,12 @@ test('buildDesktop produces complete dist/ output, bundles dependencies, and mat
     assert.equal(existsSync(new URL(`mic-${icon}Template@2x.png`, assetsDir)), true, `missing mic-${icon}Template@2x.png`);
   }
 
-  const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { main: string };
   assert.equal(pkg.main, 'dist/main.mjs');
 
-  const config = require('../forge.config.cjs');
+  const config = require('../forge.config.cjs') as ForgeConfigLike;
   assert.ok(config.packagerConfig.ignore.some(pattern => pattern.test('/src/main.ts')));
   assert.ok(config.packagerConfig.ignore.some(pattern => pattern.test('/tsconfig.json')));
+  assert.ok(config.packagerConfig.ignore.some(pattern => pattern.test('/dist/main.mjs.map')));
   assert.ok(!config.packagerConfig.ignore.some(pattern => pattern.test('/dist/main.mjs')));
 });

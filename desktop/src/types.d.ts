@@ -1224,8 +1224,8 @@ export interface CanvasClient {
 }
 
 export interface CanvasContentViewLike {
-  addChildView?: (view: unknown) => void;
-  removeChildView?: (view: unknown) => void;
+  addChildView?(view: unknown): void;
+  removeChildView?(view: unknown): void;
 }
 
 export interface CanvasParentWindowLike extends CanvasLayoutParentWindow {
@@ -1271,8 +1271,8 @@ export interface ScreenLike {
 }
 
 export interface PowerMonitorLike {
-  on?: (event: string, listener: (...args: unknown[]) => void) => unknown;
-  removeListener?: (event: string, listener: (...args: unknown[]) => void) => unknown;
+  on?(event: 'resume', listener: () => void): unknown;
+  removeListener?(event: 'resume', listener: () => void): unknown;
 }
 
 export interface DetachedPreferredGeometry {
@@ -1327,8 +1327,8 @@ export interface DetachedWindowLike {
   show?: () => void;
   focus?: () => void;
   close?: () => void;
-  on?: (event: string, listener: (...args: unknown[]) => void) => unknown;
-  removeListener?: (event: string, listener: (...args: unknown[]) => void) => unknown;
+  on?(event: string, listener: (...args: unknown[]) => void): unknown;
+  removeListener?(event: string, listener: (...args: unknown[]) => void): unknown;
 }
 
 export interface CanvasTransferResult {
@@ -1507,6 +1507,48 @@ export interface CanvasWindowManager<
   readonly getFocusedCanvasId: () => string | null;
   readonly reloadAssets: () => void;
   readonly destroy: () => void;
+}
+
+export interface ChildProcessGoneDetails {
+  serviceName?: string;
+  name?: string;
+  reason?: string;
+}
+
+export interface RenderProcessGoneDetails {
+  reason?: string;
+}
+
+export interface TelemetryClientOptions {
+  origin: string;
+  fetchImpl: CanvasFetchLike;
+  timeoutMs?: number;
+  onWarn?: (message: string) => void;
+}
+
+export interface TelemetryClient {
+  readonly report: (errorClass: string, sessionId?: string | null) => Promise<boolean>;
+  readonly reportFromRenderer: (payload: unknown) => Promise<boolean>;
+}
+
+export interface PendingCloseState {
+  id: string;
+  resolve: (confirmed: boolean) => void;
+  promise: Promise<boolean>;
+}
+
+export interface SettingsAssetEntry {
+  body: string;
+  headers: Record<string, string>;
+}
+
+export interface VoiceCapabilities {
+  pushToTalk: boolean;
+  modifier: PttModifier;
+  muteShortcut: string | null;
+  shortcutRegistered: boolean;
+  startMuted: boolean;
+  warning: string;
 }
 
 declare global {

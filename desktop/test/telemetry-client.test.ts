@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { once } from 'node:events';
 import { test } from 'node:test';
 import {
@@ -9,7 +10,8 @@ import {
   classifyPttHelperReason,
   classifyRenderProcessGone,
   createTelemetryClient,
-} from '../src/telemetry-client.mjs';
+} from '../src/telemetry-client.ts';
+import type { CanvasFetchInit } from '../src/types.d.ts';
 
 test('desktop telemetry client classifiers cover all main-process crash, CoreAudio, and PTT helper events', () => {
   assert.equal(CLIENT_ERROR_CLASSES.length, 33);
@@ -36,8 +38,8 @@ test('desktop telemetry client classifiers cover all main-process crash, CoreAud
 });
 
 test('createTelemetryClient sends explicit Origin, enforces allowlists, logs non-2xx status, and swallows network errors', async () => {
-  const requests = [];
-  const warnings = [];
+  const requests: Array<{ url: string; init: CanvasFetchInit | undefined; body: Record<string, unknown> }> = [];
+  const warnings: string[] = [];
   let nextStatus = 200;
   let throwNext = false;
   const client = createTelemetryClient({
@@ -45,7 +47,7 @@ test('createTelemetryClient sends explicit Origin, enforces allowlists, logs non
     onWarn: message => warnings.push(message),
     fetchImpl: async (url, init) => {
       if (throwNext) { throwNext = false; throw new Error('network down'); }
-      requests.push({ url, init, body: JSON.parse(String(init.body)) });
+      requests.push({ url, init, body: JSON.parse(String(init?.body)) as Record<string, unknown> });
       return new Response(JSON.stringify({ ok: nextStatus < 300 }), { status: nextStatus });
     },
   });
@@ -53,10 +55,10 @@ test('createTelemetryClient sends explicit Origin, enforces allowlists, logs non
   assert.equal(await client.report('audio_service_gone', 'live_123'), true);
   assert.equal(requests.length, 1);
   assert.equal(requests[0].url, 'http://127.0.0.1:4799/api/client-event');
-  assert.equal(requests[0].init.method, 'POST');
-  assert.equal(requests[0].init.headers.Origin, 'http://127.0.0.1:4799');
-  assert.equal(requests[0].init.headers['Content-Type'], 'application/json');
-  assert.equal(requests[0].init.redirect, 'error');
+  assert.equal(requests[0].init?.method, 'POST');
+  assert.equal(requests[0].init?.headers?.Origin, 'http://127.0.0.1:4799');
+  assert.equal(requests[0].init?.headers?.['Content-Type'], 'application/json');
+  assert.equal(requests[0].init?.redirect, 'error');
   assert.deepEqual(requests[0].body, {
     errorClass: 'audio_service_gone',
     source: 'desktop_main',
@@ -85,10 +87,10 @@ test('createTelemetryClient sends explicit Origin, enforces allowlists, logs non
 });
 
 test('createTelemetryClient Origin header passes loopback HTTP server check and returns 200', async t => {
-  const seen = [];
+  const seen: Array<{ origin: string | undefined; body: Record<string, unknown> }> = [];
   const server = http.createServer((req, res) => {
-    const chunks = [];
-    req.on('data', chunk => chunks.push(chunk));
+    const chunks: Buffer[] = [];
+    req.on('data', chunk => chunks.push(chunk as Buffer));
     req.on('end', () => {
       const origin = req.headers.origin;
       const expected = `http://${req.headers.host}`;
@@ -97,15 +99,15 @@ test('createTelemetryClient Origin header passes loopback HTTP server check and 
         res.end(JSON.stringify({ error: 'forbidden' }));
         return;
       }
-      seen.push({ origin, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) });
+      seen.push({ origin, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown> });
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: true }));
     });
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
-  t.after(() => new Promise(resolve => server.close(resolve)));
-  const port = server.address().port;
+  t.after(() => new Promise<void>(resolve => { server.close(() => resolve()); }));
+  const port = (server.address() as AddressInfo).port;
   const client = createTelemetryClient({
     origin: `http://127.0.0.1:${port}`,
     fetchImpl: fetch,

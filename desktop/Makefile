@@ -2,7 +2,7 @@
 build-desktop:
 	node scripts/build.ts
 test: build-desktop swift-helper
-	node --test 'test/*.test.{mjs,ts}'
+	node --test 'test/*.test.ts'
 test-canvas: build-desktop
 	node --test 'test/canvas.test.ts' '../voice/test/canvas.test.{mjs,ts}'
 lint:

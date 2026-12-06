@@ -1,12 +1,5 @@
 {
   "version": 1,
-  "total": 1,
-  "diagnostics": [
-    {
-      "file": "desktop/src/main.mjs",
-      "rule": "TS2722",
-      "message": "Cannot invoke an object which is possibly 'undefined'.",
-      "count": 1
-    }
-  ]
+  "total": 0,
+  "diagnostics": []
 }
