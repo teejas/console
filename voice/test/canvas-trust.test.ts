@@ -367,6 +367,29 @@ test('command exemption is fixed-only, strips leading fillers, and excludes titl
   assert.equal(normalizedWords('Hello, World!'), 'hello world');
 });
 
+test('previous-page variants map to prev, last stays a jump to the last page, and only acknowledgements may precede a command', () => {
+  for (const text of [
+    'previous', 'Previous.', 'Previous?', 'previous!', 'back', 'Back.', 'go back', 'Go back.', 'go back please',
+    'previous page', 'Previous page?', 'go to the previous page', 'Go to the previous page.', 'go to previous page',
+    'Yep, that worked . Cool . Previous', 'Cool. Back.', 'That worked. Go back.', 'Great, thanks. Go to the previous page.', 'Okay. Previous.', 'Um. Back.',
+  ]) {
+    assert.deepEqual(parseCanvasCommand(text), { kind: 'prev' }, text);
+  }
+  for (const text of ['last', 'Last.', 'last page', 'Last page!', 'Cool. Last page.']) {
+    assert.deepEqual(parseCanvasCommand(text), { kind: 'last' }, text);
+  }
+  assert.deepEqual(parseCanvasCommand('Yep, that worked. Next.'), { kind: 'next' });
+  assert.equal(parseCanvasCommand('Cool. Back.', { answering: true }), null);
+  assert.deepEqual(parseCanvasCommand('Yep, that worked . Cool . Previous', { answering: true }), { kind: 'prev' });
+  for (const text of ['Yes. Next.', 'Yeah. Previous.', 'Merge 123. Next.', 'What is on this page? Previous.',
+    'Cool. Previous. Merge 123.', 'Cool. Previous and merge 123.']) {
+    assert.equal(parseCanvasCommand(text), null, text);
+  }
+  for (const text of ['go to the', 'go to the previous', 'go to previous']) {
+    assert.equal(isCanvasCommandPrefix(text), true, text);
+  }
+});
+
 test('turn filtering never forwards an actionable suffix after an echoed prefix', () => {
   const b = new TranscriptBuffer({ sessionStartMs: 0 });
   b.markCanvasTainted();

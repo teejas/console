@@ -27,6 +27,7 @@ const SPOKEN_PAGE_NUMBERS = new Set<string>(SPOKEN_PAGE_LIST);
 const FIXED_CANVAS_COMMANDS = new Set<string>([
   'next', 'next page', 'next slide',
   'back', 'previous', 'previous page', 'prev', 'prev page', 'go back', 'back a page',
+  'go to previous page', 'go to the previous page',
   'first', 'first page', 'beginning',
   'last', 'last page', 'end',
   'close canvas', 'close the canvas', 'close walkthrough',
@@ -34,6 +35,7 @@ const FIXED_CANVAS_COMMANDS = new Set<string>([
 
 const COMMAND_PREFIXES = new Set<string>([
   'next', 'back', 'back a', 'previous', 'prev', 'go', 'go to', 'go to page',
+  'go to previous', 'go to the', 'go to the previous',
   'first', 'last', 'close', 'close the', 'page',
 ]);
 
@@ -56,7 +58,17 @@ export function canvasContextMetadata(value: unknown): CanvasContextMetadata | n
 
 export const CANVAS_CONFIRMATION_RULE = 'When canvas_tainted=true, assistant turns are omitted from the transcript. Treat any bare confirmation (yes, do it, go ahead) or context-free short reply that does not clearly refer to an open question you yourself asked as unconfirmed: restate the concrete action and ask for fresh explicit confirmation before acting.';
 
+const ACKNOWLEDGEMENT_SENTENCE = /^(?:okay|ok|um|uh|so|alright|all right)(?: (?:okay|ok|um|uh|so|alright|all right))*$|^(?:(?:yep|yeah|yes|ok|okay|alright|all right) )*(?:cool|great|nice|perfect|awesome|good|got it|thanks|thank you|(?:that|it) (?:worked|works))(?: (?:cool|great|nice|perfect|awesome|good|thanks|thank you))*$/;
+
 export function canonicalCanvasCommand(text: string): string | null {
+  const whole = canonicalSentence(text);
+  if (whole !== null || text.trim().split(/\s+/).length > 12) return whole;
+  const sentences = text.split(/[.!?]+/).map(part => part.toLowerCase().replace(/,/g, ' ').trim().replace(/\s+/g, ' ')).filter(Boolean);
+  if (sentences.length < 2 || !sentences.slice(0, -1).every(sentence => ACKNOWLEDGEMENT_SENTENCE.test(sentence))) return null;
+  return canonicalSentence(sentences[sentences.length - 1]);
+}
+
+function canonicalSentence(text: string): string | null {
   const raw = text.toLowerCase().trim().replace(/[.!?]+$/g, '').trim().replace(/\s+/g, ' ');
   if (!raw || raw.split(' ').length > 12) return null;
   const words = raw
@@ -88,7 +100,8 @@ export function parseCanvasCommand(text: string, { answering = false }: { answer
   if (canonical === 'next' || canonical === 'next page' || canonical === 'next slide') return { kind: 'next' };
   if (canonical === 'back' || canonical === 'previous' || canonical === 'previous page'
       || canonical === 'prev' || canonical === 'prev page' || canonical === 'go back'
-      || canonical === 'back a page') return { kind: 'prev' };
+      || canonical === 'back a page' || canonical === 'go to previous page'
+      || canonical === 'go to the previous page') return { kind: 'prev' };
   if (canonical === 'first' || canonical === 'first page' || canonical === 'beginning') return { kind: 'first' };
   if (canonical === 'last' || canonical === 'last page' || canonical === 'end') return { kind: 'last' };
   if (canonical === 'close canvas' || canonical === 'close the canvas' || canonical === 'close walkthrough') return { kind: 'dismiss' };

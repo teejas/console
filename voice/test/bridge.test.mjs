@@ -1886,6 +1886,39 @@ for (const mode of ['ptt', 'latched', 'hands_free']) {
       assert.equal(f.bridge.transcript.assembleForDelegation(1000).empty, true);
     });
   }
+  for (const phrase of ['next', 'okay, next', 'Okay , next']) {
+    for (const [timing, narrationStart, narrationEnd] of [['during', 600, 1800], ['right after', 200, 900]]) {
+      test(`canvas commands: ${mode} routes "${phrase}" locally ${timing} spoken narration`, t => {
+        const f = canvasFixture(t, { mode });
+        f.bridge.onSidebandEvent({ type: 'session.output_transcript.delta', delta: 'Page two covers the quota gates.',
+          start_ms: narrationStart, end_ms: narrationEnd }, { source: 'narration' });
+        transcript(f, 'user', phrase, 1000);
+        f.time.advance(settleMsFor(mode));
+        assert.equal(f.requests.length, 0);
+        assert.equal(f.store.getPendingNavigations()[0].page, 3);
+        assert.equal(f.logs.find(e => e.event === 'canvas_command').decision, 'applied');
+      });
+    }
+  }
+  test(`canvas commands: ${mode} records a matched command the re-rendered canvas cannot take yet, then applies once reopened`, t => {
+    const f = canvasFixture(t, { mode });
+    f.store.render({ id: 'deck', html: '<input class="pg-r" type="radio">'.repeat(4), manifest: f.store.getManifest('deck').manifest });
+    askCanvas(f, 'Okay , next', 'delegation-1', 1000, mode);
+    assert.equal(f.requests.length, 1);
+    assert.equal(f.store.getPendingNavigations().length, 0);
+    const unavailable = f.logs.find(e => e.event === 'canvas_command');
+    assert.equal(unavailable.decision, 'unavailable');
+    assert.equal(unavailable.reason, 'canvas_not_open');
+    assert.equal(unavailable.kind, 'next');
+    f.store.updateOpenCanvases({ viewId: f.viewId, canvases: [{ id: 'deck', htmlRevision: 2 }] });
+    const { navigation } = f.store.navigate({ id: 'deck', page: 2 });
+    f.store.updateState({ id: 'deck', htmlRevision: 2, page: 2, navSeq: navigation.navSeq });
+    f.time.advance(5000);
+    transcript(f, 'user', 'Next', 9000);
+    f.time.advance(settleMsFor(mode));
+    assert.equal(f.store.getPendingNavigations()[0].page, 3);
+    assert.equal(f.logs.filter(e => e.event === 'canvas_command').at(-1).decision, 'applied');
+  });
   test(`canvas commands: ${mode} dismisses locally without deleting the canvas`, t => {
     const f = canvasFixture(t, { mode });
     f.store.navigate({ id: 'deck', page: 3 });

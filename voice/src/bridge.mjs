@@ -693,6 +693,7 @@ export class VoiceBridge {
         pending.deferredForLocalCanvas = true;
         return;
       }
+      this.recordUnavailableCanvasCommand();
       this.pending = null; this.dispatch(pending);
       this.scheduleDrain();
     }, Math.max(0, due - this.now()));
@@ -722,6 +723,15 @@ export class VoiceBridge {
       if (turn) this.localFinalSeq = Math.max(this.localFinalSeq, turn.maxSeq);
     }
     this.localTurn = null;
+  }
+
+  recordUnavailableCanvasCommand() {
+    if (!this.canvasStore || this.questions.active) return;
+    const turn = this.transcript.unhandledUserTurn({ afterSeq: this.localFinalSeq, afterMs: this.consumedThroughMs });
+    const command = turn ? parseCanvasCommand(turn.text) : null;
+    if (!command || this.activeManifestCanvas()) return;
+    this.record('canvas_command', null, { kind: command.kind, decision: 'unavailable', reason: 'canvas_not_open',
+      source: 'local_transcript', duplicate: false });
   }
 
   isLocalCanvasCandidate(turn) {
