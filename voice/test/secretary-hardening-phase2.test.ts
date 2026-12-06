@@ -1,3 +1,4 @@
+import type { HookBlock } from '../hooks/types.d.ts';
 import type { TestContext } from 'node:test';
 import type { AddressInfo } from 'node:net';
 import type { ExecImpl, GateOptions, HookRequestInit } from '../hooks/types.d.ts';
@@ -15,7 +16,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { VoiceInbox, readInbox } from '../src/inbox.ts';
 import { loadConfig } from '../src/config.ts';
-import { acquireEscalationLock, readEscalations, reserveEscalation, finishEscalation, wasEscalationSent } from '../src/secretary-escalations.mjs';
+import { acquireEscalationLock, readEscalations, reserveEscalation, finishEscalation, wasEscalationSent } from '../src/secretary-escalations.ts';
 import { DEFAULT_SETTINGS, OrchTransportSchema, SettingsValidationError, VoiceSettingsPatchSchema, VoiceSettingsSchema, validateSettings } from '../src/settings-schema.ts';
 import { AckedHookEntrySchema, HcTargetSchema, InjectHookInputSchema, StopHookInputSchema, TopLevelHookInputSchema, hookValidationReason } from '../src/hook-schemas.ts';
 import { gateSecretarySendMessage, recordSecretarySendMessage, clearSecretarySendMessage } from '../hooks/gate-secretary-send-message.ts';
@@ -467,7 +468,7 @@ test('orch hooks fail closed with a logged reason and deliver nothing when valid
     fetchImpl: badEntryFetch,
     input: { session_id: identity.sessionId, hook_event_name: 'UserPromptSubmit', prompt: '[typed:t-bad] test' },
   });
-  assert.equal(typedBlock.decision, 'block');
+  assert.equal((typedBlock as HookBlock).decision, 'block');
   assert.equal(await injectVoiceInbox({
     ...baseOptions,
     fetchImpl: badEntryFetch,
@@ -573,7 +574,7 @@ test('young, live, unknown-liveness and unsafe stale locks remain fail closed', 
 test('parallel hooks recover a crashed process lock without allowing duplicate escalation sends', async t => {
   const f = fixture(t); f.create();
   const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
-    import { acquireEscalationLock } from './voice/src/secretary-escalations.mjs';
+    import { acquireEscalationLock } from './voice/src/secretary-escalations.ts';
     acquireEscalationLock(process.env.VOICE_STATE_DIR); process.exit(0);
   `], { env: { ...process.env, ...f.env, OTEL_EXPORTER_OTLP_ENDPOINT: '' } });
   assert.equal(child.status, 0);

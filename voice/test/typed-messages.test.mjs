@@ -14,9 +14,9 @@ import { InboxDelivery } from '../src/inbox-delivery.ts';
 import { createAppServer } from '../src/server.mjs';
 import {
   createTypedMessageHandler, MAX_TYPED_NONCES, truncateTypedReply, TYPED_NONCE_TTL_MS, TYPED_REPLY_MAX_BYTES, validateTypedBody,
-} from '../src/typed-messages.mjs';
-import { validateCanvasAction } from '../src/canvas-actions.mjs';
-import { mergeHookContext } from '../src/orch-watch.mjs';
+} from '../src/typed-messages.ts';
+import { validateCanvasAction } from '../src/canvas-actions.ts';
+import { mergeHookContext } from '../src/orch-watch.ts';
 import { checkInbox } from '../bin/inbox-check.ts';
 import { typedReminder, ensureAsciiJsonString } from '../hooks/typed-reminder.ts';
 import { hookIdentity } from '../hooks/hook-client.ts';

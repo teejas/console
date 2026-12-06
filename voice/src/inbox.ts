@@ -25,7 +25,7 @@ export interface InboxEntry extends DeliveryEntry {
   op?: 'create' | 'transition';
   state: string;
   seq: number;
-  sessionId: string;
+  sessionId: string | null;
   originalId?: string;
   settings?: DeliveryEntry['settings'] & Partial<VoiceSettingsValues>;
   deliveredAtMs?: number | null;
@@ -67,7 +67,7 @@ interface InboxOptions {
 interface CreateInboxInput {
   id: string;
   kind?: 'voice' | 'typed';
-  sessionId: string;
+  sessionId: string | null;
   transcript: string;
   supersedesId?: string | null;
   followUpTo?: string | null;

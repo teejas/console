@@ -12,7 +12,7 @@ import { createRequire } from 'node:module';
 import { _electron as electron, chromium } from 'playwright';
 import type { Browser, ElectronApplication, Page } from 'playwright';
 import { canvasTokenPath, ensureCanvasToken } from '../../voice/src/canvas.ts';
-import { watcherHookContext } from '../../voice/src/orch-watch.mjs';
+import { watcherHookContext } from '../../voice/src/orch-watch.ts';
 import { runCanvasCli } from '../../voice/bin/canvas.ts';
 import {
   buildChessCanvasHtml,
@@ -20,7 +20,7 @@ import {
   chooseLegalReplyMove,
   createInitialChessData,
   validateAndApplyChessMove,
-} from '../../voice/examples/chess-canvas.mjs';
+} from '../../voice/examples/chess-canvas.ts';
 import { HcWatcher } from '../../orch-telemetry/src/hc-watcher.ts';
 import { createWatcherServer } from '../../orch-telemetry/src/http-server.ts';
 import { createCanvasStatusNotifier } from '../../orch-telemetry/src/canvas-callback.ts';

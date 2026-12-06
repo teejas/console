@@ -9,10 +9,10 @@ import { orchLifecycleScenario, orchFaultScenario, watcherStaleScenario } from '
 import { chmodSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { InboxDelivery } from '../voice/src/inbox-delivery.ts';
-import { SessionSocketTransport } from '../voice/src/session-socket-transport.mjs';
+import { SessionSocketTransport } from '../voice/src/session-socket-transport.ts';
 import { registerSecretarySocket } from '../voice/hooks/register-secretary-socket.ts';
 import { recordHandback } from '../voice/hooks/record-escalation-handback.ts';
-import { acquireEscalationLock, reserveEscalation, finishEscalation } from '../voice/src/secretary-escalations.mjs';
+import { acquireEscalationLock, reserveEscalation, finishEscalation } from '../voice/src/secretary-escalations.ts';
 import { gateSecretarySendMessage, recordSecretarySendMessage, clearSecretarySendMessage } from '../voice/hooks/gate-secretary-send-message.ts';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';

@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { reserveEscalation, finishEscalation, recordEscalationHandback, escalationHandbackTiming } from '../src/secretary-escalations.mjs';
+import { reserveEscalation, finishEscalation, recordEscalationHandback, escalationHandbackTiming } from '../src/secretary-escalations.ts';
 import { recordHandback } from '../hooks/record-escalation-handback.ts';
 
 test('successful result hook splits orch work from the return hop, without storing text or granting authority', t => {

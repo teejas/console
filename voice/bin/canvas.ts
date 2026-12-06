@@ -15,8 +15,8 @@ import {
   MAX_RENDER_HTML_BYTES,
   MAX_SET_DATA_BYTES,
 } from '../src/canvas.ts';
-import { CANVAS_ACTION_ID_RE } from '../src/canvas-actions.mjs';
-import { heartbeatStale } from '../src/orch-watch.mjs';
+import { CANVAS_ACTION_ID_RE } from '../src/canvas-actions.ts';
+import { heartbeatStale } from '../src/orch-watch.ts';
 import { interactiveClaude } from '../hooks/hook-client.ts';
 
 const execFileAsync = promisify(execFile);

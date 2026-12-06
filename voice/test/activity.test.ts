@@ -1,12 +1,13 @@
+import type { ActivityBridge } from '../src/activity.ts';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { sessionActivity } from '../src/activity.mjs';
+import { sessionActivity } from '../src/activity.ts';
 
 function fixture() {
-  let reason = 'idle', user = false, assistant = false;
-  const bridge = { closed: false, replyOutbox: [], drainingReply: null, inFlight: null, pending: null, followUps: [],
+  let reason: ReturnType<ActivityBridge['floor']['blockReason']> = 'idle', user = false, assistant = false;
+  const bridge: ActivityBridge = { closed: false, replyOutbox: [], drainingReply: null, inFlight: null, pending: null, followUps: [],
     floor: { blockReason: () => reason, isUserSpeaking: () => user, isAssistantSpeaking: () => assistant } };
-  return { bridge, setReason: value => { reason = value; }, setUser: value => { user = value; }, setAssistant: value => { assistant = value; } };
+  return { bridge, setReason: (value: typeof reason) => { reason = value; }, setUser: (value: boolean) => { user = value; }, setAssistant: (value: boolean) => { assistant = value; } };
 }
 
 test('activity reports real request/queue/floor states using only enums and numbers', () => {
@@ -25,7 +26,7 @@ test('activity reports real request/queue/floor states using only enums and numb
 });
 
 test('intent and completed updates are not active escalations; requested speech is not proof of audio playback', () => {
-  const f = fixture(), rows = [{ id: 'v-intended', state: 'answered', escalationIntended: true }];
+  const f = fixture(), rows: (Parameters<typeof sessionActivity>[1][number] & { escalationIntended?: boolean })[] = [{ id: 'v-intended', state: 'answered', escalationIntended: true }];
   assert.equal(sessionActivity(f.bridge, rows, new Map(), 1000).activeEscalations, 0);
   rows[0].updates = [{ replyText: 'PRIVATE_RESULT' }];
   assert.equal(sessionActivity(f.bridge, rows, new Map([['v-intended', 0]]), 1000).activeEscalations, 0);

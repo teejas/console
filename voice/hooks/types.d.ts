@@ -126,8 +126,8 @@ export interface GateDependencies {
   voiceStateDir: typeof import('../src/config.ts').voiceStateDir;
   readInbox: typeof import('../src/inbox.ts').readInbox;
   effectiveState: typeof import('../src/inbox.ts').effectiveState;
-  reserveEscalation: typeof import('../src/secretary-escalations.mjs').reserveEscalation;
-  finishEscalation: typeof import('../src/secretary-escalations.mjs').finishEscalation;
+  reserveEscalation: typeof import('../src/secretary-escalations.ts').reserveEscalation;
+  finishEscalation: typeof import('../src/secretary-escalations.ts').finishEscalation;
   closeHookTelemetry: typeof import('../src/hook-telemetry.ts').closeHookTelemetry;
   createTelemetry: typeof import('../src/telemetry.ts').createTelemetry;
   isTopLevelHook: typeof import('./hook-client.ts').isTopLevelHook;

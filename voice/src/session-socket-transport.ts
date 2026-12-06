@@ -1,3 +1,32 @@
+import type { ManagedExecFile, TerminalStatusInput } from './blocked-alerts.ts';
+import type { TransportRequest, TransportResult } from './orchestrator-transport.ts';
+import type { Socket } from 'node:net';
+
+type SocketTarget = TerminalStatusInput & { address?: string };
+export interface ReadTargetOptions {
+  hcBin?: string;
+  terminal?: string;
+  execFileImpl?: ManagedExecFile;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+export interface SessionSocketTransportOptions {
+  stateDir?: string;
+  timeoutMs?: number;
+  readTargetImpl?: (options: ReadTargetOptions) => Promise<SocketTarget | null>;
+  killImpl?: typeof process.kill;
+  connectImpl?: (options: { path: string }) => Pick<Socket, 'on' | 'end' | 'destroy'>;
+}
+type SocketRegistration = z.infer<typeof socketRegistrationSchema>;
+interface SocketSendRequest extends Pick<TransportRequest, 'text' | 'signal' | 'settings'> {
+  onWriting?: (registration: SocketRegistration, terminalState: string) => void;
+}
+interface SocketSendResult extends TransportResult {
+  acknowledged?: boolean;
+  connected?: boolean;
+  flushed?: boolean;
+}
+
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { lstatSync } from 'node:fs';
@@ -15,27 +44,26 @@ export const socketRegistrationSchema = z.object({
 }).strict();
 export const TESTED_CLAUDE_SOCKET_VERSIONS = ['2.1.335', '2.1.336'];
 
-export function validateSocketEndpoint(socketPath) {
+export function validateSocketEndpoint(socketPath: string) {
   let endpoint, parent;
   try { endpoint = lstatSync(socketPath); parent = lstatSync(path.dirname(socketPath)); }
   catch { throw new Error('endpoint_unavailable'); }
-  const uid = process.getuid();
+  const uid = process.getuid!();
   if (!endpoint.isSocket() || !parent.isDirectory() || endpoint.uid !== uid || parent.uid !== uid
       || (endpoint.mode & 0o777) !== 0o600 || (parent.mode & 0o777) !== 0o700) throw new Error('unsafe_endpoint');
 }
-export function loadSocketRegistration(stateDir) {
+export function loadSocketRegistration(stateDir: string) {
   return socketRegistrationSchema.parse(JSON.parse(loadPrivateFile(path.join(stateDir, 'secretary-socket.json'),
     { exactMode: 0o600, requireOwner: true })));
 }
-export function registerSocket(stateDir, body) {
+export function registerSocket(stateDir: string, body: unknown) {
   const reg = socketRegistrationSchema.parse(body);
   validateSocketEndpoint(reg.socketPath);
   writePrivateJson(path.join(stateDir, 'secretary-socket.json'), reg);
   return reg;
 }
 
-/** @param {any} [options] */
-export function readTarget({ hcBin = 'hc', terminal = 'orch', execFileImpl = execFile, signal, timeoutMs = 700 } = {}) {
+export function readTarget({ hcBin = 'hc', terminal = 'orch', execFileImpl = execFile, signal, timeoutMs = 700 }: ReadTargetOptions = {}): Promise<SocketTarget | null> {
   return new Promise(resolve => {
     try {
       execFileImpl(hcBin, ['get', terminal, '--json'], { encoding: 'utf8', shell: false, timeout: timeoutMs,
@@ -47,34 +75,37 @@ export function readTarget({ hcBin = 'hc', terminal = 'orch', execFileImpl = exe
 }
 
 export class SessionSocketTransport {
-  /** @param {any} [options] */
+  declare stateDir: string;
+  declare timeoutMs: number;
+  declare readTargetImpl: NonNullable<SessionSocketTransportOptions['readTargetImpl']>;
+  declare killImpl: typeof process.kill;
+  declare connectImpl: NonNullable<SessionSocketTransportOptions['connectImpl']>;
   constructor({ stateDir, timeoutMs = 5000, readTargetImpl = readTarget, killImpl = process.kill,
-    connectImpl = net.createConnection } = {}) {
-    this.stateDir = stateDir; this.timeoutMs = timeoutMs; this.readTargetImpl = readTargetImpl;
+    connectImpl = net.createConnection }: SessionSocketTransportOptions = {}) {
+    this.stateDir = stateDir!; this.timeoutMs = timeoutMs; this.readTargetImpl = readTargetImpl;
     this.killImpl = killImpl; this.connectImpl = connectImpl;
   }
-  /** @param {any} request */
-  async send({ text, signal, settings, onWriting = () => {} }) {
+  async send({ text, signal, settings, onWriting = () => {} }: SocketSendRequest): Promise<SocketSendResult> {
     let reg, target;
-    const pre = reason => ({ status: 'pre_write', reason });
+    const pre = (reason: string): SocketSendResult => ({ status: 'pre_write', reason });
     try { reg = loadSocketRegistration(this.stateDir); } catch { return pre('unregistered'); }
     try { target = await this.readTargetImpl({ signal, timeoutMs: settings?.presendMs }); }
     catch { return { status: 'target_down' }; }
     if (target?.state !== 'live' || target.status?.app !== 'claude-code') return { status: 'target_down' };
     const terminalState = target.status.state;
     if (terminalState === 'blocked') return { status: 'blocked', kind: target.status.kind === 'question' ? 'question' : 'permission' };
-    if (!['idle', 'done', 'working'].includes(terminalState)) return pre('target_unavailable');
+    if (!['idle', 'done', 'working'].includes(terminalState!)) return pre('target_unavailable');
     if (target.address !== reg.terminalId) return pre('terminal_mismatch');
     try { this.killImpl(reg.interactivePid, 0); } catch { return pre('stale_pid'); }
-    try { validateSocketEndpoint(reg.socketPath); } catch (error) { return pre(error.message); }
+    try { validateSocketEndpoint(reg.socketPath); } catch (error) { return pre((error as Error).message); }
     const frame = `${JSON.stringify({ type: 'user', from: 'console-voice', priority: 'next', msg_id: randomUUID(),
       session_id: reg.sessionId, message: { role: 'user', content: text } })}\n`;
     if (typeof text !== 'string' || !text.trim() || Buffer.byteLength(frame) > 1_000_000) return pre('invalid_request');
     if (signal?.aborted) return pre('cancelled');
-    onWriting(reg, terminalState);
+    onWriting(reg, terminalState!);
     return new Promise(resolve => {
-      let socket, connected = false, flushed = false, finished = false;
-      const finish = reason => {
+      let socket: ReturnType<NonNullable<SessionSocketTransportOptions['connectImpl']>> | undefined, connected = false, flushed = false, finished = false;
+      const finish = (reason?: string) => {
         if (finished) return;
         finished = true; clearTimeout(timer); signal?.removeEventListener('abort', abort); socket?.destroy();
         resolve(reason ? { status: connected ? 'post_write' : 'pre_write', reason, connected, flushed, terminalState }
@@ -89,7 +120,7 @@ export class SessionSocketTransport {
         socket.on('data', () => {});
         socket.on('connect', () => {
           connected = true;
-          socket.end(frame, () => { flushed = true; finish(); });
+          socket!.end(frame, () => { flushed = true; finish(); });
         });
         socket.on('close', () => finish('connection_closed'));
       } catch { finish('connect_failed'); }

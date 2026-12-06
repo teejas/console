@@ -1,21 +1,24 @@
+import type { TestContext } from 'node:test';
+import type { AlertPollerOptions } from '../src/alert-poller.ts';
+import type { Notice } from '../src/notices.ts';
 import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { AlertPoller, loadAlertAuthorization } from '../src/alert-poller.mjs';
+import { AlertPoller, loadAlertAuthorization } from '../src/alert-poller.ts';
 
 const name = 'voice_escalation_latency_high';
 const now = 1_800_000_000_000;
-const firing = (timestamp, patch = {}) => ({ timestamp, alert_name: name, org: 'default', status: 'firing', is_silenced: false, ...patch });
+const firing = (timestamp: number, patch: Record<string, unknown> = {}) => ({ timestamp, alert_name: name, org: 'default', status: 'firing', is_silenced: false, ...patch });
 
-function fixture(t, options = {}) {
+function fixture(t: TestContext, options: Partial<AlertPollerOptions> = {}) {
   const stateDir = mkdtempSync(path.join(os.tmpdir(), 'alert-poller-'));
   const credentialsFile = path.join(stateDir, 'openobserve.env');
   writeFileSync(credentialsFile, 'ZO_ROOT_USER_EMAIL=fixture@example.invalid\nZO_ROOT_USER_PASSWORD=obviously-fake-local-password\n', { mode: 0o600 });
-  let hits = [], status = 200, deliveryStatus = 200, enabled = true;
-  const calls = [], notices = [], logs = [];
-  const defaults = { stateDir, credentialsFile, now: () => now, enabled: () => enabled,
+  let hits: ReturnType<typeof firing>[] = [], status = 200, deliveryStatus = 200, enabled = true;
+  const calls: { url: URL; init: RequestInit }[] = [], notices: Notice[] = [], logs: Record<string, unknown>[] = [];
+  const defaults: AlertPollerOptions = { stateDir, credentialsFile, now: () => now, enabled: () => enabled,
     log: entry => logs.push(entry), routeNotice: notice => { notices.push(notice); return { status: deliveryStatus }; },
     fetchImpl: async (url, init) => {
       calls.push({ url, init });
@@ -24,8 +27,8 @@ function fixture(t, options = {}) {
   const poller = new AlertPoller({ ...defaults, ...options });
   t.after(async () => { await poller.close(); rmSync(stateDir, { recursive: true, force: true }); });
   return { poller, defaults, stateDir, credentialsFile, calls, notices, logs,
-    setHits: value => { hits = value; }, setStatus: value => { status = value; },
-    setDelivery: value => { deliveryStatus = value; }, setEnabled: value => { enabled = value; } };
+    setHits: (value: typeof hits) => { hits = value; }, setStatus: (value: number) => { status = value; },
+    setDelivery: (value: number) => { deliveryStatus = value; }, setEnabled: (value: boolean) => { enabled = value; } };
 }
 
 test('polls only host loopback with private Basic auth and persists dedupe across restart', async t => {
@@ -39,16 +42,16 @@ test('polls only host loopback with private Basic auth and persists dedupe acros
   assert.equal(url.searchParams.get('sort_order'), 'asc');
   assert.equal(url.searchParams.get('size'), '1000');
   assert.equal(request.init.method, 'GET'); assert.equal(request.init.redirect, 'error');
-  assert.equal(request.init.headers.Authorization, `Basic ${Buffer.from('fixture@example.invalid:obviously-fake-local-password').toString('base64')}`);
+  assert.equal((request.init.headers as Record<string, string>).Authorization, `Basic ${Buffer.from('fixture@example.invalid:obviously-fake-local-password').toString('base64')}`);
   assert.ok(request.init.signal);
   const stateFile = path.join(f.stateDir, 'alert-poller.json');
   assert.equal(statSync(stateFile).mode & 0o777, 0o600);
-  assert.equal(JSON.parse(readFileSync(stateFile)).cursorUs, now * 1000);
+  assert.equal(JSON.parse(readFileSync(stateFile) as unknown as string).cursorUs, now * 1000);
   const restarted = new AlertPoller(f.defaults);
   try { await restarted.poll(); assert.equal(f.notices.length, 1); } finally { await restarted.close(); }
   assert.match(f.notices[0].key, /^alert-[a-f0-9]{64}$/);
   assert.match(f.notices[0].text, /voice_escalation_latency_high/);
-  assert.doesNotMatch(JSON.stringify([f.logs, JSON.parse(readFileSync(stateFile))]), /password|Authorization|fixture@example/);
+  assert.doesNotMatch(JSON.stringify([f.logs, JSON.parse(readFileSync(stateFile) as unknown as string)]), /password|Authorization|fixture@example/);
 });
 
 test('filters held, foreign, silenced and non-firing events and never includes source error/row text', async t => {
@@ -84,7 +87,7 @@ test('no-session and rate-limit failures remain eligible until admitted', async 
 test('full history pages advance through irrelevant rows and retain the next firing for the next tick', async t => {
   const rows = Array.from({ length: 1001 }, (_, i) => firing(now * 1000 - (1001 - i) * 60_000_000,
     i === 1000 ? {} : { alert_name: 'unreviewed_alert' }));
-  const starts = [];
+  const starts: number[] = [];
   const f = fixture(t, { fetchImpl: async url => {
     const start = Number(new URL(url).searchParams.get('start_time'));
     starts.push(start);
@@ -92,7 +95,7 @@ test('full history pages advance through irrelevant rows and retain the next fir
     return new Response(JSON.stringify({ total: selected.length, hits: selected.slice(0, 1000) }));
   } });
   await f.poller.poll(); assert.equal(f.notices.length, 0);
-  assert.equal(JSON.parse(readFileSync(path.join(f.stateDir, 'alert-poller.json'))).cursorUs, rows[999].timestamp);
+  assert.equal(JSON.parse(readFileSync(path.join(f.stateDir, 'alert-poller.json')) as unknown as string).cursorUs, rows[999].timestamp);
   await f.poller.poll(); assert.equal(f.notices.length, 1);
   assert.ok(starts[1] > starts[0]);
   await f.poller.poll(); assert.equal(f.notices.length, 1);
@@ -124,7 +127,7 @@ test('disabled polls, invalid credentials/state, malformed history, failures and
   assert.doesNotMatch(JSON.stringify(f.logs), /password|fixture@example/);
   chmodSync(f.credentialsFile, 0o644); f.setStatus(200); await f.poller.poll(); assert.equal(f.calls.length, 1);
   chmodSync(f.credentialsFile, 0o600);
-  for (const body of [{ hits: [] }, { total: 1, hits: [firing('not-a-time')] }, { total: 0, hits: [] , padding: 'x'.repeat(1_100_000) }]) {
+  for (const body of [{ hits: [] }, { total: 1, hits: [firing('not-a-time' as unknown as number)] }, { total: 0, hits: [] , padding: 'x'.repeat(1_100_000) }]) {
     const p = new AlertPoller({ ...f.defaults, fetchImpl: async () => new Response(JSON.stringify(body)) });
     try { await p.poll(); assert.equal(f.notices.length, 0); } finally { await p.close(); }
   }
@@ -144,13 +147,13 @@ test('credentials reject symlinks and placeholders without exposing values', t =
 });
 
 test('one minute interval is unreferenced, overlapping ticks coalesce, shutdown aborts and blocks delivery', async t => {
-  let tick, cleared = false, unreferenced = false, resolveFetch;
+  let tick: (() => void) | undefined, cleared = false, unreferenced = false, resolveFetch: ((response: Response) => void) | undefined;
   const f = fixture(t, {
     setIntervalImpl: (fn, ms) => { assert.equal(ms, 60_000); tick = fn; return { unref: () => { unreferenced = true; } }; },
     clearIntervalImpl: () => { cleared = true; },
     fetchImpl: async (_url, init) => new Promise(resolve => {
       resolveFetch = resolve;
-      init.signal.addEventListener('abort', () => resolve(new Response(JSON.stringify({ total: 1, hits: [firing(now * 1000)] }))));
+      init.signal!.addEventListener('abort', () => resolve(new Response(JSON.stringify({ total: 1, hits: [firing(now * 1000)] }))));
     }),
   });
   f.poller.start(); assert.equal(unreferenced, true); assert.equal(typeof tick, 'function');

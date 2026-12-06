@@ -33,7 +33,7 @@ async function loadDeps() {
         import('zod'),
         import('../src/config.ts'),
         import('../src/inbox.ts'),
-        import('../src/secretary-escalations.mjs'),
+        import('../src/secretary-escalations.ts'),
         import('../src/hook-telemetry.ts'),
         import('../src/telemetry.ts'),
         import('./hook-client.ts'),

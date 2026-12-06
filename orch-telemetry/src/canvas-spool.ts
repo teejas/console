@@ -1,6 +1,6 @@
 import type { CanvasInput, CanvasSpoolItem, SpoolItem, CanvasSeen, WatcherState, CanvasStatusEvent, WorkerSpoolItem } from './types.ts';
 import { createHash } from 'node:crypto';
-import { CANVAS_ACTION_ID_RE, validateCanvasAction } from '../../voice/src/canvas-actions.mjs';
+import { CANVAS_ACTION_ID_RE, validateCanvasAction } from '../../voice/src/canvas-actions.ts';
 import { CANVAS_ID_RE } from '../../voice/src/canvas.ts';
 
 export const CANVAS_TTL_MS = 1_800_000;

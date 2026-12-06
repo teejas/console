@@ -1,6 +1,6 @@
 import { escalationReply } from '../bin/escalation-reply.ts';
 import { recordHandback } from '../hooks/record-escalation-handback.ts';
-import { reserveEscalation, finishEscalation, wasEscalationSent } from '../src/secretary-escalations.mjs';
+import { reserveEscalation, finishEscalation, wasEscalationSent } from '../src/secretary-escalations.ts';
 import net from 'node:net';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';

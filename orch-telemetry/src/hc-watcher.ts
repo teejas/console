@@ -14,7 +14,7 @@ import { sanitizeHookRecord } from './hook-record.ts';
 import { safeKey, workerAlert } from './alert-router.ts';
 import { MAX_CANVAS_PENDING, MAX_CANVAS_SEEN, SpoolError, canvasMessageDigest, normalizeSpoolState,
   pruneCanvasState, spoolKind, validateCanvasSpoolItem, validCallbackPort, pinnedCallbackUrl } from './canvas-spool.ts';
-import { CANVAS_ACTION_ID_RE } from '../../voice/src/canvas-actions.mjs';
+import { CANVAS_ACTION_ID_RE } from '../../voice/src/canvas-actions.ts';
 
 export const noopTelemetry: WatcherTelemetry = { log() {}, count() {}, span() {} };
 const reportStat = (file: string) => { try { const s = statSync(file); return s.isFile() && s.size > 0 ? s.mtimeMs : 0; } catch { return 0; } };

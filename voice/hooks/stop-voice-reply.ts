@@ -1,7 +1,7 @@
 import type { HookIdentity, HookOptions, StopOptions } from './types.d.ts';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
-import { watcherHookContext, mergeHookContext } from '../src/orch-watch.mjs';
+import { watcherHookContext, mergeHookContext } from '../src/orch-watch.ts';
 import { emitHookError } from '../src/hook-telemetry.ts';
 import { AckedHookEntrySchema, StopHookInputSchema, hookValidationReason } from '../src/hook-schemas.ts';
 import { pathToFileURL } from 'node:url';

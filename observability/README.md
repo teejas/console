@@ -539,7 +539,7 @@ approved restart before import if proactive notice delivery is required immediat
 ```sh
 node --input-type=module <<'JS'
 import { readFileSync } from 'node:fs';
-import { loadAlertAuthorization } from './voice/src/alert-poller.mjs';
+import { loadAlertAuthorization } from './voice/src/alert-poller.ts';
 const base = 'http://127.0.0.1:5080/api/v2/default/alerts';
 const authorization = loadAlertAuthorization();
 async function request(url, method = 'GET', body) {

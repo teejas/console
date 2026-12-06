@@ -16,7 +16,7 @@ import {
   createCanvasActions,
   createWatcherSpoolAdapter,
   validateCanvasAction,
-} from '../src/canvas-actions.mjs';
+} from '../src/canvas-actions.ts';
 import { HcWatcher } from '../../orch-telemetry/src/hc-watcher.ts';
 import {
   buildChessCanvasHtml,
@@ -24,7 +24,7 @@ import {
   chooseLegalReplyMove,
   createInitialChessData,
   validateAndApplyChessMove,
-} from '../examples/chess-canvas.mjs';
+} from '../examples/chess-canvas.ts';
 import { createWatcherServer } from '../../orch-telemetry/src/http-server.ts';
 import { TaskStore } from '../../orch-telemetry/src/task-store.ts';
 import { validateCanvasSpoolItem } from '../../orch-telemetry/src/canvas-spool.ts';

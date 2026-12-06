@@ -2,7 +2,7 @@ import type { ToolHookInput } from './types.d.ts';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { voiceEnv, voiceStateDir } from '../src/config.ts';
-import { recordEscalationHandback } from '../src/secretary-escalations.mjs';
+import { recordEscalationHandback } from '../src/secretary-escalations.ts';
 import { isTopLevelHook, readHookInput } from './hook-client.ts';
 
 export function recordHandback({ input: rawInput, env = process.env, now = Date.now }: { input: unknown; env?: NodeJS.ProcessEnv; now?: () => number }) {

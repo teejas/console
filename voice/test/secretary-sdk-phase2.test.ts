@@ -25,7 +25,7 @@ test('a successful gate flushes stale-lock recovery metrics and policy logs from
   inbox.create({ id: 'v-sdk', sessionId: 'call', targetName: 'secretary', transcript: 'Fixture request.' });
   inbox.deliver('v-sdk', 'session-socket', identity); inbox.ack('v-sdk', identity);
   const crashed = spawnSync(process.execPath, ['--input-type=module', '-e', `
-    import { acquireEscalationLock } from './voice/src/secretary-escalations.mjs';
+    import { acquireEscalationLock } from './voice/src/secretary-escalations.ts';
     acquireEscalationLock(process.env.VOICE_STATE_DIR); process.exit(0);
   `], { env: { ...process.env, VOICE_STATE_DIR: dir, OTEL_EXPORTER_OTLP_ENDPOINT: '' } });
   assert.equal(crashed.status, 0);

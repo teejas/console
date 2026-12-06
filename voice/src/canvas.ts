@@ -9,7 +9,7 @@ import type { TelemetryClient } from './telemetry.ts';
 import { randomBytes, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { authorizeInternalHook } from './auth.ts';
-import { createCanvasActions } from './canvas-actions.mjs';
+import { createCanvasActions, type CanvasActionSink } from './canvas-actions.ts';
 import { loadPrivateFile } from './config.ts';
 import { ensureStateDirectory, PrivateStateError, writePrivateJson, writePrivateText } from './private-state.ts';
 
@@ -1204,10 +1204,6 @@ function writeSse(res: ServerResponse, event: string, data: unknown) {
   res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 }
 
-type CanvasActionSink = ((input: { actionId: string; canvasId: string; htmlRevision: number; payload: unknown }) => Promise<Record<string, unknown>>) & {
-  lookupStatus?: (actionId: string) => Promise<Record<string, unknown>>;
-};
-
 export interface CanvasHandlerOptions {
   store: CanvasStore;
   canvasToken: string;
@@ -1269,9 +1265,7 @@ export function createCanvasApp({
     now: store.now,
     emit: (data: Record<string, unknown>) => store.emit('action-status', data),
     ...(waitCooldownMs === undefined ? {} : { waitCooldownMs }),
-  }) as unknown as Omit<ReturnType<typeof createCanvasActions>, 'wait'> & {
-    wait: (body: Record<string, unknown>, res: ServerResponse) => Promise<Record<string, unknown>>;
-  };
+  });
   const streams = new Set<ServerResponse>();
   const streamViews = new WeakMap<ServerResponse, string>();
   function removeStream(res: ServerResponse) {

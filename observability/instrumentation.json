@@ -1767,7 +1767,7 @@
       "id": "voice.secretary.secretary.escalation_lock_recovered",
       "component": "voice.secretary",
       "kind": "lock_recovery",
-      "source": "voice/src/secretary-escalations.mjs",
+      "source": "voice/src/secretary-escalations.ts",
       "status": "covered",
       "scenario": "secretary-stale-lock-recovery",
       "signal": {
@@ -2419,7 +2419,7 @@
       "id": "voice.watcher.stale",
       "component": "voice.watcher",
       "kind": "log",
-      "source": "voice/src/orch-watch.mjs",
+      "source": "voice/src/orch-watch.ts",
       "status": "covered",
       "scenario": "watcher-stale",
       "signal": {

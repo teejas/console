@@ -12,7 +12,7 @@ import { createWatcherServer } from '../orch-telemetry/src/http-server.ts';
 import { emitHook } from '../orch-telemetry/src/hook-emit.ts';
 import { ensureHookToken } from '../voice/src/config.ts';
 import { createTelemetry as createVoiceTelemetry } from '../voice/src/telemetry.ts';
-import { WatcherLiveness } from '../voice/src/orch-watch.mjs';
+import { WatcherLiveness } from '../voice/src/orch-watch.ts';
 
 export async function orchLifecycleScenario(env: NodeJS.ProcessEnv) {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'orch-otlp-scenario-'));

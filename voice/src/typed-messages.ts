@@ -1,6 +1,35 @@
+import type { IncomingMessage } from 'node:http';
+import type { VoiceInbox } from './inbox.ts';
+import type { InboxDelivery } from './inbox-delivery.ts';
+import type { TelemetryClient } from './telemetry.ts';
+import type { RequestBodyError } from './http-helpers.ts';
+
+interface TypedMessageOptions {
+  config: { typedBox?: boolean; typedTailnet?: boolean };
+  inbox: Pick<VoiceInbox, 'entries' | 'state' | 'cursor' | 'create'> | null;
+  delivery: Pick<InboxDelivery, 'poll'> | null;
+  now?: () => number;
+  telemetry?: Partial<Pick<TelemetryClient, 'log'>> | null;
+  isClientMode: () => boolean;
+  isStopping: () => boolean;
+  rateLimit?: { burst?: number; opsPerWindow?: number; windowMs?: number };
+}
+interface TypedMessageResult {
+  status: number;
+  requestId?: string;
+  errorClass?: string;
+  headers: Record<string, string>;
+  body: Record<string, unknown>;
+}
+interface TypedMessageContext {
+  listener: string;
+  authResult?: { ok?: boolean; via?: string } | null;
+  readJson: (req: IncomingMessage) => Promise<unknown>;
+}
+
 import { randomUUID } from 'node:crypto';
 import { TokenBucket } from './canvas.ts';
-import { containsForbiddenMarker } from './canvas-actions.mjs';
+import { containsForbiddenMarker } from './canvas-actions.ts';
 
 export const MAX_TYPED_CHARS = 4000;
 export const TYPED_NONCE_TTL_MS = 10 * 60 * 1000;
@@ -11,8 +40,7 @@ export const TYPED_TRUNCATION_SUFFIX = '\n\n(truncated, full reply in the orch t
 const UUID_V4_RE = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
 const FORBIDDEN_CONTROL_RE = /[\x00-\x08\x0b-\x1f\x7f\u0080-\u009f\u2028\u2029\u2800\p{Cf}\p{Default_Ignorable_Code_Point}]/u;
 
-/** @param {string} text */
-export function truncateTypedReply(text) {
+export function truncateTypedReply(text: string) {
   if (Buffer.byteLength(text, 'utf8') <= TYPED_REPLY_MAX_BYTES) return text;
   const suffixBytes = Buffer.byteLength(TYPED_TRUNCATION_SUFFIX, 'utf8');
   const budget = Math.max(0, TYPED_REPLY_MAX_BYTES - suffixBytes);
@@ -22,47 +50,40 @@ export function truncateTypedReply(text) {
   return `${bytes.subarray(0, end).toString('utf8')}${TYPED_TRUNCATION_SUFFIX}`;
 }
 
-/** @param {unknown} body */
-export function validateTypedBody(body) {
+export function validateTypedBody(body: unknown) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
-    return { ok: false, error: 'Invalid request body' };
+    return { ok: false as const, error: 'Invalid request body' };
   }
-  const record = /** @type {Record<string, unknown>} */ (body);
+  const record = (body as Record<string, unknown>);
   if (Object.keys(record).some(key => key !== 'text' && key !== 'clientNonce')) {
-    return { ok: false, error: 'Unexpected request field' };
+    return { ok: false as const, error: 'Unexpected request field' };
   }
   if (typeof record.clientNonce !== 'string' || !UUID_V4_RE.test(record.clientNonce)) {
-    return { ok: false, error: 'Invalid clientNonce' };
+    return { ok: false as const, error: 'Invalid clientNonce' };
   }
   if (typeof record.text !== 'string') {
-    return { ok: false, error: 'Invalid text' };
+    return { ok: false as const, error: 'Invalid text' };
   }
   const normalized = record.text.normalize('NFC');
   if (normalized.length < 1 || normalized.length > MAX_TYPED_CHARS || normalized.trim().length === 0) {
-    return { ok: false, error: `Text must be 1 to ${MAX_TYPED_CHARS} characters` };
+    return { ok: false as const, error: `Text must be 1 to ${MAX_TYPED_CHARS} characters` };
   }
   const nfkc = normalized.normalize('NFKC');
   if (FORBIDDEN_CONTROL_RE.test(record.text) || FORBIDDEN_CONTROL_RE.test(normalized) || FORBIDDEN_CONTROL_RE.test(nfkc)) {
-    return { ok: false, error: 'Text contains disallowed control characters' };
+    return { ok: false as const, error: 'Text contains disallowed control characters' };
   }
   if (containsForbiddenMarker(nfkc)) {
-    return { ok: false, error: 'Text contains forbidden hook or authority marker' };
+    return { ok: false as const, error: 'Text contains forbidden hook or authority marker' };
   }
-  return { ok: true, text: normalized, clientNonce: record.clientNonce.toLowerCase() };
+  return { ok: true as const, text: normalized, clientNonce: record.clientNonce.toLowerCase() };
 }
 
-/**
- * @param {{ config: any, inbox: any, delivery: any, now?: () => number, telemetry?: any,
- *   isClientMode: () => boolean, isStopping: () => boolean,
- *   rateLimit?: { burst?: number, opsPerWindow?: number, windowMs?: number } }} options
- */
 export function createTypedMessageHandler({
   config, inbox, delivery, now = Date.now, telemetry = null, isClientMode, isStopping,
   rateLimit = {},
-}) {
+}: TypedMessageOptions) {
   const bucket = new TokenBucket({ burst: 3, opsPerWindow: 6, windowMs: 60_000, ...rateLimit, now });
-  /** @type {Map<string, { id: string, expiresAtMs: number }>} */
-  const nonces = new Map();
+  const nonces = new Map<string, { id: string; expiresAtMs: number }>();
 
   function prune() {
     const ts = now();
@@ -71,20 +92,19 @@ export function createTypedMessageHandler({
     }
   }
 
-  function emit(outcome, requestId) {
+  function emit(outcome: string, requestId?: string) {
     telemetry?.log?.('typed.message', {
       'typed.outcome': outcome,
       ...(requestId ? { 'typed.request_id': requestId } : {}),
     });
   }
 
-  function reject(status, error, errorClass, outcome, headers = {}) {
+  function reject(status: number, error: string, errorClass: string, outcome: string, headers: Record<string, string> = {}) {
     emit(outcome);
     return { status, errorClass, headers, body: { error } };
   }
 
-  /** @param {import('node:http').IncomingMessage} req @param {{ listener: string, authResult: any, readJson: (req: any) => Promise<any> }} context */
-  async function handle(req, { listener, authResult, readJson }) {
+  async function handle(req: IncomingMessage, { listener, authResult, readJson }: TypedMessageContext): Promise<TypedMessageResult> {
     if (!config.typedBox) {
       req.resume();
       return reject(404, 'typed_box_disabled', 'typed_box_disabled', 'disabled');
@@ -120,8 +140,8 @@ export function createTypedMessageHandler({
     try {
       body = await readJson(req);
     } catch (error) {
-      const status = error?.status || 400;
-      return reject(status, error?.message || 'Invalid JSON body', status === 413 ? 'payload_too_large' : 'bad_request', 'invalid_input');
+      const status = (error as RequestBodyError)?.status || 400;
+      return reject(status, (error as Error)?.message || 'Invalid JSON body', status === 413 ? 'payload_too_large' : 'bad_request', 'invalid_input');
     }
 
     const parsed = validateTypedBody(body);

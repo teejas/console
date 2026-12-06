@@ -1,3 +1,4 @@
+import type { HookContext } from '../hooks/types.d.ts';
 import type { TestContext } from 'node:test';
 import type { AddressInfo } from 'node:net';
 import assert from 'node:assert/strict';
@@ -13,7 +14,7 @@ import { loadConfig } from '../src/config.ts';
 import { VoiceInbox, readInbox } from '../src/inbox.ts';
 import { createAppServer } from '../src/server.mjs';
 import { createTelemetry } from '../src/telemetry.ts';
-import { wasEscalationSent } from '../src/secretary-escalations.mjs';
+import { wasEscalationSent } from '../src/secretary-escalations.ts';
 
 const identity = { terminalId: 'fixture-secretary', sessionId: 'fixture-session', interactivePid: 42 };
 const settings = JSON.parse(readFileSync('voice/templates/secretary/.claude/settings.json', 'utf8'));
@@ -54,7 +55,7 @@ test('verified voice request creates a referenced todoit row and passes the conf
   const f = await fixture(t);
   const reminder = await injectVoiceInbox({ env: { ...f.env, PORT: f.port }, identityImpl: async () => identity,
     input: { session_id: identity.sessionId, hook_event_name: 'UserPromptSubmit', prompt: '[voice:v-tool-path] short preview' } });
-  assert.match(reminder.hookSpecificOutput.additionalContext, /AUTHORITATIVE TRANSCRIPT:\nUser: Check the report/);
+  assert.match((reminder as HookContext).hookSpecificOutput.additionalContext, /AUTHORITATIVE TRANSCRIPT:\nUser: Check the report/);
   assert.equal(readInbox(f.dir).get('v-tool-path').state, 'acked');
   const row = JSON.parse(await f.tool(['todoit-add', '--title', 'voice: Check the report [ref:v-tool-path]', '--priority', '2']));
   assert.equal(row.id, 'task-1'); assert.match(row.title, /\[ref:v-tool-path\]/);

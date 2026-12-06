@@ -1,7 +1,7 @@
 import type { AckedHookEntry } from '../src/hook-schemas.ts';
 import type { HookOptions, InjectOptions } from './types.d.ts';
 import path from 'node:path';
-import { watcherHookContext, mergeHookContext } from '../src/orch-watch.mjs';
+import { watcherHookContext, mergeHookContext } from '../src/orch-watch.ts';
 import { emitHookError } from '../src/hook-telemetry.ts';
 import { AckedHookEntrySchema, InjectHookInputSchema, hookValidationReason } from '../src/hook-schemas.ts';
 import { voiceEnv } from '../src/config.ts';

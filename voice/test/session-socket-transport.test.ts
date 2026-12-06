@@ -1,3 +1,6 @@
+import type { TestContext } from 'node:test';
+import type { SessionSocketTransportOptions } from '../src/session-socket-transport.ts';
+import type { Socket } from 'node:net';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { EventEmitter, once } from 'node:events';
@@ -5,17 +8,17 @@ import { chmodSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { SessionSocketTransport, loadSocketRegistration, registerSocket, readTarget, validateSocketEndpoint } from '../src/session-socket-transport.mjs';
+import { SessionSocketTransport, loadSocketRegistration, registerSocket, readTarget, validateSocketEndpoint } from '../src/session-socket-transport.ts';
 const target = { state: 'live', address: 'term-secretary', status: { app: 'claude-code', state: 'idle' } };
-async function fixture(t) {
+async function fixture(t: TestContext) {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'phase2-sock-')); chmodSync(dir, 0o700);
-  const socketPath = path.join(dir, 'f.sock'), frames = [];
+  const socketPath = path.join(dir, 'f.sock'), frames: string[] = [];
   const server = net.createServer(socket => { let frame = ''; socket.on('data', data => frame += data); socket.on('end', () => frames.push(frame)); });
   server.listen(socketPath); await once(server, 'listening'); chmodSync(socketPath, 0o600);
   const reg = { sessionId: 'session-secretary', terminalId: target.address, interactivePid: process.pid, socketPath };
   registerSocket(dir, reg);
   t.after(async () => { await new Promise(resolve => server.close(resolve)); rmSync(dir, { recursive: true, force: true }); });
-  return { dir, reg, frames, server, transport: options => new SessionSocketTransport({ stateDir: dir, readTargetImpl: async () => target, ...options }) };
+  return { dir, reg, frames, server, transport: (options?: Partial<SessionSocketTransportOptions>) => new SessionSocketTransport({ stateDir: dir, readTargetImpl: async () => target, ...options }) };
 }
 test('session socket binds one NDJSON user frame to its registration and writes before ack', async t => {
   const f = await fixture(t); let writing = false;
@@ -29,7 +32,7 @@ test('session socket binds one NDJSON user frame to its registration and writes 
   assert.equal('auth' in payload, false); assert.deepEqual(loadSocketRegistration(f.dir), f.reg);
 });
 test('socket rejects missing/invalid/private registration, dead/blocked/mismatched target and dead PID', async t => {
-  const f = await fixture(t), send = options => f.transport(options).send({ text: 'x' });
+  const f = await fixture(t), send = (options?: Partial<SessionSocketTransportOptions>) => f.transport(options).send({ text: 'x' });
   assert.equal((await send({ readTargetImpl: async () => null })).status, 'target_down');
   assert.equal((await send({ readTargetImpl: async () => { throw new Error('private path'); } })).status, 'target_down');
   assert.equal((await send({ readTargetImpl: async () => ({ ...target, address: 'other' }) })).reason, 'terminal_mismatch');
@@ -61,10 +64,10 @@ test('explicit connection state classifies error, timeout, close and abort witho
   for (const connect of [false, true]) for (const event of ['error', 'close', 'timeout', 'abort']) {
     const controller = new AbortController();
     const result = await f.transport({ timeoutMs: 2, connectImpl: () => {
-      const socket = new EventEmitter(); socket.destroy = () => {}; socket.end = () => {};
+      const socket = new EventEmitter() as EventEmitter & { destroy: () => void; end: () => void }; socket.destroy = () => {}; socket.end = () => {};
       queueMicrotask(() => { if (connect) socket.emit('connect');
         if (event === 'abort') controller.abort(); else if (event !== 'timeout') socket.emit(event); });
-      return socket;
+      return socket as unknown as Socket;
     } }).send({ text: 'x', signal: controller.signal });
     assert.equal(result.status, connect ? 'post_write' : 'pre_write', `${connect}/${event}`);
     assert.equal(result.connected, connect); assert.equal(result.flushed, false);

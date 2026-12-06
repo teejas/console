@@ -1,7 +1,7 @@
 import http from 'node:http';
 import { authorizeClientRequest } from '../../voice/src/auth.ts';
 import { CanvasStore, createCanvasHandler, ensureCanvasToken } from '../../voice/src/canvas.ts';
-import { createWatcherSpoolAdapter } from '../../voice/src/canvas-actions.mjs';
+import { createWatcherSpoolAdapter } from '../../voice/src/canvas-actions.ts';
 
 interface FixtureActionItem {
   actionId: string;

@@ -1,5 +1,5 @@
 import type { ExecImpl, FetchImpl } from '../hooks/types.d.ts';
-import type { heartbeatStale } from '../src/orch-watch.mjs';
+import type { heartbeatStale } from '../src/orch-watch.ts';
 import type { loadHookToken } from '../src/config.ts';
 import type { interactiveClaude } from '../hooks/hook-client.ts';
 export interface CliOptions {

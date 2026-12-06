@@ -1,3 +1,33 @@
+type Board = (string | null)[][];
+type Coords = { row: number; col: number };
+interface ChessData {
+  fen?: string;
+  gameId?: string;
+  ply?: number;
+  turn?: string;
+  playerSide?: string;
+  moves?: string[];
+  lastEventId?: string | null;
+  appliedActionId?: string | null;
+  [key: string]: unknown;
+}
+interface ChessMove {
+  from: string;
+  to: string;
+  gameId?: string;
+  ply?: number;
+  eventId?: string;
+  promotion?: string | null;
+}
+interface FenBoard {
+  board: Board;
+  turn: string;
+  castling?: string;
+  enPassant?: string;
+  halfmove?: number;
+  fullmove?: number;
+}
+
 export const INITIAL_CHESS_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
 
 export const CHESS_INTERACTIONS_CONFIG = Object.freeze({
@@ -16,7 +46,7 @@ export function createInitialChessData({ gameId = 'game-1', playerSide = 'w' } =
     ply: 0,
     turn: 'w',
     playerSide: playerSide === 'b' ? 'b' : 'w',
-    moves: [],
+    moves: [] as string[],
     lastMove: null,
     lastEventId: null,
     appliedActionId: null,
@@ -25,26 +55,26 @@ export function createInitialChessData({ gameId = 'game-1', playerSide = 'w' } =
   };
 }
 
-function squareToCoords(sq) {
+function squareToCoords(sq: unknown) {
   if (typeof sq !== 'string' || !SQUARE_RE.test(sq)) return null;
   const col = FILES.indexOf(sq[0]);
   const row = 8 - Number(sq[1]);
   return { row, col };
 }
 
-function coordsToSquare(row, col) {
+function coordsToSquare(row: number, col: number) {
   return `${FILES[col]}${8 - row}`;
 }
 
-export function parseFenBoard(fen) {
+export function parseFenBoard(fen: unknown) {
   if (typeof fen !== 'string') return null;
   const parts = fen.trim().split(/\s+/);
   if (parts.length < 2) return null;
   const ranks = parts[0].split('/');
   if (ranks.length !== 8) return null;
-  const board = [];
+  const board: Board = [];
   for (const rank of ranks) {
-    const row = [];
+    const row: (string | null)[] = [];
     for (const ch of rank) {
       if (ch >= '1' && ch <= '8') {
         for (let i = 0; i < Number(ch); i++) row.push(null);
@@ -69,7 +99,7 @@ export function parseFenBoard(fen) {
   };
 }
 
-export function serializeFenBoard({ board, turn, castling = '-', enPassant = '-', halfmove = 0, fullmove = 1 }) {
+export function serializeFenBoard({ board, turn, castling = '-', enPassant = '-', halfmove = 0, fullmove = 1 }: FenBoard) {
   const ranks = board.map(row => {
     let out = '';
     let empty = 0;
@@ -87,9 +117,9 @@ export function serializeFenBoard({ board, turn, castling = '-', enPassant = '-'
   return `${ranks.join('/')} ${turn} ${castling} ${enPassant} ${halfmove} ${fullmove}`;
 }
 
-const pieceSide = piece => (piece ? (piece === piece.toUpperCase() ? 'w' : 'b') : null);
+const pieceSide = (piece: string | null) => (piece ? (piece === piece.toUpperCase() ? 'w' : 'b') : null);
 
-function isPathClear(board, r1, c1, r2, c2) {
+function isPathClear(board: Board, r1: number, c1: number, r2: number, c2: number) {
   const dr = Math.sign(r2 - r1);
   const dc = Math.sign(c2 - c1);
   let r = r1 + dr;
@@ -102,7 +132,7 @@ function isPathClear(board, r1, c1, r2, c2) {
   return true;
 }
 
-function canPieceAttack(board, r1, c1, r2, c2) {
+function canPieceAttack(board: Board, r1: number, c1: number, r2: number, c2: number) {
   const piece = board[r1][c1];
   if (!piece || (r1 === r2 && c1 === c2)) return false;
   const side = pieceSide(piece);
@@ -125,7 +155,7 @@ function canPieceAttack(board, r1, c1, r2, c2) {
   return false;
 }
 
-function isKingInCheck(board, side) {
+function isKingInCheck(board: Board, side: string) {
   const king = side === 'w' ? 'K' : 'k';
   let kr = -1;
   let kc = -1;
@@ -146,7 +176,7 @@ function isKingInCheck(board, side) {
   return false;
 }
 
-function isPseudoLegalMove(board, side, from, to) {
+function isPseudoLegalMove(board: Board, side: string, from: Coords, to: Coords) {
   const piece = board[from.row][from.col];
   if (!piece || pieceSide(piece) !== side) return false;
   const target = board[to.row][to.col];
@@ -170,10 +200,10 @@ function isPseudoLegalMove(board, side, from, to) {
   return canPieceAttack(board, from.row, from.col, to.row, to.col);
 }
 
-export function validateAndApplyChessMove(data, move, { actionId = null } = {}) {
+export function validateAndApplyChessMove(data: ChessData | null | undefined, move: ChessMove, { actionId = null }: { actionId?: string | null } = {}) {
   const base = data && typeof data === 'object' ? data : null;
   const parsed = parseFenBoard(base?.fen);
-  const reject = reason => ({
+  const reject = (reason: string) => ({
     ok: false,
     reason,
     rejectedData: {
@@ -197,12 +227,12 @@ export function validateAndApplyChessMove(data, move, { actionId = null } = {}) 
     return reject('illegal_move');
   }
   const nextBoard = parsed.board.map(row => [...row]);
-  const moving = nextBoard[from.row][from.col];
+  const moving = nextBoard[from.row][from.col]!;
   const captured = nextBoard[to.row][to.col];
   nextBoard[from.row][from.col] = null;
   let placed = moving;
   if (moving.toLowerCase() === 'p' && (to.row === 0 || to.row === 7)) {
-    const promo = ['q', 'r', 'b', 'n'].includes(move.promotion) ? move.promotion : 'q';
+    const promo = ['q', 'r', 'b', 'n'].includes(move.promotion!) ? move.promotion! : 'q';
     placed = side === 'w' ? promo.toUpperCase() : promo;
   }
   nextBoard[to.row][to.col] = placed;
@@ -215,8 +245,8 @@ export function validateAndApplyChessMove(data, move, { actionId = null } = {}) 
     turn: nextTurn,
     castling: parsed.castling,
     enPassant: '-',
-    halfmove: (moving.toLowerCase() === 'p' || captured) ? 0 : parsed.halfmove + 1,
-    fullmove: side === 'b' ? parsed.fullmove + 1 : parsed.fullmove,
+    halfmove: (moving.toLowerCase() === 'p' || captured) ? 0 : parsed.halfmove! + 1,
+    fullmove: side === 'b' ? parsed.fullmove! + 1 : parsed.fullmove,
   });
   const notation = `${move.from}${move.to}${placed !== moving ? placed.toLowerCase() : ''}`;
   const moves = Array.isArray(base.moves) ? [...base.moves, notation] : [notation];
@@ -225,7 +255,7 @@ export function validateAndApplyChessMove(data, move, { actionId = null } = {}) 
     nextData: {
       ...base,
       fen: nextFen,
-      ply: (Number.isSafeInteger(base.ply) ? base.ply : 0) + 1,
+      ply: (Number.isSafeInteger(base.ply) ? base.ply! : 0) + 1,
       turn: nextTurn,
       moves,
       lastMove: { from: move.from, to: move.to, side, notation },
@@ -237,7 +267,7 @@ export function validateAndApplyChessMove(data, move, { actionId = null } = {}) 
   };
 }
 
-export function listLegalMoves(data) {
+export function listLegalMoves(data: ChessData | null | undefined) {
   const parsed = parseFenBoard(data?.fen);
   if (!parsed) return [];
   const moves = [];
@@ -266,7 +296,7 @@ const PREFERRED_REPLIES = [
   { from: 'c7', to: 'c5' },
 ];
 
-export function chooseLegalReplyMove(data) {
+export function chooseLegalReplyMove(data: ChessData | null | undefined) {
   const legal = listLegalMoves(data);
   if (!legal.length) return null;
   for (const preferred of PREFERRED_REPLIES) {

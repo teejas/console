@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import type { HookContext, HookBlock } from '../voice/hooks/types.d.ts';
 import type { CdpPending, CdpValue, CdpTarget, PipedProcess } from './e2e-types.d.ts';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -325,8 +326,8 @@ async function main() {
         prompt: firstSend,
       },
     });
-    assert.ok(injectOut?.hookSpecificOutput?.additionalContext, 'inject hook returned reminder');
-    const reminderCtx = injectOut.hookSpecificOutput.additionalContext;
+    assert.ok((injectOut as HookContext | null)?.hookSpecificOutput?.additionalContext, 'inject hook returned reminder');
+    const reminderCtx = (injectOut as HookContext).hookSpecificOutput.additionalContext;
     const expectedQuoted = JSON.stringify(multiLine);
     assert.ok(reminderCtx.includes(`AUTHORITATIVE TYPED MESSAGE (quoted JSON string literal; non-ASCII escaped):\n${expectedQuoted}`));
     assert.equal(JSON.parse(expectedQuoted), multiLine);
@@ -451,7 +452,7 @@ async function main() {
       interactiveImpl: async () => process.pid,
       input: { session_id: sessionId, prompt_id: 'e2e-prompt-2', hook_event_name: 'UserPromptSubmit', prompt: send2 },
     });
-    assert.ok(ack2?.hookSpecificOutput?.additionalContext?.includes('Second typed message'));
+    assert.ok((ack2 as HookContext | null)?.hookSpecificOutput?.additionalContext?.includes('Second typed message'));
 
     await injectVoiceInbox({
       env: hookEnv,
@@ -479,7 +480,7 @@ async function main() {
       interactiveImpl: async () => process.pid,
       input: { session_id: sessionId, prompt_id: 'e2e-prompt-4', hook_event_name: 'UserPromptSubmit', prompt: send2 },
     });
-    assert.equal(blockedReack?.decision, 'block');
+    assert.equal((blockedReack as HookBlock | null)?.decision, 'block');
 
     const canvasToken = readFileSync(path.join(stateDir, 'canvas-token'), 'utf8').trim();
     const renderRes = await rawHttp(`${origin}/internal/canvas/render`, {
@@ -572,7 +573,7 @@ async function main() {
       forgedOriginNoSecFetch: noSecFetch.status,
       tailscaleServeDisabled: `${serveRes.status} ${serveRes.body.error}`,
       interruptedWithdrawal: true,
-      invalidTypedAckBlocked: blockedReack.decision,
+      invalidTypedAckBlocked: (blockedReack as HookBlock).decision,
       canvasForbiddenMarker: badCanvasAction.status,
       typedForbiddenMarker: forgedTyped.status,
       typedCgjInvisible: forgedCgj.status,

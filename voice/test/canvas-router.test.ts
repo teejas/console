@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { compileFunction } from 'node:vm';
-import { createCanvasActions } from '../src/canvas-actions.mjs';
+import { createCanvasActions } from '../src/canvas-actions.ts';
 import { CanvasError, CanvasStore, createCanvasApp, createCanvasHandler, listCanvasRoutes, type CanvasHandlerOptions } from '../src/canvas.ts';
 import { readJsonBody, RequestBodyError } from '../src/http-helpers.ts';
 import { Readable } from 'node:stream';

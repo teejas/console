@@ -1,3 +1,28 @@
+import type { Notice } from './notices.ts';
+
+interface AlertHistoryRow {
+  timestamp: number;
+  org?: string;
+  alert_name: string;
+  status?: string;
+  is_silenced?: boolean;
+  [key: string]: unknown;
+}
+interface DeliveredAlert { name: string; timestamp: number }
+interface AlertState { version: number; cursorUs: number; delivered: DeliveredAlert[] }
+type PollerTimer = { unref?: () => void };
+export interface AlertPollerOptions {
+  stateDir: string;
+  routeNotice: (notice: Notice) => { status: number };
+  enabled?: () => boolean;
+  credentialsFile?: string;
+  fetchImpl?: (url: URL, init: RequestInit) => Promise<Response>;
+  now?: () => number;
+  setIntervalImpl?: (fn: () => void, ms: number) => PollerTimer;
+  clearIntervalImpl?: (timer: PollerTimer | null) => void;
+  log?: (entry: Record<string, unknown>) => void;
+}
+
 import { createHash } from 'node:crypto';
 import { lstatSync } from 'node:fs';
 import os from 'node:os';
@@ -13,8 +38,8 @@ const maxRows = 1000;
 const maxNotices = 5;
 const maxResponseBytes = 1024 * 1024;
 const defaultCredentialsFile = path.join(os.homedir(), '.config/console-observability/openobserve.env');
-const validTime = value => Number.isSafeInteger(value) && value >= 0;
-const eventKey = (name, timestamp) => `alert-${createHash('sha256').update(`${name}:${timestamp}`).digest('hex')}`;
+const validTime = (value: number) => Number.isSafeInteger(value) && value >= 0;
+const eventKey = (name: string, timestamp: number) => `alert-${createHash('sha256').update(`${name}:${timestamp}`).digest('hex')}`;
 
 export function loadAlertAuthorization(file = defaultCredentialsFile) {
   try {
@@ -36,7 +61,7 @@ export function loadAlertAuthorization(file = defaultCredentialsFile) {
   } catch { throw new Error('alert_credentials_unavailable'); }
 }
 
-async function readHistory(response) {
+async function readHistory(response: Response): Promise<{ hits: AlertHistoryRow[]; total: number }> {
   if (!response.ok || Number(response.headers.get('content-length')) > maxResponseBytes) {
     await response.body?.cancel();
     throw new Error();
@@ -61,9 +86,24 @@ async function readHistory(response) {
 }
 
 export class AlertPoller {
+  declare stateDir: string;
+  declare stateFile: string;
+  declare routeNotice: AlertPollerOptions['routeNotice'];
+  declare enabled: () => boolean;
+  declare credentialsFile: string;
+  declare fetch: NonNullable<AlertPollerOptions['fetchImpl']>;
+  declare now: () => number;
+  declare setInterval: NonNullable<AlertPollerOptions['setIntervalImpl']>;
+  declare clearInterval: NonNullable<AlertPollerOptions['clearIntervalImpl']>;
+  declare log: NonNullable<AlertPollerOptions['log']>;
+  declare controller: AbortController;
+  declare closed: boolean;
+  declare running: Promise<void> | null;
+  declare timer: PollerTimer | null;
+  declare state: AlertState | null;
   constructor({ stateDir, routeNotice, enabled = () => true, credentialsFile = defaultCredentialsFile,
-    fetchImpl = fetch, now = Date.now, setIntervalImpl = setInterval, clearIntervalImpl = clearInterval,
-    log = (_entry) => {} }) {
+    fetchImpl = fetch, now = Date.now, setIntervalImpl = setInterval, clearIntervalImpl = clearInterval as NonNullable<AlertPollerOptions['clearIntervalImpl']>,
+    log = (_entry) => {} }: AlertPollerOptions) {
     this.stateDir = stateDir;
     this.stateFile = path.join(stateDir, 'alert-poller.json');
     this.routeNotice = routeNotice;
@@ -87,27 +127,27 @@ export class AlertPoller {
     this.timer.unref?.();
   }
 
-  loadState(nowUs) {
+  loadState(nowUs: number) {
     if (this.state) return;
     ensureStateDirectory(this.stateDir, { create: false });
     try {
       const stat = lstatSync(this.stateFile);
       if (stat.size > 256 * 1024) throw new Error();
     } catch (error) {
-      if (error.code !== 'ENOENT') throw error;
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       this.state = { version: 1, cursorUs: Math.max(0, nowUs - lookbackUs), delivered: [] };
       return;
     }
     const state = JSON.parse(loadPrivateFile(this.stateFile, { exactMode: 0o600, requireOwner: true }));
     if (state.version !== 1 || !validTime(state.cursorUs) || state.cursorUs > nowUs
         || !Array.isArray(state.delivered) || state.delivered.length > maxRows
-        || state.delivered.some(item => !allowedNames.has(item?.name) || !validTime(item?.timestamp)
+        || state.delivered.some((item: DeliveredAlert) => !allowedNames.has(item?.name) || !validTime(item?.timestamp)
           || item.timestamp > state.cursorUs)) throw new Error();
     this.state = state;
   }
 
   persist() {
-    this.state.delivered = this.state.delivered.filter(item => item.timestamp >= this.state.cursorUs - overlapUs);
+    this.state!.delivered = this.state!.delivered.filter(item => item.timestamp >= this.state!.cursorUs - overlapUs);
     writePrivateJson(this.stateFile, this.state);
   }
 
@@ -124,7 +164,7 @@ export class AlertPoller {
     const endUs = this.now() * 1000;
     this.loadState(endUs);
     const authorization = loadAlertAuthorization(this.credentialsFile);
-    const startUs = Math.max(0, endUs - lookbackUs, this.state.cursorUs - overlapUs);
+    const startUs = Math.max(0, endUs - lookbackUs, this.state!.cursorUs - overlapUs);
     const url = new URL('http://127.0.0.1:5080/api/v2/default/alerts/history');
     for (const [key, value] of Object.entries({ start_time: startUs, end_time: endUs,
       from: 0, size: maxRows, sort_by: 'timestamp', sort_order: 'asc', status: 'firing' })) {
@@ -137,7 +177,7 @@ export class AlertPoller {
     if (this.closed || !this.enabled()) return;
     if (body.hits.some(row => !row || !validTime(row.timestamp) || row.timestamp < startUs || row.timestamp > endUs)) throw new Error();
     body.hits.sort((a, b) => a.timestamp - b.timestamp);
-    const seen = new Set(this.state.delivered.map(item => eventKey(item.name, item.timestamp)));
+    const seen = new Set(this.state!.delivered.map(item => eventKey(item.name, item.timestamp)));
     let admitted = 0;
     for (const row of body.hits) {
       if (this.closed || !this.enabled()) return;
@@ -145,20 +185,20 @@ export class AlertPoller {
         const key = eventKey(row.alert_name, row.timestamp);
         if (!seen.has(key)) {
           if (admitted >= maxNotices) { this.persist(); return; }
-          if (this.state.delivered.length >= maxRows) throw new Error();
+          if (this.state!.delivered.length >= maxRows) throw new Error();
           const result = this.routeNotice({ key, priority: 'normal',
             text: `Console alert ${row.alert_name} fired. Check local OpenObserve Alert History.` });
           if (result.status !== 200) { this.persist(); return; }
           admitted++;
           seen.add(key);
-          this.state.delivered.push({ name: row.alert_name, timestamp: row.timestamp });
-          this.state.cursorUs = Math.max(this.state.cursorUs, row.timestamp);
+          this.state!.delivered.push({ name: row.alert_name, timestamp: row.timestamp });
+          this.state!.cursorUs = Math.max(this.state!.cursorUs, row.timestamp);
           this.persist();
         }
       }
-      this.state.cursorUs = Math.max(this.state.cursorUs, row.timestamp);
+      this.state!.cursorUs = Math.max(this.state!.cursorUs, row.timestamp);
     }
-    if (body.total <= body.hits.length) this.state.cursorUs = Math.max(this.state.cursorUs, endUs);
+    if (body.total <= body.hits.length) this.state!.cursorUs = Math.max(this.state!.cursorUs, endUs);
     this.persist();
   }
 
