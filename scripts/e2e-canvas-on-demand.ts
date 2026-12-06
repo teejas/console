@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import type { GuardIpcEvent } from '../desktop/src/types.d.ts';
 import type { Bounds, CanvasAssetLoader, CanvasClientFactory, CanvasController, CdpPending, CdpValue, CdpTarget, HarnessOptions, PipedProcess, ResponseStream, UpdateListener } from './e2e-types.d.ts';
 import type { AddressInfo } from 'node:net';
 import assert from 'node:assert/strict';
@@ -97,8 +98,8 @@ export async function connectCdp(wsUrl: string) {
 
 export function makeHarnessController(onUpdate: UpdateListener, options: HarnessOptions = {}) {
   const ipcMain = Object.assign(new EventEmitter(), {
-    handlers: new Map<string, (...args: unknown[]) => unknown>(),
-    handle(ch: string, fn: (...args: unknown[]) => unknown) { this.handlers.set(ch, fn); },
+    handlers: new Map<string, (event: GuardIpcEvent, ...args: unknown[]) => unknown>(),
+    handle(ch: string, fn: (event: GuardIpcEvent, ...args: unknown[]) => unknown) { this.handlers.set(ch, fn); },
     removeHandler(ch: string) { this.handlers.delete(ch); },
   });
   const canvasSession = {
@@ -146,7 +147,7 @@ export function makeHarnessController(onUpdate: UpdateListener, options: Harness
     isMaximized: () => false,
     isFullScreen: () => false,
     isSimpleFullScreen: () => false,
-    contentView: { addChildView(v: FakeView) { canvasView = v; }, removeChildView() {} },
+    contentView: { addChildView(v: unknown) { canvasView = v as FakeView; }, removeChildView() {} },
   });
   const screen = Object.assign(new EventEmitter(), {
     getDisplayMatching: () => ({ workArea: { x: 0, y: 0, width: 1440, height: 900 } }),
@@ -276,7 +277,7 @@ async function main() {
       const harness = makeHarnessController(broadcastUpdate);
       activeController = harness.controller;
       await activeController.init();
-      activeClient = (createCanvasClient as CanvasClientFactory)({
+      const client = (createCanvasClient as CanvasClientFactory)({
         origin: voiceOrigin,
         onSnapshot: list => { snapshotReceivedCount++; activeController!.applySnapshot(list); },
         onRender: (canvas, evicted) => activeController!.applyRender(canvas, evicted),
@@ -284,7 +285,8 @@ async function main() {
         onClose: id => activeController!.applyClose(id),
         onMissing: () => activeController!.applyMissing(),
       });
-      activeClient.start();
+      activeClient = client;
+      client.start();
       await waitFor(() => snapshotReceivedCount >= 2, { label: 'initial GET /api/canvas + SSE snapshot' });
     }
 

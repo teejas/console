@@ -1176,6 +1176,15 @@ export interface CanvasManager<TSession extends CanvasSessionLike = CanvasSessio
   destroy(): void;
 }
 
+export interface CanvasFetchInit {
+  method?: string;
+  headers?: Record<string, string>;
+  body?: string;
+  redirect?: 'error';
+  cache?: 'no-store';
+  signal?: AbortSignal;
+}
+
 export interface CanvasFetchResponseLike {
   ok: boolean;
   status: number;
@@ -1183,7 +1192,7 @@ export interface CanvasFetchResponseLike {
   json?: () => Promise<unknown>;
 }
 
-export type CanvasFetchLike = (input: string, init?: RequestInit) => Promise<CanvasFetchResponseLike>;
+export type CanvasFetchLike = (input: string, init?: CanvasFetchInit) => Promise<CanvasFetchResponseLike>;
 
 export interface CanvasClientOptions<TTimer = TimerHandle> {
   origin: string;

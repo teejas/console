@@ -293,14 +293,15 @@ try {
   await browserVoiceCdp.send('Page.addScriptToEvaluateOnNewDocument', { source: pageInitScript(false) });
   await browserVoiceCdp.send('Page.navigate', { url: origin });
   await waitFor(() => browserVoiceCdp.evalJs('typeof window.consoleVoiceDesktop === "undefined" && !document.getElementById("connect").disabled'), { label: 'browser hands-free dashboard ready' });
-  client = (createCanvasClient as CanvasClientFactory)({ origin,
+  const canvasClient = (createCanvasClient as CanvasClientFactory)({ origin,
     onSnapshot: list => controller.applySnapshot(list), getOpenCanvases: () => controller.getOpenCanvases(),
     onRender: (record, evicted) => controller.applyRender(record, evicted),
     onNavigate: payload => controller.applyNavigate(payload), onDismiss: payload => controller.applyDismiss(payload),
     onChirp: () => { evidence.chirps++; void voiceCdp.evalJs('window.__command("chirp")'); },
     onClose: id => controller.applyClose(id),
   });
-  client.start(); await delay(150); await render();
+  client = canvasClient;
+  canvasClient.start(); await delay(150); await render();
 
   if (!live) {
     await voiceCdp.evalJs('phase = "connected"; call = { context: new AudioContext(), muted: true }; call.context.resume()');
