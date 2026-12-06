@@ -85,7 +85,7 @@ function fakeChild(onRequest) {
   return child;
 }
 
-test('fake hc JSON-RPC snapshot/event/heartbeat/missed stream reconnect and read/send contracts', async t => {
+test('fake hc JSON-RPC snapshot/event/heartbeat/missed stream reconnect and read/send contracts', { timeout: 5_000 }, async t => {
   let request;
   const value = await rpcOnce('terminal.list', {}, { spawnImpl: () => fakeChild((message, child) => {
     request = message; child.stdout.write(JSON.stringify({ id: 1, result: { terminals: [] } }) + '\n');

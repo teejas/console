@@ -1,6 +1,7 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { readFileSync } from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { createTelemetry as voiceTelemetry, safeAttributes as voiceAttributes } from '../src/telemetry.ts';
@@ -39,7 +40,9 @@ function attrKeys(value: unknown, keys: string[] = []): string[] {
   return keys;
 }
 
-test('voice allowlist includes common keys, excludes orch and claude keys, and rejects unknown profiles', () => {
+test('voice allowlist matches approved fixture, excludes orch and claude keys, and rejects unknown profiles', () => {
+  const approvedVoiceKeys = JSON.parse(readFileSync(new URL('./fixtures/voice-safe-attributes.json', import.meta.url), 'utf8')) as string[];
+  assert.deepEqual([...VOICE_SAFE_ATTRIBUTE_KEYS].sort(), [...approvedVoiceKeys].sort());
   for (const key of COMMON_SAFE_ATTRIBUTE_KEYS) {
     assert.ok(VOICE_SAFE_ATTRIBUTE_KEYS.includes(key), `missing common key in voice: ${key}`);
     assert.ok(ORCH_SAFE_ATTRIBUTE_KEYS.includes(key), `missing common key in orch: ${key}`);

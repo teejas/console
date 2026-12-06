@@ -175,6 +175,34 @@ test('escalation update TTL config defaults to four hours and enforces positive 
     assert.throws(() => loadConfig({ VOICE_ESCALATION_UPDATE_TTL_MS: invalid }));
   }
 });
+test('secretary sandbox template enforces read/bash denies, fail-closed gate hooks, and strict launcher flags', () => {
+  const settings = JSON.parse(readFileSync(new URL('../templates/secretary/.claude/settings.json', import.meta.url), 'utf8'));
+  assert.equal(settings.permissions.defaultMode, 'dontAsk');
+  assert.equal(settings.permissions.blockReadsOutsideWorkingDirectories, true);
+  for (const denied of [
+    'Write', 'Edit', 'NotebookEdit', 'WebFetch', 'WebSearch', 'ListAgents',
+    'Read(~/.config/console-voice/**)', 'Read(//path/to/console/voice/.env.local)',
+    'Read(~/.ssh/**)', 'Read(~/.claude/sessions/**)', 'Read(**/.env*)',
+    'Read(~/.config/gh/**)', 'Read(~/.aws/**)',
+    'Bash(gh *)', 'Bash(git *)', 'Bash(curl *)', 'Bash(ssh *)', 'Bash(hc *)',
+  ]) {
+    assert.ok(settings.permissions.deny.includes(denied), `missing deny rule: ${denied}`);
+  }
+  const preGate = settings.hooks.PreToolUse.find(entry => entry.matcher === 'SendMessage')?.hooks?.[0];
+  assert.ok(preGate);
+  assert.equal(preGate.onFailure, 'block');
+  assert.match(preGate.command, /gate-secretary-send-message\.mjs\s+\|\|\s+exit 2$/);
+  assert.ok(settings.hooks.PostToolUse.some(entry => entry.matcher === 'SendMessage'
+    && entry.hooks.some(hook => /gate-secretary-send-message\.mjs --record-sent$/.test(hook.command))));
+  assert.ok(settings.hooks.PostToolUseFailure.some(entry => entry.matcher === 'SendMessage'
+    && entry.hooks.some(hook => /gate-secretary-send-message\.mjs --clear-reserved$/.test(hook.command))));
+
+  const launcher = readFileSync(new URL('../templates/start-secretary.sh', import.meta.url), 'utf8');
+  assert.match(launcher, /--strict-mcp-config\b/);
+  assert.match(launcher, /--tools "Read,Glob,Grep,SendMessage,Bash"/);
+  assert.equal((launcher.match(/--add-dir\b/g) ?? []).length, 1);
+  assert.match(launcher, /--add-dir "\$HOME\/handoff\/secretary"/);
+});
 test('Zod settings and hook schemas accept valid inputs and reject bad inputs', () => {
   assert.equal(OrchTransportSchema.safeParse('hc').success, true);
   assert.equal(OrchTransportSchema.safeParse('auto').success, true);
