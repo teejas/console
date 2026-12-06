@@ -146,7 +146,7 @@ export class AlertPoller {
     if (state.version !== 1 || !validTime(state.cursorUs) || state.cursorUs > nowUs
         || !Array.isArray(state.delivered) || state.delivered.length > maxRows
         || state.delivered.some((item: DeliveredAlert) => !validName(item?.name) || !validTime(item?.timestamp)
-          || item.timestamp > state.cursorUs)) throw new Error();
+          || item.timestamp > nowUs)) throw new Error();
     this.state = state;
   }
 
@@ -182,31 +182,42 @@ export class AlertPoller {
     if (body.hits.some(row => !row || !validTime(row.timestamp) || row.timestamp < startUs || row.timestamp > endUs)) throw new Error();
     body.hits.sort((a, b) => a.timestamp - b.timestamp);
     const seen = new Set(this.state!.delivered.map(item => eventKey(item.name, item.timestamp)));
-    let admitted = 0;
+    let admitted = 0, cursorCeilingUs = endUs;
+    const failedRoutes = new Set<'spoken' | 'orch'>();
     for (const row of body.hits) {
       if (this.closed || !this.enabled()) return;
       if (row.org === 'default' && validName(row.alert_name) && row.status === 'firing' && row.is_silenced === false) {
         const key = eventKey(row.alert_name, row.timestamp);
         if (!seen.has(key)) {
-          if (admitted >= maxNotices) { this.persist(); return; }
-          if (this.state!.delivered.length >= maxRows) throw new Error();
           const route = routes.get(row.alert_name) ?? 'orch';
+          if (failedRoutes.has(route)) continue;
+          if (admitted >= maxNotices) {
+            this.state!.cursorUs = Math.min(this.state!.cursorUs, Math.max(0, row.timestamp - 1));
+            this.persist(); return;
+          }
+          if (this.state!.delivered.length >= maxRows) throw new Error();
           const notice: Notice = { key, priority: 'normal',
             text: `Console alert ${row.alert_name} fired. Check local OpenObserve Alert History.` };
           const result = route === 'spoken' ? this.routeNotice(notice)
             : await this.routeOrch(notice, { signal: this.controller.signal });
           this.log({ event: 'alert.routed', name: row.alert_name, route, status: result.status });
-          if (result.status !== 200) { this.persist(); return; }
+          if (result.status !== 200) {
+            failedRoutes.add(route);
+            cursorCeilingUs = Math.min(cursorCeilingUs, Math.max(0, row.timestamp - 1));
+            this.state!.cursorUs = Math.min(this.state!.cursorUs, cursorCeilingUs);
+            this.persist();
+            continue;
+          }
           admitted++;
           seen.add(key);
           this.state!.delivered.push({ name: row.alert_name, timestamp: row.timestamp });
-          this.state!.cursorUs = Math.max(this.state!.cursorUs, row.timestamp);
+          this.state!.cursorUs = Math.min(cursorCeilingUs, Math.max(this.state!.cursorUs, row.timestamp));
           this.persist();
         }
       }
-      this.state!.cursorUs = Math.max(this.state!.cursorUs, row.timestamp);
+      this.state!.cursorUs = Math.min(cursorCeilingUs, Math.max(this.state!.cursorUs, row.timestamp));
     }
-    if (body.total <= body.hits.length) this.state!.cursorUs = Math.max(this.state!.cursorUs, endUs);
+    if (body.total <= body.hits.length) this.state!.cursorUs = Math.max(this.state!.cursorUs, cursorCeilingUs);
     this.persist();
   }
 

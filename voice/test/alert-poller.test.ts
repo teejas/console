@@ -16,12 +16,12 @@ function fixture(t: TestContext, options: Partial<AlertPollerOptions> = {}) {
   const stateDir = mkdtempSync(path.join(os.tmpdir(), 'alert-poller-'));
   const credentialsFile = path.join(stateDir, 'openobserve.env');
   writeFileSync(credentialsFile, 'ZO_ROOT_USER_EMAIL=fixture@example.invalid\nZO_ROOT_USER_PASSWORD=obviously-fake-local-password\n', { mode: 0o600 });
-  let hits: ReturnType<typeof firing>[] = [], status = 200, deliveryStatus = 200, enabled = true;
+  let hits: ReturnType<typeof firing>[] = [], status = 200, deliveryStatus = 200, orchDeliveryStatus = 200, enabled = true;
   const calls: { url: URL; init: RequestInit }[] = [], notices: Notice[] = [], spoken: Notice[] = [], orch: Notice[] = [], logs: Record<string, unknown>[] = [];
   const defaults: AlertPollerOptions = { stateDir, credentialsFile, now: () => now, enabled: () => enabled,
     log: entry => logs.push(entry),
     routeNotice: notice => { notices.push(notice); spoken.push(notice); return { status: deliveryStatus }; },
-    routeOrch: async notice => { notices.push(notice); orch.push(notice); return { status: deliveryStatus }; },
+    routeOrch: async notice => { notices.push(notice); orch.push(notice); return { status: orchDeliveryStatus }; },
     fetchImpl: async (url, init) => {
       calls.push({ url, init });
       return new Response(JSON.stringify({ total: hits.length, hits }), { status });
@@ -30,7 +30,7 @@ function fixture(t: TestContext, options: Partial<AlertPollerOptions> = {}) {
   t.after(async () => { await poller.close(); rmSync(stateDir, { recursive: true, force: true }); });
   return { poller, defaults, stateDir, credentialsFile, calls, notices, spoken, orch, logs,
     setHits: (value: typeof hits) => { hits = value; }, setStatus: (value: number) => { status = value; },
-    setDelivery: (value: number) => { deliveryStatus = value; }, setEnabled: (value: boolean) => { enabled = value; } };
+    setDelivery: (value: number) => { deliveryStatus = value; }, setOrchDelivery: (value: number) => { orchDeliveryStatus = value; }, setEnabled: (value: boolean) => { enabled = value; } };
 }
 
 test('polls only host loopback with private Basic auth and persists dedupe across restart', async t => {
@@ -111,6 +111,7 @@ test('restart at a capped timestamp preserves every different alert at that time
     'voice_announcer_target_wrong', 'voice_announcer_poll_unavailable', 'voice_announcer_notice_dropped',
     'voice_telemetry_export_gap', 'voice_escalation_latency_high'].map(alert_name => firing(timestamp, { alert_name })));
   await f.poller.poll(); assert.equal(f.notices.length, 5);
+  assert.equal(JSON.parse(readFileSync(path.join(f.stateDir, 'alert-poller.json'), 'utf8')).cursorUs, timestamp - 1);
   const restarted = new AlertPoller(f.defaults);
   try { await restarted.poll(); assert.equal(f.notices.length, 8); await restarted.poll(); assert.equal(f.notices.length, 8); }
   finally { await restarted.close(); }
@@ -178,20 +179,36 @@ test('routine alerts go only to orch with fixed wording and a routing log', asyn
   assert.doesNotMatch(JSON.stringify([f.orch, f.logs]), /PRIVATE_QUERY_ROW/);
 });
 
-test('orch failures retain the firing and cursor, retry next tick and stop before later rows', async t => {
-  const f = fixture(t), timestamp = now * 1000 - 1000;
-  f.setHits([firing(timestamp, { alert_name: 'voice_escalation_latency_high' }), firing(timestamp + 1)]);
-  for (const status of [409, 503]) {
-    f.setDelivery(status); await f.poller.poll();
-    const state = JSON.parse(readFileSync(path.join(f.stateDir, 'alert-poller.json'), 'utf8'));
-    assert.equal(state.delivered.length, 0); assert.ok(state.cursorUs < timestamp);
-    assert.equal(f.spoken.length, 0);
-    assert.equal(f.logs.at(-1).status, status);
-  }
-  f.setDelivery(200); await f.poller.poll(); await f.poller.poll();
-  assert.equal(f.orch.length, 3); assert.equal(f.spoken.length, 1);
-  assert.equal(new Set(f.orch.map(notice => notice.key)).size, 1);
-});
+for (const failedRoute of ['orch', 'spoken']) {
+  test(`${failedRoute} failure does not block the other route and retries across restart`, async t => {
+    const f = fixture(t), timestamp = now * 1000 - 1000;
+    await f.poller.poll();
+    const failedName = failedRoute === 'orch' ? 'voice_escalation_latency_high' : name;
+    const deliveredName = failedRoute === 'orch' ? name : 'voice_escalation_latency_high';
+    const fail = failedRoute === 'orch' ? f.setOrchDelivery : f.setDelivery;
+    fail(failedRoute === 'orch' ? 503 : 409);
+    f.setHits([firing(timestamp, { alert_name: failedName }), firing(timestamp + 1, { alert_name: deliveredName }),
+      firing(timestamp + 2, { alert_name: failedName })]);
+    await f.poller.poll();
+    const stateFile = path.join(f.stateDir, 'alert-poller.json');
+    const state = JSON.parse(readFileSync(stateFile, 'utf8'));
+    assert.equal(state.cursorUs, timestamp - 1);
+    assert.deepEqual(state.delivered, [{ name: deliveredName, timestamp: timestamp + 1 }]);
+    assert.equal(f.notices.length, 2);
+    const restarted = new AlertPoller(f.defaults);
+    try {
+      await restarted.poll();
+      assert.equal(f.notices.length, 3);
+      assert.equal(JSON.parse(readFileSync(stateFile, 'utf8')).cursorUs, timestamp - 1);
+      fail(200); await restarted.poll(); await restarted.poll();
+      assert.equal(f.notices.length, 5);
+      assert.equal(JSON.parse(readFileSync(stateFile, 'utf8')).cursorUs, now * 1000);
+      assert.equal(JSON.parse(readFileSync(stateFile, 'utf8')).delivered.length, 3);
+    } finally { await restarted.close(); }
+    const delivered = failedRoute === 'orch' ? f.spoken : f.orch;
+    assert.equal(delivered.length, 1);
+  });
+}
 
 test('unknown safe names default to orch and dedupe survives restart', async t => {
   const f = fixture(t);

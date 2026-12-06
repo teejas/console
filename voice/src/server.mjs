@@ -220,7 +220,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     enabled: () => !stopping && getSettings().alertNoticesEnabled,
     routeNotice: notice => notices.route(notice),
     routeOrch: async (notice, { signal }) => {
-      const result = await alertOrchestrator.send({ requestId: notice.key, text: notice.text, signal, retry: false });
+      const result = await alertOrchestrator.send({ requestId: notice.key, text: `[voice-alert] ${notice.text}`, signal, retry: false });
       return { status: result.status === 'sent' ? 200 : 503 };
     }, log: entry => log({ ts: new Date().toISOString(), ...entry }) }) : null;
   const separateTypedTarget = config.orchestratorTerminal !== 'orch';

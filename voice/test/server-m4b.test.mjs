@@ -2570,6 +2570,6 @@ test('alert orch delivery uses the configured terminal and hc safety failures re
   assert.equal((await pollerOptions.routeOrch(notice, options)).status, 503);
   sendFails = false; assert.equal((await pollerOptions.routeOrch(notice, options)).status, 200);
   assert.ok(commands.every(command => command.bin === 'fake-hc' && command.args[1] === 'controller'));
-  assert.deepEqual(commands.at(-1).args, ['send', 'controller', '--if', 'idle', '--json', notice.text]);
+  assert.deepEqual(commands.at(-1).args, ['send', 'controller', '--if', 'idle', '--json', `[voice-alert] ${notice.text}`]);
   assert.equal(f.fetchCalls.length, 0);
 });

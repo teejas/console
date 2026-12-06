@@ -495,8 +495,9 @@ each firing using `ALERT_ROUTING_POLICY` in `alert-policy.ts`. Only explicit
 voice-to-orch path, security, or spend. Today only `voice_routing_target_wrong`
 is spoken; the disabled spend alert is classified for later enablement. All
 routine alerts and unknown safe names go to `VOICE_BLOCKED_TERMINAL` (default
-`orch`) through the existing `OrchestratorTransport`, with poller-owned retries
-and an `alert.routed` log containing name, route, and status. This avoids the
+`orch`) through the existing `OrchestratorTransport`, with poller-owned retries,
+a fixed `[voice-alert] ` prefix on orch messages, and an `alert.routed` log
+containing name, route, and status. This avoids the
 Docker/Colima outbound loopback boundary. Nothing sends a webhook or makes an HTTP request back to the
 voice server. History recording is independent of usage reporting in the pinned
 [v1.2.0 source](https://github.com/openobserve/openobserve/blob/v1.2.0/src/usage_reporting/src/lib.rs).
@@ -529,7 +530,10 @@ Unknown names always go to orch. This does not enable any disabled definition.
 
 No active call (`409`) or a full notice rate limit (`429`) leaves the firing
 eligible for a later tick. Other notice admission failures and non-success orch
-deliveries (busy, blocked, or hc failure) retain it and stop the cursor before the firing for retry next tick.
+deliveries (busy, blocked, or hc failure) retain the firing and pin the cursor
+below it for retry next tick. The tick keeps processing the other route; later
+firings on the failed route wait for the next tick. Successful deliveries beyond
+the pinned cursor remain deduped across restart.
 Normal, error, suppressed, silenced, malformed-name, and foreign events do not
 generate deliveries. Both routes use the same fixed wording and alert name only;
 query rows, response/error content, and secrets are excluded. Successful queue admission is the receipt: the existing
