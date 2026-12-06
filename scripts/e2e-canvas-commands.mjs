@@ -253,7 +253,7 @@ try {
     let body, type = 'text/html';
     if (url.pathname === '/') body = host;
     else if (url.pathname === '/snapshot') { body = JSON.stringify(controller.getSnapshot()); type = 'application/json'; }
-    else if (url.pathname === '/canvas-host.js') { body = source('../desktop/src/canvas-host.js').replace('app://canvas-frame/', '/frame/'); type = 'text/javascript'; }
+    else if (url.pathname === '/canvas-host.js') { body = source('../desktop/dist/canvas-host.js').replace('app://canvas-frame/', '/frame/'); type = 'text/javascript'; }
     else if (url.pathname === '/canvas-host.css') { body = source('../desktop/src/canvas-host.css'); type = 'text/css'; }
     else if (url.pathname === '/frame/deck') body = wrapCanvasFrameHtml(store.get('deck').html);
     else { res.writeHead(404); res.end(); return; }

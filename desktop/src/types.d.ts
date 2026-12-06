@@ -233,14 +233,14 @@ export interface CanvasInteractionEvent {
 
 export interface CanvasInteractionMeta {
   readonly htmlRevision?: number;
-  readonly instanceId?: string;
+  readonly instanceId?: string | null;
 }
 
 export interface CanvasActionStatus {
   readonly canvasId: string;
   readonly status: CanvasActionStatusValue;
   readonly actionId?: string;
-  readonly instanceId?: string;
+  readonly instanceId?: string | null;
   readonly eventId?: string;
   readonly reason?: string;
 }
@@ -440,4 +440,276 @@ export interface DevReloader {
   readonly recordChange: (relativePath: string) => DevReloadAction | null;
   readonly flush: () => boolean;
   stop(): void;
+}
+
+export interface VoiceDesktopAppearance {
+  readonly translucency: number;
+  readonly bgAlpha: number;
+  readonly panelAlpha: number;
+  readonly bubbleAlpha: number;
+  readonly controlAlpha: number;
+}
+
+export type VoiceDesktopCommandName =
+  | 'toggle-mute'
+  | 'disconnect'
+  | 'set-mic'
+  | 'capabilities'
+  | 'microphone'
+  | 'refresh-microphones'
+  | 'chirp';
+
+export type VoiceDesktopCommandDetail =
+  | PttMicState
+  | { deviceId: string }
+  | { pushToTalk: boolean; warning: string };
+
+export type VoiceDesktopCommandResult = { closed?: boolean } | void;
+
+export interface VoiceDesktopMicrophoneDevice {
+  deviceId: string;
+  label: string;
+}
+
+export interface VoiceDesktopBridge {
+  onCommand(
+    callback: (command: VoiceDesktopCommandName, detail?: VoiceDesktopCommandDetail) => VoiceDesktopCommandResult | Promise<VoiceDesktopCommandResult>,
+  ): () => void;
+  reportState(value: unknown): void;
+  getMicrophone(): Promise<unknown>;
+  reportMicrophones(value: unknown): void;
+  reportClientEvent(errorClass: unknown, sessionId?: unknown): void;
+  getCapabilities(): Promise<unknown>;
+  getAppearance(): Promise<VoiceDesktopAppearance | null>;
+  onAppearance(callback: (appearance: VoiceDesktopAppearance) => void): () => void;
+}
+
+export interface DesktopSettingsPatch {
+  appearance?: { translucency?: unknown };
+  ptt?: { modifier?: unknown; holdDelayMs?: unknown; doubleTapMs?: unknown };
+  microphone?: { deviceId?: unknown };
+  muteShortcut?: unknown;
+}
+
+export interface DesktopSettingsSnapshot {
+  appearance?: { translucency?: number };
+  microphone?: { deviceId?: string };
+  microphones?: readonly VoiceDesktopMicrophoneDevice[];
+  ptt?: {
+    modifier?: PttModifier;
+    holdDelayMs?: number;
+    doubleTapMs?: number;
+    maxHoldMs?: number;
+  };
+  muteShortcut?: string | null;
+}
+
+export interface ConsoleDesktopSettingsBridge {
+  load(): Promise<DesktopSettingsSnapshot>;
+  save(patch: unknown): Promise<DesktopSettingsSnapshot>;
+  onMicrophones?(callback: (devices: VoiceDesktopMicrophoneDevice[]) => void): () => void;
+  previewAppearance(translucency: unknown): void;
+}
+
+export type CanvasHostRole = 'attached' | 'detached';
+
+export interface CanvasMeta {
+  readonly id: string;
+  readonly instanceId: string | null;
+  readonly revision: number;
+  readonly title: string;
+  readonly pinned: boolean;
+  readonly htmlRevision: number;
+  readonly dataRevision: number;
+  readonly data: unknown;
+  readonly hasManifest: boolean;
+  readonly pageCount: number;
+  readonly interactions: CanvasInteractionsMeta | null;
+  readonly pendingActionStatus: CanvasActionStatus | null;
+  readonly updatedAtMs: number;
+  readonly moving: boolean;
+  readonly preparing: boolean;
+  readonly transferGeneration: number | null;
+}
+
+export interface CanvasDetachedMeta {
+  readonly id: string;
+  readonly instanceId: string | null;
+  readonly title: string;
+  readonly pinned: boolean;
+  readonly moving: boolean;
+}
+
+export interface CanvasLayoutFields {
+  readonly panelWidth: number;
+  readonly windowWidth: number;
+  readonly fullScreen: boolean;
+  readonly dragging: boolean;
+}
+
+export interface CanvasNavigateUpdate {
+  readonly type: 'navigate';
+  readonly id: string;
+  readonly htmlRevision: number;
+  readonly page: number;
+  readonly navSeq: number;
+}
+
+export interface CanvasSnapshotUpdate {
+  readonly type: 'snapshot';
+  readonly hostRole: CanvasHostRole;
+  readonly canvases: readonly CanvasMeta[];
+  readonly detached: readonly CanvasDetachedMeta[];
+  readonly activeId: string | null;
+  readonly selectActive?: true;
+  readonly crashed?: true;
+  readonly collapsed: boolean;
+  readonly navigation?: CanvasNavigateUpdate;
+  readonly panelWidth?: number;
+  readonly windowWidth?: number;
+  readonly fullScreen?: boolean;
+  readonly dragging?: boolean;
+}
+
+export interface CanvasLayoutUpdate extends CanvasLayoutFields {
+  readonly type: 'layout';
+}
+
+export interface CanvasDragEndedUpdate {
+  readonly type: 'drag-ended';
+  readonly dragId: number;
+}
+
+export interface CanvasSetDataUpdate {
+  readonly type: 'set-data';
+  readonly id: string;
+  readonly instanceId: string | null;
+  readonly revision: number;
+  readonly data: unknown;
+  readonly dataRevision: number;
+}
+
+export interface CanvasRecoverFrameUpdate {
+  readonly type: 'recover-frame';
+  readonly id: string;
+}
+
+export interface CanvasPrepareAttachUpdate {
+  readonly type: 'prepare-attach';
+  readonly canvas: CanvasMeta;
+  readonly transferGeneration: number;
+}
+
+export interface CanvasCancelPrepareUpdate {
+  readonly type: 'cancel-prepare';
+  readonly id: string;
+  readonly transferGeneration: number;
+}
+
+export interface CanvasActionStatusUpdate extends CanvasActionStatus {
+  readonly type: 'action-status';
+}
+
+export type CanvasHostUpdate =
+  | CanvasSnapshotUpdate
+  | CanvasLayoutUpdate
+  | CanvasDragEndedUpdate
+  | CanvasNavigateUpdate
+  | CanvasSetDataUpdate
+  | CanvasRecoverFrameUpdate
+  | CanvasPrepareAttachUpdate
+  | CanvasCancelPrepareUpdate
+  | CanvasActionStatusUpdate;
+
+export interface CanvasInteractionReceipt {
+  readonly ok: boolean;
+  readonly status: CanvasActionStatusValue;
+  readonly canvasId?: string;
+  readonly actionId?: string;
+  readonly instanceId?: string;
+  readonly eventId?: string;
+  readonly reason?: string;
+}
+
+export interface CanvasPanelWidthOptions {
+  dragId?: number;
+  dragging?: boolean;
+  toggleFullScreen?: boolean;
+}
+
+export interface CanvasTransferReadyPayload {
+  id: string;
+  instanceId: string | null;
+  htmlRevision: number;
+  transferGeneration: number;
+}
+
+export interface CanvasHostStateReport {
+  id: string | null;
+  htmlRevision: number | null;
+  page: number | null;
+  navSeq: number | null;
+  autoNarrate: boolean;
+}
+
+export interface ConsoleCanvasHostBridge {
+  getSnapshot(): Promise<CanvasSnapshotUpdate | null>;
+  onCanvasUpdate(callback: (update: CanvasHostUpdate) => void): () => void;
+  setCollapsed(collapsed: boolean): void;
+  setPanelWidth(width: number, options?: CanvasPanelWidthOptions): void;
+  togglePin(id: string): void;
+  closeCanvas(id: string): void;
+  detachCanvas?(id: string): void;
+  reattachCanvas?(id: string): void;
+  focusCanvas?(id: string): void;
+  retryCanvas?(id: string): void;
+  submitInteraction?(event: CanvasInteractionEvent, meta?: CanvasInteractionMeta | null): Promise<CanvasInteractionReceipt>;
+  reportTransferReady?(payload: CanvasTransferReadyPayload): void;
+  reportState?(state: CanvasHostStateReport): void;
+}
+
+export interface CanvasHostDragState {
+  id: number;
+  pointerId: number;
+  x: number;
+  width: number;
+  requestedWidth: number;
+}
+
+export interface CanvasHostInteractionBucket {
+  tokens: number;
+  lastRefillMs: number;
+}
+
+export interface CanvasHostFrameEntry {
+  id: string;
+  instanceId: string | null;
+  htmlRevision: number;
+  dataRevision: number;
+  transferGeneration?: number;
+  loaded: boolean;
+  moving: boolean;
+  preparing: boolean;
+  reportedTransferGeneration?: number | null;
+  lastActionStatusKey?: string | null;
+  interactionBucket?: CanvasHostInteractionBucket;
+  inFlightInteractions?: number;
+  iframe: HTMLIFrameElement;
+}
+
+export interface CanvasHostPendingNavigation {
+  readonly type: 'navigate';
+  readonly id: string;
+  readonly htmlRevision: number;
+  readonly page: number;
+  readonly navSeq: number;
+  sent: boolean;
+}
+
+declare global {
+  interface Window {
+    consoleVoiceDesktop?: VoiceDesktopBridge;
+    consoleDesktopSettings?: ConsoleDesktopSettingsBridge;
+    consoleCanvasHost?: ConsoleCanvasHostBridge;
+  }
 }

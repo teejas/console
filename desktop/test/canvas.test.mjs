@@ -195,6 +195,8 @@ function makeMockScreen(workArea = { x: 0, y: 0, width: 2400, height: 1400 }) {
   return Object.assign(new EventEmitter(), { getDisplayMatching: () => ({ workArea }) });
 }
 
+const loadDistHostAssets = () => loadCanvasHostAssets(new URL('../dist/', import.meta.url));
+
 async function layoutFixture(options = {}) {
   const win = options.win || makeMockWindow();
   const ipcMain = makeMockIpcMain();
@@ -206,6 +208,7 @@ async function layoutFixture(options = {}) {
     parentWindow: win, voiceView: win.voiceView, screen: makeMockScreen(),
     canvasSession: makeMockSession(), WebContentsViewClass: CanvasView,
     preloadPath: '/fake/preload-canvas.cjs', ipcMain, subframePollMs: 0,
+    loadHostAssets: loadDistHostAssets,
     ...options,
   });
   await controller.init();
@@ -368,7 +371,7 @@ test('canvas view guards allow iframe first load of app://canvas-frame/<id> and 
 });
 
 test('canvas protocol serves app://canvas-host with script-src self and app://canvas-frame/<id> with sandbox + webrtc block CSP', async () => {
-  const assets = await loadCanvasHostAssets();
+  const assets = await loadCanvasHostAssets(new URL('../dist/', import.meta.url));
   const handler = createCanvasProtocolHandler({
     getHostAssets: () => assets,
     getCanvasHtml: id => (id === 'todos' ? '<html><body><h1 data-bind="title">Hi</h1></body></html>' : null),
@@ -449,7 +452,7 @@ test('preload-canvas exposes frozen M3a host bridge without actions/patch and st
       };
     },
   });
-  const preloadPath = fileURLToPath(new URL('../src/preload-canvas.cjs', import.meta.url));
+  const preloadPath = fileURLToPath(new URL('../dist/preload-canvas.cjs', import.meta.url));
   vm.runInNewContext(readFileSync(preloadPath, 'utf8'), {
     require(name) {
       assert.equal(name, 'electron');
@@ -731,6 +734,7 @@ test('render-process-gone recreates only canvasView and keeps Voice window alive
     screen: makeMockScreen(),
     preloadPath: '/fake/preload-canvas.cjs',
     ipcMain,
+    loadHostAssets: loadDistHostAssets,
     getAppMetrics: () => [{ pid: 9001 }],
     subframePollMs: 0,
     onLog: msg => logs.push(msg),
@@ -1121,7 +1125,7 @@ test('canvas-host keeps user selected tab across snapshots and recovers a dead i
     panelWidth: 531, windowWidth: 1100, fullScreen: false, dragging: false,
   };
 
-  const hostJsPath = fileURLToPath(new URL('../src/canvas-host.js', import.meta.url));
+  const hostJsPath = fileURLToPath(new URL('../dist/canvas-host.js', import.meta.url));
   vm.runInNewContext(readFileSync(hostJsPath, 'utf8'), {
     document: {
       body,
@@ -1383,7 +1387,7 @@ test('canvas-host debounces integer-only canvas:page, rate-limits at 5/s, drops 
     panelWidth: 531, windowWidth: 1100, fullScreen: false, dragging: false,
   };
 
-  const hostJsPath = fileURLToPath(new URL('../src/canvas-host.js', import.meta.url));
+  const hostJsPath = fileURLToPath(new URL('../dist/canvas-host.js', import.meta.url));
   vm.runInNewContext(readFileSync(hostJsPath, 'utf8'), {
     document: {
       body: new FakeElement('body'),
@@ -1941,7 +1945,7 @@ test('shared protocol and IPC register once across host generations and revoke s
   let registrations = 0;
   const handle = session.protocol.handle;
   session.protocol.handle = (...args) => { registrations++; return handle(...args); };
-  const manager = createCanvasManager({ canvasSession: session, ipcMain });
+  const manager = createCanvasManager({ canvasSession: session, ipcMain, loadHostAssets: loadDistHostAssets });
   t.after(() => manager.destroy());
   await Promise.all([manager.init(), manager.init()]);
   assert.equal(registrations, 1);
@@ -2001,7 +2005,7 @@ test('canvas client uses only stream snapshots and ignores callbacks after abort
 
 test('host replacement shares the sandbox and registrations while retaining one presentation owner', async t => {
   const session = makeMockSession(), ipcMain = makeMockIpcMain();
-  const manager = createCanvasManager({ canvasSession: session, ipcMain });
+  const manager = createCanvasManager({ canvasSession: session, ipcMain, loadHostAssets: loadDistHostAssets });
   let nextId = 100;
   class HostView extends FakeView {
     constructor(options) { super(); this.options = options; this.webContents = makeMockContents(++nextId); }
@@ -2149,7 +2153,7 @@ async function windowedFixture(options = {}) {
       this.webContents = makeMockContents(++nextWcId);
     }
   }
-  const manager = createCanvasManager({ canvasSession: session, ipcMain });
+  const manager = createCanvasManager({ canvasSession: session, ipcMain, loadHostAssets: loadDistHostAssets });
   const controller = createCanvasViewController({
     manager,
     parentWindow: win,
@@ -2630,7 +2634,7 @@ test('canvas-host supports detach toolbar, detached placeholders, detached host 
     ]);
     let updateCb;
     const calls = [];
-    const hostJsPath = fileURLToPath(new URL('../src/canvas-host.js', import.meta.url));
+    const hostJsPath = fileURLToPath(new URL('../dist/canvas-host.js', import.meta.url));
     vm.runInNewContext(readFileSync(hostJsPath, 'utf8'), {
       document: {
         body: new HostElement('body'),
@@ -3240,7 +3244,7 @@ test('canvas-host crash fallback mounts no iframe and wires trusted Retry, Reatt
     ['fullScreenIcon', new SimpleEl('path', 'fullScreenIcon')],
   ]);
   const calls = [];
-  const hostJsPath = fileURLToPath(new URL('../src/canvas-host.js', import.meta.url));
+  const hostJsPath = fileURLToPath(new URL('../dist/canvas-host.js', import.meta.url));
   vm.runInNewContext(readFileSync(hostJsPath, 'utf8'), {
     document: { body: new SimpleEl('body'), getElementById: id => byId.get(id) || null, createElement: tag => new SimpleEl(tag) },
     window: {
@@ -3596,7 +3600,7 @@ test('canvas-host validates frame interactions, rejects foreign/disabled frames,
   let updateCb;
   let fakeNow = 50_000;
   const submitted = [];
-  const hostJsPath = fileURLToPath(new URL('../src/canvas-host.js', import.meta.url));
+  const hostJsPath = fileURLToPath(new URL('../dist/canvas-host.js', import.meta.url));
   vm.runInNewContext(readFileSync(hostJsPath, 'utf8'), {
     document: { body: new SimpleEl('body'), getElementById: id => byId.get(id) || null, createElement: tag => new SimpleEl(tag) },
     window: {
@@ -3712,7 +3716,7 @@ test('PR 5 desktop interaction checks mounted htmlRevision, propagates uncertain
   assert.equal(fx.manager.getActionStatus('chess'), null, 'correlated set-data clears cached actionStatus');
   let preloadMeta = null;
   let bridge = null;
-  const preloadPath = fileURLToPath(new URL('../src/preload-canvas.cjs', import.meta.url));
+  const preloadPath = fileURLToPath(new URL('../dist/preload-canvas.cjs', import.meta.url));
   vm.runInNewContext(readFileSync(preloadPath, 'utf8'), {
     require() {
       return {

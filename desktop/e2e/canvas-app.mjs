@@ -4,7 +4,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getCanvasWindowGeometry, loadConfig, saveConfig, upsertCanvasWindowGeometry } from '../src/config.mjs';
-import { createCanvasClient, createCanvasManager, createCanvasViewController } from '../src/canvas-view.mjs';
+import { createCanvasClient, createCanvasManager, createCanvasViewController, loadCanvasHostAssets } from '../src/canvas-view.mjs';
 import { createCanvasWindowManager, resolveTargetDisplay } from '../src/canvas-windows.mjs';
 import { CANVAS_PARTITION } from '../src/canvas-security.ts';
 
@@ -35,8 +35,12 @@ app.whenReady().then(async () => {
   const voiceView = new WebContentsView({ webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false } });
   window.contentView.addChildView(voiceView);
   await voiceView.webContents.loadURL('data:text/html,<title>Canvas fixture</title><p>Isolated dashboard fixture</p>');
-  const manager = createCanvasManager({ canvasSession: session.fromPartition(CANVAS_PARTITION), ipcMain });
-  const preloadPath = fileURLToPath(new URL('../src/preload-canvas.cjs', import.meta.url));
+  const manager = createCanvasManager({
+    canvasSession: session.fromPartition(CANVAS_PARTITION),
+    ipcMain,
+    loadHostAssets: () => loadCanvasHostAssets(new URL('../dist/', import.meta.url)),
+  });
+  const preloadPath = fileURLToPath(new URL('../dist/preload-canvas.cjs', import.meta.url));
   let client;
   const controller = createCanvasViewController({ manager, parentWindow: window, voiceView, screen: fixtureScreen,
     WebContentsViewClass: WebContentsView, preloadPath,

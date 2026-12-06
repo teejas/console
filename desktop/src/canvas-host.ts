@@ -1,4 +1,17 @@
-'use strict';
+import { validateCanvasInteractionEvent } from './canvas-security.ts';
+import type {
+  CanvasActionStatus,
+  CanvasDetachedMeta,
+  CanvasHostDragState,
+  CanvasHostFrameEntry,
+  CanvasHostPendingNavigation,
+  CanvasHostRole,
+  CanvasHostStateReport,
+  CanvasHostUpdate,
+  CanvasMeta,
+  CanvasSnapshotUpdate,
+  CanvasLayoutUpdate,
+} from './types.d.ts';
 
 (() => {
   const api = window.consoleCanvasHost;
@@ -14,60 +27,55 @@
   const NAVIGATION_TIMEOUT_MS = 2500;
   const INTERACTION_BURST = 5;
   const INTERACTION_WINDOW_MS = 10_000;
-  const INTERACTION_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-  const INTERACTION_GAME_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
-  const INTERACTION_SQUARE_RE = /^[a-h][1-8]$/;
-  const INTERACTION_PROMOTIONS = new Set([null, 'q', 'r', 'b', 'n']);
-  const INTERACTION_KEYS = new Set(['v', 'type', 'eventId', 'gameId', 'ply', 'baseDataRevision', 'from', 'to', 'promotion']);
 
-  const panelEl = document.getElementById('panel');
-  const railEl = document.getElementById('collapsedRail');
-  const railCountEl = document.getElementById('railCount');
-  const reloadBtn = /** @type {HTMLButtonElement | null} */ (document.getElementById('reloadButton'));
-  const detachBtn = /** @type {HTMLButtonElement | null} */ (document.getElementById('detachButton'));
-  const reattachBtn = /** @type {HTMLButtonElement | null} */ (document.getElementById('reattachButton'));
-  const collapseBtn = document.getElementById('collapseButton');
-  const expandBtn = document.getElementById('expandButton');
-  const tabBarEl = document.getElementById('tabBar');
+  const panelEl = document.getElementById('panel')!;
+  const railEl = document.getElementById('collapsedRail')!;
+  const railCountEl = document.getElementById('railCount')!;
+  const reloadBtn = document.getElementById('reloadButton') as HTMLButtonElement | null;
+  const detachBtn = document.getElementById('detachButton') as HTMLButtonElement | null;
+  const reattachBtn = document.getElementById('reattachButton') as HTMLButtonElement | null;
+  const collapseBtn = document.getElementById('collapseButton')!;
+  const expandBtn = document.getElementById('expandButton')!;
+  const tabBarEl = document.getElementById('tabBar')!;
   const detachedListEl = document.getElementById('detachedList');
   const crashFallbackEl = document.getElementById('crashFallback');
-  const crashRetryBtn = /** @type {HTMLButtonElement | null} */ (document.getElementById('crashRetryButton'));
-  const crashReattachBtn = /** @type {HTMLButtonElement | null} */ (document.getElementById('crashReattachButton'));
-  const crashCloseBtn = /** @type {HTMLButtonElement | null} */ (document.getElementById('crashCloseButton'));
-  const stageEl = document.getElementById('stage');
-  const resizeHandle = document.getElementById('resizeHandle');
-  let captureEl = null;
-  const fullScreenBtn = document.getElementById('fullScreenButton');
-  const fullScreenIcon = document.getElementById('fullScreenIcon');
+  const crashRetryBtn = document.getElementById('crashRetryButton') as HTMLButtonElement | null;
+  const crashReattachBtn = document.getElementById('crashReattachButton') as HTMLButtonElement | null;
+  const crashCloseBtn = document.getElementById('crashCloseButton') as HTMLButtonElement | null;
+  const stageEl = document.getElementById('stage')!;
+  const resizeHandle = document.getElementById('resizeHandle')!;
+  let captureEl: HTMLDivElement | null = null;
+  const fullScreenBtn = document.getElementById('fullScreenButton')!;
+  const fullScreenIcon = document.getElementById('fullScreenIcon')!;
 
-  let hostRole = 'attached';
+  let hostRole: CanvasHostRole = 'attached';
   let crashed = false;
-  let canvases = [];
-  let detached = [];
-  let selectedId = null;
+  let canvases: CanvasMeta[] = [];
+  let detached: CanvasDetachedMeta[] = [];
+  let selectedId: string | null = null;
   let collapsed = false;
   let panelWidth = window.innerWidth;
   let fullScreen = false;
-  let drag = null;
+  let drag: CanvasHostDragState | null = null;
   let nextDragId = 0;
-  let mountedFrame = null;
-  const preparedFrames = new Map();
-  let pingTimer = null;
+  let mountedFrame: CanvasHostFrameEntry | null = null;
+  const preparedFrames = new Map<string, CanvasHostFrameEntry>();
+  let pingTimer: ReturnType<typeof setInterval> | null = null;
   let pingSeq = 0;
-  let pendingPingSeq = null;
+  let pendingPingSeq: number | null = null;
   let missedPongs = 0;
-  const recoveryCounts = new Map();
-  const pageByKey = new Map();
-  let pageDebounceTimer = null;
-  let pendingPageReport = null;
-  let pageReportTimestamps = [];
-  let lastReportedStateKey = null;
-  let pendingNavigation = null;
+  const recoveryCounts = new Map<string, number>();
+  const pageByKey = new Map<string, number>();
+  let pageDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingPageReport: CanvasHostStateReport | null = null;
+  let pageReportTimestamps: number[] = [];
+  let lastReportedStateKey: string | null = null;
+  let pendingNavigation: CanvasHostPendingNavigation | null = null;
   let lastNavigationSeq = 0;
-  let navigationTimer = null;
+  let navigationTimer: ReturnType<typeof setTimeout> | null = null;
   let navigationDeadlineMs = 0;
 
-  function clearPendingNavigation() {
+  function clearPendingNavigation(): void {
     if (navigationTimer !== null) clearTimeout(navigationTimer);
     navigationTimer = null;
     navigationDeadlineMs = 0;
@@ -75,13 +83,13 @@
     pendingNavigation = null;
   }
 
-  function expirePendingNavigation() {
+  function expirePendingNavigation(): boolean {
     if (!pendingNavigation || Date.now() < navigationDeadlineMs) return false;
     clearPendingNavigation();
     return true;
   }
 
-  function clearPendingPageReport() {
+  function clearPendingPageReport(): void {
     if (pageDebounceTimer !== null) {
       clearTimeout(pageDebounceTimer);
       pageDebounceTimer = null;
@@ -89,15 +97,15 @@
     pendingPageReport = null;
   }
 
-  function sendStateReport(state) {
-    if (typeof api.reportState !== 'function') return;
+  function sendStateReport(state: CanvasHostStateReport): void {
+    if (typeof api!.reportState !== 'function') return;
     const key = JSON.stringify(state);
     if (key === lastReportedStateKey) return;
     lastReportedStateKey = key;
-    api.reportState(state);
+    api!.reportState(state);
   }
 
-  function reportActiveState() {
+  function reportActiveState(): void {
     expirePendingNavigation();
     const active = findCanvas(selectedId);
     if (crashed || active?.preparing || active?.moving) return;
@@ -130,7 +138,7 @@
     });
   }
 
-  function flushPendingPageReport() {
+  function flushPendingPageReport(): void {
     pageDebounceTimer = null;
     const report = pendingPageReport;
     if (!report || collapsed) {
@@ -154,17 +162,17 @@
     sendStateReport(report);
   }
 
-  function handleFramePageMessage(msg) {
+  function handleFramePageMessage(msg: Record<string, unknown>): void {
     expirePendingNavigation();
     if (!mountedFrame || collapsed) return;
     for (const key of Object.keys(msg)) {
       if (key !== 'type' && key !== 'page' && key !== 'total' && key !== 'navSeq') return;
     }
     const { page, total } = msg;
-    if (!Number.isSafeInteger(page) || !Number.isSafeInteger(total)) return;
+    if (typeof page !== 'number' || typeof total !== 'number' || !Number.isSafeInteger(page) || !Number.isSafeInteger(total)) return;
     if (page < 1 || total < 1 || page > total || total > MAX_PAGES) return;
     const navSeq = msg.navSeq === undefined ? null : msg.navSeq;
-    if (navSeq !== null && (!Number.isSafeInteger(navSeq) || navSeq < 0)) return;
+    if (navSeq !== null && (typeof navSeq !== 'number' || !Number.isSafeInteger(navSeq) || navSeq < 0)) return;
     const active = findCanvas(mountedFrame.id);
     if (!active || active.id !== selectedId || active.htmlRevision !== mountedFrame.htmlRevision) return;
     if (!active.hasManifest || page > active.pageCount) return;
@@ -184,24 +192,24 @@
     pageDebounceTimer = setTimeout(flushPendingPageReport, PAGE_DEBOUNCE_MS);
   }
 
-  function postPendingNavigation() {
+  function postPendingNavigation(): void {
     if (expirePendingNavigation()) { reportActiveState(); return; }
     const navigation = pendingNavigation;
     if (!navigation || navigation.sent || !mountedFrame?.loaded || mountedFrame.id !== navigation.id
         || mountedFrame.htmlRevision !== navigation.htmlRevision) return;
     navigation.sent = true;
-    mountedFrame.iframe.contentWindow.postMessage({ type: 'canvas:navigate', page: navigation.page, navSeq: navigation.navSeq }, '*');
+    mountedFrame.iframe.contentWindow?.postMessage({ type: 'canvas:navigate', page: navigation.page, navSeq: navigation.navSeq }, '*');
   }
 
-  function findCanvas(id) {
+  function findCanvas(id: string | null): CanvasMeta | null {
     return canvases.find(item => item.id === id) || null;
   }
 
-  function recoveryKey(canvas) {
-    return `${canvas.id}:${canvas.instanceId ?? "legacy"}:${canvas.htmlRevision}`;
+  function recoveryKey(canvas: CanvasMeta): string {
+    return `${canvas.id}:${canvas.instanceId ?? 'legacy'}:${canvas.htmlRevision}`;
   }
 
-  function stopHeartbeat() {
+  function stopHeartbeat(): void {
     if (pingTimer !== null) {
       clearInterval(pingTimer);
       pingTimer = null;
@@ -210,15 +218,15 @@
     missedPongs = 0;
   }
 
-  function postDataToFrame(iframe, data, dataRevision = undefined, interactive = false) {
+  function postDataToFrame(iframe: HTMLIFrameElement | null, data: unknown, dataRevision?: number, interactive = false): void {
     if (!iframe || !iframe.contentWindow) return;
-    if (interactive && Number.isSafeInteger(dataRevision) && dataRevision >= 0) {
+    if (interactive && dataRevision !== undefined && Number.isSafeInteger(dataRevision) && dataRevision >= 0) {
       iframe.contentWindow.postMessage({ type: 'canvas:data-revision', dataRevision }, '*');
     }
     iframe.contentWindow.postMessage({ type: 'canvas:set-data', data }, '*');
   }
 
-  function setFrameBlocked(iframe, { moving = false, preparing = false } = {}) {
+  function setFrameBlocked(iframe: HTMLIFrameElement, { moving = false, preparing = false }: { moving?: boolean; preparing?: boolean } = {}): void {
     const blocked = Boolean(moving || preparing);
     iframe.inert = blocked;
     if (blocked) iframe.setAttribute('inert', '');
@@ -235,16 +243,16 @@
     iframe.className = preparing ? 'canvas-frame preparing' : 'canvas-frame';
   }
 
-  function removeIframe(iframe) {
+  function removeIframe(iframe: HTMLIFrameElement | null): void {
     if (!iframe) return;
     if (typeof iframe.remove === 'function') {
       iframe.remove();
     } else if (Array.isArray(stageEl.children)) {
-      stageEl.replaceChildren(...stageEl.children.filter(node => node !== iframe));
+      stageEl.replaceChildren(...(stageEl.children as unknown as Node[]).filter(node => node !== iframe));
     }
   }
 
-  function createCanvasIframe(canvas, { moving = false, preparing = false } = {}) {
+  function createCanvasIframe(canvas: CanvasMeta, { moving = false, preparing = false }: { moving?: boolean; preparing?: boolean } = {}): HTMLIFrameElement {
     const iframe = document.createElement('iframe');
     iframe.setAttribute('sandbox', 'allow-scripts');
     iframe.setAttribute('referrerpolicy', 'no-referrer');
@@ -255,11 +263,11 @@
     return iframe;
   }
 
-  function maybeReportDetachedReady(entry, active) {
+  function maybeReportDetachedReady(entry: CanvasHostFrameEntry | null, active: CanvasMeta | null): void {
     if (!entry?.loaded || !active?.preparing || !active.transferGeneration) return;
     if (entry.reportedTransferGeneration === active.transferGeneration) return;
     entry.reportedTransferGeneration = active.transferGeneration;
-    api.reportTransferReady?.({
+    api!.reportTransferReady?.({
       id: entry.id,
       instanceId: entry.instanceId ?? null,
       htmlRevision: entry.htmlRevision,
@@ -267,7 +275,7 @@
     });
   }
 
-  function handleCancelPrepare(id, transferGeneration = undefined) {
+  function handleCancelPrepare(id: string, transferGeneration?: number): void {
     const entry = preparedFrames.get(id);
     if (!entry) return;
     if (transferGeneration !== undefined && entry.transferGeneration !== transferGeneration) return;
@@ -275,11 +283,11 @@
     removeIframe(entry.iframe);
   }
 
-  function handlePrepareAttach(canvas, transferGeneration) {
+  function handlePrepareAttach(canvas: CanvasMeta | null, transferGeneration: number): void {
     if (hostRole !== 'attached' || !canvas) return;
     if (preparedFrames.has(canvas.id)) handleCancelPrepare(canvas.id);
     const iframe = createCanvasIframe(canvas, { preparing: true });
-    const entry = {
+    const entry: CanvasHostFrameEntry = {
       id: canvas.id,
       instanceId: canvas.instanceId ?? null,
       htmlRevision: canvas.htmlRevision,
@@ -298,17 +306,17 @@
         entry.dataRevision = canvas.dataRevision;
         postDataToFrame(iframe, canvas.data, canvas.dataRevision, Boolean(canvas.interactions?.enabled));
       }
-      api.reportTransferReady?.({
+      api!.reportTransferReady?.({
         id: entry.id,
         instanceId: entry.instanceId,
         htmlRevision: entry.htmlRevision,
-        transferGeneration: entry.transferGeneration,
+        transferGeneration: entry.transferGeneration!,
       });
     });
     stageEl.append(iframe);
   }
 
-  function remountFrame({ manual = false } = {}) {
+  function remountFrame({ manual = false }: { manual?: boolean } = {}): void {
     if (pendingNavigation) pendingNavigation.sent = false;
     const active = findCanvas(selectedId);
     if (!active || collapsed || active.moving || active.preparing) return;
@@ -326,7 +334,7 @@
     syncFrame();
   }
 
-  function startHeartbeat() {
+  function startHeartbeat(): void {
     stopHeartbeat();
     if (!mountedFrame || !mountedFrame.loaded || collapsed || mountedFrame.moving || mountedFrame.preparing) return;
     pingTimer = setInterval(() => {
@@ -355,7 +363,7 @@
     }, PING_INTERVAL_MS);
   }
 
-  function syncFrame() {
+  function syncFrame(): void {
     const active = findCanvas(selectedId);
     if (!active || collapsed || crashed) {
       stopHeartbeat();
@@ -421,7 +429,7 @@
     const previousIframe = mountedFrame?.iframe || null;
     const iframe = createCanvasIframe(active, { moving: active.moving, preparing: active.preparing });
 
-    const entry = {
+    const entry: CanvasHostFrameEntry = {
       id: active.id,
       instanceId: active.instanceId,
       htmlRevision: active.htmlRevision,
@@ -458,7 +466,7 @@
     }
   }
 
-  function renderTabs() {
+  function renderTabs(): void {
     tabBarEl.replaceChildren();
     for (const item of canvases) {
       const tab = document.createElement('div');
@@ -489,7 +497,7 @@
       pinBtn.setAttribute('aria-pressed', String(item.pinned));
       pinBtn.title = item.pinned ? 'Unpin canvas' : 'Pin canvas';
       pinBtn.textContent = item.pinned ? '★' : '☆';
-      pinBtn.addEventListener('click', () => api.togglePin(item.id));
+      pinBtn.addEventListener('click', () => api!.togglePin(item.id));
 
       const closeBtn = document.createElement('button');
       closeBtn.type = 'button';
@@ -497,7 +505,7 @@
       closeBtn.setAttribute('aria-label', `Close ${item.title}`);
       closeBtn.title = 'Close canvas';
       closeBtn.textContent = '×';
-      closeBtn.addEventListener('click', () => api.closeCanvas(item.id));
+      closeBtn.addEventListener('click', () => api!.closeCanvas(item.id));
 
       tab.append(selectBtn);
       if (item.id === selectedId) tab.append(pinBtn, closeBtn);
@@ -505,7 +513,7 @@
     }
   }
 
-  function renderDetachedList() {
+  function renderDetachedList(): void {
     if (!detachedListEl) return;
     if (hostRole !== 'attached' || detached.length === 0) {
       detachedListEl.hidden = true;
@@ -524,7 +532,7 @@
       selectBtn.className = 'detached-select';
       selectBtn.textContent = `${item.title} ↗ · Open in another window`;
       selectBtn.title = `Bring ${item.title} forward`;
-      selectBtn.addEventListener('click', () => api.focusCanvas?.(item.id));
+      selectBtn.addEventListener('click', () => api!.focusCanvas?.(item.id));
 
       const actions = document.createElement('div');
       actions.className = 'detached-actions';
@@ -534,7 +542,7 @@
       bringBtn.className = 'detached-action';
       bringBtn.textContent = 'Bring forward';
       bringBtn.setAttribute('aria-label', `Bring forward ${item.title}`);
-      bringBtn.addEventListener('click', () => api.focusCanvas?.(item.id));
+      bringBtn.addEventListener('click', () => api!.focusCanvas?.(item.id));
 
       const returnBtn = document.createElement('button');
       returnBtn.type = 'button';
@@ -542,7 +550,7 @@
       returnBtn.textContent = 'Reattach';
       returnBtn.setAttribute('aria-label', `Reattach ${item.title}`);
       returnBtn.disabled = Boolean(item.moving);
-      returnBtn.addEventListener('click', () => api.reattachCanvas?.(item.id));
+      returnBtn.addEventListener('click', () => api!.reattachCanvas?.(item.id));
 
       actions.append(bringBtn, returnBtn);
       row.append(selectBtn, actions);
@@ -550,7 +558,7 @@
     }
   }
 
-  function renderChrome() {
+  function renderChrome(): void {
     const active = findCanvas(selectedId);
     const isDetachedHost = hostRole === 'detached';
     const detachedOnly = !isDetachedHost && canvases.length === 0 && detached.length > 0;
@@ -597,7 +605,7 @@
     }
   }
 
-  function render() {
+  function render(): void {
     if (!findCanvas(selectedId)) {
       selectedId = canvases.length > 0 ? canvases[0].id : null;
     }
@@ -612,10 +620,10 @@
     }
   }
 
-  function applyLayout(update) {
-    if (!Number.isFinite(update.panelWidth)) return;
+  function applyLayout(update: CanvasLayoutUpdate | CanvasSnapshotUpdate): void {
+    if (typeof update.panelWidth !== 'number' || !Number.isFinite(update.panelWidth)) return;
     panelWidth = update.panelWidth;
-    fullScreen = update.fullScreen;
+    fullScreen = Boolean(update.fullScreen);
     if (hostRole === 'attached' && !(canvases.length === 0 && detached.length > 0)) {
       panelEl.style.width = `${panelWidth}px`;
     } else {
@@ -628,12 +636,12 @@
       ? 'M3 8h5V3m8 0v5h5M8 21v-5H3m13 5v-5h5'
       : 'M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5');
     panelEl.setAttribute('data-full-screen', String(fullScreen));
-    resizeHandle.setAttribute('aria-valuemin', String(Math.min(360, update.windowWidth)));
+    resizeHandle.setAttribute('aria-valuemin', String(Math.min(360, update.windowWidth ?? 0)));
     resizeHandle.setAttribute('aria-valuemax', String(update.windowWidth));
     resizeHandle.setAttribute('aria-valuenow', String(panelWidth));
   }
 
-  function applyUpdate(update) {
+  function applyUpdate(update: CanvasHostUpdate | null): void {
     if (!update) return;
     if (update.type === 'drag-ended') {
       if (drag?.id === update.dragId) stopDrag(undefined, false);
@@ -677,8 +685,9 @@
       detached = Array.isArray(update.detached) ? [...update.detached] : [];
       collapsed = hostRole === 'detached' ? false : update.collapsed;
       applyLayout(update);
-      if (pendingNavigation && (collapsed || !canvases.some(item => item.id === pendingNavigation.id
-          && item.htmlRevision === pendingNavigation.htmlRevision))) clearPendingNavigation();
+      const nav = pendingNavigation;
+      if (nav && (collapsed || !canvases.some(item => item.id === nav.id
+          && item.htmlRevision === nav.htmlRevision))) clearPendingNavigation();
       if (collapsed || canvases.length === 0) stopDrag();
       if (update.selectActive && update.activeId && findCanvas(update.activeId)) {
         selectedId = update.activeId;
@@ -721,43 +730,17 @@
     }
   }
 
-  function cleanFrameInteractionEvent(ev) {
-    if (!ev || typeof ev !== 'object' || Array.isArray(ev)) return null;
-    const keys = Object.keys(ev);
-    if (keys.length !== INTERACTION_KEYS.size || keys.some(k => !INTERACTION_KEYS.has(k))) return null;
-    if (ev.v !== 1 || ev.type !== 'chess.move') return null;
-    if (typeof ev.eventId !== 'string' || !INTERACTION_UUID_RE.test(ev.eventId)) return null;
-    if (typeof ev.gameId !== 'string' || !INTERACTION_GAME_ID_RE.test(ev.gameId)) return null;
-    if (!Number.isSafeInteger(ev.ply) || ev.ply < 0) return null;
-    if (!Number.isSafeInteger(ev.baseDataRevision) || ev.baseDataRevision < 0) return null;
-    if (typeof ev.from !== 'string' || !INTERACTION_SQUARE_RE.test(ev.from)
-        || typeof ev.to !== 'string' || !INTERACTION_SQUARE_RE.test(ev.to)
-        || ev.from === ev.to) return null;
-    if (!INTERACTION_PROMOTIONS.has(ev.promotion)) return null;
-    return {
-      v: 1,
-      type: ev.type,
-      eventId: ev.eventId.toLowerCase(),
-      gameId: ev.gameId,
-      ply: ev.ply,
-      baseDataRevision: ev.baseDataRevision,
-      from: ev.from,
-      to: ev.to,
-      promotion: ev.promotion,
-    };
-  }
-
-  function actionStatusKey(status) {
+  function actionStatusKey(status: CanvasActionStatus | null | undefined): string | null {
     if (!status || typeof status !== 'object') return null;
     return `${status.canvasId || ''}:${status.instanceId || ''}:${status.actionId || ''}:${status.eventId || ''}:${status.status || ''}:${status.reason || ''}`;
   }
 
-  function postActionStatusToFrame(iframe, status) {
+  function postActionStatusToFrame(iframe: HTMLIFrameElement | null, status: CanvasActionStatus): void {
     if (!iframe || !iframe.contentWindow) return;
     iframe.contentWindow.postMessage({ type: 'canvas:action-status', status }, '*');
   }
 
-  function relayPendingActionStatus(frame, canvas) {
+  function relayPendingActionStatus(frame: CanvasHostFrameEntry | null, canvas: CanvasMeta | null): void {
     const status = canvas?.pendingActionStatus;
     if (!frame || !frame.loaded || !status) return;
     if (status.instanceId && frame.instanceId && status.instanceId !== frame.instanceId) return;
@@ -767,7 +750,7 @@
     postActionStatusToFrame(frame.iframe, status);
   }
 
-  function consumeFrameInteractionBudget(frame) {
+  function consumeFrameInteractionBudget(frame: CanvasHostFrameEntry): boolean {
     const ts = Date.now();
     if (!frame.interactionBucket) {
       frame.interactionBucket = { tokens: INTERACTION_BURST, lastRefillMs: ts };
@@ -783,32 +766,32 @@
     return true;
   }
 
-  function handleFrameInteractionMessage(msg) {
+  function handleFrameInteractionMessage(msg: Record<string, unknown>): void {
     if (!mountedFrame || collapsed || crashed || mountedFrame.moving || mountedFrame.preparing) return;
-    if (typeof api.submitInteraction !== 'function') return;
+    if (typeof api!.submitInteraction !== 'function') return;
     if (Object.keys(msg).some(key => key !== 'type' && key !== 'event')) return;
     const active = findCanvas(mountedFrame.id);
     if (!active || active.id !== selectedId || active.instanceId !== mountedFrame.instanceId
         || active.htmlRevision !== mountedFrame.htmlRevision) return;
     if (!active.interactions?.enabled) return;
-    const clean = cleanFrameInteractionEvent(msg.event);
+    const clean = validateCanvasInteractionEvent(msg.event);
     if (!clean || !active.interactions.allowedTypes.includes(clean.type)) return;
     const frame = mountedFrame;
     if (!consumeFrameInteractionBudget(frame)) {
       postActionStatusToFrame(frame.iframe, { canvasId: active.id, eventId: clean.eventId, status: 'rejected', reason: 'rate_limited' });
       return;
     }
-    if (frame.inFlightInteractions >= 1) {
+    if ((frame.inFlightInteractions || 0) >= 1) {
       postActionStatusToFrame(frame.iframe, { canvasId: active.id, eventId: clean.eventId, status: 'rejected', reason: 'move_pending' });
       return;
     }
     frame.inFlightInteractions = (frame.inFlightInteractions || 0) + 1;
     postActionStatusToFrame(frame.iframe, { canvasId: active.id, instanceId: active.instanceId, eventId: clean.eventId, status: 'pending' });
-    void Promise.resolve(api.submitInteraction(clean, { htmlRevision: frame.htmlRevision, instanceId: frame.instanceId })).then(receipt => {
+    void Promise.resolve(api!.submitInteraction(clean, { htmlRevision: frame.htmlRevision, instanceId: frame.instanceId })).then(receipt => {
       frame.inFlightInteractions = Math.max(0, (frame.inFlightInteractions || 1) - 1);
       if (mountedFrame !== frame || !frame.loaded || frame.moving || frame.preparing) return;
       if (receipt && (!receipt.ok || receipt.status === 'uncertain')) {
-        const statusPayload = {
+        const statusPayload: CanvasActionStatus = {
           canvasId: active.id,
           instanceId: active.instanceId,
           eventId: clean.eventId,
@@ -826,8 +809,9 @@
 
   window.addEventListener('message', event => {
     if (!mountedFrame || mountedFrame.moving || mountedFrame.preparing || event.source !== mountedFrame.iframe?.contentWindow) return;
-    const msg = event.data;
-    if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return;
+    const rawMsg: unknown = event.data;
+    if (!rawMsg || typeof rawMsg !== 'object' || Array.isArray(rawMsg)) return;
+    const msg = rawMsg as Record<string, unknown>;
     if (msg.type === 'canvas:pong' && msg.seq === pendingPingSeq) {
       pendingPingSeq = null;
       missedPongs = 0;
@@ -866,9 +850,9 @@
   collapseBtn.addEventListener('click', () => api.setCollapsed(true));
   expandBtn.addEventListener('click', () => api.setCollapsed(false));
 
-  function toggleFullScreen() {
+  function toggleFullScreen(): void {
     stopDrag();
-    api.setPanelWidth(panelWidth, { toggleFullScreen: true });
+    api!.setPanelWidth(panelWidth, { toggleFullScreen: true });
   }
   fullScreenBtn.addEventListener('click', toggleFullScreen);
   resizeHandle.addEventListener('dblclick', toggleFullScreen);
@@ -888,14 +872,15 @@
     drag.requestedWidth = drag.width + drag.x - event.screenX;
     api.setPanelWidth(drag.requestedWidth, { dragging: true, dragId: drag.id });
   });
-  function stopDrag(event = undefined, notify = true) {
-    if (!drag || (event?.pointerId !== undefined && event.pointerId !== drag.pointerId)) return;
+  function stopDrag(event?: Event, notify = true): void {
+    const pointerId = event && 'pointerId' in event && typeof event.pointerId === 'number' ? event.pointerId : undefined;
+    if (!drag || (pointerId !== undefined && pointerId !== drag.pointerId)) return;
     const previous = drag;
     drag = null;
-    captureEl.remove();
+    captureEl?.remove();
     captureEl = null;
     if (resizeHandle.hasPointerCapture?.(previous.pointerId)) resizeHandle.releasePointerCapture(previous.pointerId);
-    if (notify) api.setPanelWidth(previous.requestedWidth, { dragging: false, dragId: previous.id });
+    if (notify) api!.setPanelWidth(previous.requestedWidth, { dragging: false, dragId: previous.id });
   }
   window.addEventListener('pointerup', stopDrag);
   window.addEventListener('pointercancel', stopDrag);

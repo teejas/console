@@ -157,6 +157,7 @@ export function makeHarnessController(onUpdate, options = {}) {
     screen,
     preloadPath: '/fake/preload-canvas.cjs',
     ipcMain,
+    loadHostAssets: () => loadCanvasHostAssets(new URL('../desktop/dist/', import.meta.url)),
     subframePollMs: 0,
     ...options,
   });
@@ -253,7 +254,7 @@ async function main() {
     assert.equal(dashState.canvasTabs, 0);
     console.log(`STEP 2 OK: Dashboard loaded on ${voicePort} in headless Chrome via CDP with 0 canvas tabs:`, dashState.title);
 
-    const hostAssets = await loadCanvasHostAssets(new URL('../desktop/src/canvas-view.mjs', import.meta.url));
+    const hostAssets = await loadCanvasHostAssets(new URL('../desktop/dist/', import.meta.url));
     const hostHtmlRaw = hostAssets.get(CANVAS_HOST_URL).body;
     const hostCss = hostAssets.get(`${CANVAS_HOST_URL}canvas-host.css`).body;
     const hostJs = hostAssets.get(`${CANVAS_HOST_URL}canvas-host.js`).body;

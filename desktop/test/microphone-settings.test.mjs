@@ -22,7 +22,7 @@ function fixture(settings = {}, extraGlobals = {}) {
   let saved={appearance:{translucency:0.7},ptt:{modifier:'either',holdDelayMs:180,doubleTapMs:300,maxHoldMs:60000},muteShortcut:'Control+Alt+M',microphone:{deviceId:'default'},microphones:[],...settings};
   const api={load:async()=>saved,save:async patch=>{patches.push(plain(patch));saved={...saved,...patch};return saved;},previewAppearance:v=>previews.push(v),onMicrophones:fn=>{listener=fn;}};
   const context=vm.createContext({window:{consoleDesktopSettings:api},document:{getElementById:get,createElement:()=>new Element(),documentElement:{style:{setProperty(){}}}},...extraGlobals});
-  vm.runInContext(readFileSync(new URL('../src/settings.js',import.meta.url),'utf8'),context,{filename:fileURLToPath(new URL('../src/settings.js',import.meta.url))});
+  vm.runInContext(readFileSync(new URL('../dist/settings.js',import.meta.url),'utf8'),context,{filename:fileURLToPath(new URL('../dist/settings.js',import.meta.url))});
   return{get,patches,previews,context,update(devices){listener(devices);}};
 }
 

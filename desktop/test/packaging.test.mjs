@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
+import vm from 'node:vm';
 import { FuseV1Options } from '@electron/fuses';
 import { SETTINGS_CSP, SETTINGS_URL } from '../src/security.ts';
 import { bootstrapVoiceWindow, createMainWindowOptions, createSettingsWindow, createSettingsWindowOptions, createVoiceViewOptions } from '../src/window-options.mjs';
@@ -386,9 +387,31 @@ test('buildDesktop produces complete dist/ output, bundles dependencies, and mat
     assert.equal(existsSync(join(tmpDir, file)), true, `missing ${file} in build output`);
     assert.equal(existsSync(new URL(file, distDir)), true, `missing ${file} in desktop/dist`);
   }
-  for (const preload of ['preload.cjs', 'preload-canvas.cjs', 'settings-preload.cjs']) {
+  for (const [preload, globalName] of [
+    ['preload.cjs', 'consoleVoiceDesktop'],
+    ['preload-canvas.cjs', 'consoleCanvasHost'],
+    ['settings-preload.cjs', 'consoleDesktopSettings'],
+  ]) {
     const code = readFileSync(join(tmpDir, preload), 'utf8');
     assert.doesNotMatch(code, /\b(?:module|exports)\b/, `${preload} must not reference module or exports`);
+    let exposedName = null;
+    let exposedBridge = null;
+    vm.runInNewContext(code, {
+      require(name) {
+        assert.equal(name, 'electron', `${preload} must only require electron`);
+        return {
+          contextBridge: {
+            exposeInMainWorld(key, value) {
+              exposedName = key;
+              exposedBridge = value;
+            },
+          },
+          ipcRenderer: { on() {}, removeListener() {}, send() {}, invoke: async () => null },
+        };
+      },
+    }, { filename: join(tmpDir, preload) });
+    assert.equal(exposedName, globalName, `${preload} must expose ${globalName}`);
+    assert.equal(Object.isFrozen(exposedBridge), true, `${preload} bridge must be frozen`);
   }
 
   const watchDir = mkdtempSync(join(tmpdir(), 'console-desktop-watch-'));

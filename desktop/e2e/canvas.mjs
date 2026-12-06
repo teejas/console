@@ -606,7 +606,7 @@ try {
 
   const realHostHtml = readFileSync(new URL('../src/canvas-host.html', import.meta.url), 'utf8');
   const realHostCss = readFileSync(new URL('../src/canvas-host.css', import.meta.url), 'utf8');
-  const realHostJs = readFileSync(new URL('../src/canvas-host.js', import.meta.url), 'utf8');
+  const realHostJs = readFileSync(new URL('../dist/canvas-host.js', import.meta.url), 'utf8');
   let leakHits = 0, popupHits = 0, nestedHits = 0;
   sandboxServer = http.createServer((req, res) => {
     const pathname = new URL(req.url, 'http://127.0.0.1').pathname;

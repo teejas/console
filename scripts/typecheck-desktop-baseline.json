@@ -1,13 +1,7 @@
 {
   "version": 1,
-  "total": 26,
+  "total": 8,
   "diagnostics": [
-    {
-      "file": "desktop/src/canvas-host.js",
-      "rule": "TS2339",
-      "message": "Property 'consoleCanvasHost' does not exist on type 'Window & typeof globalThis'.",
-      "count": 1
-    },
     {
       "file": "desktop/src/canvas-view.mjs",
       "rule": "TS2554",
@@ -31,24 +25,6 @@
       "rule": "TS2722",
       "message": "Cannot invoke an object which is possibly 'undefined'.",
       "count": 1
-    },
-    {
-      "file": "desktop/src/settings.js",
-      "rule": "TS2339",
-      "message": "Property 'consoleDesktopSettings' does not exist on type 'Window & typeof globalThis'.",
-      "count": 1
-    },
-    {
-      "file": "desktop/src/settings.js",
-      "rule": "TS2339",
-      "message": "Property 'disabled' does not exist on type 'HTMLElement'.",
-      "count": 4
-    },
-    {
-      "file": "desktop/src/settings.js",
-      "rule": "TS2339",
-      "message": "Property 'value' does not exist on type 'HTMLElement'.",
-      "count": 12
     }
   ]
 }
