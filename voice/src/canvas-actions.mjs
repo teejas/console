@@ -1225,7 +1225,6 @@ export function createCanvasActions({
         if (wakeResolve === finish) wakeResolve = null;
         resolve();
       }, ms);
-      timer.unref?.();
       const finish = () => {
         clearTimeout(timer);
         resolve();
