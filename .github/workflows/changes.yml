@@ -54,4 +54,4 @@ jobs:
         with:
           node-version: '22.22.2'
       - id: detect
-        run: node scripts/ci-changes.mjs >> "$GITHUB_OUTPUT"
+        run: node scripts/ci-changes.ts >> "$GITHUB_OUTPUT"

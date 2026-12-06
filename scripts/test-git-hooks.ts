@@ -11,7 +11,7 @@ function fixture(t) {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'console-git-hooks-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   for (const name of ['.githooks', 'scripts', 'bin']) mkdirSync(path.join(dir, name));
-  for (const file of ['Makefile', '.githooks/pre-commit', '.githooks/pre-push', 'scripts/check-staged.mjs']) {
+  for (const file of ['Makefile', '.githooks/pre-commit', '.githooks/pre-push', 'scripts/check-staged.ts']) {
     copyFileSync(path.join(root, file), path.join(dir, file));
   }
   const env = { ...process.env, PATH: `${dir}/bin:${process.env.PATH}`, HOOK_FIXTURE: dir };

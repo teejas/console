@@ -9,7 +9,7 @@ setup:
 	npm ci --ignore-scripts
 	npm --prefix voice ci --ignore-scripts
 	$(PYTHON) -m pip install -r requirements-ci.txt
-	$(NODE) scripts/desktop.mjs setup
+	$(NODE) scripts/desktop.ts setup
 	git config core.hooksPath .githooks
 
 ci: test typecheck coverage secrets monitoring-coverage actionlint-local
@@ -24,20 +24,20 @@ test-observability:
 test-ci:
 	$(NODE) --test 'scripts/test-*.{mjs,ts}'
 test-desktop:
-	$(NODE) scripts/desktop.mjs test
+	$(NODE) scripts/desktop.ts test
 test-desktop-canvas:
-	$(NODE) scripts/desktop.mjs test-canvas
+	$(NODE) scripts/desktop.ts test-canvas
 typecheck:
-	$(NODE) scripts/typecheck.mjs
+	$(NODE) scripts/typecheck.ts
 coverage: coverage-voice coverage-python coverage-desktop
 coverage-voice:
 	./node_modules/.bin/c8 --all --include 'voice/src/**/*.{mjs,ts}' --include 'voice/hooks/**/*.{mjs,ts}' --include 'voice/scripts/**/*.{mjs,ts}' --include 'voice/bin/**/*.{mjs,ts}' --include 'observability/telemetry-core.{mjs,ts}' --include 'observability/safe-attributes.{mjs,ts}' --exclude '**/*.d.ts' --reporter=text --reporter=json-summary --reports-dir coverage/voice $(NODE) --test 'voice/test/*.test.{mjs,ts}'
-	$(NODE) scripts/check-coverage.mjs voice
+	$(NODE) scripts/check-coverage.ts voice
 coverage-python:
 	$(PYTHON) -m pytest executors/tests --cov --cov-report=term-missing --cov-report=json:coverage/python.json
-	$(NODE) scripts/check-coverage.mjs python
+	$(NODE) scripts/check-coverage.ts python
 coverage-desktop:
-	$(NODE) scripts/desktop.mjs coverage
+	$(NODE) scripts/desktop.ts coverage
 secrets:
 	BASE='$(BASE)' HEAD='$(HEAD)' sh scripts/check-secrets.sh
 monitoring-coverage:

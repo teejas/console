@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { newDiagnostics } from './diagnostic-ratchet.mjs';
+import { newDiagnostics } from './diagnostic-ratchet.ts';
 
 const existing = { file: 'source.mjs', rule: 'TS2339', message: 'Missing field', count: 2 };
 test('type ratchet accepts unchanged debt and fixes', () => {

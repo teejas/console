@@ -27,7 +27,7 @@ function parseArgs(argv) {
     else if (argv[i] === '--chrome' && argv[i + 1]) chrome = argv[++i];
     else if (argv[i] === '--out-dir' && argv[i + 1]) outDir = argv[++i];
     else if (argv[i] === '-h' || argv[i] === '--help') {
-      console.log('Usage: node scripts/e2e-orch-chat.mjs [--port 4799] [--chrome /path/to/chrome] [--out-dir ~/handoff/orch-chat-box]');
+      console.log('Usage: node scripts/e2e-orch-chat.ts [--port 4799] [--chrome /path/to/chrome] [--out-dir ~/handoff/orch-chat-box]');
       process.exit(0);
     } else throw new Error(`Unknown argument: ${argv[i]}`);
   }

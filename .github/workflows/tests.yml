@@ -60,7 +60,7 @@ jobs:
         with:
           node-version: '22.22.2'
       - run: npm ci --ignore-scripts
-      - run: node scripts/desktop.mjs setup
+      - run: node scripts/desktop.ts setup
       - if: matrix.target == 'desktop-canvas'
         run: npm --prefix voice ci --ignore-scripts
       - run: make "test-${TARGET}"

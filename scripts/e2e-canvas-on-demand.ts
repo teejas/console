@@ -29,7 +29,7 @@ function parseArgs(argv) {
     } else if (argv[i] === '--chrome' && argv[i + 1]) {
       chrome = argv[++i];
     } else if (argv[i] === '-h' || argv[i] === '--help') {
-      console.log('Usage: node scripts/e2e-canvas-on-demand.mjs [--port 4799] [--chrome /path/to/chrome]');
+      console.log('Usage: node scripts/e2e-canvas-on-demand.ts [--port 4799] [--chrome /path/to/chrome]');
       process.exit(0);
     } else {
       throw new Error(`Unknown argument: ${argv[i]}`);

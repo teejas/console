@@ -21,7 +21,7 @@ jobs:
         with:
           node-version: '22.22.2'
       - id: range
-        run: node scripts/ci-range.mjs >> "$GITHUB_OUTPUT"
+        run: node scripts/ci-range.ts >> "$GITHUB_OUTPUT"
       - uses: trufflesecurity/trufflehog@3bd2b5887eb0efb8fa18bfd1d296032924e4ffdc # v3.99.9
         with:
           base: ${{ steps.range.outputs.trufflehog_base }}

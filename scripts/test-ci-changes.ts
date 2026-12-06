@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 
-const script = fileURLToPath(new URL('./ci-changes.mjs', import.meta.url));
+const script = fileURLToPath(new URL('./ci-changes.ts', import.meta.url));
 const components = ['voice', 'desktop', 'desktop_canvas', 'python', 'observability', 'ci', 'typecheck', 'monitoring', 'actionlint'];
 function fixture(t) {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'console-ci-changes-'));

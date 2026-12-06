@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 
-const script = fileURLToPath(new URL('./check-ci-baselines.mjs', import.meta.url));
+const script = fileURLToPath(new URL('./check-ci-baselines.ts', import.meta.url));
 const debt = { file: 'source.mjs', rule: 'TS2339', message: 'Missing field', count: 2 };
 const root = 'scripts/typecheck-baseline.json';
 const desktop = 'scripts/typecheck-desktop-baseline.json';

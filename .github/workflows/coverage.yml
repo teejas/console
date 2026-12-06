@@ -54,5 +54,5 @@ jobs:
         with:
           node-version: '22.22.2'
       - run: npm ci --ignore-scripts
-      - run: node scripts/desktop.mjs setup
+      - run: node scripts/desktop.ts setup
       - run: make coverage-desktop

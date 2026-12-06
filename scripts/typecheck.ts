@@ -1,5 +1,5 @@
 import ts from 'typescript';
-import { newDiagnostics } from './diagnostic-ratchet.mjs';
+import { newDiagnostics } from './diagnostic-ratchet.ts';
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -134,7 +134,7 @@ regressions += ratchet('Root', diagnostics, baselinePath, ['voice/', 'observabil
 if (!existsSync('desktop')) {
   console.log('SKIP desktop typecheck: desktop/ is absent.');
 } else {
-  if (!existsSync('desktop/node_modules/electron/electron.d.ts')) throw new Error('Missing desktop types: run node scripts/desktop.mjs setup');
+  if (!existsSync('desktop/node_modules/electron/electron.d.ts')) throw new Error('Missing desktop types: run node scripts/desktop.ts setup');
   regressions += runStrictTsconfigs(['desktop/tsconfig.json']);
   const desktop = typescriptDiagnostics(['scripts/desktop-jsconfig.json']);
   regressions += ratchet('Desktop', desktop, desktopBaselinePath, ['desktop/src/', 'desktop/scripts/', 'desktop/forge.config.cjs'],

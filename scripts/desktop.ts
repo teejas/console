@@ -42,7 +42,7 @@ const steps = {
       '--temp-directory', path.join(reports, 'tmp'),
       process.execPath, '--test', 'test/*.test.{mjs,ts}',
     ]);
-    run(process.execPath, [path.join(root, 'scripts/check-coverage.mjs'), 'desktop'], { cwd: root });
+    run(process.execPath, [path.join(root, 'scripts/check-coverage.ts'), 'desktop'], { cwd: root });
   },
 };
 
@@ -51,7 +51,7 @@ if (!existsSync(desktop)) {
   console.log(`SKIP desktop ${step}: desktop/ is absent.`);
 } else {
   if (step !== 'setup' && !existsSync(path.join(desktop, 'node_modules'))) {
-    console.error('desktop/ is present but its packages are missing: run node scripts/desktop.mjs setup');
+    console.error('desktop/ is present but its packages are missing: run node scripts/desktop.ts setup');
     process.exit(1);
   }
   steps[step]();

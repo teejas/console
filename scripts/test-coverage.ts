@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 
-const script = fileURLToPath(new URL('./check-coverage.mjs', import.meta.url));
+const script = fileURLToPath(new URL('./check-coverage.ts', import.meta.url));
 const thresholds = JSON.parse(readFileSync(new URL('./coverage-thresholds.json', import.meta.url), 'utf8'));
 function fixture(t) {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'console-coverage-gate-'));

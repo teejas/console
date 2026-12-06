@@ -92,7 +92,7 @@ Type allowances live in `scripts/typecheck-baseline.json` and
 `scripts/coverage-thresholds.json`. Type ratchets compare diagnostic identity
 and multiplicity, so an unrelated fix cannot hide a new error. After fixing
 type debt, review and commit a reduced baseline using
-`node scripts/typecheck.mjs --update-baseline` or `--update-desktop-baseline`.
+`node scripts/typecheck.ts --update-baseline` or `--update-desktop-baseline`.
 CI also checks that committed allowances do not increase and floors do not
 fall relative to the event base. Python dependencies are locked in
 `requirements-ci.txt`; JavaScript tools and desktop dependencies use their

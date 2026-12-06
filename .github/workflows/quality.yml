@@ -28,10 +28,10 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm --prefix voice ci --ignore-scripts
       # Desktop packages supply the electron types; no Electron binary is downloaded.
-      - run: node scripts/desktop.mjs setup
+      - run: node scripts/desktop.ts setup
       - id: range
-        run: node scripts/ci-range.mjs >> "$GITHUB_OUTPUT"
-      - run: node scripts/check-ci-baselines.mjs
+        run: node scripts/ci-range.ts >> "$GITHUB_OUTPUT"
+      - run: node scripts/check-ci-baselines.ts
         env:
           CI_BASE_REF: ${{ steps.range.outputs.base }}
       - run: make typecheck
@@ -52,7 +52,7 @@ jobs:
       - run: python -m pip install -r executors/requirements.txt
       - run: npm --prefix voice ci --ignore-scripts
       - id: range
-        run: node scripts/ci-range.mjs >> "$GITHUB_OUTPUT"
+        run: node scripts/ci-range.ts >> "$GITHUB_OUTPUT"
       - run: npm ci --ignore-scripts
       - run: make monitoring-coverage
         env:

@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 
-const script = fileURLToPath(new URL('./ci-range.mjs', import.meta.url));
+const script = fileURLToPath(new URL('./ci-range.ts', import.meta.url));
 
 test('event range uses PR head rather than synthetic merge; push and initial push are explicit', t => {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'console-ci-range-'));

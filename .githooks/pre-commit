@@ -2,4 +2,4 @@
 set -euo pipefail
 
 cd -- "$(git rev-parse --show-toplevel)"
-exec "${NODE:-node}" scripts/check-staged.mjs
+exec "${NODE:-node}" scripts/check-staged.ts

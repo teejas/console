@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { newDiagnostics } from './diagnostic-ratchet.mjs';
+import { newDiagnostics } from './diagnostic-ratchet.ts';
 
 const base = process.env.CI_BASE_REF || 'origin/main';
 const git = args => execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });

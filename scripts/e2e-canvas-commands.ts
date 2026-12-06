@@ -16,7 +16,7 @@ import { CanvasStore } from '../voice/src/canvas.mjs';
 import { createPttController } from '../desktop/src/ptt-controller.mjs';
 import { createCanvasClient } from '../desktop/src/canvas-view.mjs';
 import { wrapCanvasFrameHtml } from '../desktop/src/canvas-security.ts';
-import { connectCdp, makeHarnessController, waitFor } from './e2e-canvas-on-demand.mjs';
+import { connectCdp, makeHarnessController, waitFor } from './e2e-canvas-on-demand.ts';
 
 const live = process.argv.includes('--live');
 const phraseFilter = process.argv.find(a => a.startsWith('--phrase='))?.slice(9);
