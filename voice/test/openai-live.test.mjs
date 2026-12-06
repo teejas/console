@@ -224,10 +224,15 @@ test('sideband computes RMS audio activity without leaking frames into onEvent o
   sideband.dispose();
 });
 
-test('pending lookup guidance reassures filler without delegating it and preserves sent answers', () => {
+test('pending lookup guidance keeps delegation and filler silent and preserves sent answers', () => {
   const instructions = buildSessionPayload({ mode: 'client', sdp: offer, config }).session.instructions;
   assert.match(instructions, /filler such as "hello", "go ahead", "okay", or "you there\?"/);
-  assert.match(instructions, /brief reassurance and no new delegation/);
+  assert.match(instructions, /Do not speak a receipt when you delegate; stay silent until the backend's answer or an application notice arrives/);
+  assert.match(instructions, /stay silent for filler such as/);
+  assert.match(instructions, /make no new delegation/);
+  assert.match(instructions, /Never say "still working" on your own while waiting for our own request; speak application notices as supplied/);
+  assert.match(instructions, /When thinking context says no reply is needed, say nothing/);
+  assert.doesNotMatch(instructions, /Use neutral receipts|gets a brief reassurance|Say "Still working on your last request"/);
   assert.match(instructions, /work already accepted will finish first/);
 });
 
