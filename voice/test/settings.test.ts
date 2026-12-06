@@ -43,6 +43,13 @@ async function watcherReady({ dir, settings }: ReturnType<typeof fixture>) {
     rmSync(probe, { force: true });
   }
 }
+function reloadAfter(settings: VoiceSettings, change: () => void) {
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => { unsubscribe(); reject(new Error('Settings did not reload before the deadline')); }, 10_000);
+    const unsubscribe = settings.subscribe(() => { clearTimeout(timer); unsubscribe(); resolve(); });
+    change();
+  });
+}
 function replace(file: string, values: unknown) {
   const next = `${file}.next`;
   writeFileSync(next, JSON.stringify(values), { mode: 0o600 }); renameSync(next, file);
@@ -127,16 +134,16 @@ test('debounced live reload survives repeated atomic saves and resets missing ke
   const f = fixture(t);
   await watcherReady(f);
   const first = f.settings.snapshot();
-  replace(f.file, { settleMs: 3000 });
-  await until(() => f.settings.snapshot().settleMs === 3000);
+  await reloadAfter(f.settings, () => replace(f.file, { settleMs: 3000 }));
+  assert.equal(f.settings.snapshot().settleMs, 3000);
   assert.equal(first.settleMs, 2000);
-  replace(f.file, { transcriptCapChars: 6000 });
-  await until(() => f.settings.snapshot().transcriptCapChars === 6000);
+  await reloadAfter(f.settings, () => replace(f.file, { transcriptCapChars: 6000 }));
+  assert.equal(f.settings.snapshot().transcriptCapChars, 6000);
   assert.equal(f.settings.snapshot().settleMs, 2000);
-  unlinkSync(f.file);
-  await until(() => f.settings.snapshot().transcriptCapChars === 4000);
-  replace(f.file, { settleMs: 4000 });
-  await until(() => f.settings.snapshot().settleMs === 4000);
+  await reloadAfter(f.settings, () => unlinkSync(f.file));
+  assert.equal(f.settings.snapshot().transcriptCapChars, 4000);
+  await reloadAfter(f.settings, () => replace(f.file, { settleMs: 4000 }));
+  assert.equal(f.settings.snapshot().settleMs, 4000);
 });
 
 test('bad JSON, unsafe mode, symlinks and invalid settings retain defaults or the last valid snapshot', async t => {
@@ -188,8 +195,8 @@ test('settings subscribers receive accepted reloads and API changes, never rejec
   const f = fixture(t), updates: Readonly<VoiceSettingsValues>[] = [];
   await watcherReady(f);
   const unsubscribe = f.settings.subscribe(values => updates.push(values));
-  replace(f.file, { transcriptWindowMs: 900000 });
-  await until(() => updates.length === 1);
+  await reloadAfter(f.settings, () => replace(f.file, { transcriptWindowMs: 900000 }));
+  assert.equal(updates.length, 1);
   assert.equal(updates[0].transcriptWindowMs, 900000);
   replace(f.file, { transcriptWindowMs: 0 }); f.settings.reload();
   assert.equal(updates.length, 1);
