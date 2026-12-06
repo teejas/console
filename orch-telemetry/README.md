@@ -253,7 +253,7 @@ unset or unavailable. No new voice alert endpoint is added; notify.mjs and
 BlockedAlerts retain their prior ownership. Canvas data stays outside worker task
 records, worker counters, and Mode A send loops.
 
-`src/hook-emit.mjs` is a quiet command hook: raw JSON stays local, only projected
+`src/hook-emit.ts` is a quiet command hook: raw JSON stays local, only projected
 metadata goes to the existing Bearer-authenticated `/internal/orch-hook`, and a
 500 ms read/request deadline always exits 0. Permission denial reasons are mapped
 heuristically to the seven closed classifier rules. Tool names are collapsed to
