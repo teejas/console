@@ -17,12 +17,12 @@ import {
 } from '../src/typed-messages.mjs';
 import { validateCanvasAction } from '../src/canvas-actions.mjs';
 import { mergeHookContext } from '../src/orch-watch.mjs';
-import { checkInbox } from '../bin/inbox-check.mjs';
-import { typedReminder, ensureAsciiJsonString } from '../hooks/typed-reminder.mjs';
-import { hookIdentity } from '../hooks/hook-client.mjs';
-import { injectVoiceInbox } from '../hooks/inject-voice-inbox.mjs';
-import { stopVoiceReply } from '../hooks/stop-voice-reply.mjs';
-import { initCa, issueLeaf } from '../scripts/tailnet-tls.mjs';
+import { checkInbox } from '../bin/inbox-check.ts';
+import { typedReminder, ensureAsciiJsonString } from '../hooks/typed-reminder.ts';
+import { hookIdentity } from '../hooks/hook-client.ts';
+import { injectVoiceInbox } from '../hooks/inject-voice-inbox.ts';
+import { stopVoiceReply } from '../hooks/stop-voice-reply.ts';
+import { initCa, issueLeaf } from '../scripts/tailnet-tls.ts';
 import { DEFAULT_SETTINGS, SETTINGS_RANGES } from '../src/settings-schema.ts';
 import { questionsHash } from '../src/question-session.ts';
 

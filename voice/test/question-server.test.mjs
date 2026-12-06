@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { createAppServer } from '../src/server.mjs';
 import { loadConfig } from '../src/config.ts';
 import { questionsHash } from '../src/question-session.ts';
-import { voiceAsk } from '../hooks/voice-ask.mjs';
+import { voiceAsk } from '../hooks/voice-ask.ts';
 
 const token = 'obviously-fake-question-hook-token';
 const questions = [{ question: 'Which color?', header: 'Color', multiSelect: false,

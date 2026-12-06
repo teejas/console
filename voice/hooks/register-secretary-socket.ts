@@ -1,3 +1,5 @@
+import type { RegisterOptions } from './types.d.ts';
+import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -5,13 +7,12 @@ import { pathToFileURL } from 'node:url';
 import { closeHookTelemetry } from '../src/hook-telemetry.ts';
 import { createTelemetry } from '../src/telemetry.ts';
 import { voiceEnv } from '../src/config.ts';
-import { hookIdentity, hookPost, isTopLevelHook, readHookInput, withinDeadline } from './hook-client.mjs';
+import { hookIdentity, hookPost, isTopLevelHook, readHookInput, withinDeadline } from './hook-client.ts';
 const exec = promisify(execFile);
-/** @param {any} options */
 export async function registerSecretarySocket({ input, env = process.env, identityImpl = hookIdentity,
-  execImpl = exec, sleep = delay, now = Date.now, signal = AbortSignal.timeout(8500), log, telemetry, ...options }) {
+  execImpl = exec, sleep = delay, now = Date.now, signal = AbortSignal.timeout(8500), log, telemetry, ...options }: RegisterOptions) {
   const ownsTelemetry = !telemetry;
-  const logEvent = entry => {
+  const logEvent = (entry: { event: string }) => {
     if (log) log(entry);
     else { telemetry ??= createTelemetry({ env }); telemetry.log(entry.event); }
   };
@@ -33,12 +34,12 @@ export async function registerSecretarySocket({ input, env = process.env, identi
     } catch {}
     await hookPost('register', { ...identity, socketPath: env.CLAUDE_CODE_MESSAGING_SOCKET,
       ...(claudeVersion ? { claudeVersion } : {}) }, { env, signal, ...options });
-    return input.source === 'compact' ? { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext:
-      'Post-compaction: query fresh state via secretary-tool.mjs on demand; use inbox-check.mjs --recent 5 for recent voice turns.' } } : null;
+    return (input as { source?: string }).source === 'compact' ? { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext:
+      'Post-compaction: query fresh state via secretary-tool.ts on demand; use inbox-check.ts --recent 5 for recent voice turns.' } } : null;
   } catch { return null; }
   finally { if (ownsTelemetry && telemetry) await closeHookTelemetry(telemetry); }
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && [import.meta.url, new URL('./register-secretary-socket.mjs', import.meta.url).href].includes(pathToFileURL(path.resolve(process.argv[1])).href)) {
   try {
     const signal = AbortSignal.timeout(8500);
     const output = await registerSecretarySocket({ input: await readHookInput({ signal }), signal });

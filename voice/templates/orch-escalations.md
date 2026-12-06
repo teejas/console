@@ -17,7 +17,7 @@ reading the marker or observing the test row update, rather than sender success.
 ## Optional handback measurement (PR 1)
 
 After reviewing the build, the operator may add a PostToolUse hook with matcher
-`SendMessage`, command `node /path/to/voice-deploy/voice/hooks/record-escalation-handback.mjs`
+`SendMessage`, command `node /path/to/voice-deploy/voice/hooks/record-escalation-handback.ts`
 from the voice-deploy checkout, and timeout 5 seconds to the orchestrator's project settings. Set VOICE_STATE_DIR
 in that project's environment to the same private voice state directory. Preserve
 all existing hooks. This template does not install or modify live settings.
@@ -37,7 +37,7 @@ state transitions with the voice-deploy checkout's notify tool. Substitute the
 real verified voice ID for v-example:
 
 ```sh
-node /path/to/voice-deploy/voice/bin/notify.mjs --key prog-v-example-1 "Codex is reviewing the branch now."
+node /path/to/voice-deploy/voice/bin/notify.ts --key prog-v-example-1 "Codex is reviewing the branch now."
 ```
 
 Name the worker plainly. Report a dispatch only after it happened, a check only
@@ -63,7 +63,7 @@ After completing only the verified task, update its todoit row directly, then
 return one or two short spoken sentences with the real verified voice ID:
 
 ```sh
-VOICE_CONFIG_FILE=/path/to/voice-runtime/.env.local node /path/to/voice-deploy/voice/bin/escalation-reply.mjs v-example "Codex finished the fix and the checks passed."
+VOICE_CONFIG_FILE=/path/to/voice-runtime/.env.local node /path/to/voice-deploy/voice/bin/escalation-reply.ts v-example "Codex finished the fix and the checks passed."
 ```
 
 Replace the config-file placeholder with the file used by the running server;

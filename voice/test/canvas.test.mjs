@@ -27,7 +27,7 @@ import {
   MAX_SET_DATA_BYTES,
   validateManifest,
 } from '../src/canvas.mjs';
-import { candidateClaudeSettingsPaths, extractCommandEnvVar, parseCanvasArgs, runCanvasCli, verifyCanvasWaitDeliveryPath } from '../bin/canvas.mjs';
+import { candidateClaudeSettingsPaths, extractCommandEnvVar, parseCanvasArgs, runCanvasCli, verifyCanvasWaitDeliveryPath } from '../bin/canvas.ts';
 
 function makeTempStateDir(t) {
   const dir = mkdtempSync(path.join(tmpdir(), 'console-canvas-test-'));
@@ -282,7 +282,7 @@ test('GET /api/canvas and SSE /api/canvas/events stream snapshot, render, set-da
   ac.abort();
 });
 
-test('CLI voice/bin/canvas.mjs supports render, set-data, list and close and rejects patch or insecure token', async t => {
+test('CLI voice/bin/canvas.ts supports render, set-data, list and close and rejects patch or insecure token', async t => {
   const stateDir = makeTempStateDir(t);
   const { port } = await startTestCanvasServer(t, { stateDir });
   const env = { VOICE_SETTINGS_PATH: path.join(stateDir, 'settings.json'), VOICE_STATE_DIR: stateDir, PORT: String(port) };
@@ -705,7 +705,7 @@ test('CanvasStore binds manifest to htmlRevision, clears on re-render, persists 
   ac.abort();
 });
 
-test('CLI voice/bin/canvas.mjs supports --manifest on render and rejects bad manifest inputs', async t => {
+test('CLI voice/bin/canvas.ts supports --manifest on render and rejects bad manifest inputs', async t => {
   const stateDir = makeTempStateDir(t);
   const { port, store } = await startTestCanvasServer(t, {
     stateDir,
@@ -1150,7 +1150,7 @@ test('canvas CLI supports wait with delivery-path checks, CAS set-data flags, an
   writeFileSync(hbPath, 'ok\n', { mode: 0o600 });
   const settingsPath = path.join(watcherDir, 'settings.json');
   writeFileSync(settingsPath, JSON.stringify({
-    hooks: { PostToolUse: [{ hooks: [{ type: 'command', command: 'node voice/hooks/inject-voice-inbox.mjs' }] }] },
+    hooks: { PostToolUse: [{ hooks: [{ type: 'command', command: 'node voice/hooks/inject-voice-inbox.ts' }] }] },
   }), { mode: 0o600 });
 
   const goodEnv = {

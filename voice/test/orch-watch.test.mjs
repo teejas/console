@@ -5,8 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { heartbeatStale, watcherHookContext, mergeHookContext, WatcherLiveness } from '../src/orch-watch.mjs';
 import { ensureHookToken } from '../src/config.ts';
-import { injectVoiceInbox } from '../hooks/inject-voice-inbox.mjs';
-import { stopVoiceReply } from '../hooks/stop-voice-reply.mjs';
+import { injectVoiceInbox } from '../hooks/inject-voice-inbox.ts';
+import { stopVoiceReply } from '../hooks/stop-voice-reply.ts';
 
 function fixture(t) {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'voice-orch-watch-')); t.after(() => rmSync(dir, { recursive: true, force: true }));

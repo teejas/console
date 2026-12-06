@@ -1,11 +1,12 @@
 #!/usr/bin/env node
+import type { CliOptions } from './types.d.ts';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { loadHookToken, voiceEnv, voiceStateDir } from '../src/config.ts';
 import { noticeSchema } from '../src/notices.ts';
 
-export async function notify(args, { env = process.env, fetchImpl = fetch, loadToken = loadHookToken } = {}) {
+export async function notify(args: string[], { env = process.env, fetchImpl = fetch, loadToken = loadHookToken }: CliOptions = {}) {
   try {
     const { values, positionals } = parseArgs({ args, allowPositionals: true, strict: true,
       options: { key: { type: 'string' }, urgent: { type: 'boolean' } } });
@@ -24,7 +25,7 @@ export async function notify(args, { env = process.env, fetchImpl = fetch, loadT
     return { code: 1, output: response.status === 429 ? 'rate_limited' : 'notice_failed' };
   } catch { return { code: 1, output: 'notice_failed' }; }
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && [import.meta.url, new URL('./notify.mjs', import.meta.url).href].includes(pathToFileURL(path.resolve(process.argv[1])).href)) {
   const result = await notify(process.argv.slice(2));
   (result.code === 0 ? process.stdout : process.stderr).write(result.output + '\n'); process.exitCode = result.code;
 }

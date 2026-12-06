@@ -17,5 +17,23 @@
     "hooks/**/*.mjs",
     "scripts/**/*.mjs",
     "bin/**/*.mjs"
+  ],
+  "exclude": [
+    "bin/canvas.mjs",
+    "bin/escalation-reply.mjs",
+    "bin/inbox-check.mjs",
+    "bin/notify.mjs",
+    "bin/secretary-tool.mjs",
+    "hooks/gate-secretary-send-message.mjs",
+    "hooks/inject-voice-inbox.mjs",
+    "hooks/record-escalation-handback.mjs",
+    "hooks/register-secretary-socket.mjs",
+    "hooks/stop-voice-reply.mjs",
+    "hooks/voice-ask.mjs",
+    "scripts/bench-telemetry.mjs",
+    "scripts/canary-socket.mjs",
+    "scripts/install-secretary.mjs",
+    "scripts/spike-orch-roundtrip.mjs",
+    "scripts/tailnet-tls.mjs"
   ]
 }

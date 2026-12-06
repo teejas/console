@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "total": 27,
+  "total": 19,
   "diagnostics": [
     {
       "file": "executors/cloud_invoke.py",
@@ -60,48 +60,6 @@
       "file": "executors/transports.py",
       "rule": "reportOptionalMemberAccess",
       "message": "\"split\" is not a known attribute of \"None\"",
-      "count": 1
-    },
-    {
-      "file": "voice/hooks/hook-client.mjs",
-      "rule": "TS2339",
-      "message": "Property 'input' does not exist on type '{ env?: ProcessEnv; execImpl?: { (file: string): PromiseWithChild<{ stdout: string; stderr: string; }>; (file: string, args: readonly string[]): PromiseWithChild<{ stdout: string; stderr: string; }>; (file: string, options: ExecFileOptionsWithBufferEncoding): PromiseWithChild<...>; (file: string, args: readonly stri...'.",
-      "count": 1
-    },
-    {
-      "file": "voice/hooks/inject-voice-inbox.mjs",
-      "rule": "TS2353",
-      "message": "Object literal may only specify known properties, and 'input' does not exist in type '{ env?: ProcessEnv; execImpl?: { (file: string): PromiseWithChild<{ stdout: string; stderr: string; }>; (file: string, args: readonly string[]): PromiseWithChild<{ stdout: string; stderr: string; }>; (file: string, options: ExecFileOptionsWithBufferEncoding): PromiseWithChild<...>; (file: string, args: readonly stri...'.",
-      "count": 1
-    },
-    {
-      "file": "voice/hooks/stop-voice-reply.mjs",
-      "rule": "TS2353",
-      "message": "Object literal may only specify known properties, and 'input' does not exist in type '{ env?: ProcessEnv; execImpl?: { (file: string): PromiseWithChild<{ stdout: string; stderr: string; }>; (file: string, args: readonly string[]): PromiseWithChild<{ stdout: string; stderr: string; }>; (file: string, options: ExecFileOptionsWithBufferEncoding): PromiseWithChild<...>; (file: string, args: readonly stri...'.",
-      "count": 1
-    },
-    {
-      "file": "voice/scripts/spike-orch-roundtrip.mjs",
-      "rule": "TS2339",
-      "message": "Property 'code' does not exist on type 'Error'.",
-      "count": 2
-    },
-    {
-      "file": "voice/scripts/spike-orch-roundtrip.mjs",
-      "rule": "TS2339",
-      "message": "Property 'transport' does not exist on type '{ stateDir?: string; port?: number; transportMode?: string; timeoutMs?: number; onListening?: () => void; }'.",
-      "count": 1
-    },
-    {
-      "file": "voice/scripts/spike-orch-roundtrip.mjs",
-      "rule": "TS2554",
-      "message": "Expected 0 arguments, but got 1.",
-      "count": 1
-    },
-    {
-      "file": "voice/scripts/spike-orch-roundtrip.mjs",
-      "rule": "TS2769",
-      "message": "No overload matches this call.\n  The last overload gave the following error.\n    Argument of type 'string' is not assignable to parameter of type 'number'.",
       "count": 1
     },
     {

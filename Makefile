@@ -31,7 +31,7 @@ typecheck:
 	$(NODE) scripts/typecheck.ts
 coverage: coverage-voice coverage-python coverage-desktop
 coverage-voice:
-	./node_modules/.bin/c8 --all --include 'voice/src/**/*.{mjs,ts}' --include 'voice/hooks/**/*.{mjs,ts}' --include 'voice/scripts/**/*.{mjs,ts}' --include 'voice/bin/**/*.{mjs,ts}' --include 'observability/telemetry-core.{mjs,ts}' --include 'observability/safe-attributes.{mjs,ts}' --exclude '**/*.d.ts' --reporter=text --reporter=json-summary --reports-dir coverage/voice $(NODE) --test 'voice/test/*.test.{mjs,ts}'
+	./node_modules/.bin/c8 --all --include 'voice/src/**/*.{mjs,ts}' --include 'voice/hooks/**/*.{mjs,ts}' --include 'voice/scripts/**/*.{mjs,ts}' --include 'voice/bin/**/*.{mjs,ts}' --include 'observability/telemetry-core.{mjs,ts}' --include 'observability/safe-attributes.{mjs,ts}' --exclude 'voice/bin/canvas.mjs' --exclude 'voice/bin/escalation-reply.mjs' --exclude 'voice/bin/inbox-check.mjs' --exclude 'voice/bin/notify.mjs' --exclude 'voice/bin/secretary-tool.mjs' --exclude 'voice/hooks/gate-secretary-send-message.mjs' --exclude 'voice/hooks/inject-voice-inbox.mjs' --exclude 'voice/hooks/record-escalation-handback.mjs' --exclude 'voice/hooks/register-secretary-socket.mjs' --exclude 'voice/hooks/stop-voice-reply.mjs' --exclude 'voice/hooks/voice-ask.mjs' --exclude 'voice/scripts/bench-telemetry.mjs' --exclude 'voice/scripts/canary-socket.mjs' --exclude 'voice/scripts/install-secretary.mjs' --exclude 'voice/scripts/spike-orch-roundtrip.mjs' --exclude 'voice/scripts/tailnet-tls.mjs' --exclude '**/*.d.ts' --reporter=text --reporter=json-summary --reports-dir coverage/voice $(NODE) --test 'voice/test/*.test.{mjs,ts}'
 	$(NODE) scripts/check-coverage.ts voice
 coverage-python:
 	$(PYTHON) -m pytest executors/tests --cov --cov-report=term-missing --cov-report=json:coverage/python.json
@@ -52,13 +52,13 @@ actionlint-local:
 test-voice-tls:
 	$(NODE) --test 'voice/test/tailnet-tls.test.{mjs,ts}'
 voice-tls-init:
-	$(NODE) voice/scripts/tailnet-tls.mjs init
+	$(NODE) voice/scripts/tailnet-tls.ts init
 voice-tls-renew:
-	$(NODE) voice/scripts/tailnet-tls.mjs renew
+	$(NODE) voice/scripts/tailnet-tls.ts renew
 voice-tls-verify:
-	$(NODE) voice/scripts/tailnet-tls.mjs verify
+	$(NODE) voice/scripts/tailnet-tls.ts verify
 voice-tls-rogue-test:
-	$(NODE) voice/scripts/tailnet-tls.mjs rogue-test
+	$(NODE) voice/scripts/tailnet-tls.ts rogue-test
 
 .PHONY: test-phase2
 test-phase2:

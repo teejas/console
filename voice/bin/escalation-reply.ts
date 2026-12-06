@@ -1,11 +1,12 @@
 #!/usr/bin/env node
+import type { CliOptions } from './types.d.ts';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { loadHookToken, voiceEnv, voiceStateDir } from '../src/config.ts';
 import { escalationResultSchema } from '../src/escalation-result.ts';
 
-export async function escalationReply(args, { env = process.env, fetchImpl = fetch, loadToken = loadHookToken } = {}) {
+export async function escalationReply(args: string[], { env = process.env, fetchImpl = fetch, loadToken = loadHookToken }: CliOptions = {}) {
   try {
     const { positionals } = parseArgs({ args, allowPositionals: true, strict: true });
     if (positionals.length !== 2) throw new Error();
@@ -19,12 +20,12 @@ export async function escalationReply(args, { env = process.env, fetchImpl = fet
       body: JSON.stringify(result), redirect: 'error', signal: AbortSignal.timeout(3000),
     });
     if (response.status === 409) return { code: 3, output: 'not_accepted' };
-    if (response.status === 200 && (await response.json()).accepted === true) return { code: 0, output: 'accepted' };
+    if (response.status === 200 && ((await response.json()) as { accepted?: boolean }).accepted === true) return { code: 0, output: 'accepted' };
   } catch {}
   return { code: 1, output: 'escalation_reply_failed' };
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && [import.meta.url, new URL('./escalation-reply.mjs', import.meta.url).href].includes(pathToFileURL(path.resolve(process.argv[1])).href)) {
   const result = await escalationReply(process.argv.slice(2));
   (result.code === 0 ? process.stdout : process.stderr).write(result.output + '\n'); process.exitCode = result.code;
 }

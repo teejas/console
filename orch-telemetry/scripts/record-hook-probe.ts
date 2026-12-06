@@ -3,7 +3,7 @@ import type { HookInput } from '../src/types.ts';
 import { pathToFileURL } from 'node:url';
 import path from 'node:path';
 import { writePrivateJson } from '../../voice/src/private-state.ts';
-import { readHookInput } from '../../voice/hooks/hook-client.mjs';
+import { readHookInput } from '../../voice/hooks/hook-client.ts';
 
 export function recordHookProbe(input: HookInput | null | undefined, file: string | undefined, now = Date.now()) {
   if (input?.hook_event_name !== 'PostToolUse' || input.tool_name !== 'AskUserQuestion'

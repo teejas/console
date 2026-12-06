@@ -1,5 +1,5 @@
-import { escalationReply } from '../bin/escalation-reply.mjs';
-import { recordHandback } from '../hooks/record-escalation-handback.mjs';
+import { escalationReply } from '../bin/escalation-reply.ts';
+import { recordHandback } from '../hooks/record-escalation-handback.ts';
 import { reserveEscalation, finishEscalation, wasEscalationSent } from '../src/secretary-escalations.mjs';
 import net from 'node:net';
 import assert from 'node:assert/strict';
@@ -14,13 +14,13 @@ import { test } from 'node:test';
 import { loadConfig } from '../src/config.ts';
 import { createAppServer, main } from '../src/server.mjs';
 import { writePrivateJson } from '../src/private-state.ts';
-import { stopVoiceReply } from '../hooks/stop-voice-reply.mjs';
-import { injectVoiceInbox } from '../hooks/inject-voice-inbox.mjs';
-import { checkInbox } from '../bin/inbox-check.mjs';
+import { stopVoiceReply } from '../hooks/stop-voice-reply.ts';
+import { injectVoiceInbox } from '../hooks/inject-voice-inbox.ts';
+import { checkInbox } from '../bin/inbox-check.ts';
 import { readInbox, VoiceInbox } from '../src/inbox.mjs';
 import { createTelemetry, parseTraceparent, SAFE_ATTRIBUTE_KEYS } from '../src/telemetry.ts';
 import { emitHookError } from '../src/hook-telemetry.ts';
-import { gateSecretarySendMessage, recordSecretarySendMessage } from '../hooks/gate-secretary-send-message.mjs';
+import { gateSecretarySendMessage, recordSecretarySendMessage } from '../hooks/gate-secretary-send-message.ts';
 import { VoiceBridge } from '../src/bridge.ts';
 
 const apiKey = 'obviously-fake-openai-key-not-a-credential';

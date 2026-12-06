@@ -1,10 +1,10 @@
+import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 
 const telemetryUrl = new URL('../src/telemetry.ts', import.meta.url).href;
 
-/** @param {'baseline' | 'disabled' | 'enabled'} mode */
-export function probeScript(mode) {
+export function probeScript(mode: 'baseline' | 'disabled' | 'enabled') {
   if (mode === 'baseline') {
     return 'process.stdout.write(JSON.stringify({ rssBytes: process.memoryUsage().rss }));';
   }
@@ -21,8 +21,7 @@ export function probeScript(mode) {
     process.stdout.write(JSON.stringify({ importMs: tImport - t0, initMs: tInit - tImport, rssBytes }));`;
 }
 
-/** @param {'baseline' | 'disabled' | 'enabled'} mode @param {string} [nodeBin] */
-export function measureOnce(mode, nodeBin = process.execPath) {
+export function measureOnce(mode: 'baseline' | 'disabled' | 'enabled', nodeBin = process.execPath) {
   const started = performance.now();
   const child = spawnSync(nodeBin, ['--input-type=module', '-e', probeScript(mode)], {
     encoding: 'utf8',
@@ -39,20 +38,16 @@ export function measureOnce(mode, nodeBin = process.execPath) {
   };
 }
 
-/** @param {number[]} values */
-export function summarize(values) {
+export function summarize(values: number[]) {
   const sorted = [...values].sort((a, b) => a - b);
   const mid = Math.floor(sorted.length / 2);
   const median = sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
   return { min: sorted[0], median, max: sorted[sorted.length - 1] };
 }
 
-/** @param {{ runs?: number, nodeBin?: string }} [options] */
-export function runBenchmark({ runs = 4, nodeBin = process.execPath } = {}) {
-  /** @type {('baseline' | 'disabled' | 'enabled')[]} */
-  const modes = ['baseline', 'disabled', 'enabled'];
-  /** @type {Record<string, { wallMs: ReturnType<typeof summarize>, importMs: ReturnType<typeof summarize>, initMs: ReturnType<typeof summarize>, rssMb: ReturnType<typeof summarize> }>} */
-  const results = {};
+export function runBenchmark({ runs = 4, nodeBin = process.execPath }: { runs?: number; nodeBin?: string } = {}) {
+  const modes: ('baseline' | 'disabled' | 'enabled')[] = ['baseline', 'disabled', 'enabled'];
+  const results: Record<string, { wallMs: ReturnType<typeof summarize>; importMs: ReturnType<typeof summarize>; initMs: ReturnType<typeof summarize>; rssMb: ReturnType<typeof summarize> }> = {};
   for (const mode of modes) {
     const samples = Array.from({ length: runs }, () => measureOnce(mode, nodeBin));
     results[mode] = {
@@ -75,9 +70,8 @@ export function runBenchmark({ runs = 4, nodeBin = process.execPath } = {}) {
   };
 }
 
-/** @param {ReturnType<typeof runBenchmark>} report */
-export function formatReport(report) {
-  const fmt = (/** @type {number} */ n) => n.toFixed(1);
+export function formatReport(report: ReturnType<typeof runBenchmark>) {
+  const fmt = (n: number) => n.toFixed(1);
   const lines = [`Telemetry benchmark (${report.node}, ${report.runs} runs each):`];
   for (const mode of ['baseline', 'disabled', 'enabled']) {
     const r = report.results[mode];
@@ -93,7 +87,7 @@ export function formatReport(report) {
   return `${lines.join('\n')}\n`;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && [import.meta.url, new URL('./bench-telemetry.mjs', import.meta.url).href].includes(pathToFileURL(path.resolve(process.argv[1])).href)) {
   const runsArg = Number(process.argv[2] ?? 4);
   const runs = Number.isInteger(runsArg) && runsArg > 0 ? runsArg : 4;
   process.stdout.write(formatReport(runBenchmark({ runs })));

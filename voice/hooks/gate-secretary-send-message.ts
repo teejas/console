@@ -1,6 +1,6 @@
+import type { GateOptions, GateOutput, GateDependencies, ToolHookInput } from './types.d.ts';
+import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-
-/** @typedef {{ input: any, env?: NodeJS.ProcessEnv, now?: () => number, telemetry?: ReturnType<typeof import('../src/telemetry.ts').createTelemetry> }} HookOptions */
 
 const DEFAULT_DENY_REASON = 'Voice secretary requires an active voice escalation to its configured orchestrator.';
 const DEPENDENCY_DENY_REASON = 'Voice message policy dependency failed to load.';
@@ -8,7 +8,7 @@ const FAILURE_DENY_REASON = 'Voice message policy check failed.';
 
 class DependencyLoadError extends Error {}
 
-const deny = (reason = DEFAULT_DENY_REASON) => ({
+const deny = (reason = DEFAULT_DENY_REASON): GateOutput => ({
   hookSpecificOutput: {
     hookEventName: 'PreToolUse',
     permissionDecision: 'deny',
@@ -16,7 +16,7 @@ const deny = (reason = DEFAULT_DENY_REASON) => ({
   },
 });
 
-let depsPromise = null;
+let depsPromise: Promise<GateDependencies> | null = null;
 
 async function loadDeps() {
   if (!depsPromise) {
@@ -36,7 +36,7 @@ async function loadDeps() {
         import('../src/secretary-escalations.mjs'),
         import('../src/hook-telemetry.ts'),
         import('../src/telemetry.ts'),
-        import('./hook-client.mjs'),
+        import('./hook-client.ts'),
       ]);
       const sendInput = z.object({
         to: z.string(), message: z.string().min(1).max(64 * 1024), summary: z.string().optional(),
@@ -66,7 +66,7 @@ async function loadDeps() {
   return depsPromise;
 }
 
-function escalationInput(deps, input, env, event) {
+function escalationInput(deps: GateDependencies, input: ToolHookInput, env: NodeJS.ProcessEnv, event: string) {
   const parsed = deps.sendInput.safeParse(input?.tool_input), target = env.VOICE_ESCALATION_TARGET || 'orch';
   if (!deps.isTopLevelHook(input) || input.hook_event_name !== event || input.tool_name !== 'SendMessage'
       || !/^[a-z][a-z0-9_-]{0,31}$/.test(target) || !parsed.success
@@ -76,9 +76,9 @@ function escalationInput(deps, input, env, event) {
   return parsed.data.message.match(/^\[voice-escalation:(v-[A-Za-z0-9_-]+)\](?:\s|$)/)?.[1] ?? null;
 }
 
-function escalationLogMeta(id, entry, ts) {
+function escalationLogMeta(id: string | null, entry: { createdAtMs?: number; traceparent?: string } | null, ts: number) {
   if (!id) return { attrs: {}, context: undefined };
-  const dispatchMs = Number.isFinite(entry?.createdAtMs) ? Math.max(0, ts - entry.createdAtMs) : undefined;
+  const dispatchMs = Number.isFinite(entry?.createdAtMs) ? Math.max(0, ts - entry!.createdAtMs!) : undefined;
   return {
     attrs: {
       'voice.request_id': id,
@@ -89,14 +89,14 @@ function escalationLogMeta(id, entry, ts) {
   };
 }
 
-/** @param {HookOptions} options */
-export async function gateSecretarySendMessage({ input, env = process.env, now = Date.now, telemetry }) {
+export async function gateSecretarySendMessage({ input: rawInput, env = process.env, now = Date.now, telemetry }: GateOptions) {
+  const input = rawInput as ToolHookInput;
   let deps;
   try { deps = await loadDeps(); }
   catch { return deny(DEPENDENCY_DENY_REASON); }
   const ownsTelemetry = !telemetry;
   let output = deny();
-  let reqId = null;
+  let reqId: string | null = null;
   let reqEntry = null;
   const ts = now();
   try {
@@ -122,8 +122,8 @@ export async function gateSecretarySendMessage({ input, env = process.env, now =
   return output;
 }
 
-/** @param {HookOptions} options @param {boolean} sent */
-async function complete({ input, env = process.env, now = Date.now, telemetry }, sent) {
+async function complete({ input: rawInput, env = process.env, now = Date.now, telemetry }: GateOptions, sent: boolean) {
+  const input = rawInput as ToolHookInput;
   let deps;
   try { deps = await loadDeps(); }
   catch { return false; }
@@ -144,13 +144,13 @@ async function complete({ input, env = process.env, now = Date.now, telemetry },
   finally { if (ownsTelemetry && telemetry) await deps.closeHookTelemetry(telemetry); }
 }
 
-export async function recordSecretarySendMessage(options) { return complete(options, true); }
-export async function clearSecretarySendMessage(options) { return complete(options, false); }
+export async function recordSecretarySendMessage(options: GateOptions) { return complete(options, true); }
+export async function clearSecretarySendMessage(options: GateOptions) { return complete(options, false); }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && [import.meta.url, new URL('./gate-secretary-send-message.mjs', import.meta.url).href].includes(pathToFileURL(path.resolve(process.argv[1])).href)) {
   const mode = process.argv[2];
   let wroteStdout = false;
-  const emitFailClosed = (reason, immediate = false) => {
+  const emitFailClosed = (reason: string, immediate = false) => {
     if (!mode && !wroteStdout) {
       wroteStdout = true;
       process.stdout.write(`${JSON.stringify(deny(reason))}\n`);

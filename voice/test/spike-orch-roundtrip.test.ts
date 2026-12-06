@@ -1,3 +1,4 @@
+import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
@@ -5,31 +6,31 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { formatSpikeFailure, runSpike, SpikeError } from '../scripts/spike-orch-roundtrip.mjs';
+import { formatSpikeFailure, runSpike, SpikeError } from '../scripts/spike-orch-roundtrip.ts';
 import { ensureStateDirectory, PrivateStateError, writePrivateJson } from '../src/private-state.ts';
 import { VoiceInbox, readInbox } from '../src/inbox.mjs';
 import { OrchestratorTransport } from '../src/orchestrator-transport.ts';
 
 const fakeToken = 'obviously-fake-spike-token-not-a-credential';
-const hookPath = new URL('../hooks/stop-voice-reply.mjs', import.meta.url).pathname;
-const spikePath = new URL('../scripts/spike-orch-roundtrip.mjs', import.meta.url).pathname;
+const hookPath = new URL('../hooks/stop-voice-reply.ts', import.meta.url).pathname;
+const spikePath = new URL('../scripts/spike-orch-roundtrip.ts', import.meta.url).pathname;
 const hookTimeoutMs = 10_000;
 
-function state(t) {
+function state(t: TestContext) {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'voice-spike-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   writeFileSync(path.join(dir, 'hook-token'), fakeToken, { mode: 0o600 });
   return dir;
 }
 
-function stubHcEnv(root) {
+function stubHcEnv(root: string) {
   const bin = path.join(root, 'stub-bin'); const marker = path.join(root, 'hc-called');
   mkdirSync(bin);
   writeFileSync(path.join(bin, 'hc'), '#!/bin/sh\nprintf "%s\\n" "$1" >> "$VOICE_TEST_HC_MARKER"\nexit 97\n', { mode: 0o700 });
   return { PATH: `${bin}:${process.env.PATH}`, VOICE_TEST_HC_MARKER: marker };
 }
 
-async function postHook(dir, port) {
+async function postHook(dir: string, port: number) {
   const bin = path.join(dir, 'hook-bin'); mkdirSync(bin, { recursive: true });
   writeFileSync(path.join(bin, 'hc'), `#!/bin/sh
 printf '%s\\n' '{"address":"fake-orch","state":"live","status":{"app":"claude-code"}}'
@@ -39,7 +40,7 @@ printf '1 claude\\n'
 `, { mode: 0o700 });
   const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, HC_TERMINAL_ID: 'fake-orch', VOICE_STATE_DIR: dir, PORT: String(port) };
   const common = { session_id: 'fake-spike-session', transcript_path: '/fake/orch/session.jsonl', cwd: '/fake/orch', permission_mode: 'default' };
-  async function invoke(script, input) {
+  async function invoke(script: string, input: Record<string, unknown>) {
     const child = spawn(process.execPath, [script], { env, stdio: ['pipe', 'pipe', 'pipe'] });
     let output = '', error = '';
     child.stdout.on('data', data => { output += data; }); child.stderr.on('data', data => { error += data; });
@@ -47,7 +48,7 @@ printf '1 claude\\n'
     const [code] = await once(child, 'close'); assert.equal(code, 0); assert.equal(error, '');
     return output;
   }
-  const reminder = await invoke(new URL('../hooks/inject-voice-inbox.mjs', import.meta.url).pathname,
+  const reminder = await invoke(new URL('../hooks/inject-voice-inbox.ts', import.meta.url).pathname,
     { hook_event_name: 'UserPromptSubmit', prompt: '[voice:spike-1] diagnostic' });
   assert.match(JSON.parse(reminder).hookSpecificOutput.additionalContext, /AUTHORITATIVE TRANSCRIPT:/);
   const output = await invoke(hookPath, { hook_event_name: 'Stop', stop_hook_active: false, last_assistant_message: '[voice-reply:spike-1] pong' });
@@ -55,7 +56,7 @@ printf '1 claude\\n'
 }
 
 test('spike completes through a real child Stop hook with only mocked outbound delivery', async t => {
-  const dir = state(t); let port, closed = false;
+  const dir = state(t); let port!: number, closed = false;
   const result = await runSpike({ stateDir: dir, port: 0, timeoutMs: hookTimeoutMs, transportMode: 'hc', onListening: address => { port = address.port; },
     transport: { send: async request => {
       request.onProgress({ phase: 'sending' });
@@ -77,12 +78,12 @@ test('spike completes through a real child Stop hook with only mocked outbound d
 });
 
 test('spike rejects bad bearer/proxy requests and ignores mismatched IDs before matching pong', async t => {
-  const dir = state(t); let port;
+  const dir = state(t); let port!: number;
   const result = await runSpike({ stateDir: dir, port: 0, timeoutMs: hookTimeoutMs, transportMode: 'hc', onListening: address => { port = address.port; },
     transport: { send: async request => {
       request.onProgress({ phase: 'sending' });
       const url = `http://127.0.0.1:${port}/internal/hook/stop`;
-      const send = (headers, body) => fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body) });
+      const send = (headers: Record<string, string>, body: unknown) => fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body) });
       const pong = { id: 'spike-1', message: 'pong', hookEvent: 'Stop', extra: fakeToken };
       assert.equal((await send({ Authorization: 'Bearer obviously-fake-wrong-token' }, pong)).status, 403);
       assert.equal((await send({ Authorization: `Bearer ${fakeToken}`, 'X-Forwarded-For': '127.0.0.1' }, pong)).status, 403);
@@ -94,7 +95,7 @@ test('spike rejects bad bearer/proxy requests and ignores mismatched IDs before 
 });
 
 test('spike waits for busy completion and still requires the matching hook reply', async t => {
-  const dir = state(t); let port;
+  const dir = state(t); let port!: number;
   const result = await runSpike({ stateDir: dir, port: 0, timeoutMs: hookTimeoutMs, transportMode: 'hc', onListening: address => { port = address.port; },
     transport: { send: async request => ({ status: 'busy', completion: (async () => {
       request.onProgress({ phase: 'sending' });
@@ -117,7 +118,7 @@ test('spike refuses to overwrite an active pending request', async t => {
   inbox.create({ id: pending.id, sessionId: 'fake-live', transcript: 'fake active request' });
   await assert.rejects(runSpike({ stateDir: dir, port: 0, transportMode: 'hc',
     transport: { send: async () => { assert.fail('must not submit'); } },
-  }), error => error.code === 'pending_request_exists');
+  }), error => (error as SpikeError).code === 'pending_request_exists');
   assert.equal(readInbox(dir).get(pending.id).state, 'pending');
 });
 
@@ -176,7 +177,7 @@ test('non-directory and symlink state paths have safe categories without changin
   for (const candidate of [file, path.join(dir, 'directory-link')]) {
     assert.throws(() => ensureStateDirectory(candidate), error => {
       assert.ok(error instanceof PrivateStateError);
-      assert.equal(error.code, 'state_directory_not_directory');
+      assert.equal((error as SpikeError).code, 'state_directory_not_directory');
       assert.ok(!formatSpikeFailure(error).includes(candidate));
       return true;
     });
@@ -195,7 +196,7 @@ test('failure formatting never copies arbitrary error messages, paths or categor
 });
 
 for (const settledState of ['idle', 'done']) test(`real transport waits through working, delivers when ${settledState}, then accepts the local hook`, async t => {
-  const dir = state(t); let port, gets = 0, sends = 0, hookPosted, sendArgs;
+  const dir = state(t); let port!: number, gets = 0, sends = 0, hookPosted: Promise<void> | undefined, sendArgs: string[] | undefined;
   const transport = new OrchestratorTransport({ terminal: 'mock-only-target', retryMs: 5, requestTimeoutMs: hookTimeoutMs,
     execFileImpl(file, args, options, callback) {
       if (args[0] === 'get') {
@@ -209,7 +210,7 @@ for (const settledState of ['idle', 'done']) test(`real transport waits through 
     onListening: address => { port = address.port; } });
   await hookPosted;
   assert.equal(result.payload.message, 'pong'); assert.equal(gets, 4); assert.equal(sends, 1);
-  assert.equal(sendArgs.includes('--if'), settledState !== 'done');
+  assert.equal(sendArgs!.includes('--if'), settledState !== 'done');
 });
 
 test('busy until deadline reports transport_busy_timeout rather than hook_timeout', async t => {
@@ -221,7 +222,7 @@ test('busy until deadline reports transport_busy_timeout rather than hook_timeou
     } });
   transport.sleep = async ms => { clock += ms; };
   await assert.rejects(runSpike({ stateDir: dir, port: 0, timeoutMs: 5000, transportMode: 'hc', transport }), error => {
-    assert.equal(error.code, 'transport_busy_timeout');
+    assert.equal((error as SpikeError).code, 'transport_busy_timeout');
     const output = formatSpikeFailure(error);
     assert.match(output, /hc get exit_code=0 last_state=working stderr=""/);
     assert.ok(!output.includes('hook_timeout')); return true;

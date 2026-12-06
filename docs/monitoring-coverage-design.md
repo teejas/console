@@ -31,7 +31,7 @@ The runner derives the list from code, not from the manifest:
 | `voice.delivery` | `voice/src/bridge.ts` | String literals in `record(...)` first arguments: dispatch, sent, busy, blocked, delivery_failed, hook_accepted/rejected, timeout, withdrawn, follow-up and transcript events |
 | `voice.session` | `voice/src/server.mjs` | `record(...)` literals, including both ternary branches, and `event:` properties |
 | `voice.alerts` | `voice/src/blocked-alerts.ts` | `event:` properties |
-| `voice.hook` | `voice/hooks/stop-voice-reply.mjs`, `voice/hooks/inject-voice-inbox.mjs` | Exported hook entry points |
+| `voice.hook` | `voice/hooks/stop-voice-reply.ts`, `voice/hooks/inject-voice-inbox.ts` | Exported hook entry points |
 | `voice.inbox.state` | `voice/src/inbox.mjs` | Create-state literal and transition destinations |
 | `voice.inbox.delivery` | `voice/src/inbox-delivery.ts` | Structured `event:` properties |
 | `voice.canvas` | `voice/src/canvas.mjs` | CanvasStore emitted render/set-data/close transitions |

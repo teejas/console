@@ -43,7 +43,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node /path/to/console/voice/hooks/register-secretary-socket.mjs",
+            "command": "node /path/to/console/voice/hooks/register-secretary-socket.ts",
             "timeout": 10
           }
         ]
@@ -55,7 +55,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node /path/to/console/voice/hooks/gate-secretary-send-message.mjs || exit 2",
+            "command": "node /path/to/console/voice/hooks/gate-secretary-send-message.ts || exit 2",
             "onFailure": "block",
             "timeout": 10
           }
@@ -67,7 +67,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node /path/to/console/voice/hooks/inject-voice-inbox.mjs",
+            "command": "node /path/to/console/voice/hooks/inject-voice-inbox.ts",
             "timeout": 10
           }
         ]
@@ -79,7 +79,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node /path/to/console/voice/hooks/gate-secretary-send-message.mjs --record-sent",
+            "command": "node /path/to/console/voice/hooks/gate-secretary-send-message.ts --record-sent",
             "timeout": 10
           }
         ]
@@ -100,7 +100,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node /path/to/console/voice/hooks/gate-secretary-send-message.mjs --clear-reserved",
+            "command": "node /path/to/console/voice/hooks/gate-secretary-send-message.ts --clear-reserved",
             "timeout": 10
           }
         ]
@@ -120,7 +120,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node /path/to/console/voice/hooks/stop-voice-reply.mjs",
+            "command": "node /path/to/console/voice/hooks/stop-voice-reply.ts",
             "timeout": 10
           }
         ]
@@ -131,7 +131,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node /path/to/console/voice/hooks/stop-voice-reply.mjs",
+            "command": "node /path/to/console/voice/hooks/stop-voice-reply.ts",
             "timeout": 10
           }
         ]

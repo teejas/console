@@ -1,3 +1,9 @@
+import type { BridgeAppendEvent } from '../src/bridge.ts';
+import type { TestContext } from 'node:test';
+import type { InboxDeliveryOptions } from '../src/inbox-delivery.ts';
+import type { TimerHandle } from '../src/blocked-alerts.ts';
+import type { TransportRequest, TransportResult } from '../src/orchestrator-transport.ts';
+import type { MockTimer, RecordedEvent, StoredRequest } from './entrypoint-types.d.ts';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
@@ -8,11 +14,11 @@ import { VoiceInbox, readInbox, RETENTION_MS } from '../src/inbox.mjs';
 import { VoiceBridge } from '../src/bridge.ts';
 import { OrchestratorTransport } from '../src/orchestrator-transport.ts';
 import { InboxDelivery } from '../src/inbox-delivery.ts';
-import { checkInbox } from '../bin/inbox-check.mjs';
+import { checkInbox } from '../bin/inbox-check.ts';
 import { DEFAULT_SETTINGS, validateSettings } from '../src/settings-schema.ts';
 
 const identity = { sessionId: 'fake-orch-session', terminalId: 'fake-terminal', interactivePid: 42 };
-function fixture(t, config = {}) {
+function fixture(t: TestContext, config = {}) {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'voice-inbox-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   let time = 1000;
@@ -110,7 +116,7 @@ test('CLI reads status and transcript without a token, process tools, or a serve
   const f = fixture(t); f.inbox.now = Date.now; f.create(); f.inbox.deliver('v-1', 'hc-send');
   unlinkSync(path.join(f.dir, 'hook-token'));
   const before = readFileSync(f.inbox.file, 'utf8');
-  const result = spawnSync(process.execPath, [new URL('../bin/inbox-check.mjs', import.meta.url).pathname, 'v-1'], {
+  const result = spawnSync(process.execPath, [new URL('../bin/inbox-check.ts', import.meta.url).pathname, 'v-1'], {
     env: { ...process.env, ...f.env, PATH: '/missing-tools', PORT: 'invalid',
       CLAUDECODE: '1', HC_TERMINAL_ID: identity.terminalId, CLAUDE_CODE_SESSION_ID: identity.sessionId },
     encoding: 'utf8',
@@ -124,7 +130,7 @@ test('CLI reads status and transcript without a token, process tools, or a serve
 test('recent defaults to five, caps at twenty and 8 KiB, and filters retained history', async t => {
   const f = fixture(t);
   for (let i = 0; i < 30; i++) f.create(`v-${i}`);
-  const read = args => checkInbox(args, { env: f.env, now: () => f.time });
+  const read = (args: string[]) => checkInbox(args, { env: f.env, now: () => f.time });
   assert.equal(JSON.parse((await read(['--recent'])).output).length, 5);
   assert.equal(JSON.parse((await read(['--recent', '999'])).output).length, 20);
   f.inbox.entries.get('v-29').transcript = 'x'.repeat(9000); f.inbox.compact();
@@ -133,15 +139,15 @@ test('recent defaults to five, caps at twenty and 8 KiB, and filters retained hi
 });
 
 test('delivery queue serializes hc and hook claims and leaves busy/blocked requests pending', async t => {
-  const f = fixture(t); f.create(); let finish; const logs = [];
+  const f = fixture(t); f.create(); let finish: ((result: TransportResult) => void) | undefined; const logs: RecordedEvent[] = [];
   const queue = new InboxDelivery({ inbox: f.inbox, now: () => f.time, log: entry => logs.push(entry),
-    transport: { send: request => { assert.equal(request.retry, false); return new Promise(resolve => { finish = resolve; }); } } });
+    transport: { send: request => { assert.equal(request.retry, false); return new Promise<TransportResult>(resolve => { finish = resolve; }); } } });
   const poll = queue.poll(); assert.equal(queue.claim(identity), null);
-  finish({ status: 'busy' }); await poll;
+  finish!({ status: 'busy' }); await poll;
   assert.equal(f.inbox.entries.get('v-1').state, 'pending'); assert.ok(existsSync(f.inbox.flag));
   assert.deepEqual(logs, [{ event: 'inbox.requeued', requestId: 'v-1', status: 'busy', reason: 'busy', hc: undefined }]);
   assert.ok(!JSON.stringify(logs).includes('fake request'));
-  assert.equal(queue.claim(identity).id, 'v-1'); assert.equal(queue.claim(identity), null);
+  assert.equal(queue.claim(identity)!.id, 'v-1'); assert.equal(queue.claim(identity), null);
   queue.close();
 });
 
@@ -165,7 +171,7 @@ test('parent and subagent Bash share the same environment and can only read inbo
     CLAUDECODE: '1', AI_AGENT: 'claude-code_fake_agent' };
   const subagentEnv = { ...parentEnv, CLAUDE_AGENT_ID: 'subagent-1', CLAUDE_CODE_SUBAGENT: '1' };
   const before = readFileSync(f.inbox.file, 'utf8');
-  for (const [caller, env] of [['parent', parentEnv], ['subagent', subagentEnv]]) {
+  for (const [caller, env] of [['parent', parentEnv], ['subagent', subagentEnv]] as [string, NodeJS.ProcessEnv][]) {
     assert.deepEqual(await checkInbox(['v-1'], { env, now: () => f.time }),
       { code: 0, output: 'STATUS pending 1 User: fake request' }, caller);
     assert.deepEqual(await checkInbox(['v-1', '--ack'], { env, now: () => f.time }),
@@ -187,8 +193,8 @@ test('a forged next ID or even a known pending ID cannot ack or stall the real q
   assert.equal(f.inbox.ack(realId, identity).valid, false);
   assert.equal(f.inbox.entries.get(realId).state, 'pending');
   assert.equal(f.inbox.oldestPending().id, realId); assert.ok(existsSync(f.inbox.flag));
-  const queue = new InboxDelivery({ inbox: f.inbox, transport: {} });
-  assert.equal(queue.claim(identity).id, realId);
+  const queue = new InboxDelivery({ inbox: f.inbox, transport: {} as InboxDeliveryOptions['transport'] });
+  assert.equal(queue.claim(identity)!.id, realId);
   assert.equal(f.inbox.ack(realId, identity).valid, true); queue.close();
 });
 
@@ -208,8 +214,8 @@ test('hc request is marked delivered before typing, so an immediate real check c
 
 for (const outcome of ['sent', 'unconfirmed']) {
   test(`a hook ack before hc returns ${outcome} speaks nothing and delivers once`, async t => {
-    const f = fixture(t), events = [], logs = [], delivered = [];
-    let sends = 0, finishSend, completion;
+    const f = fixture(t), events: BridgeAppendEvent[] = [], logs: RecordedEvent[] = [], delivered: [string, string | undefined][] = [];
+    let sends = 0, finishSend: (() => void) | null | undefined, completion!: ReturnType<InboxDelivery['send']>;
     const transport = new OrchestratorTransport({ execFileImpl(bin, args, options, callback) {
       if (args[0] === 'get') callback(null, JSON.stringify({ state: 'live', status: { app: 'claude-code', state: 'idle' } }), '');
       else {
@@ -220,20 +226,20 @@ for (const outcome of ['sent', 'unconfirmed']) {
     } });
     const queue = new InboxDelivery({ inbox: f.inbox, transport,
       onDelivered: (entry, state) => { delivered.push([entry.id, state]); bridge.markSent(bridge.inFlight, state); } });
-    const bridge = new VoiceBridge({ sessionId: 'fake-live', sendSideband: event => events.push(event),
-      createRequest: request => f.inbox.create(request), log: event => logs.push(event),
-      sendToOrchestrator: request => (completion = queue.send(request)) });
+    const bridge = new VoiceBridge({ sessionId: 'fake-live', sendSideband: (event: BridgeAppendEvent) => events.push(event),
+      createRequest: (request: StoredRequest) => f.inbox.create(request), log: (event: RecordedEvent) => logs.push(event),
+      sendToOrchestrator: (request: Parameters<InboxDelivery['send']>[0]) => (completion = queue.send(request)) });
     t.after(() => { finishSend?.(); queue.close(); bridge.onSidebandEvent({ type: 'session.closed' }); });
-    bridge.start({ requestId: 'v-fast-ack', delegationId: 'fake-delegation', promptText: 'User: fake request' });
+    bridge.start({ requestId: 'v-fast-ack', delegationId: 'fake-delegation', promptText: 'User: fake request' } as Parameters<VoiceBridge['start']>[0]);
     await new Promise(setImmediate);
     assert.equal(typeof finishSend, 'function');
     assert.equal(f.inbox.entries.get('v-fast-ack').state, 'delivered');
-    assert.equal(bridge.inFlight.sending, true); assert.deepEqual(events, []);
+    assert.equal(bridge.inFlight!.sending, true); assert.deepEqual(events, []);
     assert.equal(queue.ack('v-fast-ack', { ...identity, hookEvent: 'UserPromptSubmit' }).valid, true);
     assert.equal((await completion).status, 'sent');
-    assert.equal(bridge.inFlight.sent, true); assert.deepEqual(events, []);
+    assert.equal(bridge.inFlight!.sent, true); assert.deepEqual(events, []);
     assert.deepEqual(delivered, [['v-fast-ack', 'idle']]);
-    finishSend(); finishSend = null;
+    finishSend!(); finishSend = null;
     await new Promise(setImmediate);
     assert.equal(queue.ack('v-fast-ack', identity).valid, true);
     await queue.poll();
@@ -245,9 +251,9 @@ for (const outcome of ['sent', 'unconfirmed']) {
 }
 
 test('a pre-send timeout requeues without typing or withdrawing and can later deliver', async t => {
-  let time = 100_000, gets = 0, sends = 0, completion;
+  let time = 100_000, gets = 0, sends = 0, completion!: ReturnType<InboxDelivery['send']>;
   t.mock.method(Date, 'now', () => time);
-  const f = fixture(t), events = [], logs = [];
+  const f = fixture(t), events: BridgeAppendEvent[] = [], logs: RecordedEvent[] = [];
   const transport = new OrchestratorTransport({ execFileImpl(bin, args, options, callback) {
     if (args[0] === 'get' && ++gets === 1) {
       time += 5001;
@@ -255,42 +261,42 @@ test('a pre-send timeout requeues without typing or withdrawing and can later de
     } else if (args[0] === 'get') callback(null, JSON.stringify({ state: 'live', status: { app: 'claude-code', state: 'idle' } }), '');
     else { sends++; callback(null, '{"turn":1}', ''); }
   } });
-  const queue = new InboxDelivery({ inbox: f.inbox, transport, log: event => logs.push(event) });
+  const queue = new InboxDelivery({ inbox: f.inbox, transport, log: (event: RecordedEvent) => logs.push(event) });
   const bridge = new VoiceBridge({ sessionId: 'fake-live', now: () => time,
-    createRequest: request => f.inbox.create(request), sendSideband: event => events.push(event),
-    log: event => logs.push(event), sendToOrchestrator: request => (completion = queue.send(request)) });
+    createRequest: (request: StoredRequest) => f.inbox.create(request), sendSideband: (event: BridgeAppendEvent) => events.push(event),
+    log: (event: RecordedEvent) => logs.push(event), sendToOrchestrator: (request: Parameters<InboxDelivery['send']>[0]) => (completion = queue.send(request)) });
   t.after(() => { queue.close(); bridge.onSidebandEvent({ type: 'session.closed' }); });
-  bridge.start({ requestId: 'v-presend', delegationId: 'fake-delegation', promptText: 'User: fake request' });
+  bridge.start({ requestId: 'v-presend', delegationId: 'fake-delegation', promptText: 'User: fake request' } as Parameters<VoiceBridge['start']>[0]);
   const result = await completion;
   await Promise.resolve();
   assert.equal(result.status, 'busy'); assert.equal(result.reason, 'presend_timeout');
   assert.equal(sends, 0); assert.equal(f.inbox.entries.get('v-presend').state, 'pending');
   assert.ok(existsSync(f.inbox.flag)); assert.equal(f.inbox.oldestPending().id, 'v-presend');
-  assert.equal(bridge.inFlight.sent, false); assert.equal(bridge.inFlight.sending, false);
+  assert.equal(bridge.inFlight!.sent, false); assert.equal(bridge.inFlight!.sending, false);
   assert.equal(logs.filter(event => event.event === 'inbox.requeued' && event.reason === 'presend_timeout').length, 1);
-  assert.equal(logs.find(event => event.event === 'inbox.requeued').hc.command, 'get');
+  assert.equal((logs.find(event => event.event === 'inbox.requeued')!.hc)!.command, 'get');
   assert.ok(!logs.some(event => event.event === 'delivery_failed' || event.event === 'inbox.withdrawn'));
-  assert.ok(!events.some(event => /Got it|couldn't/.test(event.content)));
+  assert.ok(!events.some(event => /Got it|couldn't/.test(event.content!)));
   await queue.poll();
-  assert.equal((await result.completion).status, 'sent');
+  assert.equal((await result.completion)!.status, 'sent');
   await Promise.resolve();
-  assert.equal(bridge.inFlight.sent, true); assert.equal(sends, 1);
+  assert.equal(bridge.inFlight!.sent, true); assert.equal(sends, 1);
   assert.equal(f.inbox.entries.get('v-presend').state, 'delivered');
 });
 
 test('a refused hc status race restores pending and never leaves the FIFO queue stuck', async t => {
-  const f = fixture(t), logs = []; f.create();
+  const f = fixture(t), logs: RecordedEvent[] = []; f.create();
   const transport = new OrchestratorTransport({ execFileImpl: (bin, args, options, callback) => {
     if (args[0] === 'get') callback(null, JSON.stringify({ state: 'live', status: { app: 'claude-code', state: 'idle' } }), '');
     else callback(Object.assign(new Error('fake status race'), { code: 10 }), '', '{"error":{"kind":"status_mismatch"}}');
   } });
-  const queue = new InboxDelivery({ inbox: f.inbox, transport, log: event => logs.push(event) });
+  const queue = new InboxDelivery({ inbox: f.inbox, transport, log: (event: RecordedEvent) => logs.push(event) });
   await queue.poll(); assert.equal(f.inbox.entries.get('v-1').state, 'pending');
   assert.equal(logs[0].event, 'inbox.requeued'); assert.equal(logs[0].reason, 'status_mismatch');
-  assert.equal(logs[0].hc.exitCode, 10); assert.ok(Number.isInteger(logs[0].hc.elapsedMs));
-  assert.equal(logs[0].hc.stderrFirstLine, '{"error":{"kind":"status_mismatch"}}');
+  assert.equal(logs[0].hc!.exitCode, 10); assert.ok(Number.isInteger(logs[0].hc!.elapsedMs));
+  assert.equal(logs[0].hc!.stderrFirstLine, '{"error":{"kind":"status_mismatch"}}');
   assert.equal(f.inbox.ack('v-1', identity).valid, false); assert.ok(existsSync(f.inbox.flag));
-  assert.equal(queue.claim(identity).id, 'v-1'); queue.close();
+  assert.equal(queue.claim(identity)!.id, 'v-1'); queue.close();
 });
 
 test('failed pre-send inbox persistence prevents hc terminal input', async t => {
@@ -306,13 +312,13 @@ test('failed pre-send inbox persistence prevents hc terminal input', async t => 
 
 test('hook claim reports idle for Stop hooks and working for PostToolUse hooks', t => {
   const f = fixture(t); f.create('v-stop'); f.create('v-tool'); f.create('v-fail');
-  const delivered = [];
-  const queue = new InboxDelivery({ inbox: f.inbox, transport: {}, onDelivered: (entry, state) => delivered.push([entry.id, state]) });
-  assert.equal(queue.claim({ ...identity, hookEvent: 'Stop' }).id, 'v-stop');
+  const delivered: [string, string | undefined][] = [];
+  const queue = new InboxDelivery({ inbox: f.inbox, transport: {} as InboxDeliveryOptions['transport'], onDelivered: (entry, state) => delivered.push([entry.id, state]) });
+  assert.equal(queue.claim({ ...identity, hookEvent: 'Stop' })!.id, 'v-stop');
   f.inbox.answer('v-stop', { replyText: 'ok' });
-  assert.equal(queue.claim({ ...identity, hookEvent: 'PostToolUse' }).id, 'v-tool');
+  assert.equal(queue.claim({ ...identity, hookEvent: 'PostToolUse' })!.id, 'v-tool');
   f.inbox.answer('v-tool', { replyText: 'ok' });
-  assert.equal(queue.claim({ ...identity, hookEvent: 'PostToolUseFailure' }).id, 'v-fail');
+  assert.equal(queue.claim({ ...identity, hookEvent: 'PostToolUseFailure' })!.id, 'v-fail');
   assert.deepEqual(delivered, [['v-stop', 'idle'], ['v-tool', 'working'], ['v-fail', 'working']]);
   queue.close();
 });
@@ -321,7 +327,7 @@ for (const sendMs of [4000, 10_000]) {
   test(`a slow ${sendMs} ms hook-idle send gets its own budget and never speaks failure`, async t => {
     let time = 100_000, sends = 0;
     t.mock.method(Date, 'now', () => time);
-    const f = fixture(t), events = [], logs = [], budgets = [];
+    const f = fixture(t), events: BridgeAppendEvent[] = [], logs: RecordedEvent[] = [], budgets: [string, number][] = [];
     const transport = new OrchestratorTransport({ screenStabilityMs: 0, isHookIdle: () => true,
       execFileImpl(bin, args, options, callback) {
         budgets.push([args[0], options.timeout]);
@@ -332,28 +338,28 @@ for (const sendMs of [4000, 10_000]) {
         else { sends++; time += sendMs; callback(null, '{"turn":1}', ''); }
       } });
     const queue = new InboxDelivery({ inbox: f.inbox, transport });
-    let completion;
+    let completion!: ReturnType<InboxDelivery['send']>;
     const bridge = new VoiceBridge({ sessionId: 'fake-live', now: () => time,
-      createRequest: request => f.inbox.create(request), sendSideband: event => events.push(event),
-      log: event => logs.push(event), sendToOrchestrator: request => (completion = queue.send(request)) });
+      createRequest: (request: StoredRequest) => f.inbox.create(request), sendSideband: (event: BridgeAppendEvent) => events.push(event),
+      log: (event: RecordedEvent) => logs.push(event), sendToOrchestrator: (request: Parameters<InboxDelivery['send']>[0]) => (completion = queue.send(request)) });
     t.after(() => { queue.close(); bridge.onSidebandEvent({ type: 'session.closed' }); });
-    bridge.start({ requestId: 'v-slow', delegationId: 'fake-delegation', promptText: 'User: fake request' });
-    assert.equal((await completion).status, 'sent');
+    bridge.start({ requestId: 'v-slow', delegationId: 'fake-delegation', promptText: 'User: fake request' } as Parameters<VoiceBridge['start']>[0]);
+    assert.equal((await completion)!.status, 'sent');
     await Promise.resolve();
     assert.deepEqual(budgets.map(([command]) => command), ['get', 'read', 'read', 'send']);
     assert.ok(budgets.slice(0, 3).every(([, budget]) => budget > 0 && budget <= 5000));
-    assert.equal(budgets.at(-1)[1], 15_000);
+    assert.equal(budgets.at(-1)![1], 15_000);
     assert.equal(f.inbox.entries.get('v-slow').state, 'delivered');
-    assert.equal(bridge.inFlight.sent, true);
-    assert.ok(!events.some(event => /couldn't reach/.test(event.content)));
+    assert.equal(bridge.inFlight!.sent, true);
+    assert.ok(!events.some(event => /couldn't reach/.test(event.content!)));
     assert.ok(!logs.some(event => event.event === 'delivery_failed'));
     await queue.poll(); assert.equal(sends, 1);
   });
 }
 
-function unconfirmedFixture(t, { earlyAck = false } = {}) {
-  const f = fixture(t), events = [], logs = [], timers = new Map();
-  let sends = 0, completion, queue, bridgeTime = Date.now();
+function unconfirmedFixture(t: TestContext, { earlyAck = false } = {}) {
+  const f = fixture(t), events: BridgeAppendEvent[] = [], logs: RecordedEvent[] = [], timers = new Map<unknown, MockTimer>();
+  let sends = 0, completion!: ReturnType<InboxDelivery['send']>, queue: InboxDelivery, bridgeTime = Date.now();
   const transport = new OrchestratorTransport({ execFileImpl(bin, args, options, callback) {
     if (args[0] === 'get') callback(null, JSON.stringify({ state: 'live', status: { app: 'claude-code', state: 'idle' } }), '');
     else {
@@ -363,15 +369,15 @@ function unconfirmedFixture(t, { earlyAck = false } = {}) {
         'send timed out\nadditional diagnostic details');
     }
   } });
-  queue = new InboxDelivery({ inbox: f.inbox, transport, log: event => logs.push(event),
-    setTimer(fn, ms) { const timer = { fn, ms }; timers.set(timer, timer); return timer; },
+  queue = new InboxDelivery({ inbox: f.inbox, transport, log: (event: RecordedEvent) => logs.push(event),
+    setTimer(fn, ms) { const timer = { fn, ms }; timers.set(timer, timer); return timer as unknown as TimerHandle; },
     clearTimer(timer) { timers.delete(timer); } });
-  const bridge = new VoiceBridge({ sessionId: 'fake-live', now: () => bridgeTime, sendSideband: event => events.push(event),
-    createRequest: request => f.inbox.create(request), log: event => logs.push(event),
-    sendToOrchestrator: request => (completion = queue.send(request)) });
+  const bridge = new VoiceBridge({ sessionId: 'fake-live', now: () => bridgeTime, sendSideband: (event: BridgeAppendEvent) => events.push(event),
+    createRequest: (request: StoredRequest) => f.inbox.create(request), log: (event: RecordedEvent) => logs.push(event),
+    sendToOrchestrator: (request: Parameters<InboxDelivery['send']>[0]) => (completion = queue.send(request)) });
   t.after(() => { queue.close(); bridge.onSidebandEvent({ type: 'session.closed' }); });
-  bridge.start({ requestId: 'v-unconfirmed', delegationId: 'fake-delegation', promptText: 'User: fake request' });
-  return { ...f, queue, bridge, events, logs, timers, completion, advanceBridge: ms => { bridgeTime += ms; }, get sends() { return sends; } };
+  bridge.start({ requestId: 'v-unconfirmed', delegationId: 'fake-delegation', promptText: 'User: fake request' } as Parameters<VoiceBridge['start']>[0]);
+  return { ...f, queue, bridge, events, logs, timers, completion, advanceBridge: (ms: number) => { bridgeTime += ms; }, get sends() { return sends; } };
 }
 
 test('a timed-out send waits for an exact hook ack, delivers once, and never resends', async t => {
@@ -388,10 +394,10 @@ test('a timed-out send waits for an exact hook ack, delivers once, and never res
   assert.equal((await f.completion).status, 'sent');
   await Promise.resolve();
   assert.equal(f.inbox.entries.get('v-unconfirmed').state, 'acked');
-  assert.equal(f.bridge.inFlight.sent, true); assert.equal(f.timers.size, 0);
+  assert.equal(f.bridge.inFlight!.sent, true); assert.equal(f.timers.size, 0);
   assert.equal(f.queue.ack('v-unconfirmed', identity).valid, true);
   await f.queue.poll(); assert.equal(f.sends, 1);
-  assert.ok(!f.events.some(event => /Got it|couldn't/.test(event.content)));
+  assert.ok(!f.events.some(event => /Got it|couldn't/.test(event.content!)));
   assert.ok(!f.logs.some(event => event.event === 'delivery_failed' || event.event === 'inbox.withdrawn'));
 });
 
@@ -412,7 +418,7 @@ test('an ack recorded during confirmation is accepted silently when the wait fin
   [...f.timers.values()][0].fn();
   assert.equal((await f.completion).status, 'sent');
   await Promise.resolve();
-  assert.equal(f.bridge.inFlight.sent, true); assert.equal(f.sends, 1);
+  assert.equal(f.bridge.inFlight!.sent, true); assert.equal(f.sends, 1);
   assert.equal(f.events.length, 1); assert.equal(f.events[0].content, 'Still trying to confirm your request.');
 });
 
@@ -428,13 +434,13 @@ test('a timed-out send with no ack fails once after 15 seconds and logs the reas
   assert.equal(entry.state, 'withdrawn'); assert.equal(entry.reason, 'send_timeout');
   const withdrawn = f.logs.filter(event => event.event === 'inbox.withdrawn');
   assert.equal(withdrawn.length, 1); assert.equal(withdrawn[0].reason, 'send_timeout');
-  assert.equal(withdrawn[0].hc.exitCode, null); assert.equal(withdrawn[0].hc.errorCode, 'ETIMEDOUT');
-  assert.ok(Number.isInteger(withdrawn[0].hc.elapsedMs));
-  assert.equal(withdrawn[0].hc.stderrFirstLine, 'send timed out');
+  assert.equal(withdrawn[0].hc!.exitCode, null); assert.equal(withdrawn[0].hc!.errorCode, 'ETIMEDOUT');
+  assert.ok(Number.isInteger(withdrawn[0].hc!.elapsedMs));
+  assert.equal(withdrawn[0].hc!.stderrFirstLine, 'send timed out');
   const failures = f.logs.filter(event => event.event === 'delivery_failed');
   assert.equal(failures.length, 1); assert.equal(failures[0].reason, 'send_timeout');
   assert.equal(f.events.filter(event => event.content === "I couldn't confirm delivery. Check the terminal.").length, 1);
-  assert.ok(!f.events.some(event => /couldn't reach/.test(event.content)));
+  assert.ok(!f.events.some(event => /couldn't reach/.test(event.content!)));
   assert.equal(f.queue.ack(entry.id, identity).valid, false);
   await f.queue.poll(); assert.equal(f.sends, 1); assert.equal(f.timers.size, 0);
 });
@@ -464,19 +470,19 @@ test('pending TTL snapshots survive reload and inbox compaction/restart', t => {
 test('an unconfirmed delivery uses its captured ack budget after settings change', async t => {
   const f = fixture(t);
   const captured = validateSettings({ ackWaitMs: 5000 });
-  let current = captured, timer;
+  let current = captured, timer: MockTimer | undefined;
   f.create('v-ack-settings', { settings: captured });
   const queue = new InboxDelivery({ inbox: f.inbox, getSettings: () => current,
     setTimer: (fn, ms) => { timer = { fn, ms }; return 1; }, clearTimer: () => {},
     transport: { send: async request => {
       current = DEFAULT_SETTINGS;
-      assert.equal(request.settings.ackWaitMs, 5000);
-      request.onProgress({ phase: 'sending' });
+      assert.equal((request.settings as { ackWaitMs: number }).ackWaitMs, 5000);
+      request.onProgress!({ phase: 'sending' });
       return { status: 'unconfirmed', reason: 'send_timeout' };
     } },
   });
   const completion = queue.poll(); await Promise.resolve();
-  assert.equal(timer.ms, 5000); timer.fn(); await completion;
+  assert.equal(timer!.ms, 5000); timer!.fn(); await completion;
   assert.equal(f.inbox.entries.get('v-ack-settings').state, 'withdrawn'); queue.close();
 });
 
@@ -498,7 +504,7 @@ test('inbox-check reads pending TTL from settings and falls back to defaults wit
   f.time += 60000;
   assert.match((await checkInbox(['v-captured'], { env, now: () => f.time })).output, /^STATUS pending/);
   const recent = JSON.parse((await checkInbox(['--recent'], { env, now: () => f.time })).output);
-  assert.equal(recent.find(entry => entry.id === 'v-captured').state, 'pending');
+  assert.equal(recent.find((entry: { id: string; state: string }) => entry.id === 'v-captured').state, 'pending');
 });
 
 test('request trace context survives delivery requeue, disk recovery, compaction and acknowledgement', t => {
@@ -576,19 +582,19 @@ test('reply outbox states survive compaction and restart while staying compatibl
 
 
 test('delivery sends a short typed preview and preserves the complete authoritative transcript', async t => {
-  const f = fixture(t), requests = [];
+  const f = fixture(t), requests: TransportRequest[] = [];
   const transcript = 'User: original request ' + 'context '.repeat(180) + 'FULL TRANSCRIPT END';
   const queue = new InboxDelivery({ inbox: f.inbox, now: () => f.time,
     transport: { send: async request => { requests.push(request); return { status: 'sent' }; } } });
   t.after(() => queue.close());
-  for (const [id, fields] of [['v-long', {}], ['v-followup', { followUpTo: 'v-parent' }], ['v-supersedes', { supersedesId: 'v-old' }]]) {
+  for (const [id, fields] of [['v-long', {}], ['v-followup', { followUpTo: 'v-parent' }], ['v-supersedes', { supersedesId: 'v-old' }]] as [string, { followUpTo?: string; supersedesId?: string }][]) {
     f.create(id, { transcript, ...fields }); await queue.poll();
     const request = requests.at(-1), prefix = `[voice:${id}] `;
-    assert.ok(request.text.startsWith(prefix)); assert.ok(request.text.length <= prefix.length + 300);
-    assert.ok(request.text.length < 413); assert.ok(request.text.includes('User: original request'));
-    assert.ok(!request.text.includes('FULL TRANSCRIPT END'));
-    if (fields.followUpTo) assert.ok(request.text.includes('Follow-up to v-parent'));
-    if (fields.supersedesId) assert.ok(request.text.includes('Supersedes v-old'));
+    assert.ok(request!.text.startsWith(prefix)); assert.ok(request!.text.length <= prefix.length + 300);
+    assert.ok(request!.text.length < 413); assert.ok(request!.text.includes('User: original request'));
+    assert.ok(!request!.text.includes('FULL TRANSCRIPT END'));
+    if (fields.followUpTo) assert.ok(request!.text.includes('Follow-up to v-parent'));
+    if (fields.supersedesId) assert.ok(request!.text.includes('Supersedes v-old'));
     assert.equal(readInbox(f.dir).get(id).transcript, transcript);
     f.inbox.answer(id, {});
   }
@@ -603,14 +609,14 @@ test('delivery withdraws on unexpected transport rejection while open, and prese
     transport: { send: async () => { throw new Error('transport exploded'); } },
   });
   t.after(() => openQueue.close());
-  const failedResult = await openQueue.send({ requestId: 'v-throw' });
+  const failedResult = await openQueue.send({ requestId: 'v-throw' } as Parameters<InboxDelivery['send']>[0]);
   assert.equal(failedResult.status, 'error');
   assert.equal(failedResult.reason, 'delivery_failed');
   assert.equal(readInbox(f.dir).get('v-throw').state, 'withdrawn');
   assert.equal(readInbox(f.dir).get('v-throw').reason, 'delivery_failed');
 
   f.create('v-close-race', { transcript: 'User: close race' });
-  let rejectSend;
+  let rejectSend: ((error: Error) => void) | undefined;
   const racingQueue = new InboxDelivery({
     inbox: f.inbox,
     now: () => f.time,
@@ -618,7 +624,7 @@ test('delivery withdraws on unexpected transport rejection while open, and prese
   });
   const pendingPoll = racingQueue.poll();
   racingQueue.close();
-  rejectSend(new Error('aborted during close'));
+  rejectSend!(new Error('aborted during close'));
   await pendingPoll;
   assert.equal(readInbox(f.dir).get('v-close-race').state, 'pending');
 });

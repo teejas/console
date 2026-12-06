@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { VoiceBridge } from '../src/bridge.ts';
 import { TranscriptBuffer } from '../src/transcript-buffer.ts';
 import { VoiceInbox, readInbox } from '../src/inbox.mjs';
-import { reminder } from '../hooks/hook-client.mjs';
+import { reminder } from '../hooks/hook-client.ts';
 import { answerTokens, normalizedWords } from '../src/answer-tokens.ts';
 import { canonicalCanvasCommand, canvasContextMetadata, isCanvasCommandPrefix, isPureCanvasCommand, parseCanvasCommand, type CanvasContextMetadata } from '../src/canvas-context.ts';
 import { CanvasStore } from '../src/canvas.mjs';

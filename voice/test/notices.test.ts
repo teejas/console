@@ -8,7 +8,7 @@ import {
   type Notice,
   type NoticeSessionLike,
 } from '../src/notices.ts';
-import { notify } from '../bin/notify.mjs';
+import { notify } from '../bin/notify.ts';
 import { createTelemetry } from '../src/telemetry.ts';
 import { startReceiver } from '../../observability/monitoring-coverage.ts';
 
@@ -55,7 +55,7 @@ test('notify uses only loopback, private hook token, bounded fetch and fixed exi
   }
   assert.equal((await notify(['--key', 'k', 'text'], { env: { PORT: '0' }, loadToken: () => assert.fail('invalid port read token') })).code, 1);
   assert.equal((await notify(['--key', 'k', 'text'], { loadToken: () => { throw new Error('secret'); } })).code, 1);
-  const cli = spawnSync(process.execPath, ['voice/bin/notify.mjs', '--unknown'], { encoding: 'utf8' }); assert.equal(cli.status, 1); assert.equal(cli.stderr, 'notice_failed\n');
+  const cli = spawnSync(process.execPath, ['voice/bin/notify.ts', '--unknown'], { encoding: 'utf8' }); assert.equal(cli.status, 1); assert.equal(cli.stderr, 'notice_failed\n');
 });
 test('notice telemetry exports only allowed metadata and never notice text', async () => {
   const receiver = await startReceiver(), telemetry = createTelemetry({ env: { OTEL_EXPORTER_OTLP_ENDPOINT: receiver.endpoint } });

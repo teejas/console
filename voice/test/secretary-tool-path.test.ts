@@ -1,12 +1,14 @@
+import type { TestContext } from 'node:test';
+import type { AddressInfo } from 'node:net';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { secretaryTool } from '../bin/secretary-tool.mjs';
-import { injectVoiceInbox } from '../hooks/inject-voice-inbox.mjs';
-import { gateSecretarySendMessage, recordSecretarySendMessage } from '../hooks/gate-secretary-send-message.mjs';
+import { secretaryTool } from '../bin/secretary-tool.ts';
+import { injectVoiceInbox } from '../hooks/inject-voice-inbox.ts';
+import { gateSecretarySendMessage, recordSecretarySendMessage } from '../hooks/gate-secretary-send-message.ts';
 import { loadConfig } from '../src/config.ts';
 import { VoiceInbox, readInbox } from '../src/inbox.mjs';
 import { createAppServer } from '../src/server.mjs';
@@ -15,7 +17,7 @@ import { wasEscalationSent } from '../src/secretary-escalations.mjs';
 
 const identity = { terminalId: 'fixture-secretary', sessionId: 'fixture-session', interactivePid: 42 };
 const settings = JSON.parse(readFileSync('voice/templates/secretary/.claude/settings.json', 'utf8'));
-async function fixture(t, { delivered = true } = {}) {
+async function fixture(t: TestContext, { delivered = true } = {}) {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'secretary-tool-path-'));
   const now = Date.now(), token = 'fixture-tool-path-token';
   const seed = new VoiceInbox({ stateDir: dir, now: () => now });
@@ -35,17 +37,17 @@ async function fixture(t, { delivered = true } = {}) {
     await server.shutdown(); await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
     rmSync(dir, { recursive: true, force: true });
   });
-  const calls = [], rows = [];
+  const calls: (readonly string[])[] = [], rows: { id: string }[] = [];
   const env = { VOICE_STATE_DIR: dir, VOICE_TODOIT_BIN: 'mock-todoit', VOICE_ESCALATION_TARGET: settings.env.VOICE_ESCALATION_TARGET };
-  const tool = args => secretaryTool(args, { env, execImpl: async (bin, argv, options) => {
+  const tool = (args: string[]) => secretaryTool(args, { env, execImpl: async (bin, argv, options) => {
     assert.equal(bin, 'mock-todoit'); assert.equal(options.shell, false); calls.push(argv);
     if (argv[1] === 'list') return { stdout: JSON.stringify(rows) };
     assert.equal(argv[1], 'add'); const row = { id: `task-${rows.length + 1}`, ...JSON.parse(argv[2]) };
     rows.push(row); return { stdout: JSON.stringify(row) };
   } });
-  const input = id => ({ session_id: identity.sessionId, tool_use_id: `send-${id}`, hook_event_name: 'PreToolUse', tool_name: 'SendMessage',
+  const input = (id: string) => ({ session_id: identity.sessionId, tool_use_id: `send-${id}`, hook_event_name: 'PreToolUse', tool_name: 'SendMessage',
     tool_input: { to: settings.env.VOICE_ESCALATION_TARGET, message: `[voice-escalation:${id}] Check the report. Reply to @secretary and update the row.` } });
-  return { dir, telemetry, env, tool, calls, rows, input, port: String(server.address().port) };
+  return { dir, telemetry, env, tool, calls, rows, input, port: String((server.address() as AddressInfo).port) };
 }
 
 test('verified voice request creates a referenced todoit row and passes the configured SendMessage gate', async t => {

@@ -194,7 +194,7 @@ async function main() {
     writeFileSync(file, html, 'utf8');
     const { stdout } = await execFileAsync(
       process.execPath,
-      [path.join(REPO, 'voice/bin/canvas.mjs'), 'render', id, file, '--title', title, ...extraArgs],
+      [path.join(REPO, 'voice/bin/canvas.ts'), 'render', id, file, '--title', title, ...extraArgs],
       { env: voiceEnv },
     );
     return JSON.parse(stdout);

@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { stopVoiceReply } from '../hooks/stop-voice-reply.mjs';
+import { stopVoiceReply } from '../hooks/stop-voice-reply.ts';
 
 const identity = { terminalId: 'fake-secretary', sessionId: 'fake-session', interactivePid: process.pid };
 function fixture(t) {

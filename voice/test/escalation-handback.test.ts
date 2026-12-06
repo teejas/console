@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { reserveEscalation, finishEscalation, recordEscalationHandback, escalationHandbackTiming } from '../src/secretary-escalations.mjs';
-import { recordHandback } from '../hooks/record-escalation-handback.mjs';
+import { recordHandback } from '../hooks/record-escalation-handback.ts';
 
 test('successful result hook splits orch work from the return hop, without storing text or granting authority', t => {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'voice-handback-'));
@@ -38,11 +38,11 @@ test('a server-observed direct handback can measure its queue delay without rewr
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   reserveEscalation(dir, 'v-direct', 'tool-1', 1000); finishEscalation(dir, 'v-direct', 'tool-1', true, 1000);
   recordEscalationHandback(dir, 'v-direct', 2000);
-  assert.deepEqual(escalationHandbackTiming(dir, 'v-direct', 3050, 14_400_000, 3000), {
+  assert.deepEqual((escalationHandbackTiming as unknown as (dir: string, id: string, now: number, ttl: number, handback: number) => Record<string, number>)(dir, 'v-direct', 3050, 14_400_000, 3000), {
     orch_handback_ms: 3000, orch_work_ms: 2000, secretary_return_ms: 50,
   });
   assert.deepEqual(escalationHandbackTiming(dir, 'v-direct', 3050), {
     orch_handback_ms: 2000, orch_work_ms: 1000, secretary_return_ms: 1050,
   });
-  assert.deepEqual(escalationHandbackTiming(dir, 'v-direct', 3050, 14_400_000, 4000), {});
+  assert.deepEqual((escalationHandbackTiming as unknown as (dir: string, id: string, now: number, ttl: number, handback: number) => Record<string, number>)(dir, 'v-direct', 3050, 14_400_000, 4000), {});
 });

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
-import { escalationReply } from '../bin/escalation-reply.mjs';
+import { escalationReply } from '../bin/escalation-reply.ts';
 import { escalationResultSchema } from '../src/escalation-result.ts';
 
 const result = { id: 'v-fixture', message: 'Synthetic work completed.' };
@@ -17,7 +17,7 @@ test('direct result schema requires only a strict ID and bounded nonempty outcom
 test('escalation-reply sends only to authenticated loopback and returns fixed acceptance/rejection/failure outcomes', async () => {
   for (const [status, body, code, output] of [[200, { accepted: true }, 0, 'accepted'],
     [200, { accepted: true, duplicate: true }, 0, 'accepted'], [200, { accepted: false }, 1, 'escalation_reply_failed'],
-    [409, { private: 'PRIVATE_BODY' }, 3, 'not_accepted'], [401, {}, 1, 'escalation_reply_failed'], [403, {}, 1, 'escalation_reply_failed'], [500, {}, 1, 'escalation_reply_failed']]) {
+    [409, { private: 'PRIVATE_BODY' }, 3, 'not_accepted'], [401, {}, 1, 'escalation_reply_failed'], [403, {}, 1, 'escalation_reply_failed'], [500, {}, 1, 'escalation_reply_failed']] as [number, unknown, number, string][]) {
     const answer = await escalationReply([result.id, result.message], { env: { PORT: '12345', VOICE_STATE_DIR: '/fixture/state' },
       loadToken: file => { assert.equal(file, '/fixture/state/hook-token'); return 'fixture-token'; },
       fetchImpl: async (url, init) => {
@@ -41,7 +41,7 @@ test('invalid inputs, token/port failures, transport errors and malformed succes
     assert.deepEqual(await escalationReply([result.id, result.message], { env: { PORT: '12345', VOICE_STATE_DIR: '/fixture/state' }, loadToken: () => 'fixture-token', fetchImpl }),
       { code: 1, output: 'escalation_reply_failed' });
   }
-  const cli = spawnSync(process.execPath, ['voice/bin/escalation-reply.mjs', '--unknown'], { encoding: 'utf8' });
+  const cli = spawnSync(process.execPath, ['voice/bin/escalation-reply.ts', '--unknown'], { encoding: 'utf8' });
   assert.equal(cli.status, 1); assert.equal(cli.stdout, ''); assert.equal(cli.stderr, 'escalation_reply_failed\n');
 });
 

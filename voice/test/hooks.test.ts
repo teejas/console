@@ -1,3 +1,6 @@
+import type { TestContext } from 'node:test';
+import type { InboxDeliveryOptions } from '../src/inbox-delivery.ts';
+import type { HookRequestInit } from '../hooks/types.d.ts';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -9,37 +12,37 @@ import { loadHookToken } from '../src/config.ts';
 import { VoiceInbox } from '../src/inbox.mjs';
 import { InboxDelivery } from '../src/inbox-delivery.ts';
 import { spokenReply } from '../src/bridge.ts';
-import { stopVoiceReply } from '../hooks/stop-voice-reply.mjs';
-import { injectVoiceInbox } from '../hooks/inject-voice-inbox.mjs';
-import { hookIdentity, interactiveClaude, readHookInput, HOOK_DEADLINE_MS } from '../hooks/hook-client.mjs';
+import { stopVoiceReply } from '../hooks/stop-voice-reply.ts';
+import { injectVoiceInbox } from '../hooks/inject-voice-inbox.ts';
+import { hookIdentity, interactiveClaude, readHookInput, HOOK_DEADLINE_MS } from '../hooks/hook-client.ts';
 
 const fakeToken = 'obviously-fake-hook-token';
 const identity = { terminalId: 'fake-orch-terminal', sessionId: 'fake-interactive-session', interactivePid: 42 };
-function hookInput(hook_event_name, fields = {}) {
+function hookInput(hook_event_name: string, fields: Record<string, unknown> = {}) {
   return { session_id: identity.sessionId, transcript_path: '/fake/orch/session.jsonl',
     cwd: '/fake/orch', permission_mode: 'default', hook_event_name, ...fields };
 }
 const stopInput = hookInput('Stop', { stop_hook_active: false,
   last_assistant_message: '[voice-reply:v-1] Spoken answer.\n\nTyped details.' });
-const toolInput = event => hookInput(event, { tool_name: 'Bash', tool_input: { command: 'echo fake' },
+const toolInput = (event: string) => hookInput(event, { tool_name: 'Bash', tool_input: { command: 'echo fake' },
   ...(event === 'PostToolUse' ? { tool_response: 'fake' } : { error: 'fake tool failure', is_interrupt: false }) });
-function fixture(t) {
+function fixture(t: TestContext) {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'voice-hooks-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   writeFileSync(path.join(dir, 'hook-token'), fakeToken, { mode: 0o600 });
   const inbox = new VoiceInbox({ stateDir: dir, now: () => 1000 });
-  const queue = new InboxDelivery({ inbox, transport: {} }); t.after(() => queue.close());
-  const posts = [];
+  const queue = new InboxDelivery({ inbox, transport: {} as NonNullable<InboxDeliveryOptions['transport']> }); t.after(() => queue.close());
+  const posts: { url: string; init?: HookRequestInit; body: Record<string, unknown> }[] = [];
   const options = { env: { VOICE_STATE_DIR: dir, HC_TERMINAL_ID: identity.terminalId,
       CLAUDE_CODE_SESSION_ID: identity.sessionId, CLAUDECODE: '1', AI_AGENT: 'claude-code_fake_agent' },
     now: () => 2000, interactiveImpl: async () => identity.interactivePid,
     execImpl: async () => ({ stdout: JSON.stringify({ address: identity.terminalId, state: 'live', status: { app: 'claude-code' } }) }),
-    fetchImpl: async (url, init) => {
+    fetchImpl: async (url: string, init: HookRequestInit) => {
       const body = JSON.parse(init.body); posts.push({ url, init, body });
-      let result;
+      let result: { valid?: boolean; accepted?: boolean; duplicate?: boolean; entry?: unknown; ok?: boolean; state?: string };
       if (url.endsWith('/claim')) result = { entry: queue.claim(body) };
       else if (url.endsWith('/ack')) result = inbox.ack(body.id, body);
-      else if (url.endsWith('/state')) result = { ok: true, state: ['Stop', 'StopFailure'].includes(body.hookEvent) ? 'idle' : 'working' };
+      else if (url.endsWith('/state')) result = { ok: true, state: ['Stop', 'StopFailure'].includes(body.hookEvent as string) ? 'idle' : 'working' };
       else result = inbox.answer(body.id, { replyText: body.message });
       return new Response(JSON.stringify(result), { status: result.valid === false || result.accepted === false && !result.duplicate ? 409 : 200 });
     } };
@@ -52,10 +55,10 @@ test('Stop posts the full tagged final message and only speaks paragraph 1', asy
   assert.equal(await stopVoiceReply({ ...f.options, input: stopInput }), true);
   const { body, init } = f.posts[0];
   assert.equal(body.id, 'v-1'); assert.equal(body.message, 'Spoken answer.\n\nTyped details.');
-  assert.equal(body.spokenText, 'Spoken answer.'); assert.equal(init.headers.Authorization, `Bearer ${fakeToken}`);
+  assert.equal(body.spokenText, 'Spoken answer.'); assert.equal(init!.headers.Authorization, `Bearer ${fakeToken}`);
   assert.equal(body.orch_session_id, stopInput.session_id);
   assert.equal(Object.hasOwn(body, 'traceparent'), false);
-  assert.ok(init.signal instanceof AbortSignal); assert.equal(init.redirect, 'error');
+  assert.ok(init!.signal instanceof AbortSignal); assert.equal(init!.redirect, 'error');
   assert.equal(spokenReply('Short answer.\n---\nTyped code'), 'Short answer.');
   assert.equal(spokenReply('Short answer.\r\n\r\nTyped code'), 'Short answer.');
   assert.ok(spokenReply('界'.repeat(4000)).length < 200);
@@ -67,7 +70,7 @@ test('private configuration routes acknowledgement and reply hooks to the config
   writeFileSync(file, `VOICE_STATE_DIR=${f.dir}\nPORT=4876\nVOICE_HC_BIN=/fake/hc\nVOICE_ORCH_TERMINAL=custom-orch\n`, { mode: 0o600 });
   const options = { ...f.options,
     env: { VOICE_CONFIG_FILE: file, HC_TERMINAL_ID: identity.terminalId },
-    execImpl: async (bin, args) => {
+    execImpl: async (bin: string, args: readonly string[]) => {
       assert.equal(bin, '/fake/hc');
       assert.deepEqual(args, ['get', 'custom-orch', '--json']);
       return f.options.execImpl();
@@ -128,7 +131,7 @@ test('Stop claims and acknowledges the next request before injecting it and hono
   assert.equal(f.posts.length, 1); assert.ok(f.posts[0].url.endsWith('/state'));
   assert.equal(f.inbox.entries.get('v-2').state, 'pending');
   f.posts.length = 0;
-  const emptyClaimFetch = async (url, init) => {
+  const emptyClaimFetch = async (url: string, init: HookRequestInit) => {
     f.posts.push({ url, body: JSON.parse(init.body) });
     return new Response(JSON.stringify({ ok: true, entry: null }), { status: 200 });
   };
@@ -210,7 +213,7 @@ test('long transcripts fail closed without injecting a misleading partial uttera
 test('hook guard resolves orch by name and uses hook session_id while rejecting agent_id or missing identity', async () => {
   let calls = 0, address = identity.terminalId;
   const options = { input: toolInput('PostToolUse'), env: { HC_TERMINAL_ID: address, CLAUDE_CODE_SESSION_ID: 'inherited-wrong-session' },
-    execImpl: async (bin, args) => { calls++; assert.equal(bin, 'hc'); assert.deepEqual(args, ['get', 'orch', '--json']);
+    execImpl: async (bin: string, args: readonly string[]) => { calls++; assert.equal(bin, 'hc'); assert.deepEqual(args, ['get', 'orch', '--json']);
       return { stdout: JSON.stringify({ address, state: 'live', status: { app: 'claude-code' } }) }; }, interactiveImpl: async () => 42 };
   assert.deepEqual(await hookIdentity(options), identity);
   address = 'new-terminal'; assert.equal(await hookIdentity(options), null);
@@ -224,7 +227,7 @@ test('nearest Claude ancestor must be interactive: nested claude -p in orch Bash
   for (const command of ['claude -p fake', '/fake/bin/claude --print fake', 'claude --print=fake', 'claude -pfoo']) {
     const parents = new Map([[90, '80 /bin/sh -c node hook.mjs'], [80, `70 ${command}`], [70, '60 /bin/bash'], [60, '1 claude']]);
     assert.equal(await interactiveClaude({ parentPid: 90,
-      execImpl: async (bin, args) => ({ stdout: parents.get(Number(args.at(-1))) }) }), null);
+      execImpl: async (bin: string, args: readonly string[]) => ({ stdout: parents.get(Number(args.at(-1)))! }) }), null);
   }
   assert.equal(await interactiveClaude({ parentPid: 90, execImpl: async () => ({ stdout: '1 /fake/bin/claude --resume fake' }) }), 90);
   assert.equal(await interactiveClaude({ parentPid: 90, execImpl: async () => ({ stdout: '1 /bin/bash' }) }), null);
@@ -246,7 +249,7 @@ test('POSIX gate skips Node during normal working turns and runs Node when pendi
   const skipped = spawnSync('/bin/sh', [new URL('../hooks/inject-voice-inbox.sh', import.meta.url).pathname], { env, encoding: 'utf8' });
   assert.equal(skipped.status, 0); assert.equal(skipped.stdout, ''); assert.equal(skipped.stderr, ''); assert.equal(existsSync(marker), false);
   writeFileSync(path.join(f.dir, 'orch-idle.flag'), '', { mode: 0o600 });
-  const outsideOrch = { ...env }; delete outsideOrch.HC_TERMINAL_ID;
+  const outsideOrch: NodeJS.ProcessEnv = { ...env }; delete outsideOrch.HC_TERMINAL_ID;
   assert.equal(spawnSync('/bin/sh', [new URL('../hooks/inject-voice-inbox.sh', import.meta.url).pathname], { env: outsideOrch, encoding: 'utf8' }).status, 0);
   assert.equal(existsSync(marker), false);
   const ran = spawnSync('/bin/sh', [new URL('../hooks/inject-voice-inbox.sh', import.meta.url).pathname], { env, encoding: 'utf8' });
@@ -260,7 +263,7 @@ test('insecure tokens, symlinks, failed HTTP, and malformed hook input fail sile
   chmodSync(file, 0o600);
   assert.equal(await stopVoiceReply({ ...f.options, input: stopInput, fetchImpl: async () => { throw new Error(fakeToken); } }), false);
   assert.equal(f.posts.length, 0);
-  const child = spawnSync(process.execPath, [new URL('../hooks/stop-voice-reply.mjs', import.meta.url).pathname], {
+  const child = spawnSync(process.execPath, [new URL('../hooks/stop-voice-reply.ts', import.meta.url).pathname], {
     input: '{bad-json', encoding: 'utf8', env: { ...process.env, VOICE_STATE_DIR: f.dir } });
   assert.equal(child.status, 0); assert.equal(child.stdout, ''); assert.equal(child.stderr, '');
 });
@@ -284,9 +287,9 @@ test('Stop shares its overall deadline across identity, reply POST, and claim+ac
   const f = fixture(t); f.create('v-2'); const controller = new AbortController(); let calls = 0;
   const result = await stopVoiceReply({ ...f.options, input: stopInput, signal: controller.signal,
     identityImpl: async options => { assert.equal(options.signal, controller.signal); return identity; },
-    fetchImpl: async (url, options) => { assert.equal(options.signal.aborted, false);
+    fetchImpl: async (url, options) => { assert.equal(options!.signal!.aborted, false);
       if (++calls === 1) return new Response('{"accepted":true}');
-      controller.abort(); assert.equal(options.signal.aborted, true); return new Promise(() => {});
+      controller.abort(); assert.equal(options!.signal!.aborted, true); return new Promise(() => {});
     } });
   assert.equal(result, false); assert.equal(calls, 2);
 });

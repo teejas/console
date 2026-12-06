@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import type { ExecImpl } from '../hooks/types.d.ts';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -19,8 +20,8 @@ if(input.hook_event_name==='SessionStart')writeFileSync(process.env.CANARY_EVENT
 if(input.hook_event_name==='UserPromptSubmit' && input.prompt?.includes('CANARY_BLOCK:'))console.log(JSON.stringify({decision:'block',reason:'canary stale-frame refusal'}));
 if(input.hook_event_name==='PreToolUse' && input.tool_name==='SendMessage')console.log(JSON.stringify({hookSpecificOutput:{hookEventName:'PreToolUse',permissionDecision:'deny',permissionDecisionReason:'canary: no peer messages'}}));
 `;
-export async function runCanary({ execImpl = exec, sendImpl = sendToSession, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
-  now = Date.now, tempRoot = os.tmpdir(), timeoutMs = 90000 } = {}) {
+export async function runCanary({ execImpl = exec, sendImpl = sendToSession, sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms)),
+  now = Date.now, tempRoot = os.tmpdir(), timeoutMs = 90000 }: { execImpl?: ExecImpl; sendImpl?: typeof sendToSession; sleep?: (ms: number) => Promise<unknown>; now?: () => number; tempRoot?: string; timeoutMs?: number } = {}) {
   const dir = mkdtempSync(path.join(tempRoot, 'console-socket-canary-'));
   const name = `socket-canary-${randomUUID().slice(0, 8)}`;
   const eventsFile = path.join(dir, 'events.jsonl'), probe = path.join(dir, 'probe.mjs');
@@ -33,10 +34,10 @@ export async function runCanary({ execImpl = exec, sendImpl = sendToSession, sle
   writeFileSync(path.join(dir, 'work.mjs'), "await new Promise(r=>setTimeout(r,1500));console.log('canary tool finished');\n");
   writeFileSync(eventsFile, '', { mode: 0o600 });
   const events = () => readFileSync(eventsFile, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
-  const wait = async predicate => { const end = now() + timeoutMs;
+  const wait = async (predicate: () => boolean) => { const end = now() + timeoutMs;
     while (!predicate()) { if (now() >= end) throw new Error('canary_timeout'); await sleep(100); }
   };
-  const run = args => execImpl('hc', args, { encoding: 'utf8', shell: false, timeout: 15000, maxBuffer: 256 * 1024 });
+  const run = (args: string[]) => execImpl('hc', args, { encoding: 'utf8', shell: false, timeout: 15000, maxBuffer: 256 * 1024 });
   let started = false;
   try {
     await run(['run', '--bg', '--name', name, '--cwd', dir, '--', 'claude', '--model', 'claude-sonnet-5-5', '--effort', 'medium',
@@ -45,7 +46,7 @@ export async function runCanary({ execImpl = exec, sendImpl = sendToSession, sle
     await wait(() => events().some(event => event.hook_event_name === 'SessionStart'));
     const startup = events().find(event => event.hook_event_name === 'SessionStart');
     assert.ok(startup.session_id); const socketPath = readFileSync(`${eventsFile}.socket`, 'utf8');
-    const send = text => sendImpl(socketPath, text, { timeoutMs: 5000 });
+    const send = (text: string) => sendImpl(socketPath, text, { timeoutMs: 5000 });
     const prompts = () => events().filter(event => event.hook_event_name === 'UserPromptSubmit');
     const stops = () => events().filter(event => event.hook_event_name === 'Stop').length;
     let stopCount = stops();
@@ -77,9 +78,9 @@ export async function runCanary({ execImpl = exec, sendImpl = sendToSession, sle
     try { if (started) await run(['kill', name]); } finally { rmSync(dir, { recursive: true, force: true }); }
   }
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && [import.meta.url, new URL('./canary-socket.mjs', import.meta.url).href].includes(pathToFileURL(path.resolve(process.argv[1])).href)) {
   if (process.argv.length === 3 && process.argv[2] === '--run') {
     try { process.stdout.write(`${JSON.stringify(await runCanary())}\n`); }
     catch { process.stderr.write('Socket canary failed; inspect local compatibility before rollout.\n'); process.exitCode = 1; }
-  } else process.stdout.write('Operator-only live canary: node voice/scripts/canary-socket.mjs --run\nCreates and removes one disposable Sonnet 5.5 / medium session; never run in CI.\n');
+  } else process.stdout.write('Operator-only live canary: node voice/scripts/canary-socket.ts --run\nCreates and removes one disposable Sonnet 5.5 / medium session; never run in CI.\n');
 }

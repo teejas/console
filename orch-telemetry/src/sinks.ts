@@ -2,7 +2,7 @@ import type { Alert, VoiceNotice } from './types.ts';
 import type { ExecCommand } from './hc-client.ts';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { notify } from '../../voice/bin/notify.mjs';
+import { notify } from '../../voice/bin/notify.ts';
 
 const exec = promisify(execFile);
 export function todoitSink({ bin = process.env.ORCH_TODOIT_BIN || 'todoit', machine = process.env.ORCH_TODOIT_MACHINE,

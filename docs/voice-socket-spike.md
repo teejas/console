@@ -326,8 +326,8 @@ protocol descriptions were used. [D1, B1, B2, E1, R1]
   [focused tests](../voice/test/send-to-session.test.mjs), added by this spike.
 - **R1:** Existing [transport](../voice/src/orchestrator-transport.ts),
   [inbox delivery](../voice/src/inbox-delivery.ts),
-  [ack/injection hook](../voice/hooks/inject-voice-inbox.mjs), and
-  [Stop reply hook](../voice/hooks/stop-voice-reply.mjs), read on this branch.
+  [ack/injection hook](../voice/hooks/inject-voice-inbox.ts), and
+  [Stop reply hook](../voice/hooks/stop-voice-reply.ts), read on this branch.
 
 To reproduce static inspection without dumping credentials, read the installed
 binary as bytes, search the symbols above with `rg -a` or Python byte searches,

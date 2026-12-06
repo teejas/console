@@ -1,3 +1,11 @@
+import type { TestContext } from 'node:test';
+import type { AddressInfo } from 'node:net';
+import type { AuthRequestLike, TailnetAuthOptions } from '../src/auth.ts';
+import type { TailnetWhois, TailnetWhoisOptions } from '../src/tailnet-whois.ts';
+type WhoisExec = NonNullable<TailnetWhoisOptions['execFileImpl']>;
+type WhoisArgs = [string, readonly string[], import('node:child_process').ExecFileOptions, (error: unknown, stdout: string, stderr?: string) => void];
+interface PeerFixture { Node: { MachineAuthorized?: boolean; Addresses?: unknown; Tags?: unknown; Hostinfo?: unknown }; UserProfile: { LoginName?: string } }
+interface FixtureExtras { leafDays?: number; throwWhois?: boolean; result?: import('../src/tailnet-whois.ts').AuthResult; telemetry?: Record<string, unknown>; options?: Record<string, unknown>; useMain?: boolean }
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { X509Certificate } from 'node:crypto';
@@ -13,27 +21,27 @@ import { authorizeTailnetRequest } from '../src/auth.ts';
 import { loadConfig } from '../src/config.ts';
 import { createAppServer, loadTailnetTlsCredentials, main } from '../src/server.mjs';
 import { VoiceInbox } from '../src/inbox.mjs';
-import { initCa, issueLeaf, verifyChain, runCli, runRogueTest } from '../scripts/tailnet-tls.mjs';
+import { initCa, issueLeaf, verifyChain, runCli, runRogueTest } from '../scripts/tailnet-tls.ts';
 
 const host = 'voice.example.test', ip = '100.64.0.1', login = 'user@example.com';
 const token = 'fake-test-internal-token';
 const peerWhoisFixture = JSON.parse(readFileSync(new URL('./fixtures/tailnet-peer-whois.json', import.meta.url), 'utf8'));
-function tempDir(t) {
+function tempDir(t: TestContext) {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'voice-tls-test-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
-function peer(address = '100.64.0.2') {
+function peer(address = '100.64.0.2'): PeerFixture {
   return { Node: { MachineAuthorized: true, Addresses: [`${address}/32`] }, UserProfile: { LoginName: ' USER@EXAMPLE.COM ' } };
 }
-function whoisOptions(extra = {}) {
+function whoisOptions(extra: Partial<TailnetWhoisOptions> = {}) {
   return { tailscaleBin: '/fake/tailscale', allowedLogin: login, timeoutMs: 2000, positiveTtlMs: 30000, ...extra };
 }
-function fakeWhois(value, extra = {}) {
-  const calls = [];
-  const whois = createTailnetWhois(whoisOptions({ execFileImpl: (...args) => {
-    calls.push(args); args.at(-1)(null, JSON.stringify(value));
-  }, ...extra }));
+function fakeWhois(value: unknown, extra: Partial<TailnetWhoisOptions> = {}) {
+  const calls: WhoisArgs[] = [];
+  const whois = createTailnetWhois(whoisOptions({ execFileImpl: ((...args: WhoisArgs) => {
+    calls.push(args); (args.at(-1) as WhoisArgs[3])(null, JSON.stringify(value));
+  }) as unknown as WhoisExec, ...extra }));
   return { whois, calls };
 }
 
@@ -55,7 +63,7 @@ test('whois uses execFile with bounded output, timeout and CLI environment', asy
   assert.deepEqual(await whois.lookup('::ffff:100.64.0.2', 54321), { ok: true, via: 'tailnet_whois' });
   assert.equal(calls[0][0], '/fake/tailscale');
   assert.deepEqual(calls[0][1], ['whois', '--json', '--proto=tcp', '100.64.0.2:54321']);
-  assert.equal(calls[0][2].env.TAILSCALE_BE_CLI, '1');
+  assert.equal(calls[0][2].env!.TAILSCALE_BE_CLI, '1');
   assert.equal(calls[0][2].timeout, 2000); assert.equal(calls[0][2].maxBuffer, 256 * 1024);
   assert.equal(calls[0][2].encoding, 'utf8'); assert.equal(calls[0][2].shell, undefined);
   const v6 = fakeWhois(peer('fd7a:115c:a1e0::2'));
@@ -78,15 +86,15 @@ for (const [reason, mutate] of [
   ['whois_sharee_node', p => { p.Node.Hostinfo = { ShareeNode: true }; }],
   ['whois_address_mismatch', p => { p.Node.Addresses = [null, '100.64.0.99/32']; }],
   ['whois_address_mismatch', p => { delete p.Node.Addresses; }],
-]) test(`whois denies ${reason}: ${mutate}`, async () => {
+] as [string, (p: PeerFixture) => void][]) test(`whois denies ${reason}: ${mutate}`, async () => {
   const value = structuredClone(peerWhoisFixture); mutate(value);
   assert.deepEqual(await fakeWhois(value).whois.lookup('100.64.0.2', 54321), { ok: false, kind: 'denied', reason });
 });
 
 test('whois rejects non-overlay peers and invalid ports without spawning', async () => {
   const { whois, calls } = fakeWhois(peer());
-  for (const address of ['127.0.0.1', '192.168.1.5', undefined]) assert.equal((await whois.lookup(address, 54321)).reason, 'non_tailscale_peer');
-  for (const port of [undefined, 0, -1, 65536, 1.5, '443']) assert.equal((await whois.lookup('100.64.0.2', port)).reason, 'non_tailscale_peer');
+  for (const address of ['127.0.0.1', '192.168.1.5', undefined]) assert.equal((await whois.lookup(address as string, 54321)).reason, 'non_tailscale_peer');
+  for (const port of [undefined, 0, -1, 65536, 1.5, '443']) assert.equal((await whois.lookup('100.64.0.2', port as number)).reason, 'non_tailscale_peer');
   assert.equal(calls.length, 0);
   assert.equal((await createTailnetWhois(whoisOptions()).lookup('127.0.0.1', 443)).ok, false);
   assert.equal((await fakeWhois(peer(), { allowedLogin: '' }).whois.lookup('100.64.0.2', 443)).reason, 'whois_login_mismatch');
@@ -107,13 +115,13 @@ test('whois errors fail closed, discard stderr and are never cached', async () =
     [{ code: 1 }, '', 'whois_exec_error'], [{ killed: true }, '', 'whois_timeout'],
     [{ signal: 'SIGTERM' }, '', 'whois_timeout'], [{ code: 'ETIMEDOUT' }, '', 'whois_timeout'],
     [null, '{bad json', 'whois_parse_error'],
-  ]) {
+  ] as [unknown, string, string][]) {
     let calls = 0;
-    const whois = createTailnetWhois(whoisOptions({ execFileImpl: (...args) => { calls++; args.at(-1)(error, stdout, 'private peer data'); } }));
+    const whois = createTailnetWhois(whoisOptions({ execFileImpl: ((...args: WhoisArgs) => { calls++; (args.at(-1) as WhoisArgs[3])(error, stdout, 'private peer data'); }) as unknown as WhoisExec }));
     assert.deepEqual(await whois.lookup('100.64.0.2', 443), { ok: false, kind: 'whois_failed', reason });
     await whois.lookup('100.64.0.2', 443); assert.equal(calls, 2);
   }
-  const throwing = createTailnetWhois(whoisOptions({ execFileImpl: () => { throw new Error('private message'); } }));
+  const throwing = createTailnetWhois(whoisOptions({ execFileImpl: (() => { throw new Error('private message'); }) as unknown as WhoisExec }));
   assert.equal((await throwing.lookup('100.64.0.2', 443)).reason, 'whois_exec_error');
 });
 
@@ -132,8 +140,8 @@ test('positive and negative TTLs, eviction, singleflight and subprocess cap are 
   const evicted = fakeWhois(value);
   for (let n = 1; n <= 65; n++) await evicted.whois.lookup(`100.64.0.${n}`, 443);
   await evicted.whois.lookup('100.64.0.1', 443); assert.equal(evicted.calls.length, 66);
-  const callbacks = [];
-  const capped = createTailnetWhois(whoisOptions({ execFileImpl: (...args) => { callbacks.push(args.at(-1)); } }));
+  const callbacks: WhoisArgs[3][] = [];
+  const capped = createTailnetWhois(whoisOptions({ execFileImpl: ((...args: WhoisArgs) => { callbacks.push(args.at(-1) as WhoisArgs[3]); }) as unknown as WhoisExec }));
   const pending = [1, 2, 3, 4].map(n => capped.lookup(`100.64.0.${n}`, 443));
   const duplicate = capped.lookup('100.64.0.2', 5555);
   assert.equal(callbacks.length, 4);
@@ -145,12 +153,12 @@ test('positive and negative TTLs, eviction, singleflight and subprocess cap are 
   callbacks[4](null, JSON.stringify(peer())); await fresh;
 });
 
-function authRequest(headers = {}, method = 'GET') {
-  return { method, headers, socket: { remoteAddress: '100.64.0.2', remotePort: 54321 } };
+function authRequest(headers: Record<string, unknown> = {}, method = 'GET'): AuthRequestLike {
+  return { method, headers, socket: { remoteAddress: '100.64.0.2', remotePort: 54321 } } as AuthRequestLike;
 }
 test('tailnet authorization validates all Host, Origin and proxy-header paths before whois', async () => {
   let calls = 0;
-  const whois = { lookup: async () => { calls++; return { ok: true }; } };
+  const whois = { lookup: async () => { calls++; return { ok: true }; } } as unknown as TailnetWhois;
   const options = { tailscaleHost: host, bindHost: ip, port: 4792, whois };
   for (const name of ['tailscale-user-login', 'tailscale-user-name', 'x-forwarded-for', 'x-forwarded-host', 'forwarded', 'Forwarded']) {
     assert.equal((await authorizeTailnetRequest(authRequest({ host: `${host}:4792`, [name]: '' }), options)).reason, 'proxy_header_rejected');
@@ -164,10 +172,10 @@ test('tailnet authorization validates all Host, Origin and proxy-header paths be
   assert.equal((await authorizeTailnetRequest(authRequest({ host: `${ip}:4792` }), options)).ok, true);
   for (const authority of [host, `${host}:443`, ip, `${ip}:443`]) assert.equal((await authorizeTailnetRequest(authRequest({ host: authority, origin: `https://${host}` }, 'POST'), { ...options, port: 443 })).ok, true);
   assert.equal((await authorizeTailnetRequest(authRequest({ host: '[fd7a:115c:a1e0::1]:4792' }), { ...options, bindHost: 'fd7a:115c:a1e0::1' })).ok, true);
-  assert.equal((await authorizeTailnetRequest(authRequest({ host: `${host}:4792` }), { ...options, whois: { lookup: async () => ({ ok: false, kind: 'whois_failed', reason: 'whois_exec_error' }) } })).status, 403);
+  assert.equal((await authorizeTailnetRequest(authRequest({ host: `${host}:4792` }), { ...options, whois: { lookup: async () => ({ ok: false, kind: 'whois_failed', reason: 'whois_exec_error' }) } as unknown as TailnetWhois })).status, 403);
 });
 
-function certs(t, extra = {}) {
+function certs(t: TestContext, extra: Partial<Parameters<typeof initCa>[0]> = {}) {
   const dir = tempDir(t); initCa({ dir, host, ip, encryptCaKey: false, ...extra });
   return dir;
 }
@@ -223,33 +231,33 @@ test('root constraints reject rogue DNS, IPv4, IPv6 and mixed SAN certificates',
 });
 
 test('CLI dispatch is testable without prompting, and reports invalid commands', t => {
-  const calls = [];
-  const commands = Object.fromEntries(['init', 'renew', 'verify', 'rogue-test'].map(name => [name, options => { calls.push({ name, options }); }]));
+  const calls: { name: string; options: Parameters<typeof initCa>[0] }[] = [];
+  const commands = Object.fromEntries(['init', 'renew', 'verify', 'rogue-test'].map(name => [name, (options: Parameters<typeof initCa>[0]) => { calls.push({ name, options }); }]));
   for (const command of Object.keys(commands)) runCli([command], {}, commands);
   assert.equal(calls.length, 4);
   runCli(['init'], { VOICE_TAILNET_TLS_DIR: '/fake/tls', TAILSCALE_HOST: host, VOICE_TAILNET_TLS_BIND: ip, VOICE_OPENSSL_BIN: '/fake/openssl' }, commands);
-  assert.equal(calls.at(-1).options.opensslBin, '/fake/openssl');
-  runCli(['init'], { VOICE_STATE_DIR: '/fake/state' }, commands); assert.equal(calls.at(-1).options.dir, '/fake/state/tls');
+  assert.equal(calls.at(-1)!.options.opensslBin, '/fake/openssl');
+  runCli(['init'], { VOICE_STATE_DIR: '/fake/state' }, commands); assert.equal(calls.at(-1)!.options.dir, '/fake/state/tls');
   for (const argv of [[], ['bad'], ['init', 'extra']]) assert.throws(() => runCli(argv, {}), /Usage/);
   const dir = certs(t), env = { VOICE_TAILNET_TLS_DIR: dir, TAILSCALE_HOST: host, VOICE_TAILNET_TLS_BIND: ip };
   runCli(['renew'], env); assert.ok(runCli(['verify'], env));
-  const cli = spawnSync(process.execPath, ['voice/scripts/tailnet-tls.mjs', 'bad'], { encoding: 'utf8' });
+  const cli = spawnSync(process.execPath, ['voice/scripts/tailnet-tls.ts', 'bad'], { encoding: 'utf8' });
   assert.equal(cli.status, 1); assert.match(cli.stderr, /Usage/);
 });
 
 test('rogue-test binds only the overlay IP and cleans ephemeral material on close and error', t => {
-  const dir = certs(t); let handler, printed;
+  const dir = certs(t); let handler: Parameters<NonNullable<Parameters<typeof runRogueTest>[0]['createServerImpl']>>[1] | undefined, printed: string | undefined;
   class FakeServer extends EventEmitter {
-    listen(port, address, cb) { assert.equal(port, 4793); assert.equal(address, ip); cb(); }
+    listen(port: number, address: string, cb: () => void) { assert.equal(port, 4793); assert.equal(address, ip); cb(); }
     close() { this.emit('close'); }
     closeAllConnections() {}
   }
-  const createServerImpl = (options, requestHandler) => { handler = requestHandler; assert.match(options.cert, /CERTIFICATE/); return new FakeServer(); };
+  const createServerImpl: NonNullable<Parameters<typeof runRogueTest>[0]['createServerImpl']> = (options, requestHandler) => { handler = requestHandler; assert.match(options.cert, /CERTIFICATE/); return new FakeServer(); };
   const rogue = runRogueTest({ dir, ip, createServerImpl, print: text => { printed = text; } });
-  assert.match(printed, /https:\/\/100.64.0.1:4793/); assert.equal(existsSync(rogue.temp), true);
+  assert.match(printed!, /https:\/\/100.64.0.1:4793/); assert.equal(existsSync(rogue.temp), true);
   let drained = false, body;
-  handler({ resume: () => { drained = true; } }, { end: text => { body = text; } });
-  assert.equal(drained, true); assert.match(body, /Safari must reject/);
+  handler!({ resume: () => { drained = true; } }, { end: text => { body = text; } });
+  assert.equal(drained, true); assert.match(body!, /Safari must reject/);
   rogue.close(); assert.equal(existsSync(rogue.temp), false);
   const failed = runRogueTest({ dir, ip, createServerImpl, print: () => {} }); failed.server.emit('error', new Error('fake failure'));
   assert.equal(existsSync(failed.temp), false);
@@ -260,11 +268,11 @@ test('rogue-test binds only the overlay IP and cleans ephemeral material on clos
 class FakeSideband extends EventTarget {
   readyState = 0;
   constructor() { super(); queueMicrotask(() => { this.readyState = 1; this.dispatchEvent(new Event('open')); this.emit({ type: 'session.started' }); }); }
-  emit(event) { this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(event) })); }
-  send(text) { if (JSON.parse(text).type === 'session.close') queueMicrotask(() => this.emit({ type: 'session.closed' })); }
+  emit(event: unknown) { this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(event) })); }
+  send(text: string) { if (JSON.parse(text).type === 'session.close') queueMicrotask(() => this.emit({ type: 'session.closed' })); }
   close() { this.readyState = 3; }
 }
-async function fixture(t, extra = {}) {
+async function fixture(t: TestContext, extra: FixtureExtras = {}) {
   const dir = certs(t, { leafDays: extra.leafDays ?? 90 });
   const stateDir = path.join(dir, 'state'); mkdirSync(stateDir, { mode: 0o700 });
   const config = loadConfig({ PORT: '0', VOICE_MODE: 'client', VOICE_STATE_DIR: stateDir, VOICE_SETTINGS_PATH: path.join(stateDir, 'settings.json'),
@@ -272,25 +280,25 @@ async function fixture(t, extra = {}) {
     VOICE_TAILNET_TLS_CERT: path.join(dir, 'leaf.pem'), VOICE_TAILNET_TLS_KEY: path.join(dir, 'leaf.key') });
   config.tailnetTls.bindHost = '127.0.0.1';
   let calls = 0, cleared = 0;
-  const logs = [], events = [];
+  const logs: { event?: string; errorClass?: string; daysRemaining: number }[] = [], events: [string, Record<string, unknown>][] = [];
   const options = { config, apiKey: 'fake-offline-api-key', hookToken: token, canvasToken: token, allowLoopbackTlsForTest: true,
     tailnetWhois: { lookup: async () => { calls++; if (extra.throwWhois) throw new Error('private whois failure'); return extra.result ?? { ok: true, via: 'tailnet_whois' }; }, clearCache: () => { cleared++; } },
-    telemetry: { log: (...args) => events.push(args), counter: () => {}, close: () => {}, ...extra.telemetry },
-    log: entry => logs.push(entry), WebSocketImpl: FakeSideband, transport: { send: async () => ({ status: 'sent' }) },
+    telemetry: { log: (...args: [string, Record<string, unknown>]) => events.push(args), counter: () => {}, close: () => {}, ...extra.telemetry } as unknown as import('../src/telemetry.ts').TelemetryClient,
+    log: (entry: typeof logs[number]) => logs.push(entry), WebSocketImpl: FakeSideband as unknown as typeof WebSocket, transport: { send: async () => ({ status: 'sent' }) },
     readOrchestratorStatus: async () => ({ state: 'idle' }),
     fetchImpl: async () => new Response(JSON.stringify({ session: { id: 'live_tls_test' }, transport: { type: 'webrtc', sdp: 'v=0\r\ns=fake-answer\r\n' } }), { status: 201 }), ...extra.options };
-  let server;
-  if (extra.useMain) server = main({ config, apiKey: options.apiKey, log: options.log, createServer: () => createAppServer(options) });
-  else { server = createAppServer(options); server.listen(0, '127.0.0.1'); }
+  let server: Omit<ReturnType<typeof createAppServer>, 'tlsServer'> & { tlsServer: https.Server };
+  if (extra.useMain) server = main({ config, apiKey: options.apiKey, log: options.log, createServer: () => createAppServer(options) }) as unknown as typeof server;
+  else { server = createAppServer(options) as unknown as typeof server; server.listen(0, '127.0.0.1'); }
   t.after(async () => {
     await server.shutdown();
     await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
   });
   await once(server, 'listening');
-  if (!extra.useMain) server.tlsServer.listen(0, '127.0.0.1');
-  if (!server.tlsServer.listening) await once(server.tlsServer, 'listening');
-  const port = server.tlsServer.address().port, authority = `${host}:${port}`;
-  const request = (url = '/api/health', { headers = {}, method = 'GET', body, sse = false } = {}) => new Promise((resolve, reject) => {
+  if (!extra.useMain) server.tlsServer!.listen(0, '127.0.0.1');
+  if (!server.tlsServer!.listening) await once(server.tlsServer, 'listening');
+  const port = (server.tlsServer!.address() as AddressInfo).port, authority = `${host}:${port}`;
+  const request = (url = '/api/health', { headers = {}, method = 'GET', body, sse = false }: { headers?: import('node:http').OutgoingHttpHeaders; method?: string; body?: string; sse?: boolean } = {}) => new Promise<{ status: number | undefined; body: string }>((resolve, reject) => {
     const req = https.request({ host: '127.0.0.1', port, path: url, method, servername: host,
       ca: readFileSync(path.join(dir, 'ca.pem')), rejectUnauthorized: true, agent: false,
       headers: { Host: authority, ...headers } }, res => {
@@ -300,7 +308,7 @@ async function fixture(t, extra = {}) {
     req.on('error', reject); req.end(body);
   });
   return { dir, config, server, logs, events, request, authority, calls: () => calls, cleared: () => cleared,
-    local: `http://127.0.0.1:${server.address().port}` };
+    local: `http://127.0.0.1:${(server.address() as AddressInfo).port}` };
 }
 
 test('verified TLS serves dashboard, health, canvas, SSE and session creation', async t => {
@@ -310,7 +318,7 @@ test('verified TLS serves dashboard, health, canvas, SSE and session creation', 
   const session = await f.request('/api/session', { method: 'POST', headers: { Origin: `https://${f.authority}` }, body: JSON.stringify({ sdp: 'v=0\r\ns=fake-offer\r\n' }) });
   assert.equal(session.status, 201); assert.match(session.body, /live_tls_test/);
   assert.ok(f.logs.some(row => row.event === 'server.tailnet_listening'));
-  assert.equal(f.server.tlsServer.requestTimeout, 30000); assert.equal(f.server.tlsServer.headersTimeout, 15000);
+  assert.equal(f.server.tlsServer!.requestTimeout, 30000); assert.equal(f.server.tlsServer!.headersTimeout, 15000);
 });
 
 test('TLS prechecks reject spoofed headers, Host, Origin and every internal route without whois', async t => {
@@ -337,7 +345,7 @@ test('TLS prechecks reject spoofed headers, Host, Origin and every internal rout
   assert.equal(f.events.filter(([name]) => name.startsWith('auth.')).length, authCount);
 });
 
-for (const [kind, reason, event] of [['denied', 'whois_login_mismatch', 'auth.denied'], ['whois_failed', 'whois_exec_error', 'auth.whois_failed']]) {
+for (const [kind, reason, event] of [['denied', 'whois_login_mismatch', 'auth.denied'], ['whois_failed', 'whois_exec_error', 'auth.whois_failed']] as const) {
   test(`TLS fails closed and emits static telemetry for ${reason}`, async t => {
     const f = await fixture(t, { result: { ok: false, kind, reason } });
     assert.equal((await f.request()).status, 403);
@@ -364,7 +372,7 @@ test('credential loading rejects expired/future, insecure, symlinked and mismatc
 });
 
 test('expiry warning runs at startup and daily, including expired certificates while running', async t => {
-  let clock;
+  let clock: number | undefined;
   t.mock.timers.enable({ apis: ['setInterval'] });
   const f = await fixture(t, { leafDays: 5, options: { now: () => clock ?? Date.now() } });
   clock = Date.now();
@@ -373,7 +381,7 @@ test('expiry warning runs at startup and daily, including expired certificates w
   clock += 6 * 86400000; t.mock.timers.tick(86400000);
   assert.ok(f.events.some(([event, attrs]) => event === 'tls.cert_expiring' && attrs.error_class === 'cert_expired'));
   assert.ok(f.logs.some(row => row.errorClass === 'cert_expired' && row.daysRemaining === 0));
-  await f.server.shutdown(); assert.equal(f.server.tlsServer.listening, false); assert.ok(f.cleared() > 0);
+  await f.server.shutdown(); assert.equal(f.server.tlsServer!.listening, false); assert.ok(f.cleared() > 0);
 });
 
 test('factory refuses non-overlay binds, even with the narrow loopback test override', t => {
@@ -385,7 +393,7 @@ test('factory refuses non-overlay binds, even with the narrow loopback test over
 for (const listener of ['loopback', 'tailnet']) test(`fatal ${listener} listener errors tear down both listeners`, async t => {
   const f = await fixture(t);
   (listener === 'loopback' ? f.server : f.server.tlsServer).emit('error', new Error('fake listener error'));
-  assert.equal(f.server.listening, false); assert.equal(f.server.tlsServer.listening, false);
+  assert.equal(f.server.listening, false); assert.equal(f.server.tlsServer!.listening, false);
 });
 
 test('startup never binds TLS after inbox initialization fails', async t => {
@@ -393,17 +401,17 @@ test('startup never binds TLS after inbox initialization fails', async t => {
   const config = { ...loadConfig({ PORT: '0', VOICE_MODE: 'client', VOICE_STATE_DIR: stateDir, VOICE_SETTINGS_PATH: path.join(stateDir, 'settings.json') }),
     tailnetTls: { enabled: true, bindHost: '127.0.0.1', port: 0, keyPath: path.join(dir, 'leaf.key'), certPath: path.join(dir, 'leaf.pem') } };
   t.mock.method(VoiceInbox.prototype, 'initialize', () => { throw new Error('fake inbox failure'); });
-  let server;
+  let server: Omit<ReturnType<typeof createAppServer>, 'tlsServer'> & { tlsServer: https.Server };
   const previous = process.exitCode;
   t.after(() => { process.exitCode = previous; });
-  server = main({ config, apiKey: 'fake', log: () => {}, createServer: options => createAppServer({ readManagedTerminalsImpl: async () => [], ...options, hookToken: token, canvasToken: token, allowLoopbackTlsForTest: true, tailnetWhois: { lookup: async () => ({ ok: true }), clearCache() {} }, transport: {} }) });
+  server = main({ config, apiKey: 'fake', log: () => {}, createServer: options => createAppServer({ readManagedTerminalsImpl: async () => [], ...options, hookToken: token, canvasToken: token, allowLoopbackTlsForTest: true, tailnetWhois: { lookup: async () => ({ ok: true }), clearCache() {} }, transport: {} }) }) as unknown as typeof server;
   await new Promise(resolve => server.once('error', resolve));
-  assert.equal(server.listening, false); assert.equal(server.tlsServer.listening, false); assert.equal(process.exitCode, 1);
+  assert.equal(server.listening, false); assert.equal(server.tlsServer!.listening, false); assert.equal(process.exitCode, 1);
   await server.shutdown();
 });
 
 test('main signal shutdown closes both listeners', async t => {
   const f = await fixture(t, { useMain: true });
-  const stop = process.listeners('SIGTERM').at(-1);
-  await stop(); await stop(); assert.equal(f.server.listening, false); assert.equal(f.server.tlsServer.listening, false);
+  const stop = process.listeners('SIGTERM').at(-1) as () => Promise<void>;
+  await stop(); await stop(); assert.equal(f.server.listening, false); assert.equal(f.server.tlsServer!.listening, false);
 });

@@ -11,7 +11,7 @@ import { closeHookTelemetry } from '../src/hook-telemetry.ts';
 
 test('secretary hook CLI flushes its policy log before SDK shutdown and exits fail closed', async t => {
   const sink = await startReceiver(); t.after(() => sink.close());
-  const child = spawn(process.execPath, ['voice/hooks/gate-secretary-send-message.mjs'], {
+  const child = spawn(process.execPath, ['voice/hooks/gate-secretary-send-message.ts'], {
     env: { ...process.env, OTEL_EXPORTER_OTLP_ENDPOINT: sink.endpoint }, stdio: ['pipe', 'pipe', 'pipe'] });
   let stdout = '', stderr = ''; child.stdout.on('data', chunk => stdout += chunk); child.stderr.on('data', chunk => stderr += chunk);
   child.stdin.end('{}'); const [code] = await once(child, 'close');
@@ -33,7 +33,7 @@ test('a successful gate flushes stale-lock recovery metrics and policy logs from
   const owner = JSON.parse(readFileSync(file, 'utf8')); owner.acquiredAtMs -= 31001; writeFileSync(file, JSON.stringify(owner));
   const old = new Date(Date.now() - 31001); utimesSync(lock, old, old);
   const sink = await startReceiver(); t.after(() => sink.close());
-  const child = spawn(process.execPath, ['voice/hooks/gate-secretary-send-message.mjs'], {
+  const child = spawn(process.execPath, ['voice/hooks/gate-secretary-send-message.ts'], {
     env: { ...process.env, VOICE_STATE_DIR: dir, OTEL_EXPORTER_OTLP_ENDPOINT: sink.endpoint }, stdio: ['pipe', 'pipe', 'pipe'] });
   let stdout = '', stderr = ''; child.stdout.on('data', chunk => stdout += chunk); child.stderr.on('data', chunk => stderr += chunk);
   child.stdin.end(JSON.stringify({ session_id: identity.sessionId, hook_event_name: 'PreToolUse', tool_name: 'SendMessage', tool_use_id: 'sdk-tool',
@@ -44,8 +44,8 @@ test('a successful gate flushes stale-lock recovery metrics and policy logs from
   assert.ok(!JSON.stringify(sink.received).includes(dir));
 });
 test('hook drain keeps exporter failures from changing policy and still closes the SDK', async () => {
-  const calls = [];
-  await closeHookTelemetry({ flush: async options => { calls.push(['flush', options.timeoutMs]); throw new Error('fixture exporter failure'); },
-    close: async options => { calls.push(['close', options.timeoutMs]); throw new Error('fixture shutdown failure'); } });
+  const calls: [string, number | undefined][] = [];
+  await closeHookTelemetry({ flush: async options => { calls.push(['flush', options!.timeoutMs]); throw new Error('fixture exporter failure'); },
+    close: async options => { calls.push(['close', options!.timeoutMs]); throw new Error('fixture shutdown failure'); } });
   assert.deepEqual(calls, [['flush', 200], ['close', 200]]);
 });

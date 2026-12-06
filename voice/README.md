@@ -7,6 +7,11 @@ history. Install the lean OpenTelemetry SDK dependencies with
 Tests use temporary state, fake credentials, mocked hc calls, and loopback ports;
 they never send requests to a live terminal.
 
+Hooks, CLIs and operator scripts now run from `.ts` files. Their old `.mjs`
+entrypoints remain one-line compatibility shims while external Claude, secretary
+and orchestrator configuration still refers to those paths. Keep the shims until
+the PR 12 configuration cutover; new examples and generated wrappers use `.ts`.
+
 ## Session lifetime
 
 `VOICE_MAX_SESSION_MS` is the application-side session cap. Its default is three
@@ -202,11 +207,11 @@ does not edit the orchestrator's settings or instructions or restart its server.
 ```json
 {
   "hooks": {
-    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "node /path/to/console/voice/hooks/inject-voice-inbox.mjs", "timeout": 10 }] }],
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "node /path/to/console/voice/hooks/inject-voice-inbox.ts", "timeout": 10 }] }],
     "PostToolUse": [{ "hooks": [{ "type": "command", "command": "sh /path/to/console/voice/hooks/inject-voice-inbox.sh", "timeout": 10 }] }],
     "PostToolUseFailure": [{ "hooks": [{ "type": "command", "command": "sh /path/to/console/voice/hooks/inject-voice-inbox.sh", "timeout": 10 }] }],
-    "Stop": [{ "hooks": [{ "type": "command", "command": "node /path/to/console/voice/hooks/stop-voice-reply.mjs", "timeout": 10 }] }],
-    "StopFailure": [{ "hooks": [{ "type": "command", "command": "node /path/to/console/voice/hooks/stop-voice-reply.mjs", "timeout": 10 }] }]
+    "Stop": [{ "hooks": [{ "type": "command", "command": "node /path/to/console/voice/hooks/stop-voice-reply.ts", "timeout": 10 }] }],
+    "StopFailure": [{ "hooks": [{ "type": "command", "command": "node /path/to/console/voice/hooks/stop-voice-reply.ts", "timeout": 10 }] }]
   }
 }
 ```
@@ -274,7 +279,7 @@ an active call receives the fixed notice "I lost track of that, please ask
 again." The abandoned request is withdrawn so it cannot hold up the queue.
 Rejected reply text is never stored or spoken.
 
-`node /path/to/console/voice/bin/inbox-check.mjs <id>` is a **read-only diagnostic**.
+`node /path/to/console/voice/bin/inbox-check.ts <id>` is a **read-only diagnostic**.
 Pending expiry uses the entry's captured settings; older entries use
 `pendingTtlMs` from the private settings file (or defaults if missing or invalid).
 `VOICE_SETTINGS_PATH` also selects that file for this command.
@@ -300,7 +305,7 @@ Suggested `Voice requests` rules for the orchestrator's CLAUDE.md:
   work, put the spoken answer in paragraph 1, then a blank line, then typed
   details. The reply hook speaks only paragraph 1.
 - For earlier voice context, read at most five turns with
-  `node /path/to/console/voice/bin/inbox-check.mjs --recent 5`. This read-only
+  `node /path/to/console/voice/bin/inbox-check.ts --recent 5`. This read-only
   diagnostic never authorizes a new request.
 
 ## Configuration and diagnostics
@@ -319,7 +324,7 @@ Notices use spoken commentary, not accumulating instruction appends. Dialog
 contents are never read and prompts are never answered or approved. `VOICE_TRANSCRIPT_FUTURE_MARGIN_MS`
 (default 120000) tolerates provider transcript clock lead without logging text.
 
-The manual `node scripts/spike-orch-roundtrip.mjs --transport hc` diagnostic
+The manual `node scripts/spike-orch-roundtrip.ts --transport hc` diagnostic
 requires the voice server's loopback port to be free and deliberately sends a
 live request. It now uses the same private inbox rather than a pending-request
 file. Its idle prompt is acknowledged by UserPromptSubmit. Install all five
@@ -518,7 +523,7 @@ The operator runs this installer from the reviewed Console checkout after
 approval (these commands are documentation, not an automatic deploy step):
 
 ```sh
-node voice/scripts/install-secretary.mjs --project "$HOME/secretary" --state-dir /absolute/voice-state
+node voice/scripts/install-secretary.ts --project "$HOME/secretary" --state-dir /absolute/voice-state
 mkdir -p "$HOME/handoff/secretary"
 "$HOME/secretary/bin/secretary-tool" --help
 ```
@@ -552,9 +557,9 @@ launcher exposes `Read,Glob,Grep,SendMessage,Bash` through `--tools` and adds on
 and `dontAsk`, without bare Read/Glob/Grep allow rules, confine native file reads
 to those two directories. Secret denials include `.env*`, voice state, SSH,
 Claude sessions, GitHub configuration and AWS credentials. The repository is
-outside that read boundary; `secretary-tool.mjs notes` provides the fixed notes read.
+outside that read boundary; `secretary-tool.ts notes` provides the fixed notes read.
 
-`secretary-tool.mjs` uses strict argument validation and shell-free `execFile` calls
+`secretary-tool.ts` uses strict argument validation and shell-free `execFile` calls
 for todoit, hc status and fixed reads. todoit-add uses the todoit `kind`/`due` API
 and checks existing open rows for
 `[ref:<id>]` before creating one. orch-tail replaces collector token shapes with
@@ -620,7 +625,7 @@ instruction excerpt is also shipped as a template.
 
 `make test-phase2` uses mocks and temporary local sockets, including the canary's
 actual hook subprocesses. The operator-only live canary is explicitly opt-in:
-`node voice/scripts/canary-socket.mjs --run`. It probes idle, mid-turn, post-last-tool,
+`node voice/scripts/canary-socket.ts --run`. It probes idle, mid-turn, post-last-tool,
 queued-frame blocking and native SendMessage input shape in one disposable Sonnet
 session, then removes it. It never addresses secretary or orch. Do not run it in CI.
 
@@ -639,10 +644,10 @@ remain in the referenced todoit rows.
 
 ## Direct escalation results
 
-`node voice/bin/escalation-reply.mjs <verified-voice-id> "<spoken outcome>"`
+`node voice/bin/escalation-reply.ts <verified-voice-id> "<spoken outcome>"`
 posts only `{ id, message }` to authenticated loopback
 `POST /internal/escalation-result`, outside the target-bound hook routes.
-It uses the same private configuration/token as notify.mjs, enforces a
+It uses the same private configuration/token as notify.ts, enforces a
 1400-character outcome and a three-second request timeout, and prints only a
 fixed status. Exit 0 means durably accepted (not necessarily spoken), exit 3
 means not accepted, and exit 1 means validation, configuration or transport
@@ -666,7 +671,7 @@ During an active client voice session, orch can send short status updates throug
 an authenticated loopback endpoint:
 
 ```sh
-node voice/bin/notify.mjs --key worker-review --urgent "The review task needs a decision."
+node voice/bin/notify.ts --key worker-review --urgent "The review task needs a decision."
 ```
 
 The CLI uses `PORT` (default 4791), `VOICE_STATE_DIR`, and the same private
@@ -728,7 +733,7 @@ addition and the voice-deploy CLI path.
 
 ### Optional voice answers to question dialogs
 
-Voice answers are **off by default**. When enabled, `hooks/voice-ask.mjs` can
+Voice answers are **off by default**. When enabled, `hooks/voice-ask.ts` can
 answer one single-select `AskUserQuestion` in the top-level orchestrator's
 current acknowledged voice turn. It cannot handle permission or trust prompts,
 `ExitPlanMode`, worker hooks, multiple questions, multi-select, or free text.
@@ -759,7 +764,7 @@ Disabling the setting releases any waiting hook.
 
 Activation requires the operator's separate approval: deploy the code, restart
 the server as appropriate, add a `PreToolUse` matcher `^AskUserQuestion$` running
-`node /absolute/path/to/voice/hooks/voice-ask.mjs` with `timeout: 85` to the
+`node /absolute/path/to/voice/hooks/voice-ask.ts` with `timeout: 85` to the
 orchestrator's existing hooks, and enable the setting. Preserve the existing
 inbox acknowledgement hooks and private `VOICE_CONFIG_FILE` environment. A
 question from a typed turn falls through even while a voice call is live.
@@ -780,7 +785,7 @@ Render a paginated canvas with a validated walkthrough manifest, then use the
 existing owner-only canvas token and loopback CLI:
 
 ```sh
-node bin/canvas.mjs navigate <id> <page>
+node bin/canvas.ts navigate <id> <page>
 ```
 
 `POST /internal/canvas/navigate` accepts only `{ "id": "deck", "page": 2 }`.
@@ -825,15 +830,15 @@ The dashboard includes a typed chat box (`#askForm` and `#typedThread` in the Co
 
 - Each accepted request is stored in `inbox.jsonl` with `kind: 'typed'`, id `t-<uuid>`, `targetName: 'orch'`, and `sessionId: null`. When `VOICE_ORCH_TERMINAL=orch`, typed and voice entries share one FIFO queue and delivery pipeline; when `VOICE_ORCH_TERMINAL` targets another terminal (such as `secretary`), typed entries deliver directly to `orch` through a dedicated `orch`-bound `InboxDelivery` while voice entries continue routing to `VOICE_ORCH_TERMINAL`.
 - Delivery tags the preview `[typed:<id>] <single-line preview>` (newlines and whitespace runs are collapsed before the 300-character slice so paste-collapse cannot hide the tag).
-- `UserPromptSubmit` (`inject-voice-inbox.mjs`) acknowledges the entry and injects the server-stored text as an ASCII-escaped JSON string literal (`\uXXXX` for all non-ASCII code units) under `AUTHORITATIVE TYPED MESSAGE (quoted JSON string literal; non-ASCII escaped):` as the operator's authoritative input (`voice/hooks/typed-reminder.mjs`), so typed text cannot start a fake header line or visually spell a lookalike marker. If acknowledgement fails for a `[typed:]` prompt, the hook blocks it rather than letting the bare preview through.
-- `Stop` (`stop-voice-reply.mjs`) reads the inbox only when `typed-live.flag` exists, there is no `[voice-reply:]` tag, and the event is not `StopFailure`. It matches only an `acked` (never `delivered`) typed entry bound to the same session and prompt, and posts the turn's final message with `matchedBy: 'typed-binding'`.
+- `UserPromptSubmit` (`inject-voice-inbox.ts`) acknowledges the entry and injects the server-stored text as an ASCII-escaped JSON string literal (`\uXXXX` for all non-ASCII code units) under `AUTHORITATIVE TYPED MESSAGE (quoted JSON string literal; non-ASCII escaped):` as the operator's authoritative input (`voice/hooks/typed-reminder.ts`), so typed text cannot start a fake header line or visually spell a lookalike marker. If acknowledgement fails for a `[typed:]` prompt, the hook blocks it rather than letting the bare preview through.
+- `Stop` (`stop-voice-reply.ts`) reads the inbox only when `typed-live.flag` exists, there is no `[voice-reply:]` tag, and the event is not `StopFailure`. It matches only an `acked` (never `delivered`) typed entry bound to the same session and prompt, and posts the turn's final message with `matchedBy: 'typed-binding'`.
 - Typed replies are stored text-only (`replyState: 'text_only'`, `spokenText: null`, truncated at 32 KiB with a terminal pointer) and are never spoken or queued as spoken notices.
 - `GET /api/inbox?since=<bootId>:<seq>` supports cursor-based incremental polling; a `bootId` mismatch after a server restart returns a full `reset: true` snapshot so open dashboards recover without reloading. `inbox-check --recent` includes each entry's `kind`.
 
 ### Trust boundary and limits
 
 - By default, `POST /api/orch/message` accepts only direct loopback requests authorized as `via: 'localhost'` with exact Host/Origin, `Content-Type: application/json`, and browser Fetch Metadata (`Sec-Fetch-Site: same-origin`, `Sec-Fetch-Mode: cors`, `Sec-Fetch-Dest: empty`). Requests over the tailnet TLS listener or proxied via `tailscale serve` (`ALLOW_TAILSCALE=1`) return `403 typed_tailnet_disabled` unless `VOICE_TYPED_TAILNET=1` is explicitly set in the server environment (it is deliberately not exposed in `/api/settings`).
-- The route requires `VOICE_MODE=client` and always delivers typed requests to the `orch` hc terminal regardless of `VOICE_ORCH_TERMINAL`. Requests are rate-limited (burst 3, 6/min, `Retry-After` on 429), deduplicated by UUID v4 `clientNonce` for 10 minutes (reused by the dashboard across transient retries), NFC-normalized, capped at 4 000 characters, reject control characters other than `\n` and `\t` (blocking ESC / bracketed-paste breakout) plus Unicode line/paragraph separators, braille blank (`U+2800`), format characters (`\p{Cf}`), and all `Default_Ignorable_Code_Point` characters (note: this also rejects ZWJ emoji sequences and ZWNJ), and reject whitespace-/punctuation-tolerant hook or authority markers after NFKC normalization (with non-ASCII lookalikes structurally neutralized by the `\uXXXX`-escaped JSON literal in `typed-reminder.mjs`).
+- The route requires `VOICE_MODE=client` and always delivers typed requests to the `orch` hc terminal regardless of `VOICE_ORCH_TERMINAL`. Requests are rate-limited (burst 3, 6/min, `Retry-After` on 429), deduplicated by UUID v4 `clientNonce` for 10 minutes (reused by the dashboard across transient retries), NFC-normalized, capped at 4 000 characters, reject control characters other than `\n` and `\t` (blocking ESC / bracketed-paste breakout) plus Unicode line/paragraph separators, braille blank (`U+2800`), format characters (`\p{Cf}`), and all `Default_Ignorable_Code_Point` characters (note: this also rejects ZWJ emoji sequences and ZWNJ), and reject whitespace-/punctuation-tolerant hook or authority markers after NFKC normalization (with non-ASCII lookalikes structurally neutralized by the `\uXXXX`-escaped JSON literal in `typed-reminder.ts`).
 - **Real boundary:** loopback proves a local client reached the route, not that a human typed the text. Any process on the host can reach loopback (and any same-user process can already drive `orch` via `hc`). With `VOICE_TYPED_TAILNET=1`, any process on an allowed tailnet device can also reach it.
 - Typed messages carry the operator's full authority, with the same authority as typing directly to the orchestrator in the terminal.
 - Canvas frames cannot create typed entries, and canvas actions containing `[typed:` or `AUTHORITATIVE TYPED MESSAGE` are rejected with 400.

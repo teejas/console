@@ -9,10 +9,10 @@ import { InboxDelivery, SocketCircuitBreaker } from '../src/inbox-delivery.ts';
 import { DEFAULT_SETTINGS, validateSettings } from '../src/settings-schema.ts';
 import { loadConfig } from '../src/config.ts';
 import { reserveEscalation, finishEscalation } from '../src/secretary-escalations.mjs';
-import { gateSecretarySendMessage } from '../hooks/gate-secretary-send-message.mjs';
-import { registerSecretarySocket } from '../hooks/register-secretary-socket.mjs';
-import { injectVoiceInbox } from '../hooks/inject-voice-inbox.mjs';
-import { stopVoiceReply } from '../hooks/stop-voice-reply.mjs';
+import { gateSecretarySendMessage } from '../hooks/gate-secretary-send-message.ts';
+import { registerSecretarySocket } from '../hooks/register-secretary-socket.ts';
+import { injectVoiceInbox } from '../hooks/inject-voice-inbox.ts';
+import { stopVoiceReply } from '../hooks/stop-voice-reply.ts';
 const identity = { terminalId: 'term-secretary', sessionId: 'session-secretary', interactivePid: 42 };
 const target = { state: 'live', address: identity.terminalId, status: { app: 'claude-code', state: 'idle' } };
 const turn = () => new Promise(resolve => setImmediate(resolve));
@@ -134,23 +134,23 @@ test('SendMessage gate permits only exact orchestrator addresses and rejects alt
 });
 test('gate CLI fails closed on malformed input, unauthorized targets, and missing state paths, and allows valid escalations', t => {
   for (const stdin of ['bad json', '{}', JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'SendMessage', tool_input: { to: 'worker', message: 'x' } })]) {
-    const blocked = spawnSync(process.execPath, ['voice/hooks/gate-secretary-send-message.mjs'], { input: stdin, encoding: 'utf8' });
+    const blocked = spawnSync(process.execPath, ['voice/hooks/gate-secretary-send-message.ts'], { input: stdin, encoding: 'utf8' });
     assert.equal(blocked.status, 2);
     assert.equal(JSON.parse(blocked.stdout).hookSpecificOutput.permissionDecision, 'deny');
   }
   const f = fixture(t);
-  const missingState = spawnSync(process.execPath, ['voice/hooks/gate-secretary-send-message.mjs'], {
+  const missingState = spawnSync(process.execPath, ['voice/hooks/gate-secretary-send-message.ts'], {
     env: { ...process.env, VOICE_STATE_DIR: path.join(f.dir, 'missing-state-dir') },
     input: JSON.stringify({ session_id: identity.sessionId, tool_use_id: 'missing', hook_event_name: 'PreToolUse', tool_name: 'SendMessage', tool_input: { to: 'orch', message: '[voice-escalation:v-process] x' } }),
     encoding: 'utf8',
   });
   assert.equal(missingState.status, 2);
   assert.equal(JSON.parse(missingState.stdout).hookSpecificOutput.permissionDecision, 'deny');
-  const badFlag = spawnSync(process.execPath, ['voice/hooks/gate-secretary-send-message.mjs', '--unknown-mode'], { input: '{}', encoding: 'utf8' });
+  const badFlag = spawnSync(process.execPath, ['voice/hooks/gate-secretary-send-message.ts', '--unknown-mode'], { input: '{}', encoding: 'utf8' });
   assert.equal(badFlag.status, 2);
   const live = new VoiceInbox({ stateDir: f.dir });
   live.create({ id: 'v-process', transcript: 'fixture', sessionId: 'call', targetName: 'secretary' }); live.deliver('v-process', 'hc-send', identity); live.ack('v-process', identity);
-  const valid = spawnSync(process.execPath, ['voice/hooks/gate-secretary-send-message.mjs'], {
+  const valid = spawnSync(process.execPath, ['voice/hooks/gate-secretary-send-message.ts'], {
     env: { ...process.env, VOICE_STATE_DIR: f.dir },
     input: JSON.stringify({ session_id: identity.sessionId, tool_use_id: 'process', hook_event_name: 'PreToolUse', tool_name: 'SendMessage', tool_input: { to: 'orch', message: '[voice-escalation:v-process] x' } }),
     encoding: 'utf8',
@@ -197,11 +197,11 @@ test('gate executable blocks uncaught exceptions and rejections after loading; r
   const input = JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'SendMessage', tool_input: { to: 'orch', message: 'x' } });
   for (const crash of ["throw new Error('fake crash')", "Promise.reject(new Error('fake rejection'))"]) {
     const preloader = path.join(dir, 'crash.mjs');
-    writeFileSync(preloader, `await import(${JSON.stringify(new URL('../hooks/gate-secretary-send-message.mjs', import.meta.url).href)});setImmediate(()=>{${crash}});`);
-    assert.equal(spawnSync(process.execPath, ['--import', preloader, 'voice/hooks/gate-secretary-send-message.mjs'], { input }).status, 2);
+    writeFileSync(preloader, `await import(${JSON.stringify(new URL('../hooks/gate-secretary-send-message.ts', import.meta.url).href)});setImmediate(()=>{${crash}});`);
+    assert.equal(spawnSync(process.execPath, ['--import', preloader, 'voice/hooks/gate-secretary-send-message.ts'], { input }).status, 2);
   }
-  assert.equal(spawnSync(process.execPath, ['voice/hooks/register-secretary-socket.mjs'], { input: '{}', env: { PATH: process.env.PATH } }).status, 0);
-  assert.equal(spawnSync(process.execPath, ['voice/hooks/register-secretary-socket.mjs'], { input: 'malformed', env: { PATH: process.env.PATH } }).status, 0);
+  assert.equal(spawnSync(process.execPath, ['voice/hooks/register-secretary-socket.ts'], { input: '{}', env: { PATH: process.env.PATH } }).status, 0);
+  assert.equal(spawnSync(process.execPath, ['voice/hooks/register-secretary-socket.ts'], { input: 'malformed', env: { PATH: process.env.PATH } }).status, 0);
 });
 
 test('working acknowledgement cap includes time already spent connecting and writing', async t => {

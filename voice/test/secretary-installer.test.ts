@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { mkdtemp, readFile, writeFile, stat, rm, symlink } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
-import { installSecretary } from '../scripts/install-secretary.mjs';
+import { installSecretary } from '../scripts/install-secretary.ts';
 
 test('installer renders narrow local wrappers, preserves operator env and backs up files', async t => {
   const dir = await mkdtemp('/private/tmp/secretary-install-'); t.after(() => rm(dir, { recursive: true, force: true }));

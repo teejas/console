@@ -1,3 +1,10 @@
+import type { TestContext } from 'node:test';
+import type { AddressInfo } from 'node:net';
+import type { ExecImpl, GateOptions, HookRequestInit } from '../hooks/types.d.ts';
+import type { RecordedEvent } from './entrypoint-types.d.ts';
+interface SendFixture { session_id: string; hook_event_name: string; tool_name: string; tool_use_id: string; tool_input: { to: string; message: string; [key: string]: unknown } }
+interface TemplateGroup { matcher?: string; hooks: { command: string; onFailure?: string }[] }
+interface HookBody { reply?: { message?: string; spokenText?: string }; updates?: { id: string; message: string }[]; [key: string]: unknown }
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
@@ -11,29 +18,29 @@ import { loadConfig } from '../src/config.ts';
 import { acquireEscalationLock, readEscalations, reserveEscalation, finishEscalation, wasEscalationSent } from '../src/secretary-escalations.mjs';
 import { DEFAULT_SETTINGS, OrchTransportSchema, SettingsValidationError, VoiceSettingsPatchSchema, VoiceSettingsSchema, validateSettings } from '../src/settings-schema.ts';
 import { AckedHookEntrySchema, HcTargetSchema, InjectHookInputSchema, StopHookInputSchema, TopLevelHookInputSchema, hookValidationReason } from '../src/hook-schemas.ts';
-import { gateSecretarySendMessage, recordSecretarySendMessage, clearSecretarySendMessage } from '../hooks/gate-secretary-send-message.mjs';
-import { hookIdentity } from '../hooks/hook-client.mjs';
-import { injectVoiceInbox } from '../hooks/inject-voice-inbox.mjs';
-import { stopVoiceReply } from '../hooks/stop-voice-reply.mjs';
-import { secretaryTool, transcriptTail, readNotes } from '../bin/secretary-tool.mjs';
-import { registerSecretarySocket } from '../hooks/register-secretary-socket.mjs';
+import { gateSecretarySendMessage, recordSecretarySendMessage, clearSecretarySendMessage } from '../hooks/gate-secretary-send-message.ts';
+import { hookIdentity } from '../hooks/hook-client.ts';
+import { injectVoiceInbox } from '../hooks/inject-voice-inbox.ts';
+import { stopVoiceReply } from '../hooks/stop-voice-reply.ts';
+import { secretaryTool, transcriptTail, readNotes } from '../bin/secretary-tool.ts';
+import { registerSecretarySocket } from '../hooks/register-secretary-socket.ts';
 const identity = { terminalId: 'secretary-terminal', sessionId: 'secretary-session', interactivePid: process.pid };
 const tick = () => new Promise(resolve => setImmediate(resolve));
-function fixture(t, initial = Date.now()) {
+function fixture(t: TestContext, initial = Date.now()) {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'secretary-policy-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
   let now = initial;
   const inbox = new VoiceInbox({ stateDir: dir, now: () => now });
   writeFileSync(path.join(dir, 'hook-token'), 'fixture-hook-token', { mode: 0o600 });
   const env = { VOICE_STATE_DIR: dir, VOICE_ORCH_TERMINAL: 'secretary' };
-  const input = (event = 'PreToolUse', id = 'v-1', owner = 'tool-1') => ({ session_id: identity.sessionId,
+  const input = (event = 'PreToolUse', id = 'v-1', owner = 'tool-1'): SendFixture => ({ session_id: identity.sessionId,
     hook_event_name: event, tool_name: 'SendMessage', tool_use_id: owner, tool_input: { to: 'orch', message: `[voice-escalation:${id}] Fixture request.` } });
   const create = (id = 'v-1') => {
     inbox.create({ id, targetName: 'secretary', sessionId: 'call', transcript: 'Fixture voice request.' });
     inbox.deliver(id, 'session-socket', identity); inbox.ack(id, identity);
   };
-  return { dir, env, inbox, input, create, options: { env, now: () => now }, get now() { return now; }, advance: ms => { now += ms; } };
+  return { dir, env, inbox, input, create, options: { env, now: () => now }, get now() { return now; }, advance: (ms: number) => { now += ms; } };
 }
-const decision = async options => (await gateSecretarySendMessage(options)).hookSpecificOutput.permissionDecision;
+const decision = async (options: GateOptions) => (await gateSecretarySendMessage(options)).hookSpecificOutput.permissionDecision;
 
 test('SendMessage validates inbox authority, atomically reserves, commits after success, and clears only failed owners', async t => {
   const f = fixture(t); f.create();
@@ -93,7 +100,7 @@ test('unsafe state, corrupt state and an occupied operation lock fail closed', a
 test('parallel hook processes allow exactly one SendMessage reservation and CLI post hooks commit and clear it', async t => {
   const f = fixture(t); f.create();
   const results = await Promise.all(Array.from({ length: 4 }, async (_, i) => {
-    const child = spawn(process.execPath, ['voice/hooks/gate-secretary-send-message.mjs'], { env: { ...process.env, ...f.env }, stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(process.execPath, ['voice/hooks/gate-secretary-send-message.ts'], { env: { ...process.env, ...f.env }, stdio: ['pipe', 'pipe', 'pipe'] });
     let stdout = ''; child.stdout.on('data', data => stdout += data); child.stderr.resume();
     child.stdin.end(JSON.stringify(f.input('PreToolUse', 'v-1', `parallel-${i}`)));
     const [code] = await once(child, 'exit'); return { i, code, output: JSON.parse(stdout) };
@@ -101,17 +108,17 @@ test('parallel hook processes allow exactly one SendMessage reservation and CLI 
   const winner = results.find(result => result.code === 0); assert.ok(winner);
   assert.equal(results.filter(result => result.code === 0).length, 1);
   assert.ok(results.every(result => [0, 2].includes(result.code)));
-  const cli = (flag, event) => spawnSync(process.execPath, ['voice/hooks/gate-secretary-send-message.mjs', flag], {
+  const cli = (flag: string, event: string) => spawnSync(process.execPath, ['voice/hooks/gate-secretary-send-message.ts', flag], {
     env: { ...process.env, ...f.env }, input: JSON.stringify(f.input(event, 'v-1', `parallel-${winner.i}`)) });
   assert.equal(cli('--clear-reserved', 'PostToolUseFailure').status, 0); assert.equal(readEscalations(f.dir).records.length, 0);
   reserveEscalation(f.dir, 'v-1', `parallel-${winner.i}`);
   assert.equal(cli('--record-sent', 'PostToolUse').status, 0); assert.equal(wasEscalationSent(f.dir, 'v-1'), true);
-  assert.equal(spawnSync(process.execPath, ['voice/hooks/gate-secretary-send-message.mjs', '--invalid'], { input: '{}' }).status, 2);
+  assert.equal(spawnSync(process.execPath, ['voice/hooks/gate-secretary-send-message.ts', '--invalid'], { input: '{}' }).status, 2);
 });
 
 test('Stop batches a reply with multiple updates and accepts an update prefix without leaking update text into speech', async t => {
-  const f = fixture(t), posts = [];
-  const options = { env: f.env, identityImpl: async () => identity, fetchImpl: async (url, init) => {
+  const f = fixture(t), posts: { url: string; body: HookBody }[] = [];
+  const options = { env: f.env, identityImpl: async () => identity, fetchImpl: async (url: string, init: HookRequestInit) => {
     posts.push({ url, body: JSON.parse(init.body) }); return Response.json({ ok: true });
   } };
   for (const message of [
@@ -121,13 +128,13 @@ test('Stop batches a reply with multiple updates and accepts an update prefix wi
     posts.length = 0;
     assert.equal(await stopVoiceReply({ ...options, input: { session_id: identity.sessionId, hook_event_name: 'Stop', last_assistant_message: message } }), true);
     assert.equal(posts.length, 2); assert.ok(posts[0].url.endsWith('/stop')); assert.ok(posts[1].url.endsWith('/state'));
-    assert.equal(posts[0].body.reply.message, 'Answer B.'); assert.equal(posts[0].body.reply.spokenText, 'Answer B.');
+    assert.equal(posts[0].body.reply!.message, 'Answer B.'); assert.equal(posts[0].body.reply!.spokenText, 'Answer B.');
     assert.deepEqual(posts[0].body.updates, [{ id: 'v-x', message: 'Outcome X.' }, { id: 'v-y', message: 'Outcome Y.' }]);
   }
   posts.length = 0;
   await stopVoiceReply({ ...options, input: { session_id: identity.sessionId, hook_event_name: 'Stop', last_assistant_message:
     '[voice-reply:v-b] Answer B.\n[voice-update:malformed tag]\n' + Array.from({ length: 7 }, (_, i) => `[voice-update:v-${i}] Result ${i}`).join('\n') } });
-  assert.equal(posts[0].body.updates.length, 5); assert.equal(posts[0].body.reply.message, 'Answer B.');
+  assert.equal(posts[0].body.updates!.length, 5); assert.equal(posts[0].body.reply!.message, 'Answer B.');
   for (const message of [' [voice-reply:v-b] indented', '> [voice-reply:v-b] quoted', '[voice-update:v-x] X\n\n[voice-reply:v-b] not contiguous']) {
     posts.length = 0; await stopVoiceReply({ ...options, input: { session_id: identity.sessionId, hook_event_name: 'Stop', last_assistant_message: message } });
     assert.equal(posts[0].body.reply, undefined);
@@ -147,7 +154,7 @@ test('4-hour updates use independent unread state, and late revival never violat
   f.inbox.answer('v-new', {}); assert.equal(f.inbox.reviveUnacked('v-old', identity), true);
 });
 test('secretary fixed reads redact transcript secrets and todoit-add deduplicates open reference rows', async t => {
-  const f = fixture(t), calls = [];
+  const f = fixture(t), calls: (readonly string[])[] = [];
   assert.equal(await secretaryTool(['notes'], { env: { VOICE_ORCH_NOTES_PATH: '/fixed/NOTES.md' }, readNotesImpl: async file => {
     assert.equal(file, '/fixed/NOTES.md'); return 'Operator notes';
   } }), 'Operator notes');
@@ -158,7 +165,7 @@ test('secretary fixed reads redact transcript secrets and todoit-add deduplicate
   writeFileSync(file, JSON.stringify({ type: 'assistant', message: { content: tokens.join(' ') } }));
   const tail = await transcriptTail(file, 50); for (const token of tokens) assert.ok(!tail.includes(token)); assert.match(tail, /\[redacted\]/);
   const title = 'voice: fixture [ref:v-ref]';
-  const execImpl = async (_bin, args, options) => { assert.equal(options.shell, false); calls.push(args);
+  const execImpl: ExecImpl = async (_bin, args, options) => { assert.equal(options.shell, false); calls.push(args);
     return { stdout: args[1] === 'list' ? JSON.stringify([{ id: 'existing', title, status: 'todo' }]) : '{"id":"created"}' };
   };
   assert.equal(JSON.parse(await secretaryTool(['todoit-add', '--title', title], { env: {}, execImpl })).id, 'existing');
@@ -188,14 +195,14 @@ test('secretary sandbox template enforces read/bash denies, fail-closed gate hoo
   ]) {
     assert.ok(settings.permissions.deny.includes(denied), `missing deny rule: ${denied}`);
   }
-  const preGate = settings.hooks.PreToolUse.find(entry => entry.matcher === 'SendMessage')?.hooks?.[0];
+  const preGate = settings.hooks.PreToolUse.find((entry: TemplateGroup) => entry.matcher === 'SendMessage')?.hooks?.[0];
   assert.ok(preGate);
   assert.equal(preGate.onFailure, 'block');
-  assert.match(preGate.command, /gate-secretary-send-message\.mjs\s+\|\|\s+exit 2$/);
-  assert.ok(settings.hooks.PostToolUse.some(entry => entry.matcher === 'SendMessage'
-    && entry.hooks.some(hook => /gate-secretary-send-message\.mjs --record-sent$/.test(hook.command))));
-  assert.ok(settings.hooks.PostToolUseFailure.some(entry => entry.matcher === 'SendMessage'
-    && entry.hooks.some(hook => /gate-secretary-send-message\.mjs --clear-reserved$/.test(hook.command))));
+  assert.match(preGate.command, /gate-secretary-send-message\.ts\s+\|\|\s+exit 2$/);
+  assert.ok(settings.hooks.PostToolUse.some((entry: TemplateGroup) => entry.matcher === 'SendMessage'
+    && entry.hooks.some((hook: { command: string }) => /gate-secretary-send-message\.ts --record-sent$/.test(hook.command))));
+  assert.ok(settings.hooks.PostToolUseFailure.some((entry: TemplateGroup) => entry.matcher === 'SendMessage'
+    && entry.hooks.some((hook: { command: string }) => /gate-secretary-send-message\.ts --clear-reserved$/.test(hook.command))));
 
   const launcher = readFileSync(new URL('../templates/start-secretary.sh', import.meta.url), 'utf8');
   assert.match(launcher, /--strict-mcp-config\b/);
@@ -258,7 +265,7 @@ test('Zod settings and hook schemas accept valid inputs and reject bad inputs', 
     [StopHookInputSchema, { session_id: 's1', hook_event_name: 'PostToolUse' }, 'invalid_hook_event'],
     [StopHookInputSchema, { session_id: 123, hook_event_name: 'Stop' }, 'invalid_session_id'],
     [StopHookInputSchema, { session_id: 's1', hook_event_name: 'Stop', agent_id: '' }, 'subagent_hook'],
-  ]) {
+  ] as [typeof InjectHookInputSchema | typeof StopHookInputSchema, unknown, string][]) {
     const parsed = schema.safeParse(bad);
     assert.equal(parsed.success, false);
     assert.equal(hookValidationReason(bad, parsed.error), expectedReason);
@@ -279,7 +286,7 @@ test('orch hooks fail closed with a logged reason and deliver nothing when zod f
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
-  const port = server.address().port;
+  const port = (server.address() as AddressInfo).port;
   const loaderPath = path.join(f.dir, 'block-zod.mjs');
   writeFileSync(loaderPath, `
     import { registerHooks } from 'node:module';
@@ -294,9 +301,9 @@ test('orch hooks fail closed with a logged reason and deliver nothing when zod f
   `, { mode: 0o600 });
   const env = { ...process.env, VOICE_STATE_DIR: f.dir, PORT: String(port), HC_TERMINAL_ID: identity.terminalId };
   for (const [script, payload] of [
-    ['voice/hooks/inject-voice-inbox.mjs', { session_id: identity.sessionId, hook_event_name: 'UserPromptSubmit', prompt: '[voice:v-1] hi' }],
-    ['voice/hooks/stop-voice-reply.mjs', { session_id: identity.sessionId, hook_event_name: 'Stop', last_assistant_message: '[voice-reply:v-1] hi' }],
-  ]) {
+    ['voice/hooks/inject-voice-inbox.ts', { session_id: identity.sessionId, hook_event_name: 'UserPromptSubmit', prompt: '[voice:v-1] hi' }],
+    ['voice/hooks/stop-voice-reply.ts', { session_id: identity.sessionId, hook_event_name: 'Stop', last_assistant_message: '[voice-reply:v-1] hi' }],
+  ] as [string, unknown][]) {
     const result = spawnSync(process.execPath, ['--import', loaderPath, script], {
       input: JSON.stringify(payload),
       encoding: 'utf8',
@@ -326,7 +333,7 @@ test('SendMessage gate fails closed with exit 2 and fixed deny reason when zod f
   const env = { ...process.env, ...f.env, OTEL_EXPORTER_OTLP_ENDPOINT: '' };
   const validPayload = JSON.stringify(f.input());
 
-  const blockedPre = spawnSync(process.execPath, ['--import', loaderPath, 'voice/hooks/gate-secretary-send-message.mjs'], {
+  const blockedPre = spawnSync(process.execPath, ['--import', loaderPath, 'voice/hooks/gate-secretary-send-message.ts'], {
     input: validPayload,
     encoding: 'utf8',
     env,
@@ -343,7 +350,7 @@ test('SendMessage gate fails closed with exit 2 and fixed deny reason when zod f
   assert.equal(readEscalations(f.dir).records.length, 0);
 
   for (const flag of ['--record-sent', '--clear-reserved']) {
-    const blockedPost = spawnSync(process.execPath, ['--import', loaderPath, 'voice/hooks/gate-secretary-send-message.mjs', flag], {
+    const blockedPost = spawnSync(process.execPath, ['--import', loaderPath, 'voice/hooks/gate-secretary-send-message.ts', flag], {
       input: validPayload,
       encoding: 'utf8',
       env,
@@ -354,7 +361,7 @@ test('SendMessage gate fails closed with exit 2 and fixed deny reason when zod f
   }
 
   const blockedLib = spawnSync(process.execPath, ['--import', loaderPath, '--input-type=module', '-e', `
-    import { gateSecretarySendMessage, recordSecretarySendMessage, clearSecretarySendMessage } from './voice/hooks/gate-secretary-send-message.mjs';
+    import { gateSecretarySendMessage, recordSecretarySendMessage, clearSecretarySendMessage } from './voice/hooks/gate-secretary-send-message.ts';
     const input = ${validPayload};
     const gate = await gateSecretarySendMessage({ input });
     const recorded = await recordSecretarySendMessage({ input });
@@ -374,7 +381,7 @@ test('SendMessage gate fails closed with exit 2 and fixed deny reason when zod f
     cleared: false,
   });
 
-  const badJson = spawnSync(process.execPath, ['voice/hooks/gate-secretary-send-message.mjs'], {
+  const badJson = spawnSync(process.execPath, ['voice/hooks/gate-secretary-send-message.ts'], {
     input: '{bad-json',
     encoding: 'utf8',
     env,
@@ -389,7 +396,7 @@ test('SendMessage gate fails closed with exit 2 and fixed deny reason when zod f
   });
   assert.equal(badJson.stderr, 'Voice message policy check failed.\n');
 
-  const invalidPayload = spawnSync(process.execPath, ['voice/hooks/gate-secretary-send-message.mjs'], {
+  const invalidPayload = spawnSync(process.execPath, ['voice/hooks/gate-secretary-send-message.ts'], {
     input: JSON.stringify({ ...f.input(), tool_input: { to: 'orch', message: '[voice-escalation:v-1] x', extra: 1 } }),
     encoding: 'utf8',
     env,
@@ -406,11 +413,11 @@ test('SendMessage gate fails closed with exit 2 and fixed deny reason when zod f
 });
 test('orch hooks fail closed with a logged reason and deliver nothing when validation fails', async t => {
   const f = fixture(t);
-  const logs = [];
-  const telemetryLogs = [];
+  const logs: Record<string, unknown>[] = [];
+  const telemetryLogs: { name: string; attrs?: Record<string, unknown> }[] = [];
   const posts = [];
   const telemetry = {
-    log: (name, attrs) => telemetryLogs.push({ name, attrs }),
+    log: (name: string, attrs?: Record<string, unknown>) => telemetryLogs.push({ name, attrs }),
     counter: () => {},
     flush: async () => {},
     close: async () => {},
@@ -420,9 +427,9 @@ test('orch hooks fail closed with a logged reason and deliver nothing when valid
     env,
     now: () => f.now,
     telemetry,
-    log: entry => logs.push(entry),
+    log: (entry: Record<string, unknown>) => logs.push(entry),
     identityImpl: async () => identity,
-    fetchImpl: async (url, init) => {
+    fetchImpl: async (url: string, init: HookRequestInit) => {
       posts.push({ url, body: JSON.parse(init.body) });
       return Response.json({ ok: true });
     },
@@ -472,12 +479,12 @@ test('orch hooks fail closed with a logged reason and deliver nothing when valid
     input: { session_id: identity.sessionId, hook_event_name: 'Stop', stop_hook_active: false, last_assistant_message: 'done' },
   }), false);
   assert.equal(logs.filter(entry => entry.reason === 'invalid_hook_entry').length, 4);
-  assert.ok(telemetryLogs.some(entry => entry.name === 'hook.error' && entry.attrs.error_class === 'invalid_hook_entry'));
+  assert.ok(telemetryLogs.some(entry => entry.name === 'hook.error' && entry.attrs!.error_class === 'invalid_hook_entry'));
 
   for (const [script, payload, expected] of [
-    ['voice/hooks/inject-voice-inbox.mjs', { session_id: '', hook_event_name: 'PostToolUse' }, /inject-voice-inbox: rejected \(invalid_session_id\)/],
-    ['voice/hooks/stop-voice-reply.mjs', { session_id: identity.sessionId, hook_event_name: 'PostToolUse' }, /stop-voice-reply: rejected \(invalid_hook_event\)/],
-  ]) {
+    ['voice/hooks/inject-voice-inbox.ts', { session_id: '', hook_event_name: 'PostToolUse' }, /inject-voice-inbox: rejected \(invalid_session_id\)/],
+    ['voice/hooks/stop-voice-reply.ts', { session_id: identity.sessionId, hook_event_name: 'PostToolUse' }, /stop-voice-reply: rejected \(invalid_hook_event\)/],
+  ] as [string, unknown, RegExp][]) {
     const cli = spawnSync(process.execPath, [script], {
       input: JSON.stringify(payload),
       encoding: 'utf8',
@@ -487,7 +494,7 @@ test('orch hooks fail closed with a logged reason and deliver nothing when valid
     assert.equal(cli.stdout, '');
     assert.match(cli.stderr, expected);
   }
-  const subagentCli = spawnSync(process.execPath, ['voice/hooks/inject-voice-inbox.mjs'], {
+  const subagentCli = spawnSync(process.execPath, ['voice/hooks/inject-voice-inbox.ts'], {
     input: JSON.stringify({ session_id: identity.sessionId, hook_event_name: 'PostToolUse', agent_id: 'worker' }),
     encoding: 'utf8',
     env: { ...process.env, VOICE_STATE_DIR: f.dir },
@@ -506,12 +513,12 @@ test('shell fast path avoids Node even with local config when explicit state dir
   writeFileSync(path.join(f.dir, 'pending.flag'), ''); assert.equal(spawnSync('/bin/sh', [shell], { env }).status, 0); assert.equal(existsSync(marker), true);
 });
 test('registration uses its own 8.5 second signal through a classification delay beyond 4.5 seconds', async t => {
-  const f = fixture(t), durations = [], original = AbortSignal.timeout;
-  t.mock.method(AbortSignal, 'timeout', ms => { durations.push(ms); return original(ms); });
+  const f = fixture(t), durations: number[] = [], original = AbortSignal.timeout;
+  t.mock.method(AbortSignal, 'timeout', (ms: number) => { durations.push(ms); return original(ms); });
   let attempts = 0;
   await registerSecretarySocket({ env: { ...f.env, CLAUDE_CODE_MESSAGING_SOCKET: '/fake/socket' }, input: { session_id: identity.sessionId },
     now: () => f.now, sleep: async () => { f.advance(5000); },
-    identityImpl: async ({ signal }) => { assert.equal(signal.aborted, false); return attempts++ ? identity : null; },
+    identityImpl: async ({ signal }) => { assert.equal(signal!.aborted, false); return attempts++ ? identity : null; },
     execImpl: async () => ({ stdout: '2.1.336' }), fetchImpl: async () => Response.json({ ok: true }),
   });
   assert.equal(durations[0], 8500); assert.equal(attempts, 2);
@@ -535,12 +542,12 @@ test('sent provenance survives housekeeping for a configured update window longe
 
 
 test('stale locks recover only with dead owners and emit fixed diagnostics plus a counter', t => {
-  const f = fixture(t), events = [], metrics = [], signals = [];
+  const f = fixture(t), events: RecordedEvent[] = [], metrics: unknown[][] = [], signals: string[] = [];
   const oldRelease = acquireEscalationLock(f.dir, f.now);
   f.advance(31001);
   const dead = () => { throw Object.assign(new Error('dead fixture owner'), { code: 'ESRCH' }); };
   const release = acquireEscalationLock(f.dir, f.now, { killImpl: dead, log: event => events.push(event),
-    telemetry: { counter: (...args) => metrics.push(args), log: name => signals.push(name) } });
+    telemetry: { counter: (...args: unknown[]) => metrics.push(args), log: (name: string) => signals.push(name) } as unknown as NonNullable<Parameters<typeof acquireEscalationLock>[2]>['telemetry'] });
   assert.deepEqual(events, [{ event: 'secretary.escalation_lock_recovered' }]);
   assert.deepEqual(metrics, [['voice_secretary_escalation_lock_recovered', 1]]);
   assert.deepEqual(signals, ['secretary.escalation_lock_recovered']);
@@ -574,7 +581,7 @@ test('parallel hooks recover a crashed process lock without allowing duplicate e
   const owner = JSON.parse(readFileSync(file, 'utf8')); owner.acquiredAtMs -= 31001; writeFileSync(file, JSON.stringify(owner));
   const oldTime = new Date(Date.now() - 31001); utimesSync(lock, oldTime, oldTime);
   const results = await Promise.all(Array.from({ length: 4 }, async (_, i) => {
-    const hook = spawn(process.execPath, ['voice/hooks/gate-secretary-send-message.mjs'], {
+    const hook = spawn(process.execPath, ['voice/hooks/gate-secretary-send-message.ts'], {
       env: { ...process.env, ...f.env, OTEL_EXPORTER_OTLP_ENDPOINT: '' }, stdio: ['pipe', 'ignore', 'ignore'] });
     hook.stdin.end(JSON.stringify(f.input('PreToolUse', 'v-1', `recover-${i}`)));
     return (await once(hook, 'exit'))[0];

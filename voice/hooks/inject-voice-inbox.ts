@@ -1,18 +1,21 @@
+import type { AckedHookEntry } from '../src/hook-schemas.ts';
+import type { HookOptions, InjectOptions } from './types.d.ts';
+import path from 'node:path';
 import { watcherHookContext, mergeHookContext } from '../src/orch-watch.mjs';
 import { emitHookError } from '../src/hook-telemetry.ts';
 import { AckedHookEntrySchema, InjectHookInputSchema, hookValidationReason } from '../src/hook-schemas.ts';
 import { voiceEnv } from '../src/config.ts';
 import { pathToFileURL } from 'node:url';
-import { hookIdentity, hookPost, pendingFlag, readHookInput, reminder, hookSignal, withinDeadline, reportHookValidationFailure } from './hook-client.mjs';
-import { typedReminder } from './typed-reminder.mjs';
+import { hookIdentity, hookPost, pendingFlag, readHookInput, reminder, hookSignal, withinDeadline, reportHookValidationFailure } from './hook-client.ts';
+import { typedReminder } from './typed-reminder.ts';
 
-function entryReminder(entry, hookEvent) {
+function entryReminder(entry: AckedHookEntry, hookEvent: string) {
   return entry?.kind === 'typed' ? typedReminder(entry, hookEvent) : reminder(entry, hookEvent);
 }
 
-async function injectVoiceOnly({ input, env = process.env, identityImpl = hookIdentity, signal = hookSignal(), now = Date.now, telemetry = null, log = null, stderr = null, ...options }) {
+async function injectVoiceOnly({ input, env = process.env, identityImpl = hookIdentity, signal = hookSignal(), now = Date.now, telemetry = null, log = null, stderr = null, ...options }: InjectOptions) {
   let identity = null;
-  let lastRequestId = null;
+  let lastRequestId: string | null = null;
   let blockOnError = false;
   try {
     env = voiceEnv(env);
@@ -58,9 +61,9 @@ async function injectVoiceOnly({ input, env = process.env, identityImpl = hookId
         if (parsedEntry.data.kind !== 'typed') {
           return { decision: 'block', reason: 'Typed tag does not match a typed request; do not execute it.' };
         }
-        return typedReminder(result.entry, hookEvent);
+        return typedReminder(result.entry!, hookEvent);
       }
-      return entryReminder(result.entry, hookEvent);
+      return entryReminder(result.entry!, hookEvent);
     }
     if ((hookEvent === 'Stop' && input.stop_hook_active) || !pendingFlag(env)) {
       await hookPost('state', { ...identity, ...promptField, hookEvent, ...(env.CLAUDE_CODE_MESSAGING_SOCKET ? { socketPath: env.CLAUDE_CODE_MESSAGING_SOCKET } : {}) }, { env, ...options, signal });
@@ -78,7 +81,7 @@ async function injectVoiceOnly({ input, env = process.env, identityImpl = hookId
       });
       return null;
     }
-    return entryReminder(result.entry, hookEvent);
+    return entryReminder(result.entry!, hookEvent);
   } catch {
     if (identity) await emitHookError({ errorClass: 'inject_hook_error', identity, requestId: lastRequestId, env, telemetry, now });
     if (blockOnError) return { decision: 'block', reason: 'Typed request could not be acknowledged; do not execute it.' };
@@ -86,8 +89,7 @@ async function injectVoiceOnly({ input, env = process.env, identityImpl = hookId
   }
 }
 
-/** @param {any} options */
-export async function injectVoiceInbox(options) {
+export async function injectVoiceInbox(options: HookOptions) {
   try {
     const { input, env = process.env, identityImpl = hookIdentity, signal = hookSignal(), log = null, stderr = null, telemetry = null, now = Date.now } = options;
     const parsedInput = InjectHookInputSchema.safeParse(input);
@@ -102,12 +104,12 @@ export async function injectVoiceInbox(options) {
     const identity = await withinDeadline(() => identityImpl({ ...options, input, env, signal, allowOrchFallback: true }), signal);
     if (!identity) return null;
     const extra = await watcherHookContext({ input, env, fetchImpl: options.fetchImpl, now });
-    const output = await injectVoiceOnly({ ...options, identityImpl: async () => identity, signal });
+    const output = await injectVoiceOnly({ ...options, identityImpl: async () => identity, signal } as InjectOptions);
     return mergeHookContext(output, extra);
   } catch { return null; }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && [import.meta.url, new URL('./inject-voice-inbox.mjs', import.meta.url).href].includes(pathToFileURL(path.resolve(process.argv[1])).href)) {
   try {
     const signal = hookSignal();
     const output = await injectVoiceInbox({ input: await readHookInput({ signal }), signal, stderr: process.stderr });

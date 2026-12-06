@@ -1,10 +1,11 @@
 #!/usr/bin/env node
+import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { voiceEnv, voiceSettingsPath, voiceStateDir } from '../src/config.ts';
 import { effectiveState, readInbox, RETENTION_MS } from '../src/inbox.mjs';
 import { readSettingsFile } from '../src/settings.mjs';
 
-export async function checkInbox(args, { env = process.env, now = Date.now } = {}) {
+export async function checkInbox(args: string[], { env = process.env, now = Date.now }: { env?: NodeJS.ProcessEnv; now?: () => number; fetchImpl?: unknown } = {}) {
   try {
     env = voiceEnv(env);
     const entries = readInbox(voiceStateDir(env));
@@ -32,7 +33,7 @@ export async function checkInbox(args, { env = process.env, now = Date.now } = {
   } catch { return { code: 1, output: 'STATUS unavailable' }; }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && [import.meta.url, new URL('./inbox-check.mjs', import.meta.url).href].includes(pathToFileURL(path.resolve(process.argv[1])).href)) {
   const result = await checkInbox(process.argv.slice(2));
   process.stdout.write(`${result.output}\n`); process.exitCode = result.code;
 }

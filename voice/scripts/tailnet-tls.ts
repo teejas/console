@@ -1,3 +1,7 @@
+import type { EventEmitter } from 'node:events';
+interface TlsOptions { dir: string; host: string; ip: string; opensslBin?: string; passphraseFile?: string }
+interface RogueServer extends EventEmitter { listen: (port: number, ip: string, ready: () => void) => unknown; close: () => unknown; closeAllConnections: () => unknown }
+type RogueServerFactory = (options: { key: string; cert: string; minVersion: 'TLSv1.2' }, handler: (req: { resume: () => unknown }, res: { end: (text: string) => unknown }) => void) => RogueServer;
 import { execFileSync } from 'node:child_process';
 import { X509Certificate, randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, lstatSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -9,36 +13,30 @@ import { loadPrivateFile } from '../src/config.ts';
 import { ensureStateDirectory, writePrivateText } from '../src/private-state.ts';
 import { isTailscaleIpv4 } from '../src/tailnet-whois.ts';
 
-/** @typedef {{ dir: string, host: string, ip: string, opensslBin?: string, passphraseFile?: string }} Options */
 const caName = 'Console Voice Local CA';
 
-/** @param {string} host @param {string} ip */
-function validateNames(host, ip) {
+function validateNames(host: string, ip: string) {
   if (typeof host !== 'string' || host.length > 253
       || !/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}$/i.test(host)) throw new Error('Expected a literal FQDN');
   if (!isTailscaleIpv4(ip)) throw new Error('Expected a literal Tailscale IPv4 address');
 }
 
-/** @param {string} bin @param {string[]} args @param {string} [passphraseFile] */
-function openssl(bin, args, passphraseFile) {
+function openssl(bin: string, args: string[], passphraseFile?: string) {
   try {
     return execFileSync(bin, args, { encoding: 'utf8', stdio: [passphraseFile ? 'ignore' : 'inherit', 'pipe', 'pipe'], maxBuffer: 1024 * 1024 });
   } catch (error) {
-    if (error.code === 'ENOENT') throw new Error('openssl binary not found; install OpenSSL or set VOICE_OPENSSL_BIN');
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new Error('openssl binary not found; install OpenSSL or set VOICE_OPENSSL_BIN');
     throw new Error('OpenSSL command failed; check certificate inputs and passphrase or set VOICE_OPENSSL_BIN');
   }
 }
 
-/** @param {string | undefined} passphraseFile */
-const passIn = passphraseFile => passphraseFile ? ['-passin', `file:${passphraseFile}`] : [];
-/** @template T @param {(temp: string) => T} run @returns {T} */
-function temporary(run) {
+const passIn = (passphraseFile?: string) => passphraseFile ? ['-passin', `file:${passphraseFile}`] : [];
+function temporary<T>(run: (temp: string) => T): T {
   const temp = mkdtempSync(path.join(os.tmpdir(), 'console-voice-tls-'));
   try { return run(temp); } finally { rmSync(temp, { recursive: true, force: true }); }
 }
 
-/** @param {Omit<Options, 'ip'> & { san: string, leafDays: number, temp: string }} options */
-function mintLeaf({ dir, host, san, leafDays, temp, opensslBin = 'openssl', passphraseFile }) {
+function mintLeaf({ dir, host, san, leafDays, temp, opensslBin = 'openssl', passphraseFile }: Omit<TlsOptions, 'ip'> & { san: string; leafDays: number; temp: string }) {
   if (!Number.isInteger(leafDays) || leafDays < 1 || leafDays > 90) throw new Error('Leaf lifetime must be 1..90 days');
   const key = openssl(opensslBin, ['ecparam', '-name', 'prime256v1', '-param_enc', 'named_curve', '-genkey', '-noout']);
   const keyFile = path.join(temp, 'leaf.key'), csr = path.join(temp, 'leaf.csr'), ext = path.join(temp, 'leaf.cnf');
@@ -51,8 +49,7 @@ function mintLeaf({ dir, host, san, leafDays, temp, opensslBin = 'openssl', pass
   return { key, cert };
 }
 
-/** @param {Options & { caDays?: number, leafDays?: number, encryptCaKey?: boolean }} options */
-export function initCa({ dir, host, ip, caDays = 1825, leafDays = 90, opensslBin = process.env.VOICE_OPENSSL_BIN || 'openssl', encryptCaKey = true, passphraseFile }) {
+export function initCa({ dir, host, ip, caDays = 1825, leafDays = 90, opensslBin = process.env.VOICE_OPENSSL_BIN || 'openssl', encryptCaKey = true, passphraseFile }: TlsOptions & { caDays?: number; leafDays?: number; encryptCaKey?: boolean }) {
   validateNames(host, ip);
   if (!Number.isInteger(caDays) || caDays < 1 || caDays > 1825) throw new Error('CA lifetime must be 1..1825 days');
   ensureStateDirectory(dir);
@@ -72,8 +69,7 @@ export function initCa({ dir, host, ip, caDays = 1825, leafDays = 90, opensslBin
   return verifyChain({ dir, host, ip, opensslBin });
 }
 
-/** @param {Options & { leafDays?: number }} options */
-export function issueLeaf({ dir, host, ip, leafDays = 90, opensslBin = process.env.VOICE_OPENSSL_BIN || 'openssl', passphraseFile }) {
+export function issueLeaf({ dir, host, ip, leafDays = 90, opensslBin = process.env.VOICE_OPENSSL_BIN || 'openssl', passphraseFile }: TlsOptions & { leafDays?: number }) {
   validateNames(host, ip);
   ensureStateDirectory(dir, { create: false });
   loadPrivateFile(path.join(dir, 'ca.key'), { exactMode: 0o600, requireOwner: true });
@@ -86,8 +82,7 @@ export function issueLeaf({ dir, host, ip, leafDays = 90, opensslBin = process.e
   });
 }
 
-/** @param {Options & { now?: () => number }} options */
-export function verifyChain({ dir, host, ip, opensslBin = process.env.VOICE_OPENSSL_BIN || 'openssl', now = Date.now }) {
+export function verifyChain({ dir, host, ip, opensslBin = process.env.VOICE_OPENSSL_BIN || 'openssl', now = Date.now }: TlsOptions & { now?: () => number }) {
   validateNames(host, ip);
   ensureStateDirectory(dir, { create: false });
   if ((lstatSync(dir).mode & 0o777) !== 0o700) throw new Error('TLS directory must be mode 0700');
@@ -104,12 +99,8 @@ export function verifyChain({ dir, host, ip, opensslBin = process.env.VOICE_OPEN
   return { validToMs: Date.parse(leaf.validTo) };
 }
 
-/**
- * @param {{ dir: string, ip: string, port?: number, opensslBin?: string, passphraseFile?: string,
- * createServerImpl?: typeof https.createServer, print?: (text: string) => void }} options
- */
 export function runRogueTest({ dir, ip, port = 4793, opensslBin = process.env.VOICE_OPENSSL_BIN || 'openssl', passphraseFile,
-  createServerImpl = https.createServer, print = console.log }) {
+  createServerImpl = https.createServer, print = console.log }: Omit<TlsOptions, 'host'> & { port?: number; createServerImpl?: RogueServerFactory; print?: (text: string) => void }) {
   if (!isTailscaleIpv4(ip) || !Number.isInteger(port) || port < 0 || port > 65535) throw new Error('Invalid rogue-test bind address or port');
   ensureStateDirectory(dir, { create: false });
   loadPrivateFile(path.join(dir, 'ca.key'), { exactMode: 0o600, requireOwner: true });
@@ -132,15 +123,14 @@ export function runRogueTest({ dir, ip, port = 4793, opensslBin = process.env.VO
   } catch (error) { rmSync(temp, { recursive: true, force: true }); throw error; }
 }
 
-/** @param {string[]} argv @param {NodeJS.ProcessEnv} env */
-export function runCli(argv, env, commands = { init: initCa, renew: issueLeaf, verify: verifyChain, 'rogue-test': runRogueTest }) {
-  if (argv.length !== 1 || !['init', 'renew', 'verify', 'rogue-test'].includes(argv[0])) throw new Error('Usage: tailnet-tls.mjs init|renew|verify|rogue-test');
+export function runCli(argv: string[], env: NodeJS.ProcessEnv, commands: Record<string, (options: TlsOptions) => unknown> = { init: initCa, renew: issueLeaf, verify: verifyChain, 'rogue-test': runRogueTest }) {
+  if (argv.length !== 1 || !['init', 'renew', 'verify', 'rogue-test'].includes(argv[0])) throw new Error('Usage: tailnet-tls.ts init|renew|verify|rogue-test');
   const options = { dir: env.VOICE_TAILNET_TLS_DIR || path.join(env.VOICE_STATE_DIR || path.join(os.homedir(), '.config/console-voice'), 'tls'),
     host: env.TAILSCALE_HOST || '', ip: env.VOICE_TAILNET_TLS_BIND || '', opensslBin: env.VOICE_OPENSSL_BIN || 'openssl' };
   return commands[argv[0]](options);
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && [import.meta.url, new URL('./tailnet-tls.mjs', import.meta.url).href].includes(pathToFileURL(path.resolve(process.argv[1])).href)) {
   try { runCli(process.argv.slice(2), process.env); }
-  catch (error) { process.stderr.write(`${error.message}\n`); process.exitCode = 1; }
+  catch (error) { process.stderr.write(`${(error as Error).message}\n`); process.exitCode = 1; }
 }

@@ -5,12 +5,12 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 
 const checkout = fileURLToPath(new URL('../../', import.meta.url));
-const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
-async function exists(file) {
+const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+async function exists(file: string) {
   try { const stat = await lstat(file); if (!stat.isFile()) throw new Error('unsafe_install_target'); return true; }
-  catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error; }
 }
-export async function installSecretary({ project, stateDir, consoleRoot = checkout }) {
+export async function installSecretary({ project, stateDir, consoleRoot = checkout }: { project: string; stateDir?: string; consoleRoot?: string }) {
   if (![project, consoleRoot].every(value => typeof value === 'string' && path.isAbsolute(value))
       || !/^[A-Za-z0-9_./-]+$/.test(project)) throw new Error('invalid_install_path');
   for (const dir of [project, path.join(project, '.claude'), path.join(project, 'bin')]) {
@@ -27,14 +27,14 @@ export async function installSecretary({ project, stateDir, consoleRoot = checko
   }
   if (stateDir !== undefined) settings.env.VOICE_STATE_DIR = stateDir;
   if (!path.isAbsolute(settings.env.VOICE_STATE_DIR) || settings.env.VOICE_STATE_DIR.startsWith('/path/to/')) throw new Error('state_directory_required');
-  const render = value => value.replaceAll('/path/to/console', consoleRoot.replace(/\/$/, '')).replaceAll('/path/to/secretary', project);
-  const commands = value => {
+  const render = (value: string) => value.replaceAll('/path/to/console', consoleRoot.replace(/\/$/, '')).replaceAll('/path/to/secretary', project);
+  const commands = (value: unknown): unknown => {
     if (typeof value === 'string') return render(value);
     if (Array.isArray(value)) return value.map(commands);
     if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, commands(item)]));
     return value;
   };
-  const installed = commands(settings);
+  const installed = commands(settings) as { hooks: Record<string, { hooks: { command: string }[] }[]> };
   for (const groups of Object.values(installed.hooks)) for (const group of groups) for (const hook of group.hooks) {
     hook.command = hook.command.replace(`node ${consoleRoot.replace(/\/$/, '')}`, `node ${quote(consoleRoot.replace(/\/$/, ''))}`);
   }
@@ -44,7 +44,7 @@ export async function installSecretary({ project, stateDir, consoleRoot = checko
   ]);
   for (const command of ['secretary-tool', 'inbox-check']) {
     const wrapper = path.join(project, 'bin', command);
-    files.set(wrapper, `#!/bin/sh\nexport VOICE_SECRETARY_TOOL_PATH=${quote(path.join(project, 'bin/secretary-tool'))}\nexec node ${quote(path.join(consoleRoot, 'voice/bin', command + '.mjs'))} "$@"\n`);
+    files.set(wrapper, `#!/bin/sh\nexport VOICE_SECRETARY_TOOL_PATH=${quote(path.join(project, 'bin/secretary-tool'))}\nexec node ${quote(path.join(consoleRoot, 'voice/bin', command + '.ts'))} "$@"\n`);
   }
   const present = new Map();
   for (const file of files.keys()) {
@@ -57,10 +57,10 @@ export async function installSecretary({ project, stateDir, consoleRoot = checko
     await chmod(file, file.startsWith(path.join(project, 'bin') + path.sep) ? 0o700 : 0o600);
   }
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && [import.meta.url, new URL('./install-secretary.mjs', import.meta.url).href].includes(pathToFileURL(path.resolve(process.argv[1])).href)) {
   try {
     const { values } = parseArgs({ options: { project: { type: 'string' }, 'state-dir': { type: 'string' } } });
-    await installSecretary({ project: values.project, stateDir: values['state-dir'] });
+    await installSecretary({ project: values.project!, stateDir: values['state-dir'] });
     process.stdout.write('Secretary templates and wrappers installed. Review configuration before reloading.\n');
   } catch { process.stderr.write('Secretary installation failed; check paths and state-directory configuration.\n'); process.exitCode = 1; }
 }

@@ -1,11 +1,12 @@
+import type { HookOptions, HookPostOptions } from '../hooks/types.d.ts';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { questionsHash } from '../src/question-session.ts';
-import { voiceAsk } from '../hooks/voice-ask.mjs';
+import { voiceAsk } from '../hooks/voice-ask.ts';
 
-const hookPath = fileURLToPath(new URL('../hooks/voice-ask.mjs', import.meta.url));
+const hookPath = fileURLToPath(new URL('../hooks/voice-ask.ts', import.meta.url));
 const questions = [{ question: 'Which color?', header: 'Color', multiSelect: false,
   options: [{ label: 'Blue', description: 'Cool' }, { label: 'Green', description: 'Natural' }] }];
 const input = { hook_event_name: 'PreToolUse', tool_name: 'AskUserQuestion', tool_use_id: 'toolu_fixture',
@@ -14,9 +15,9 @@ const identity = { terminalId: 'fixture-orch', interactivePid: 42, sessionId: in
 const opened = { ok: true, qid: 'q-12345678-1234-1234-1234-123456789abc', toolUseId: input.tool_use_id, questionsHash: questionsHash(questions) };
 const answer = { ...opened, outcome: 'answered', answers: { 'Which color?': 'Green' } };
 function fixture({ openPatch = {}, answerPatch = {} } = {}) {
-  const posts = [];
-  return { posts, input: structuredClone(input), env: {}, identityImpl: async () => identity,
-    postImpl: async (route, body, options) => { posts.push({ route, body, options });
+  const posts: { route: string; body: Record<string, string>; options: HookPostOptions }[] = [];
+  return { posts, input: structuredClone(input), env: {}, identityImpl: (async () => identity) as NonNullable<HookOptions['identityImpl']>,
+    postImpl: async (route: string, body: unknown, options?: HookPostOptions) => { posts.push({ route, body, options } as typeof posts[number]);
       return posts.length === 1 ? { ...opened, ...openPatch } : { ...answer, ...answerPatch }; } };
 }
 
@@ -28,7 +29,7 @@ test('hook uses the documented allow plus updatedInput.answers shape and binds b
   for (const post of f.posts) {
     assert.equal(post.body.toolName, 'AskUserQuestion'); assert.equal(post.body.toolUseId, input.tool_use_id);
     assert.equal(post.body.questionsHash, questionsHash(questions)); assert.equal(post.body.sessionId, identity.sessionId);
-    assert.equal(post.options.basePath, '/internal/'); assert.equal(post.options.signal.aborted, false);
+    assert.equal(post.options.basePath, '/internal/'); assert.equal(post.options.signal!.aborted, false);
   }
   assert.equal(f.posts[0].options.timeoutMs, 1500); assert.equal(f.posts[1].options.timeoutMs, 77000);
 });

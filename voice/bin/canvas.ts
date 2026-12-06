@@ -1,11 +1,12 @@
 #!/usr/bin/env node
+import type { CanvasArgs, CanvasCliOptions, CanvasListPayload, ClaudeSettings, DeliveryPathOptions, SettingsPathsOptions } from './types.d.ts';
 import { execFile } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { loadHookToken, voiceEnv, voiceStateDir } from '../src/config.ts';
+import { loadHookToken, parsePort, voiceEnv, voiceStateDir } from '../src/config.ts';
 import {
   CANVAS_ID_RE,
   canvasTokenPath,
@@ -16,7 +17,7 @@ import {
 } from '../src/canvas.mjs';
 import { CANVAS_ACTION_ID_RE } from '../src/canvas-actions.mjs';
 import { heartbeatStale } from '../src/orch-watch.mjs';
-import { interactiveClaude } from '../hooks/hook-client.mjs';
+import { interactiveClaude } from '../hooks/hook-client.ts';
 
 const execFileAsync = promisify(execFile);
 const UUID_V4_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -39,7 +40,7 @@ Notes:
   the next hook context and should be ignored.
 `;
 
-function parseFlagValue(rest, index, flag) {
+function parseFlagValue(rest: string[], index: number, flag: string) {
   const arg = rest[index];
   if (arg === flag) {
     if (index + 1 >= rest.length || !rest[index + 1]) throw new Error(`${flag} requires a value`);
@@ -50,7 +51,7 @@ function parseFlagValue(rest, index, flag) {
   return { value, nextIndex: index };
 }
 
-function expandHomePath(value, homeDir) {
+function expandHomePath(value: string, homeDir: string) {
   if (typeof value !== 'string' || !value) return value;
   if (value === '~') return homeDir;
   if (value.startsWith('~/')) return path.join(homeDir, value.slice(2));
@@ -59,7 +60,7 @@ function expandHomePath(value, homeDir) {
   return value;
 }
 
-export function extractCommandEnvVar(command, name, homeDir = os.homedir()) {
+export function extractCommandEnvVar(command: string, name: string, homeDir = os.homedir()) {
   if (typeof command !== 'string' || !command) return null;
   const re = new RegExp(`(?:^|[\\s;|&])${name}=(?:'([^']*)'|"([^"]*)"|([^\\s;|&]+))`);
   const match = re.exec(command);
@@ -68,7 +69,7 @@ export function extractCommandEnvVar(command, name, homeDir = os.homedir()) {
   return raw ? expandHomePath(raw, homeDir) : null;
 }
 
-function findPostToolUseCanvasHookCommand(settings) {
+function findPostToolUseCanvasHookCommand(settings: ClaudeSettings) {
   const entries = settings?.hooks?.PostToolUse;
   if (!Array.isArray(entries)) return null;
   for (const entry of entries) {
@@ -82,15 +83,15 @@ function findPostToolUseCanvasHookCommand(settings) {
   return null;
 }
 
-export function candidateClaudeSettingsPaths({ env = process.env, cwd = process.cwd(), homeDir = env.HOME || os.homedir() } = {}) {
+export function candidateClaudeSettingsPaths({ env = process.env, cwd = process.cwd(), homeDir = env.HOME || os.homedir() }: SettingsPathsOptions = {}) {
   if (env.CLAUDE_SETTINGS_PATH) return [env.CLAUDE_SETTINGS_PATH];
-  const out = [];
+  const out: string[] = [];
   const seen = new Set();
-  const add = filePath => {
+  const add = (filePath: string) => {
     const resolved = path.resolve(filePath);
     if (!seen.has(resolved)) { seen.add(resolved); out.push(resolved); }
   };
-  const walkFrom = startDir => {
+  const walkFrom = (startDir: string) => {
     let dir = path.resolve(startDir);
     for (let depth = 0; depth < 32; depth++) {
       add(path.join(dir, '.claude', 'settings.local.json'));
@@ -117,7 +118,7 @@ export async function verifyCanvasWaitDeliveryPath({
   readFileImpl = readFile,
   loadHookTokenImpl = loadHookToken,
   heartbeatStaleImpl = heartbeatStale,
-} = {}) {
+}: DeliveryPathOptions = {}) {
   if (env.CLAUDE_AGENT_ID || env.AGENT_ID) {
     return { ok: false, reason: 'delivery_unavailable', detail: 'subagent_not_eligible' };
   }
@@ -186,7 +187,7 @@ export async function verifyCanvasWaitDeliveryPath({
   return { ok: true };
 }
 
-async function readStreamBounded(stream, maxBytes) {
+async function readStreamBounded(stream: AsyncIterable<string | Buffer>, maxBytes: number) {
   const chunks = [];
   let size = 0;
   for await (const chunk of stream) {
@@ -198,7 +199,7 @@ async function readStreamBounded(stream, maxBytes) {
   return Buffer.concat(chunks).toString('utf8');
 }
 
-async function readSource(source, { stdin, readFileImpl, maxBytes }) {
+async function readSource(source: string, { stdin, readFileImpl, maxBytes }: { stdin: AsyncIterable<string | Buffer>; readFileImpl: (file: string, encoding: 'utf8') => Promise<string>; maxBytes: number }) {
   if (source === '-') return readStreamBounded(stdin, maxBytes);
   const content = await readFileImpl(source, 'utf8');
   if (Buffer.byteLength(content, 'utf8') > maxBytes) {
@@ -207,7 +208,7 @@ async function readSource(source, { stdin, readFileImpl, maxBytes }) {
   return content;
 }
 
-export function parseCanvasArgs(argv) {
+export function parseCanvasArgs(argv: string[]): CanvasArgs {
   const [command, ...rest] = argv;
   if (!command || command === '-h' || command === '--help') {
     return { command: 'help' };
@@ -382,7 +383,7 @@ export async function runCanvasCli({
   loadHookTokenImpl = loadHookToken,
   heartbeatStaleImpl = heartbeatStale,
   now = Date.now,
-} = {}) {
+}: CanvasCliOptions = {}) {
   try {
     env = voiceEnv(env);
     const parsed = parseCanvasArgs(argv);
@@ -391,14 +392,11 @@ export async function runCanvasCli({
       return 0;
     }
 
-    const port = Number(env.PORT || 4791);
-    if (!Number.isInteger(port) || port < 1 || port > 65535) {
-      throw new Error('PORT must be an integer from 1 to 65535');
-    }
+    const port = parsePort(env.PORT, { allowZero: false });
     const tokenFile = env.CANVAS_TOKEN_FILE || canvasTokenPath(voiceStateDir(env));
     const token = loadCanvasToken(tokenFile);
     const baseUrl = `http://127.0.0.1:${port}`;
-    const headers = { Authorization: `Bearer ${token}` };
+    const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
 
     let url;
     let method = 'POST';
@@ -456,8 +454,8 @@ export async function runCanvasCli({
         redirect: 'error',
         signal: AbortSignal.timeout(5_000),
       });
-      let listPayload = null;
-      try { listPayload = await listRes.json(); } catch {}
+      let listPayload: CanvasListPayload | null = null;
+      try { listPayload = await listRes.json() as CanvasListPayload; } catch {}
       if (!listRes.ok || !Array.isArray(listPayload?.canvases)) {
         stderr.write(`Error (${listRes.status}): delivery_unavailable\n`);
         return 1;
@@ -542,7 +540,7 @@ export async function runCanvasCli({
       });
     }
 
-    const response = await fetchImpl(url, {
+    const response = await fetchImpl(url!, {
       method,
       headers,
       ...(body !== undefined ? { body } : {}),
@@ -575,6 +573,6 @@ export async function runCanvasCli({
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+if (process.argv[1] && [import.meta.url, new URL('./canvas.mjs', import.meta.url).href].includes(pathToFileURL(path.resolve(process.argv[1])).href)) {
   process.exitCode = await runCanvasCli();
 }

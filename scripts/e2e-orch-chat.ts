@@ -8,8 +8,8 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { injectVoiceInbox } from '../voice/hooks/inject-voice-inbox.mjs';
-import { stopVoiceReply } from '../voice/hooks/stop-voice-reply.mjs';
+import { injectVoiceInbox } from '../voice/hooks/inject-voice-inbox.ts';
+import { stopVoiceReply } from '../voice/hooks/stop-voice-reply.ts';
 import { readInbox } from '../voice/src/inbox.mjs';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');

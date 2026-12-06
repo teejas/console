@@ -1,3 +1,4 @@
+import type { HookIdentity, HookOptions, StopOptions } from './types.d.ts';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { watcherHookContext, mergeHookContext } from '../src/orch-watch.mjs';
@@ -7,19 +8,19 @@ import { pathToFileURL } from 'node:url';
 import { voiceEnv, voiceStateDir } from '../src/config.ts';
 import { effectiveState, readInbox, sameSession } from '../src/inbox.mjs';
 import { spokenReply } from '../src/bridge.ts';
-import { hookIdentity, hookPost, pendingFlag, readHookInput, reminder, hookSignal, withinDeadline, reportHookValidationFailure } from './hook-client.mjs';
-import { typedReminder } from './typed-reminder.mjs';
+import { hookIdentity, hookPost, pendingFlag, readHookInput, reminder, hookSignal, withinDeadline, reportHookValidationFailure } from './hook-client.ts';
+import { typedReminder } from './typed-reminder.ts';
 
-const failureTypes = new Set(['rate_limit', 'authentication_failed', 'oauth_org_not_allowed',
+const failureTypes = new Set<unknown>(['rate_limit', 'authentication_failed', 'oauth_org_not_allowed',
   'account_on_hold', 'billing_error', 'invalid_request', 'model_not_found', 'server_error',
   'max_output_tokens', 'cloud_credential_error', 'unknown']);
 
-function typedLiveFlag(env) { return existsSync(path.join(voiceStateDir(env), 'typed-live.flag')); }
+function typedLiveFlag(env: NodeJS.ProcessEnv) { return existsSync(path.join(voiceStateDir(env), 'typed-live.flag')); }
 
 async function stopVoiceOnly({ input, env = process.env, fetchImpl = fetch, now = Date.now,
-  identityImpl = hookIdentity, signal = hookSignal(), telemetry = null, log = null, stderr = null, ...options }) {
-  let identity = null;
-  let lastRequestId = null;
+  identityImpl = hookIdentity, signal = hookSignal(), telemetry = null, log = null, stderr = null, ...options }: StopOptions) {
+  let identity: HookIdentity | null = null;
+  let lastRequestId: string | null = null;
   try {
     env = voiceEnv(env);
     const hookEvent = input.hook_event_name;
@@ -106,8 +107,7 @@ async function stopVoiceOnly({ input, env = process.env, fetchImpl = fetch, now 
   }
 }
 
-/** @param {any} options */
-export async function stopVoiceReply(options) {
+export async function stopVoiceReply(options: HookOptions) {
   try {
     const { input, env = process.env, identityImpl = hookIdentity, signal = hookSignal(), log = null, stderr = null, telemetry = null, now = Date.now } = options;
     const parsedInput = StopHookInputSchema.safeParse(input);
@@ -121,14 +121,14 @@ export async function stopVoiceReply(options) {
     }
     const identity = await withinDeadline(() => identityImpl({ ...options, input, env, signal, allowOrchFallback: true }), signal);
     if (!identity) return false;
-    const extra = input.hook_event_name === 'Stop' && !input.stop_hook_active
+    const extra = (input as StopOptions['input']).hook_event_name === 'Stop' && !(input as StopOptions['input']).stop_hook_active
       ? await watcherHookContext({ input, env, fetchImpl: options.fetchImpl, now }) : null;
-    const output = await stopVoiceOnly({ ...options, identityImpl: async () => identity, signal });
+    const output = await stopVoiceOnly({ ...options, identityImpl: async () => identity, signal } as StopOptions);
     return mergeHookContext(output, extra);
   } catch { return false; }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && [import.meta.url, new URL('./stop-voice-reply.mjs', import.meta.url).href].includes(pathToFileURL(path.resolve(process.argv[1])).href)) {
   try {
     const signal = hookSignal();
     const output = await stopVoiceReply({ input: await readHookInput({ signal }), signal, stderr: process.stderr });

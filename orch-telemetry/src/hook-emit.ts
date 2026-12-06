@@ -2,7 +2,7 @@
 import path from 'node:path';
 import type { HookInput } from './types.ts';
 import { pathToFileURL } from 'node:url';
-import { readHookInput } from '../../voice/hooks/hook-client.mjs';
+import { readHookInput } from '../../voice/hooks/hook-client.ts';
 import { watcherPost } from './client.ts';
 import { makeHookRecord } from './hook-record.ts';
 

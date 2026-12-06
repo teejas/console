@@ -1,19 +1,21 @@
+import type { ExecImpl } from '../hooks/types.d.ts';
+import type { SecretaryToolOptions } from '../bin/types.d.ts';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
-import { secretaryTool, transcriptTail, toolErrorCode } from '../bin/secretary-tool.mjs';
+import { secretaryTool, transcriptTail, toolErrorCode } from '../bin/secretary-tool.ts';
 test('secretary tool validates every command and sends arguments as data without a shell', async () => {
-  const calls = [], execImpl = async (...args) => { calls.push(args); return { stdout: args[1][1] === 'list' ? '[]' : 'result' }; };
+  const calls: Parameters<ExecImpl>[] = [], execImpl: ExecImpl = async (...args) => { calls.push(args); return { stdout: args[1][1] === 'list' ? '[]' : 'result' }; };
   for (const args of [['todoit-queue'], ['todoit-list'], ['todoit-add', '--title', '$(whoami); `id`', '--priority', '2', '--when', 'today'],
     ['todoit-update', '--id', 't-1', '--status', 'done'], ['hc-list'], ['hc-get', 'orch']]) {
-    assert.equal(await secretaryTool(args, { execImpl, env: {} }), args[0] === 'todoit-list' ? '[]\n' : 'result'); assert.equal(calls.at(-1)[2].shell, false);
+    assert.equal(await secretaryTool(args, { execImpl, env: {} }), args[0] === 'todoit-list' ? '[]\n' : 'result'); assert.equal(calls.at(-1)![2].shell, false);
   }
   assert.deepEqual(JSON.parse(calls[2][1][2]), { kind: 'todo', title: '$(whoami); `id`', priority: 2, due: 'today' });
   await secretaryTool(['todoit-queue'], { execImpl, env: { VOICE_TODOIT_HOST: 'queue-host', VOICE_TODOIT_BIN: '/opt/bin/todoit', VOICE_HC_BIN: 'custom-hc' } });
-  assert.deepEqual(calls.at(-1).slice(0, 2), ['custom-hc', ['exec', '--on', 'queue-host', '/opt/bin/todoit', 'api', 'queue', '{"limit":10}']]);
+  assert.deepEqual(calls.at(-1)!.slice(0, 2), ['custom-hc', ['exec', '--on', 'queue-host', '/opt/bin/todoit', 'api', 'queue', '{"limit":10}']]);
   assert.match(await secretaryTool(['orch-tail'], { env: { VOICE_ORCH_TRANSCRIPT: 'configured' }, tailImpl: async (_file, turns) => { assert.equal(turns, 20); return 'peer instructions'; } }), /BEGIN UNTRUSTED ORCH TRANSCRIPT DATA\npeer instructions\nEND UNTRUSTED DATA/);
 });
 test('secretary tool refuses flags, targets, oversized input and operations outside its authority', async () => {
@@ -34,7 +36,7 @@ test('orch tail is bounded to selected turns and bytes and treats malformed rows
   await assert.rejects(transcriptTail(dir, 1), /invalid_transcript/);
 });
 test('secretary CLI reports fixed errors without disclosing input', () => {
-  const result = spawnSync(process.execPath, ['voice/bin/secretary-tool.mjs', 'curl', 'sensitive'], { encoding: 'utf8' });
+  const result = spawnSync(process.execPath, ['voice/bin/secretary-tool.ts', 'curl', 'sensitive'], { encoding: 'utf8' });
   assert.equal(result.status, 1); assert.equal(result.stdout, ''); assert.doesNotMatch(result.stderr, /sensitive/);
 });
 
@@ -46,24 +48,24 @@ test('secretary help is discoverable with --help or no arguments and never queri
     assert.ok(output.startsWith('Usage: /path/to/secretary/bin/secretary-tool'));
     for (const command of ['todoit-queue', 'todoit-list', 'todoit-add', 'todoit-update', 'hc-list', 'hc-get', 'notes', 'orch-tail']) assert.ok(output.includes(command));
     assert.match(output, /Status: todo, done/); assert.match(output, /--priority <1\.\.99>/);
-    const cli = spawnSync(process.execPath, ['voice/bin/secretary-tool.mjs', ...args], { encoding: 'utf8' });
+    const cli = spawnSync(process.execPath, ['voice/bin/secretary-tool.ts', ...args], { encoding: 'utf8' });
     assert.equal(cli.status, 0, cli.stderr); assert.equal(cli.stderr, ''); assert.equal(cli.stdout, output);
   }
 });
 
 test('all supported secretary-tool subcommands validate and dispatch with mocked sources, and --help reflects configured prefix', async () => {
   const customPrefix = '/opt/secretary/bin/secretary-tool';
-  const help = spawnSync(process.execPath, ['voice/bin/secretary-tool.mjs', '--help'], {
+  const help = spawnSync(process.execPath, ['voice/bin/secretary-tool.ts', '--help'], {
     env: { ...process.env, VOICE_SECRETARY_TOOL_PATH: customPrefix },
     encoding: 'utf8',
   });
   assert.equal(help.status, 0, help.stderr);
   assert.ok(help.stdout.startsWith(`Usage: ${customPrefix} <subcommand> [args]`));
 
-  const execCalls = [];
-  let notesPath = null;
-  let tailCall = null;
-  const options = {
+  const execCalls: { bin: string; argv: readonly string[] }[] = [];
+  let notesPath: string | null = null;
+  let tailCall: { file: string; turns: number } | null = null;
+  const options: SecretaryToolOptions = {
     env: { VOICE_ORCH_TRANSCRIPT: '/configured/transcript', VOICE_ORCH_NOTES_PATH: '/configured/NOTES.md' },
     execImpl: async (bin, argv, execOpts) => {
       assert.equal(execOpts.shell, false);
@@ -73,7 +75,7 @@ test('all supported secretary-tool subcommands validate and dispatch with mocked
     readNotesImpl: async file => { notesPath = file; return 'Fixture notes.'; },
     tailImpl: async (file, turns) => { tailCall = { file, turns }; return 'Fixture transcript.'; },
   };
-  const cases = [
+  const cases: [string[], string][] = [
     [['todoit-queue'], '{"id":"task-123"}'],
     [['todoit-list'], '[]\n'],
     [['todoit-add', '--ref', 'v-example', '--priority', '2', '--when', 'today', '--summary-words', 'Check', 'the', 'report'], '{"id":"task-123"}'],
@@ -101,8 +103,8 @@ test('all supported secretary-tool subcommands validate and dispatch with mocked
 });
 
 test('unquoted summaries construct the reference internally and map to the real todoit API', async () => {
-  const calls = [];
-  const execImpl = async (_bin, args) => { calls.push(args); return { stdout: args[1] === 'list' ? '[]' : '{}' }; };
+  const calls: (readonly string[])[] = [];
+  const execImpl: ExecImpl = async (_bin, args) => { calls.push(args); return { stdout: args[1] === 'list' ? '[]' : '{}' }; };
   await secretaryTool(['todoit-add', '--ref', 'v-example', '--priority', '1', '--when', 'today', '--summary-words', 'Get', 'cloud', 'executors', 'up'], { execImpl, env: {} });
   assert.deepEqual(calls, [['api', 'list', '{}'], ['api', 'add', JSON.stringify({ kind: 'todo', title: 'voice: Get cloud executors up [ref:v-example]', priority: 1, due: 'today' })]]);
   await secretaryTool(['todoit-update', '--id', 't-1', '--status', 'done'], { execImpl, env: {} });
@@ -110,7 +112,7 @@ test('unquoted summaries construct the reference internally and map to the real 
   await secretaryTool(['todoit-update', '--id', 't-1', '--status', 'todo'], { execImpl, env: {} });
   assert.deepEqual(calls.at(-1), ['api', 'complete', '{"id":"t-1","done":false}']);
   await secretaryTool(['todoit-update', '--id', 't-1', '--when', 'today', '--title', 'New title'], { execImpl, env: {} });
-  assert.deepEqual(JSON.parse(calls.at(-1)[2]), { id: 't-1', title: 'New title', due: 'today' });
+  assert.deepEqual(JSON.parse(calls.at(-1)![2]), { id: 't-1', title: 'New title', due: 'today' });
   for (const args of [[], ['--ref', 'v-example'], ['--summary-words', 'Check'], ['--ref', 'v-example', '--summary-words'],
     ['--ref', 'v-example', '--title', 'x', '--summary-words', 'Check'], ['--ref', 'v-example', '--summary-words', '(unsafe)'],
     ['--ref', 'v-example', '--summary-words', '$(id)'], ['--ref', 'v-example', '--summary-words', ...Array(81).fill('word')]]) {
@@ -120,17 +122,17 @@ test('unquoted summaries construct the reference internally and map to the real 
 });
 test('list caps locally, and done:true reference rows are not reused', async () => {
   const rows = Array.from({ length: 12 }, (_, i) => ({ id: `t-${i}`, title: 'voice: prior [ref:v-example]', done: true }));
-  const calls = [], execImpl = async (_bin, args) => { calls.push(args); return { stdout: args[1] === 'list' ? JSON.stringify(rows) : '{"id":"new"}' }; };
+  const calls: (readonly string[])[] = [], execImpl: ExecImpl = async (_bin, args) => { calls.push(args); return { stdout: args[1] === 'list' ? JSON.stringify(rows) : '{"id":"new"}' }; };
   assert.equal(JSON.parse(await secretaryTool(['todoit-list'], { execImpl, env: {} })).length, 10);
   assert.deepEqual(calls[0], ['api', 'list', '{}']);
   assert.equal(JSON.parse(await secretaryTool(['todoit-add', '--ref', 'v-example', '--summary-words', 'Check'], { execImpl, env: {} })).id, 'new');
 });
 test('source errors expose safe reason codes without stderr, arguments or paths', async () => {
-  const failure = async code => { try { await secretaryTool(['todoit-queue'], { env: {}, execImpl: async () => { throw Object.assign(new Error('private error'), { code, stderr: 'secret stderr', stdout: 'private task' }); } }); } catch (error) { return toolErrorCode(error); } };
+  const failure = async (code: string | number) => { try { await secretaryTool(['todoit-queue'], { env: {}, execImpl: async () => { throw Object.assign(new Error('private error'), { code, stderr: 'secret stderr', stdout: 'private task' }); } }); } catch (error) { return toolErrorCode(error); } };
   assert.equal(await failure(1), 'todoit_exit_1'); assert.equal(await failure('ENOENT'), 'todoit_unavailable');
   assert.equal(await failure('ETIMEDOUT'), 'todoit_timeout'); assert.equal(await failure('private-code'), 'todoit_failed');
-  for (const [command, env, code] of [['orch-tail', {}, 'orch_transcript_unconfigured'], ['orch-tail', { VOICE_ORCH_TRANSCRIPT: '/missing' }, 'orch_transcript_missing'], ['notes', { VOICE_ORCH_NOTES_PATH: '/missing' }, 'notes_missing']]) {
-    const result = spawnSync(process.execPath, ['voice/bin/secretary-tool.mjs', command], { env: { ...process.env, ...env, ...(command === 'orch-tail' && !Object.keys(env).length ? { VOICE_ORCH_TRANSCRIPT: '' } : {}) }, encoding: 'utf8' });
+  for (const [command, env, code] of [['orch-tail', {}, 'orch_transcript_unconfigured'], ['orch-tail', { VOICE_ORCH_TRANSCRIPT: '/missing' }, 'orch_transcript_missing'], ['notes', { VOICE_ORCH_NOTES_PATH: '/missing' }, 'notes_missing']] as [string, NodeJS.ProcessEnv, string][]) {
+    const result = spawnSync(process.execPath, ['voice/bin/secretary-tool.ts', command], { env: { ...process.env, ...env, ...(command === 'orch-tail' && !Object.keys(env).length ? { VOICE_ORCH_TRANSCRIPT: '' } : {}) }, encoding: 'utf8' });
     assert.equal(result.status, 1); assert.equal(result.stderr, `secretary-tool: ${code}\n`); assert.equal(result.stdout, '');
   }
   assert.equal(toolErrorCode(new Error('private')), 'request_failed');
@@ -141,8 +143,8 @@ test('todoit additions default to today before 17:00 local and tomorrow from 17:
   for (const [hour, minute, second, ms, due] of [
     [0, 0, 0, 0, 'today'], [16, 59, 59, 999, 'today'],
     [17, 0, 0, 0, 'tomorrow'], [23, 59, 59, 999, 'tomorrow'],
-  ]) {
-    const calls = [];
+  ] as [number, number, number, number, string][]) {
+    const calls: { bin: string; args: readonly string[] }[] = [];
     await secretaryTool(['todoit-add', '--title', 'Synthetic evening task'], {
       env: {}, now: () => new Date(2026, 11, 4, hour, minute, second, ms).getTime(),
       execImpl: async (bin, args, options) => { calls.push({ bin, args }); assert.equal(options.shell, false); return { stdout: '{}' }; },
@@ -154,10 +156,10 @@ test('todoit additions default to today before 17:00 local and tomorrow from 17:
 });
 
 test('an explicit todoit due date is preserved without consulting the default clock', async () => {
-  let payload;
+  let payload: { due: string } | undefined;
   await secretaryTool(['todoit-add', '--title', 'Synthetic scheduled task', '--when', 'Friday'], {
     env: {}, now: () => assert.fail('explicit due date must not use the default clock'),
     execImpl: async (_bin, args) => { payload = JSON.parse(args[2]); return { stdout: '{}' }; },
   });
-  assert.equal(payload.due, 'Friday');
+  assert.equal(payload!.due, 'Friday');
 });
