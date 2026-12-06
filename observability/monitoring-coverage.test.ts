@@ -1,3 +1,4 @@
+import type { Alert, Entry, Manifest } from './monitoring-coverage.ts';
 import { createTelemetry } from '../voice/src/telemetry.ts';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -7,9 +8,9 @@ import {
   alertsPath, checkAlertProducers, checkCompleteness, checkDowngrades, checkSchema, enumerateAll, enumerateCloudWorkerRoutes, enumerateEvents,
   enumerateExecutor, enumerateExports, enumerateInboxStates, loadBaseManifest, manifestPath, repoRoot,
   resolveVoiceFile, run, startReceiver, verifyCovered, scenarios,
-} from './monitoring-coverage.mjs';
+} from './monitoring-coverage.ts';
 
-const manifest = JSON.parse(readFileSync(path.join(repoRoot, manifestPath), 'utf8'));
+const manifest: Manifest = JSON.parse(readFileSync(path.join(repoRoot, manifestPath), 'utf8'));
 const serverSrc = readFileSync(path.join(repoRoot, 'voice/src/server.mjs'), 'utf8');
 const canvasSrc = readFileSync(path.join(repoRoot, 'voice/src/canvas.mjs'), 'utf8');
 const executor = enumerateExecutor();
@@ -75,7 +76,7 @@ test('covered entries fail when the code path emits nothing', async () => {
     const silent = await verifyCovered(manifest, { env: {}, received: receiver.received, waitMs: 300 });
     assert.equal(silent.length, covered.length);
     for (const r of silent) assert.equal(r.ok, false, r.id);
-    const wrong = { ...manifest, entries: covered.map(e => ({ ...e, signal: { ...e.signal, name: 'never.emitted' } })) };
+    const wrong = { ...manifest, entries: covered.map(e => ({ ...e, signal: { ...e.signal!, name: 'never.emitted' } })) };
     const misnamed = await verifyCovered(wrong, { env: { OTEL_EXPORTER_OTLP_ENDPOINT: receiver.endpoint },
       received: receiver.received, waitMs: 300 });
     for (const r of misnamed) assert.equal(r.ok, false, r.id);
@@ -83,8 +84,8 @@ test('covered entries fail when the code path emits nothing', async () => {
 });
 
 test('schema rejects dishonest entries', () => {
-  const pending = manifest.entries.find(e => e.status === 'pending');
-  const covered = manifest.entries.find(e => e.status === 'covered');
+  const pending = manifest.entries.find(e => e.status === 'pending')!;
+  const covered = manifest.entries.find(e => e.status === 'covered')!;
   const bad = { version: 1, entries: [
     { ...pending, id: 'a', reason: '' },
     { ...pending, id: 'b', scenario: 'telemetry-span' },
@@ -95,7 +96,7 @@ test('schema rejects dishonest entries', () => {
     { id: 'f', component: 'c', kind: 'k', source: 's', status: 'exempt', reason: 'short' },
     { id: 'g', component: 'c', kind: 'k', source: 's', status: 'exempt', reason: 'valid long exempt reason', signal: { type: 'log', name: 'x' } },
   ] };
-  assert.deepEqual(checkSchema(bad), [
+  assert.deepEqual(checkSchema(bad as unknown as Manifest), [
     'entry "a": pending needs a reason',
     'entry "b": pending must not claim a scenario or signal; use target',
     'entry "c": covered needs a known scenario',
@@ -110,12 +111,12 @@ test('schema rejects dishonest entries', () => {
 
 test('covered-to-pending/exempt downgrades and covered removals fail unless acknowledged', () => {
   const points = enumerateAll({ executor });
-  const id = manifest.entries.find(e => e.status === 'covered').id;
+  const id = manifest.entries.find(e => e.status === 'covered')!.id;
   const downgraded = { ...manifest, entries: manifest.entries.map(e => e.id === id
-    ? { id, component: e.component, kind: e.kind, source: e.source, status: 'pending', reason: 'temporarily unwired' } : e) };
+    ? { id, component: e.component, kind: e.kind, source: e.source, status: 'pending' as const, reason: 'temporarily unwired' } : e) };
   assert.deepEqual(checkDowngrades(manifest, downgraded, points), [`downgrade covered -> pending: ${id}`]);
   const exempted = { ...manifest, entries: manifest.entries.map(e => e.id === id
-    ? { id, component: e.component, kind: e.kind, source: e.source, status: 'exempt', reason: 'trying to bypass ratchet' } : e) };
+    ? { id, component: e.component, kind: e.kind, source: e.source, status: 'exempt' as const, reason: 'trying to bypass ratchet' } : e) };
   assert.deepEqual(checkDowngrades(manifest, exempted, points), [`downgrade covered -> exempt: ${id}`]);
   const removed = { ...manifest, entries: manifest.entries.filter(e => e.id !== id) };
   assert.deepEqual(checkDowngrades(manifest, removed, points), [`covered entry removed while code still exists: ${id}`]);
@@ -125,8 +126,8 @@ test('covered-to-pending/exempt downgrades and covered removals fail unless ackn
 });
 
 test('baseline loading fails closed on bad refs and malformed manifests', () => {
-  /** @param {Record<string, string | null>} files @param {string[]} commits */
-  const fakeGit = (commits, files) => (/** @type {string[]} */ args) => {
+
+  const fakeGit = (commits: string[], files: Record<string, string | null>) => (args: string[]) => {
     if (args[0] === 'rev-parse') { if (commits.includes(args[3].replace('^{commit}', ''))) return 'sha'; throw new Error('bad ref'); }
     const text = files[args[args.length - 1]];
     if (text == null) throw new Error('missing');
@@ -148,7 +149,6 @@ test('baseline loading fails closed on bad refs and malformed manifests', () => 
   const unset = loadBaseManifest({}, fakeGit([], {}));
   assert.match(unset.note, /unset/);
 });
-
 
 test('new hook and delegated canvas routes must be declared', () => {
   const server = serverSrc.replace("'/internal/hook/claim',", "'/internal/hook/debug', '/internal/hook/claim',");
@@ -177,12 +177,11 @@ test('durable inbox states and settings events are enumerated and ratcheted', ()
   ]);
 });
 
-
 for (const outcome of ['answered', 'delivered', 'superseded', 'failed', 'timed_out']) {
   test(`the real bridge lifecycle emits a request span with outcome ${outcome}`, async () => {
     const receiver = await startReceiver();
     const scenario = `voice-request-${outcome.replace('_', '-')}`;
-    const point = manifest.entries.find(entry => entry.id === 'voice.delivery.request.finished');
+    const point = manifest.entries.find(entry => entry.id === 'voice.delivery.request.finished')!;
     try {
       const results = await verifyCovered({ ...manifest, entries: [{ ...point, scenario,
         signal: { type: 'span', name: 'voice.request', attributes: { 'event.name': outcome } },
@@ -195,13 +194,13 @@ for (const outcome of ['answered', 'delivered', 'superseded', 'failed', 'timed_o
 
 test('the real Stop hook joins the request at the HTTP endpoint, and the assertion requires that join', async () => {
   const receiver = await startReceiver();
-  const point = manifest.entries.find(entry => entry.id === 'voice.hook.stopVoiceReply');
+  const point = manifest.entries.find(entry => entry.id === 'voice.hook.stopVoiceReply')!;
   try {
     const results = await verifyCovered({ ...manifest, entries: [point] }, {
       env: { OTEL_EXPORTER_OTLP_ENDPOINT: receiver.endpoint }, received: receiver.received,
     });
     assert.deepEqual(results.map(result => result.ok), [true]);
-    const wrongJoin = { ...point, signal: { ...point.signal, attributes: { 'orch.session_id': 'wrong-session' } } };
+    const wrongJoin = { ...point, signal: { ...point.signal!, attributes: { 'orch.session_id': 'wrong-session' } } };
     const missing = await verifyCovered({ ...manifest, entries: [wrongJoin] }, {
       env: { OTEL_EXPORTER_OTLP_ENDPOINT: receiver.endpoint }, received: receiver.received, waitMs: 100,
     });
@@ -211,17 +210,17 @@ test('the real Stop hook joins the request at the HTTP endpoint, and the asserti
 
 test('the real late-reply endpoint emits a child span in the stored request trace', async () => {
   const receiver = await startReceiver();
-  const point = manifest.entries.find(entry => entry.id === 'voice.session.hook_late_accepted');
+  const point = manifest.entries.find(entry => entry.id === 'voice.session.hook_late_accepted')!;
   try {
     const results = await verifyCovered({ ...manifest, entries: [point] }, {
       env: { OTEL_EXPORTER_OTLP_ENDPOINT: receiver.endpoint }, received: receiver.received,
     });
     assert.equal(results[0].ok, true);
-    const original = receiver.received.find(signal => signal.name === 'voice.request').record;
-    const reply = receiver.received.find(signal => signal.name === 'voice.reply').record;
+    const original = receiver.received.find(signal => signal.name === 'voice.request')!.record;
+    const reply = receiver.received.find(signal => signal.name === 'voice.reply')!.record;
     assert.equal(reply.traceId, original.traceId); assert.equal(reply.parentSpanId, original.spanId);
     const transcript = receiver.received.find(signal => signal.type === 'log' && signal.name === 'voice.transcript');
-    assert.equal(transcript.record.body.stringValue, 'Fake request.');
+    assert.equal(transcript!.record.body!.stringValue, 'Fake request.');
     const metadata = structuredClone(receiver.received);
     for (const signal of metadata) if (signal.type === 'log' && signal.name === 'voice.transcript') signal.record.body = { stringValue: '' };
     const wire = JSON.stringify(metadata);
@@ -230,7 +229,6 @@ test('the real late-reply endpoint emits a child span in the stored request trac
     }
   } finally { await receiver.close(); }
 });
-
 
 test('new literal watcher logs and counters are source-enumerated even without a registry edit', () => {
   const source = readFileSync(path.join(repoRoot, 'orch-telemetry/src/lifecycle.mjs'), 'utf8');
@@ -242,12 +240,12 @@ test('new literal watcher logs and counters are source-enumerated even without a
 
 test('grouped scenarios execute once and still fail a missing signal rather than borrowing evidence', async t => {
   const receiver = await startReceiver(); t.after(() => receiver.close()); let runs = 0;
-  t.mock.method(scenarios, 'telemetry-log', async env => {
+  t.mock.method(scenarios, 'telemetry-log', async (env: NodeJS.ProcessEnv) => {
     runs++; const telemetry = createTelemetry({ env }); telemetry.log('group.proven.log'); telemetry.counter('group.proven.counter'); await telemetry.flush();
     return () => telemetry.close();
   });
-  /** @param {string} id @param {'log' | 'counter'} type @param {string} name @returns {import('./monitoring-coverage.mjs').Entry} */
-  const entry = (id, type, name) => ({ id, component: 'test', kind: 'test', source: 'test', status: 'covered', scenario: 'telemetry-log', signal: { type, name } });
+
+  const entry = (id: string, type: 'log' | 'counter', name: string): Entry => ({ id, component: 'test', kind: 'test', source: 'test', status: 'covered', scenario: 'telemetry-log', signal: { type, name } });
   const entries = [entry('group.log', 'log', 'group.proven.log'), entry('group.counter', 'counter', 'group.proven.counter'),
     entry('group.missing', 'log', 'group.missing.log')];
   const results = await verifyCovered({ version: 1, entries }, { env: { OTEL_EXPORTER_OTLP_ENDPOINT: receiver.endpoint }, received: receiver.received, waitMs: 30 });
@@ -301,7 +299,7 @@ export async function betaHook<T>(input: T): Promise<void> {}
 });
 
 test('checkAlertProducers enforces single-query alerts, live producer events, allowlisted columns, and local-only defaults', () => {
-  const alerts = JSON.parse(readFileSync(path.join(repoRoot, alertsPath), 'utf8'));
+  const alerts: Alert[] = JSON.parse(readFileSync(path.join(repoRoot, alertsPath), 'utf8'));
   const enabledNames = ['voice_session_unconfirmed_or_long', 'voice_routing_target_changed', 'voice_routing_target_wrong', 'voice_announcer_target_wrong', 'voice_announcer_poll_unavailable', 'voice_announcer_notice_dropped', 'voice_telemetry_export_gap', 'voice_escalation_latency_high'];
   assert.deepEqual(alerts.filter(alert => alert.enabled).map(alert => alert.name).sort(), [...enabledNames].sort());
   const reviewed = alerts.map(alert => ({ ...alert, enabled: enabledNames.includes(alert.name), destinations: [] }));
@@ -320,7 +318,7 @@ test('checkAlertProducers enforces single-query alerts, live producer events, al
 });
 
 test('poller alerts reject every notification destination, including the old placeholder', () => {
-  const alerts = JSON.parse(readFileSync(path.join(repoRoot, alertsPath), 'utf8'));
+  const alerts: Alert[] = JSON.parse(readFileSync(path.join(repoRoot, alertsPath), 'utf8'));
   for (const destinations of [['REPLACE_WITH_LOCAL_DESTINATION'], ['console_local_notice'], ['http://127.0.0.1:4791/internal/notice'], ['https://external.invalid'], null]) {
     assert.ok(checkAlertProducers(alerts.map(alert => ({ ...alert, destinations })), manifest).some(error => error.includes('destinations must be empty')));
   }

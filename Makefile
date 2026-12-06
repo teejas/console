@@ -41,8 +41,8 @@ coverage-desktop:
 secrets:
 	BASE='$(BASE)' HEAD='$(HEAD)' sh scripts/check-secrets.sh
 monitoring-coverage:
-	PYTHON='$(PYTHON)' $(NODE) --test observability/monitoring-coverage.test.mjs
-	PYTHON='$(PYTHON)' $(NODE) observability/monitoring-coverage.mjs
+	PYTHON='$(PYTHON)' $(NODE) --test observability/monitoring-coverage.test.ts
+	PYTHON='$(PYTHON)' $(NODE) observability/monitoring-coverage.ts
 actionlint:
 	actionlint
 actionlint-local:

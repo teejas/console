@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSy
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { startReceiver } from '../../observability/monitoring-coverage.mjs';
+import { startReceiver } from '../../observability/monitoring-coverage.ts';
 import { VoiceInbox } from '../src/inbox.mjs';
 import { closeHookTelemetry } from '../src/hook-telemetry.ts';
 

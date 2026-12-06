@@ -24,7 +24,7 @@ make install-dryrun
 ```
 
 `validate` parses the JSON definitions, runs
-[validate_policy.mjs](validate_policy.mjs) (YAML parsing of `compose.yaml`,
+[validate_policy.ts](validate_policy.ts) (YAML parsing of `compose.yaml`,
 `compose.tailnet.yaml`, `otelcol.yaml`, and `otelcol-tailnet.yaml`; digest
 pinning and `127.0.0.1`-only port checks; allowlist parity with
 `voice/src/telemetry.ts`; surface-sanitization rules; and RE2 fake-secret

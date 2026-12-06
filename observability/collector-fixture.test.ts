@@ -8,18 +8,53 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { parse, stringify } from 'yaml';
 import { COLLECTOR_ALLOWED_KEYS, METRIC_IDENTIFIER_KEYS } from './safe-attributes.ts';
 
+interface Attribute {
+  key: string;
+  value: { stringValue?: string; intValue?: string; boolValue?: boolean };
+}
+
+interface LogRecord {
+  body: { stringValue: string };
+  attributes: Attribute[];
+}
+
+interface LogGroup {
+  resource: { attributes: Attribute[] };
+  scopeLogs: { logRecords: LogRecord[] }[];
+}
+
+interface SpanRecord {
+  attributes: Attribute[];
+  events: { attributes: Attribute[] }[];
+  links?: unknown[];
+  status?: { message?: string };
+  traceState?: string;
+}
+
+interface OtlpEnvelope {
+  resourceLogs?: { scopeLogs?: { logRecords?: unknown[] }[] }[];
+  resourceSpans?: { scopeSpans?: { spans?: unknown[] }[] }[];
+  resourceMetrics?: { scopeMetrics?: { metrics?: { sum?: { dataPoints?: unknown[] } }[] }[] }[];
+}
+
+interface FixtureOutput {
+  logs: { resourceLogs?: LogGroup[] }[];
+  traces: { resourceSpans: { scopeSpans: { spans: SpanRecord[] }[] }[] }[];
+  metrics: unknown[];
+}
+
 const obs = path.dirname(fileURLToPath(import.meta.url)), root = path.dirname(obs);
-const yaml = file => parse(readFileSync(path.join(obs, file), 'utf8'), { version: '1.2' });
-const image = yaml('compose.yaml').services.otelcol.image;
-function docker(args, timeout = 30_000) {
+const yaml = <T>(file: string): T => parse(readFileSync(path.join(obs, file), 'utf8'), { version: '1.2' });
+const image = yaml<{ services: { otelcol: { image: string } } }>('compose.yaml').services.otelcol.image;
+function docker(args: string[], timeout = 30_000) {
   return execFileSync('docker', args, { encoding: 'utf8', timeout, maxBuffer: 4 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
 }
-const attributes = values => Object.entries(values).map(([key, value]) => ({ key, value: typeof value === 'boolean'
+const attributes = (values: Record<string, unknown>) => Object.entries(values).map(([key, value]) => ({ key, value: typeof value === 'boolean'
   ? { boolValue: value } : typeof value === 'number' ? { intValue: String(value) } : { stringValue: value } }));
-const fromAttributes = values => Object.fromEntries((values ?? []).map(({ key, value }) => [key, value.stringValue ?? value.intValue ?? value.boolValue]));
-function allAttributes(value, result = []) {
+const fromAttributes = (values: Attribute[] | undefined) => Object.fromEntries((values ?? []).map(({ key, value }) => [key, value.stringValue ?? value.intValue ?? value.boolValue]));
+function allAttributes(value: unknown, result: Attribute[] = []): Attribute[] {
   if (!value || typeof value !== 'object') return result;
-  if (Array.isArray(value.attributes)) result.push(...value.attributes);
+  if (Array.isArray((value as { attributes?: unknown }).attributes)) result.push(...(value as { attributes: Attribute[] }).attributes);
   for (const [key, child] of Object.entries(value)) if (key !== 'attributes') {
     if (Array.isArray(child)) child.forEach(item => allAttributes(item, result)); else allAttributes(child, result);
   }
@@ -36,11 +71,11 @@ const native = {
   tool_input: 'PRIVATE_TOOL_INPUT', reason: 'PRIVATE_REASON', 'workspace.host_paths': '/tmp/PRIVATE_WORKTREE',
   'vcs.revision': 'PRIVATE_REVISION', 'vcs.repository.url': 'https://example.invalid/PRIVATE_REPO',
 };
-const resource = service => ({ attributes: attributes({ 'service.name': service, 'service.version': '2.1.336',
+const resource = (service: string) => ({ attributes: attributes({ 'service.name': service, 'service.version': '2.1.336',
   'console.role': 'orchestrator', 'hc.terminal': 't1', 'session.id': native['session.id'],
   'user.email': 'private@example.invalid', 'workspace.host_paths': '/tmp/PRIVATE_RESOURCE_PATH', 'vcs.revision': 'PRIVATE_REVISION' }) });
-const scope = name => ({ name, version: '2.1.336', attributes: attributes({ private_scope: 'PRIVATE_SCOPE' }) });
-const log = attrs => ({ timeUnixNano: '1700000000000000000', severityNumber: 9, severityText: 'INFO',
+const scope = (name: string) => ({ name, version: '2.1.336', attributes: attributes({ private_scope: 'PRIVATE_SCOPE' }) });
+const log = (attrs: Record<string, unknown>) => ({ timeUnixNano: '1700000000000000000', severityNumber: 9, severityText: 'INFO',
   body: { stringValue: 'Ordinary collector log.' }, attributes: attributes(attrs) });
 
 function fixturePayloads() {
@@ -91,25 +126,25 @@ test('pinned collector validates base/overlay and sanitizes native OTLP fixtures
     }
     docker(['pull', image], 120_000);
   }
-  const dir = mkdtempSync(path.join(root, '.collector-fixture-')); let container;
+  const dir = mkdtempSync(path.join(root, '.collector-fixture-')); let container: string | undefined;
   t.after(() => { if (container) { try { docker(['rm', '-f', container], 5000); } catch {} } rmSync(dir, { recursive: true, force: true }); });
   mkdirSync(path.join(dir, 'queue'), { mode: 0o700 });
   writeFileSync(path.join(dir, 'token'), 'VALIDATION_PLACEHOLDER\n', { mode: 0o600 });
   const common = ['--rm', '--pull=never', '--network', 'none', '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
-    '--user', `${process.getuid()}:${process.getgid()}`, '--mount', `type=bind,src=${obs},dst=/config,readonly`,
+    '--user', `${process.getuid!()}:${process.getgid!()}`, '--mount', `type=bind,src=${obs},dst=/config,readonly`,
     '--mount', `type=bind,src=${dir},dst=/fixture`, '-e', 'CONSOLE_OBS_STATE=/fixture',
     '-e', 'OPENOBSERVE_AUTHORIZATION=Basic VALIDATION_PLACEHOLDER', '-e', 'CONSOLE_OTLP_TOKEN_FILE=/fixture/token'];
   docker(['run', ...common, image, 'validate', '--config=/config/otelcol.yaml']);
   docker(['run', ...common, image, 'validate', '--config=/config/otelcol.yaml', '--config=/config/otelcol-tailnet.yaml']);
-  const base = yaml('otelcol.yaml');
-  const signals = ['logs', 'traces', 'metrics'];
+  const base = yaml<{ processors: unknown; service: { telemetry: unknown; pipelines: Record<string, { processors: string[] }> } }>('otelcol.yaml');
+  const signals = ['logs', 'traces', 'metrics'] as const;
   const config = { receivers: { otlp_json_file: { include: ['/fixture/*.input.jsonl'], start_at: 'beginning', poll_interval: '100ms', include_file_name: false } },
     processors: base.processors, exporters: Object.fromEntries(signals.map(signal => [`file/${signal}`, { path: `/fixture/${signal}.output.jsonl`, flush_interval: '100ms' }])),
     service: { telemetry: base.service.telemetry, pipelines: Object.fromEntries(signals.map(signal => [signal, {
       receivers: ['otlp_json_file'], processors: base.service.pipelines[signal].processors, exporters: [`file/${signal}`],
     }])) } };
   const payloads = fixturePayloads();
-  const recordCount = {
+  const recordCount: Record<typeof signals[number], (items: OtlpEnvelope[]) => number> = {
     logs: items => items.flatMap(p => p.resourceLogs ?? []).flatMap(r => r.scopeLogs ?? []).flatMap(s => s.logRecords ?? []).length,
     traces: items => items.flatMap(p => p.resourceSpans ?? []).flatMap(r => r.scopeSpans ?? []).flatMap(s => s.spans ?? []).length,
     metrics: items => items.flatMap(p => p.resourceMetrics ?? []).flatMap(r => r.scopeMetrics ?? []).flatMap(s => s.metrics ?? []).flatMap(m => m.sum?.dataPoints ?? []).length,
@@ -118,7 +153,7 @@ test('pinned collector validates base/overlay and sanitizes native OTLP fixtures
   for (const [signal, payload] of Object.entries(payloads)) writeFileSync(path.join(dir, `${signal}.input.jsonl`), `${JSON.stringify(payload)}\n`, { mode: 0o600 });
   writeFileSync(path.join(dir, 'fixture.yaml'), stringify(config, { lineWidth: 0 }), { mode: 0o600 });
   container = docker(['run', '--detach', ...common, image, '--config=/fixture/fixture.yaml']).trim();
-  const output = {};
+  const output: Partial<FixtureOutput> = {};
   const deadline = Date.now() + 20_000;
   while (Date.now() < deadline) {
     for (const signal of signals) {
@@ -128,16 +163,16 @@ test('pinned collector validates base/overlay and sanitizes native OTLP fixtures
         if (lines.length) { try { output[signal] = lines.map(line => JSON.parse(line)); } catch {} }
       }
     }
-    if (signals.every(signal => recordCount[signal](output[signal] ?? []) >= expectedCounts[signal])) break;
+    if (signals.every(signal => recordCount[signal]((output[signal] ?? []) as OtlpEnvelope[]) >= expectedCounts[signal])) break;
     await delay(100);
   }
   for (const signal of signals) {
-    assert.equal(recordCount[signal](output[signal] ?? []), expectedCounts[signal], `Collector must export all ${signal} fixture records`);
+    assert.equal(recordCount[signal]((output[signal] ?? []) as OtlpEnvelope[]), expectedCounts[signal], `Collector must export all ${signal} fixture records`);
   }
   const wire = JSON.stringify(output);
   for (const forbidden of ['PRIVATE_', 'private@example.invalid', 'mcp__custom__foo', 'custom_tool']) assert.ok(!wire.includes(forbidden), forbidden);
   for (const entry of allAttributes(output)) assert.ok(COLLECTOR_ALLOWED_KEYS.includes(entry.key), entry.key);
-  const logs = output.logs.flatMap(payload => payload.resourceLogs ?? []);
+  const logs = output.logs!.flatMap(payload => payload.resourceLogs ?? []);
   const nativeRows = logs.filter(group => fromAttributes(group.resource.attributes)['service.name'] === 'claude-code')
     .flatMap(group => group.scopeLogs.flatMap(scope => scope.logRecords));
   assert.equal(nativeRows.length, 7);
@@ -148,22 +183,22 @@ test('pinned collector validates base/overlay and sanitizes native OTLP fixtures
     'claude.attempt': '1', 'claude.start_type': 'startup', 'http.status_code': '200' };
   for (const [key, value] of Object.entries(expected)) assert.equal(fromAttributes(nativeRows[0].attributes)[key], value, key);
   assert.equal(fromAttributes(nativeRows[0].attributes)['session.id'], native['session.id']);
-  const voice = logs.find(group => fromAttributes(group.resource.attributes)['service.name'] === 'console-voice').scopeLogs[0].logRecords[0];
+  const voice = logs.find(group => fromAttributes(group.resource.attributes)['service.name'] === 'console-voice')!.scopeLogs[0].logRecords[0];
   assert.equal(fromAttributes(voice.attributes)['claude.decision'], undefined);
   assert.equal(fromAttributes(voice.attributes).tool_name_safe, 'Bash');
-  const voiceTranscript = logs.find(group => fromAttributes(group.resource.attributes)['service.name'] === 'console-voice').scopeLogs[0].logRecords[1];
+  const voiceTranscript = logs.find(group => fromAttributes(group.resource.attributes)['service.name'] === 'console-voice')!.scopeLogs[0].logRecords[1];
   assert.equal(voiceTranscript.body.stringValue, 'Synthetic safe voice words.');
-  const bodyRows = logs.find(group => fromAttributes(group.resource.attributes)['service.name'] === 'body-fixture').scopeLogs[0].logRecords;
+  const bodyRows = logs.find(group => fromAttributes(group.resource.attributes)['service.name'] === 'body-fixture')!.scopeLogs[0].logRecords;
   assert.deepEqual(bodyRows.map(row => row.body.stringValue), ['Plain collector message.', 'Before [redacted] after', '',
     '界'.repeat(2730), ' '.repeat(8180) + '[redacted]']);
   assert.ok(bodyRows.every(row => Buffer.byteLength(row.body.stringValue) <= 8192));
   assert.ok(!wire.includes('sk-fakeSecret12345678'));
-  const scopeFallback = logs.find(group => fromAttributes(group.resource.attributes)['service.name'] === 'example-service').scopeLogs[0].logRecords[0];
+  const scopeFallback = logs.find(group => fromAttributes(group.resource.attributes)['service.name'] === 'example-service')!.scopeLogs[0].logRecords[0];
   assert.equal(fromAttributes(scopeFallback.attributes)['claude.decision'], 'allow');
   const metrics = allAttributes(output.metrics);
   assert.ok(metrics.some(item => item.key === 'claude.metric_type' && item.value.stringValue === 'input'));
   assert.ok(metrics.every(item => !METRIC_IDENTIFIER_KEYS.includes(item.key)));
-  const spans = output.traces.flatMap(payload => payload.resourceSpans).flatMap(group => group.scopeSpans).flatMap(group => group.spans);
+  const spans = output.traces!.flatMap(payload => payload.resourceSpans).flatMap(group => group.scopeSpans).flatMap(group => group.spans);
   assert.equal(fromAttributes(spans[0].attributes).tool_name_safe, 'mcp_other');
   assert.equal(fromAttributes(spans[0].events[0].attributes).tool_name_safe, 'mcp_other');
   assert.ok(!spans[0].links?.length); assert.ok(!spans[0].status?.message); assert.ok(!spans[0].traceState);

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import type { Alert } from './monitoring-coverage.ts';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -7,15 +8,59 @@ import { parse } from 'yaml';
 import { SECRET_TOKEN_PATTERNS, SECRET_ALLOWED_VALUES } from '../voice/src/secret-redaction.ts';
 import { TRANSCRIPT_BODY_MAX_BYTES } from '../voice/src/telemetry.ts';
 import { COLLECTOR_ALLOWED_KEYS, METRIC_IDENTIFIER_KEYS } from './safe-attributes.ts';
-import { ALLOWED_SQL_COLUMNS, extractSqlColumns } from './monitoring-coverage.mjs';
+import { ALLOWED_SQL_COLUMNS, extractSqlColumns } from './monitoring-coverage.ts';
+
+interface TransformGroup {
+  context: string;
+  statements: string[];
+  conditions?: string[];
+}
+
+interface TransformProcessor {
+  error_mode: string;
+  log_statements: TransformGroup[];
+  trace_statements: TransformGroup[];
+  metric_statements: TransformGroup[];
+}
+
+interface CollectorConfig {
+  receivers: Record<string, { protocols: { http: { endpoint: string; auth: { authenticator: string } } } }>;
+  extensions: { file_storage: { max_size: number } };
+  processors: {
+    redaction: { allow_all_keys: boolean; summary: string; allowed_keys: string[]; blocked_values: string[]; allowed_values: string[] };
+    'transform/sanitize_surfaces': TransformProcessor;
+    batch?: unknown;
+  };
+  exporters: Record<string, {
+    endpoint: string;
+    sending_queue: { storage: string; sizer: string; queue_size: number; block_on_overflow: boolean; batch: unknown };
+    retry_on_failure: { max_elapsed_time: number };
+  }>;
+  service: { pipelines: Record<string, { processors: string[]; receivers: string[] }>; extensions: string[] };
+}
+
+interface ComposeConfig {
+  services: Record<string, {
+    image: string;
+    restart: string;
+    read_only: boolean;
+    cap_drop: string[];
+    security_opt: string[];
+    ports: string[];
+    volumes: string[];
+    environment: Record<string, string>;
+    command: string[];
+  }>;
+  volumes: Record<string, unknown>;
+}
 
 const dir = path.dirname(fileURLToPath(import.meta.url));
 
-function loadYaml(name) {
+function loadYaml<T>(name: string): T {
   return parse(readFileSync(path.join(dir, name), 'utf8'), { version: '1.2' });
 }
 
-function compileRe2(pattern) {
+function compileRe2(pattern: string) {
   assert.doesNotMatch(pattern, /\(\?[<!=]|\\[1-9]/, `RE2-incompatible regex: ${pattern}`);
   if (pattern.startsWith('(?i)')) return new RegExp(pattern.slice(4), 'i');
   if (pattern.includes('(?i:')) {
@@ -26,17 +71,17 @@ function compileRe2(pattern) {
     if (alt) {
       const ci = new RegExp(alt[1], 'i');
       const cs = new RegExp(alt[2]);
-      return { test: value => ci.test(value) || cs.test(value) };
+      return { test: (value: string) => ci.test(value) || cs.test(value) };
     }
   }
   return new RegExp(pattern);
 }
 
-function unescapeOttlString(raw) {
+function unescapeOttlString(raw: string) {
   return raw.replace(/\\\\/g, '\\').replace(/\\"/g, '"');
 }
 
-function extractIsMatchPatterns(statement) {
+function extractIsMatchPatterns(statement: string) {
   const patterns = [];
   for (const match of statement.matchAll(/IsMatch\([^,]+,\s*"((?:\\.|[^"\\])*)"\)/g)) {
     patterns.push(unescapeOttlString(match[1]));
@@ -44,10 +89,10 @@ function extractIsMatchPatterns(statement) {
   return patterns;
 }
 
-const base = loadYaml('otelcol.yaml');
-const tailnet = loadYaml('otelcol-tailnet.yaml');
-const compose = loadYaml('compose.yaml');
-const composeTailnet = loadYaml('compose.tailnet.yaml');
+const base = loadYaml<CollectorConfig>('otelcol.yaml');
+const tailnet = loadYaml<CollectorConfig>('otelcol-tailnet.yaml');
+const compose = loadYaml<ComposeConfig>('compose.yaml');
+const composeTailnet = loadYaml<ComposeConfig>('compose.tailnet.yaml');
 
 test('Docker Compose stack pins official images by digest, binds 127.0.0.1 only, hardens OpenObserve, and uses named volumes', () => {
   const { openobserve, otelcol } = compose.services;
@@ -185,8 +230,8 @@ test('collector blocked_values catches fake secrets including Slack and 40-char 
 });
 
 test('transform/sanitize_surfaces covers scope attributes, log bodies, span links, exemplars, and signal names', () => {
-  const transform = base.processors['transform/sanitize_surfaces'];
-  const byContext = list => Object.fromEntries(list.map(group => [group.context, group.statements]));
+  const transform: TransformProcessor = base.processors['transform/sanitize_surfaces'];
+  const byContext = (list: TransformGroup[]): Record<string, string[]> => Object.fromEntries(list.map(group => [group.context, group.statements]));
   const logs = byContext(transform.log_statements);
   const traces = byContext(transform.trace_statements);
   const metrics = byContext(transform.metric_statements);
@@ -212,7 +257,7 @@ test('transform/sanitize_surfaces covers scope attributes, log bodies, span link
   for (const stmt of nameStatements) {
     assert.ok(stmt, 'missing signal-name normalization statement');
     const [allowRe, secretRe, shaRe] = extractIsMatchPatterns(stmt).map(compileRe2);
-    const shouldRedact = value => !allowRe.test(value) || (secretRe.test(value) && !shaRe.test(value));
+    const shouldRedact = (value: string) => !allowRe.test(value) || (secretRe.test(value) && !shaRe.test(value));
     for (const bad of [
       'xoxb-1234567890-FAKESECRET',
       'sk-fakeSecret12345678',
@@ -230,8 +275,8 @@ test('transform/sanitize_surfaces covers scope attributes, log bodies, span link
   }
 
   const scopeStmt = traces.scope.find(s => s.includes('scope.name'));
-  const [scopeAllowRe, scopeSecretRe, scopeShaRe] = extractIsMatchPatterns(scopeStmt).map(compileRe2);
-  const shouldRedactScope = value => !scopeAllowRe.test(value) || (scopeSecretRe.test(value) && !scopeShaRe.test(value));
+  const [scopeAllowRe, scopeSecretRe, scopeShaRe] = extractIsMatchPatterns(scopeStmt!).map(compileRe2);
+  const shouldRedactScope = (value: string) => !scopeAllowRe.test(value) || (scopeSecretRe.test(value) && !scopeShaRe.test(value));
   for (const good of ['console.voice', 'com.anthropic.claude_code', '@opentelemetry/instrumentation-http']) {
     assert.equal(shouldRedactScope(good), false, `scope rule rejected safe scope name: ${good}`);
   }
@@ -240,14 +285,13 @@ test('transform/sanitize_surfaces covers scope attributes, log bodies, span link
   }
 
   const sevStmt = logs.log.find(s => s.includes('log.severity_text'));
-  const [sevRe] = extractIsMatchPatterns(sevStmt).map(compileRe2);
+  const [sevRe] = extractIsMatchPatterns(sevStmt!).map(compileRe2);
   for (const good of ['INFO', 'error', 'WARN2']) assert.equal(sevRe.test(good), true, good);
   for (const bad of ['Bearer fake-token', 'INFO extra text']) assert.equal(sevRe.test(bad), false, bad);
 });
 
-
 test('all string log bodies survive with secret redaction before an 8 KiB UTF-8-safe cap', () => {
-  const statements = base.processors['transform/sanitize_surfaces'].log_statements.find(g => g.context === 'log' && g.statements.some(s => s.includes('log.body'))).statements;
+  const statements = base.processors['transform/sanitize_surfaces'].log_statements.find(g => g.context === 'log' && g.statements.some(s => s.includes('log.body')))!.statements;
   const blank = 'set(log.body, "") where not IsString(log.body)';
   const cap = `set(log.body, Substring(log.body, 0, ${TRANSCRIPT_BODY_MAX_BYTES}, true)) where Len(log.body) > ${TRANSCRIPT_BODY_MAX_BYTES}`;
   const bodyStatements = statements.filter(s => s.includes('log.body'));
@@ -264,33 +308,33 @@ test('all string log bodies survive with secret redaction before an 8 KiB UTF-8-
     assert.ok(regex instanceof RegExp);
     return { regex: new RegExp(regex.source, `${regex.flags}g`), replacement };
   });
-  const scrub = text => compiled.reduce((current, { regex, replacement }) => current.replace(regex, replacement), text);
+  const scrub = (text: string) => compiled.reduce((current, { regex, replacement }) => current.replace(regex, replacement), text);
   const jwtWith40CharPayload = `eyJmYWtl.${'X'.repeat(40)}.c2lnbmF0dXJl`;
   assert.equal(scrub(`before ${jwtWith40CharPayload} after`), 'before [redacted] after');
   const tokenA = 'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd';
   const tokenB = 'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789/+==';
   const scrubbedAdjacent = scrub(`${tokenA} ${tokenB} ${tokenA}`);
   assert.ok(!scrubbedAdjacent.includes(tokenA) && !scrubbedAdjacent.includes(tokenB));
-  assert.equal(scrubbedAdjacent.match(/\[redacted\]/g).length, 3);
+  assert.equal(scrubbedAdjacent.match(/\[redacted\]/g)!.length, 3);
 });
 
 test('scoped profiles preserve the shared core without allowing bare generic or content keys', () => {
   for (const key of ['type', 'source', 'outcome', 'decision', 'trigger', 'tool_name', 'prompt', 'tool_input', 'user.email', 'host.name', 'workspace.host_paths']) {
     assert.ok(!COLLECTOR_ALLOWED_KEYS.includes(key), key);
   }
-  const transform = base.processors['transform/sanitize_surfaces'];
-  for (const [signal, context] of [['log', 'log'], ['trace', 'span'], ['trace', 'spanevent'], ['metric', 'datapoint']]) {
+  const transform: TransformProcessor = base.processors['transform/sanitize_surfaces'];
+  for (const [signal, context] of [['log', 'log'], ['trace', 'span'], ['trace', 'spanevent'], ['metric', 'datapoint']] as const) {
     const group = transform[`${signal}_statements`].find(group => group.context === context && group.conditions);
-    assert.deepEqual(group.conditions, ['resource.attributes["service.name"] == "claude-code"', 'scope.name == "com.anthropic.claude_code"']);
+    assert.deepEqual(group!.conditions, ['resource.attributes["service.name"] == "claude-code"', 'scope.name == "com.anthropic.claude_code"']);
     const attrs = `${context}.attributes`;
     for (const [raw, safe] of Object.entries({ source:'claude.decision_source', decision:'claude.decision', trigger:'claude.compact_trigger',
       effort:'claude.effort', speed:'claude.speed', stop_reason:'claude.stop_reason', success:'claude.success', attempt:'claude.attempt',
       start_type:'claude.start_type', status_code:'http.status_code', ...(signal === 'metric' ? { type:'claude.metric_type' } : {}) })) {
-      assert.ok(group.statements.includes(`set(${attrs}["${safe}"], ${attrs}["${raw}"]) where ${attrs}["${raw}"] != nil`));
-      assert.ok(group.statements.includes(`delete_key(${attrs}, "${raw}")`));
+      assert.ok(group!.statements.includes(`set(${attrs}["${safe}"], ${attrs}["${raw}"]) where ${attrs}["${raw}"] != nil`));
+      assert.ok(group!.statements.includes(`delete_key(${attrs}, "${raw}")`));
     }
-    assert.ok(group.statements.includes(`delete_key(${attrs}, "tool_name")`));
-    for (const statement of group.statements) extractIsMatchPatterns(statement).forEach(compileRe2);
+    assert.ok(group!.statements.includes(`delete_key(${attrs}, "tool_name")`));
+    for (const statement of group!.statements) extractIsMatchPatterns(statement).forEach(compileRe2);
   }
   for (const context of ['resource', 'datapoint']) {
     const groups = transform.metric_statements.filter(group => group.context === context);
@@ -323,7 +367,7 @@ test('OpenObserve dashboards and alerts use only allowlisted flattened columns, 
   const debugDash = JSON.parse(readFileSync(path.join(dir, 'definitions', 'voice-debug-console.json'), 'utf8'));
   assert.equal(debugDash.tabs[0].panels.length, 6);
 
-  const alerts = JSON.parse(readFileSync(path.join(dir, 'definitions', 'alerts.json'), 'utf8'));
+  const alerts: Alert[] = JSON.parse(readFileSync(path.join(dir, 'definitions', 'alerts.json'), 'utf8'));
   assert.equal(alerts.length, 12);
   const enabledNames = ['voice_session_unconfirmed_or_long', 'voice_routing_target_changed', 'voice_routing_target_wrong', 'voice_announcer_target_wrong', 'voice_announcer_poll_unavailable', 'voice_announcer_notice_dropped', 'voice_telemetry_export_gap', 'voice_escalation_latency_high'];
   assert.deepEqual(alerts.filter(alert => alert.enabled).map(alert => alert.name).sort(), [...enabledNames].sort());

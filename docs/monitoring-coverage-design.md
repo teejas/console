@@ -13,8 +13,8 @@ Run it offline:
 make -C observability monitoring-coverage
 ```
 
-This runs `node --test observability/monitoring-coverage.test.mjs` and then
-`node observability/monitoring-coverage.mjs`. The second command prints
+This runs `node --test observability/monitoring-coverage.test.ts` and then
+`node observability/monitoring-coverage.ts`. The second command prints
 covered/total per component, the baseline status and the overall percentage,
 and exits non-zero on any failure. It needs Node 22
 and Python 3.11+ (`PYTHON`, `python3.12`, `uv python find --offline 3.12`, then
@@ -166,9 +166,9 @@ Mitigations:
 ## Files
 
 - `observability/instrumentation.json`: manifest.
-- `observability/monitoring-coverage.mjs`: enumerators, checks, receiver,
+- `observability/monitoring-coverage.ts`: enumerators, checks, receiver,
   scenarios and CLI.
-- `observability/monitoring-coverage.test.mjs`: executable tests.
+- `observability/monitoring-coverage.test.ts`: executable tests.
 - `observability/Makefile`: `monitoring-coverage` target.
 
 CI wiring and `docs/ci.md` are integrated separately.

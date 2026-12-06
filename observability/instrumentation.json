@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "description": "Instrumentation points enumerated from code. covered = proven to emit through an in-memory OTLP receiver by observability/monitoring-coverage.mjs; pending = no emission yet, with the reason. target names the intended signal from the observability README where one is defined.",
+  "description": "Instrumentation points enumerated from code. covered = proven to emit through an in-memory OTLP receiver by observability/monitoring-coverage.ts; pending = no emission yet, with the reason. target names the intended signal from the observability README where one is defined.",
   "allowed_downgrades": [],
   "entries": [
     {

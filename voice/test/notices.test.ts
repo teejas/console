@@ -10,7 +10,7 @@ import {
 } from '../src/notices.ts';
 import { notify } from '../bin/notify.mjs';
 import { createTelemetry } from '../src/telemetry.ts';
-import { startReceiver } from '../../observability/monitoring-coverage.mjs';
+import { startReceiver } from '../../observability/monitoring-coverage.ts';
 
 const notice: Notice = { key: 'task-review', text: 'A task needs a decision.', priority: 'normal' };
 test('notice admission dedupes for two minutes, limits six per rolling minute, and never charges failed sessions', () => {
