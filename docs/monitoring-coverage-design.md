@@ -33,9 +33,9 @@ The runner derives the list from code, not from the manifest:
 | `voice.alerts` | `voice/src/blocked-alerts.ts` | `event:` properties |
 | `voice.hook` | `voice/hooks/stop-voice-reply.mjs`, `voice/hooks/inject-voice-inbox.mjs` | Exported hook entry points |
 | `voice.inbox.state` | `voice/src/inbox.mjs` | Create-state literal and transition destinations |
-| `voice.inbox.delivery` | `voice/src/inbox-delivery.mjs` | Structured `event:` properties |
+| `voice.inbox.delivery` | `voice/src/inbox-delivery.ts` | Structured `event:` properties |
 | `voice.canvas` | `voice/src/canvas.mjs` | CanvasStore emitted render/set-data/close transitions |
-| `voice.transport` | `voice/src/orchestrator-transport.mjs` | Literal progress phases |
+| `voice.transport` | `voice/src/orchestrator-transport.ts` | Literal progress phases |
 | `voice.settings` | `voice/src/settings.mjs` | Change/rejection events |
 | `voice.telemetry` | `voice/src/telemetry.ts` | Keys of a real `createTelemetry()` instance, minus `close` |
 | `executor.state` | `executors/contract.py` | `RunState` values, imported from Python |
