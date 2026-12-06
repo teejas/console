@@ -12,6 +12,7 @@ import { createAppServer } from '../src/server.mjs';
 import {
   authorizeInternalCanvas,
   CANVAS_TTL_MS,
+  CanvasError,
   CanvasStore,
   canvasStatePath,
   canvasTokenPath,
@@ -1325,4 +1326,37 @@ test('canvas CLI supports wait with delivery-path checks, CAS set-data flags, an
     interactiveImpl: async () => 1234,
   });
   assert.deepEqual(viaProjectDir, { ok: true });
+});
+
+test('CanvasStore dismiss keeps server canvas record while clearing open state and chirp emits SSE', async t => {
+  const stateDir = makeTempStateDir(t);
+  const store = new CanvasStore({ stateDir, rateLimit: { burst: 1000 } });
+  const events = [];
+  store.subscribe(ev => events.push(ev));
+  store.render({
+    id: 'deck',
+    html: '<input class="pg-r" type="radio">'.repeat(2),
+    manifest: {
+      version: 1,
+      kind: 'walkthrough',
+      pages: [
+        { index: 1, slug: 'p1', title: 'One', narration: '', facts: [] },
+        { index: 2, slug: 'p2', title: 'Two', narration: '', facts: [] },
+      ],
+    },
+  });
+  assert.throws(() => store.dismiss({ id: 'deck' }), err => err instanceof CanvasError && err.status === 409);
+  const viewId = store.registerView();
+  store.updateOpenCanvases({ viewId, canvases: [{ id: 'deck', htmlRevision: 1 }] });
+  store.updateState({ id: 'deck', htmlRevision: 1, page: 1 });
+  store.navigate({ id: 'deck', page: 2 });
+  const dismissed = store.dismiss({ id: 'deck' });
+  assert.equal(dismissed.id, 'deck');
+  assert.equal(dismissed.dismissed, true);
+  assert.equal(store.list().length, 1);
+  assert.equal(store.getPendingNavigations().length, 0);
+  assert.equal(store.isCanvasOpen('deck', 1), false);
+  assert.equal(events.find(e => e.event === 'dismiss').data.htmlRevision, 1);
+  store.chirp();
+  assert.equal(events.some(e => e.event === 'chirp'), true);
 });

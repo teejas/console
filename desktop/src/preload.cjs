@@ -1,6 +1,6 @@
 'use strict';
 const { contextBridge, ipcRenderer } = require('electron');
-const commands = new Set(['toggle-mute', 'disconnect', 'set-mic', 'capabilities', 'microphone', 'refresh-microphones']);
+const commands = new Set(['toggle-mute', 'disconnect', 'set-mic', 'capabilities', 'microphone', 'refresh-microphones', 'chirp']);
 const rendererClientErrorClasses = new Set([
   'audio_device_not_found', 'audio_device_not_readable', 'audio_device_overconstrained', 'audio_device_error',
   'audio_track_ended', 'audio_track_muted', 'audio_context_failed', 'audio_input_silent', 'audio_capture_recovery_failed',

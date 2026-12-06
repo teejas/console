@@ -2471,6 +2471,42 @@
           "http.status_code": 409
         }
       }
+    },
+    {
+      "id": "voice.canvas.dismiss",
+      "component": "voice.canvas",
+      "kind": "canvas_transition",
+      "source": "voice/src/canvas.mjs",
+      "status": "covered",
+      "scenario": "voice-settings-canvas-hooks",
+      "signal": {
+        "type": "log",
+        "name": "canvas.dismiss"
+      }
+    },
+    {
+      "id": "voice.canvas.chirp",
+      "component": "voice.canvas",
+      "kind": "canvas_transition",
+      "source": "voice/src/canvas.mjs",
+      "status": "covered",
+      "scenario": "voice-settings-canvas-hooks",
+      "signal": {
+        "type": "log",
+        "name": "canvas.chirp"
+      }
+    },
+    {
+      "id": "voice.delivery.canvas_command",
+      "component": "voice.delivery",
+      "kind": "delivery_transition",
+      "source": "voice/src/bridge.mjs",
+      "status": "covered",
+      "scenario": "voice-settings-canvas-hooks",
+      "signal": {
+        "type": "log",
+        "name": "canvas_command"
+      }
     }
   ]
 }

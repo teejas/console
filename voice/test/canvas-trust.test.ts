@@ -8,7 +8,8 @@ import { TranscriptBuffer } from '../src/transcript-buffer.mjs';
 import { VoiceInbox, readInbox } from '../src/inbox.mjs';
 import { reminder } from '../hooks/hook-client.mjs';
 import { answerTokens, normalizedWords } from '../src/answer-tokens.ts';
-import { canonicalCanvasCommand, canvasContextMetadata, isPureCanvasCommand, type CanvasContextMetadata } from '../src/canvas-context.ts';
+import { canonicalCanvasCommand, canvasContextMetadata, isCanvasCommandPrefix, isPureCanvasCommand, parseCanvasCommand, type CanvasContextMetadata } from '../src/canvas-context.ts';
+import { CanvasStore } from '../src/canvas.mjs';
 
 type ListeningMode = 'ptt' | 'latched' | 'hands_free';
 
@@ -397,4 +398,79 @@ test('secretary rules and hook reminder require fresh confirmation for context-f
   assert.ok(hookOutput);
   assert.match(hookOutput.hookSpecificOutput.additionalContext, /canvas_tainted=true/);
   assert.match(hookOutput.hookSpecificOutput.additionalContext, /fresh explicit confirmation before acting/);
+});
+
+test('parseCanvasCommand builds on canonicalCanvasCommand and isCanvasCommandPrefix matches only valid prefixes', () => {
+  const cases: Array<[string, { kind: string; page?: number }]> = [
+    ['next', { kind: 'next' }], ['Okay, next page, please!', { kind: 'next' }], ['next slide', { kind: 'next' }],
+    ['back', { kind: 'prev' }], ['prev', { kind: 'prev' }], ['prev page', { kind: 'prev' }],
+    ['previous', { kind: 'prev' }], ['previous page', { kind: 'prev' }], ['go back', { kind: 'prev' }],
+    ['back a page', { kind: 'prev' }], ['first', { kind: 'first' }], ['first page', { kind: 'first' }],
+    ['beginning', { kind: 'first' }], ['last', { kind: 'last' }], ['last page', { kind: 'last' }],
+    ['end', { kind: 'last' }], ['close canvas', { kind: 'dismiss' }], ['um, close the canvas thanks', { kind: 'dismiss' }],
+    ['close walkthrough', { kind: 'dismiss' }], ['page 2', { kind: 'page', page: 2 }],
+    ['Ok, go to page 4, thanks.', { kind: 'page', page: 4 }], ['go to page twenty', { kind: 'page', page: 20 }],
+    ['page 200', { kind: 'page', page: 200 }],
+  ];
+  for (const [text, expected] of cases) assert.deepEqual(parseCanvasCommand(text), expected, text);
+  for (const text of ['back', 'first', 'last', 'okay, back', 'so first please']) {
+    assert.equal(parseCanvasCommand(text, { answering: true }), null, text);
+  }
+  for (const text of ['prev', 'prev page', 'previous page', 'first page', 'last page', 'next', 'go to page 3']) {
+    assert.ok(parseCanvasCommand(text, { answering: true }), text);
+  }
+  for (const text of ['', 'close', 'yes', 'ok', 'okay', 'go ahead', 'next task', 'next page and explain',
+    'page 0', 'page 201', 'page twenty one', 'What is on this page? Next.', 'Next. Actually no, stay.']) {
+    assert.equal(parseCanvasCommand(text), null, text);
+  }
+  for (const text of ['next', 'okay, next', 'back', 'back a', 'prev', 'previous', 'go', 'go to', 'go to page',
+    'go to page 3', 'first', 'last', 'close', 'close the', 'okay, close', 'page', 'page twenty']) {
+    assert.equal(isCanvasCommandPrefix(text), true, text);
+  }
+  for (const text of ['', 'ok', 'okay', 'what', 'next task', 'go ahead', 'close everything',
+    'What is on this page? Next.', 'Next. Actually no, stay.']) {
+    assert.equal(isCanvasCommandPrefix(text), false, text);
+  }
+});
+
+test('tainted narration session isolates narration output, drops echo turns and matches canonical filler commands locally', t => {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'canvas-trust-local-'));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const store = new CanvasStore({ stateDir, rateLimit: { burst: 1000 } });
+  store.render({
+    id: 'deck',
+    html: '<input class="pg-r" type="radio">'.repeat(4),
+    manifest: {
+      version: 1,
+      kind: 'walkthrough',
+      pages: Array.from({ length: 4 }, (_, i) => ({ index: i + 1, slug: `p-${i + 1}`, title: `Page ${i + 1}`, narration: '', facts: [] })),
+    },
+  });
+  const viewId = store.registerView();
+  store.updateOpenCanvases({ viewId, canvases: [{ id: 'deck', htmlRevision: 1 }] });
+  store.updateState({ id: 'deck', htmlRevision: 1, page: 2 });
+  const chirps: number[] = [];
+  store.subscribe((ev: { event: string }) => { if (ev.event === 'chirp') chirps.push(1); });
+
+  const f = fixture('latched');
+  f.bridge.canvasStore = store;
+  f.open();
+  f.narrate('Next', 1000, 1200);
+  f.clock.advance(2000);
+  assert.equal(store.getPendingNavigations().length, 0);
+  assert.equal(chirps.length, 0);
+
+  f.narrate('Retries are capped at five attempts.', 3000, 3500);
+  f.input('Retries are capped at five attempts.', 3600, 3900);
+  f.delegate(3900);
+  assert.equal(f.sent.length, 0);
+  assert.equal(store.getPendingNavigations().length, 0);
+  assert.equal(f.events.some(e => e.type === 'session.thinking.append'), true);
+
+  f.clock.advance(2000);
+  f.input('Okay, go to page 4, please.', 7000, 7200);
+  f.clock.advance(1500);
+  assert.equal(f.sent.length, 0);
+  assert.equal(store.getPendingNavigations()[0].page, 4);
+  assert.equal(chirps.length, 1);
 });

@@ -147,6 +147,8 @@ export function createCanvasClient({
   onRender = () => {},
   onSetData = () => {},
   onNavigate = (_navigation) => {},
+  onDismiss = (_payload) => {},
+  onChirp = () => {},
   onActionStatus = (_status) => {},
   onClose = () => {},
   onMissing = () => {},
@@ -225,6 +227,10 @@ export function createCanvasClient({
       onSetData(payload);
     } else if (event === 'navigate') {
       onNavigate(payload);
+    } else if (event === 'dismiss' && isValidCanvasId(payload.id) && Number.isSafeInteger(payload.htmlRevision)) {
+      onDismiss(payload);
+    } else if (event === 'chirp') {
+      onChirp();
     } else if (event === 'action-status') {
       onActionStatus(payload);
     } else if (event === 'close' && isValidCanvasId(payload.id)) {
@@ -1067,6 +1073,15 @@ export function createCanvasManager({ canvasSession, ipcMain, loadHostAssets = l
       currentTarget = null;
       notify({ type: 'missing' });
     },
+    applyDismiss(payload) {
+      if (destroyed || !payload || !isValidCanvasId(payload.id)) return false;
+      const record = canvases.get(payload.id);
+      if (!record || !presentations.has(payload.id)) return false;
+      if (typeof payload.instanceId === 'string' && record.instanceId && payload.instanceId !== record.instanceId) return false;
+      if (Number.isSafeInteger(payload.htmlRevision) && payload.htmlRevision !== record.htmlRevision) return false;
+      manager.dismiss(payload.id);
+      return true;
+    },
     dismiss(id) {
       if (destroyed || !presentations.delete(id)) return;
       actionStatuses.delete(id);
@@ -1760,6 +1775,7 @@ export function createCanvasViewController({
       return { ok: true, placement: 'attached' };
     },
     applySetData: manager.applySetData,
+    applyDismiss: manager.applyDismiss,
     applyClose: manager.applyClose,
     applyMissing: manager.applyMissing,
     async reloadAssets() {

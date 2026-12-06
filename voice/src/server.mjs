@@ -796,6 +796,7 @@ export function createAppServer({ config, apiKey, fetchImpl = fetch, WebSocketIm
     session.usage = new SessionUsage({ startedAtMs: sessionStartMs, now, getFloor: () => session.bridge?.floor ?? null });
     session.whenClosed = new Promise(resolve => { session.resolveClosed = resolve; });
     session.bridge = new VoiceBridge({ sessionId: id, config: { ...config, sessionStartMs, inputMode }, getSettings, now,
+      canvasStore: resolvedCanvasStore,
       telemetry, requestAttributes,
       ...(bridgeSetTimer ? { setTimer: bridgeSetTimer } : {}), ...(bridgeClearTimer ? { clearTimer: bridgeClearTimer } : {}),
       sendSideband: event => { if (!session.sideband?.send(event)) throw new Error('Sideband unavailable'); },

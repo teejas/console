@@ -1062,6 +1062,24 @@ export class CanvasStore {
     return { canvas: snapshot };
   }
 
+  chirp() {
+    this.emit('chirp', { kind: 'canvas' });
+  }
+
+  dismiss({ id } = {}) {
+    this.checkRateLimit();
+    const validId = validateCanvasId(id);
+    this.pruneExpired();
+    const record = this.canvases.get(validId);
+    if (!record) throw new CanvasError(404, 'Canvas not found');
+    if (!this.isCanvasOpen(validId, record.htmlRevision)) throw new CanvasError(409, 'Canvas is not open');
+    this.navigations.delete(validId);
+    this.clearOpenCanvas(validId);
+    if (this.uiState.activeCanvasId === validId) this.clearUiState();
+    this.emit('dismiss', { id: validId, instanceId: record.instanceId, htmlRevision: record.htmlRevision });
+    return { id: validId, dismissed: true };
+  }
+
   close({ id } = {}) {
     this.checkRateLimit();
     const validId = validateCanvasId(id);

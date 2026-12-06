@@ -12,12 +12,17 @@ export interface CanvasContextFull extends CanvasContextTaintOnly {
 
 export type CanvasContextMetadata = CanvasContextFull | CanvasContextTaintOnly;
 
+export type CanvasCommand = { kind: 'next' | 'prev' | 'first' | 'last' | 'dismiss' }
+  | { kind: 'page'; page: number };
+
 const MAX_CANVAS_PAGES = 200;
 
-const SPOKEN_PAGE_NUMBERS = new Set<string>([
+const SPOKEN_PAGE_LIST = [
   'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten',
   'eleven', 'twelve', 'thirteen', 'fourteen', 'fifteen', 'sixteen', 'seventeen', 'eighteen', 'nineteen', 'twenty',
-]);
+] as const;
+
+const SPOKEN_PAGE_NUMBERS = new Set<string>(SPOKEN_PAGE_LIST);
 
 const FIXED_CANVAS_COMMANDS = new Set<string>([
   'next', 'next page', 'next slide',
@@ -25,6 +30,11 @@ const FIXED_CANVAS_COMMANDS = new Set<string>([
   'first', 'first page', 'beginning',
   'last', 'last page', 'end',
   'close canvas', 'close the canvas', 'close walkthrough',
+]);
+
+const COMMAND_PREFIXES = new Set<string>([
+  'next', 'back', 'back a', 'previous', 'prev', 'go', 'go to', 'go to page',
+  'first', 'last', 'close', 'close the', 'page',
 ]);
 
 export function canvasContextMetadata(value: unknown): CanvasContextMetadata | null {
@@ -69,4 +79,31 @@ export function canonicalCanvasCommand(text: string): string | null {
 
 export function isPureCanvasCommand(text: string): boolean {
   return canonicalCanvasCommand(text) !== null;
+}
+
+export function parseCanvasCommand(text: string, { answering = false }: { answering?: boolean } = {}): CanvasCommand | null {
+  const canonical = canonicalCanvasCommand(text);
+  if (!canonical) return null;
+  if (answering && /^(back|first|last)$/.test(canonical)) return null;
+  if (canonical === 'next' || canonical === 'next page' || canonical === 'next slide') return { kind: 'next' };
+  if (canonical === 'back' || canonical === 'previous' || canonical === 'previous page'
+      || canonical === 'prev' || canonical === 'prev page' || canonical === 'go back'
+      || canonical === 'back a page') return { kind: 'prev' };
+  if (canonical === 'first' || canonical === 'first page' || canonical === 'beginning') return { kind: 'first' };
+  if (canonical === 'last' || canonical === 'last page' || canonical === 'end') return { kind: 'last' };
+  if (canonical === 'close canvas' || canonical === 'close the canvas' || canonical === 'close walkthrough') return { kind: 'dismiss' };
+  const token = /^(?:go to )?page ([a-z0-9]+)$/.exec(canonical)?.[1];
+  if (!token) return null;
+  const page = /^\d+$/.test(token) ? Number(token) : SPOKEN_PAGE_LIST.indexOf(token as (typeof SPOKEN_PAGE_LIST)[number]) + 1;
+  return page >= 1 && page <= MAX_CANVAS_PAGES ? { kind: 'page', page } : null;
+}
+
+export function isCanvasCommandPrefix(text: string): boolean {
+  if (canonicalCanvasCommand(text) !== null) return true;
+  const raw = text.toLowerCase().trim().replace(/[.!?]+$/g, '').trim().replace(/\s+/g, ' ');
+  if (!raw || raw.split(' ').length > 12) return false;
+  const words = raw
+    .replace(/^(?:(?:okay|ok|um|uh|so|alright|all right)[,\s]+)+/, '')
+    .trim();
+  return Boolean(words) && COMMAND_PREFIXES.has(words);
 }

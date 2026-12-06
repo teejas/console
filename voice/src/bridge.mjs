@@ -3,7 +3,8 @@ import { blockedNotice } from './blocked-alerts.ts';
 import { FloorGate } from './floor-gate.mjs';
 import { TranscriptBuffer } from './transcript-buffer.mjs';
 import { answerTokens, normalizedWords } from './answer-tokens.ts';
-import { canvasContextMetadata } from './canvas-context.ts';
+import { canvasContextMetadata, isCanvasCommandPrefix, parseCanvasCommand } from './canvas-context.ts';
+import { CanvasError } from './canvas.mjs';
 import { QuestionSession } from './question-session.ts';
 import { DEFAULT_SETTINGS } from './settings-schema.ts';
 
@@ -163,7 +164,7 @@ export class VoiceBridge {
   constructor({ sessionId, sendSideband, sendToOrchestrator, writePendingRequest = () => {},
     clearPendingRequest = () => {}, now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout,
     config = {}, getSettings, log = () => {}, notifyBlocked, createRequest, retireRequest, answerRequest,
-    markAnswerSpoken, markReplyState, isOrchestratorBlocked, telemetry, requestAttributes = (_id) => ({}) }) {
+    markAnswerSpoken, markReplyState, isOrchestratorBlocked, telemetry, canvasStore, requestAttributes = (_id) => ({}) }) {
     this.sessionId = sessionId;
     this.sendSideband = sendSideband;
     this.sendToOrchestrator = sendToOrchestrator;
@@ -183,6 +184,8 @@ export class VoiceBridge {
     this.getSettings = getSettings;
     this.telemetry = telemetry;
     this.requestAttributes = requestAttributes;
+    this.canvasStore = canvasStore;
+    this.lastAnswerContext = null;
     /** @type {Record<string, any>} */
     this.config = {
       transcriptGraceMs: 350, transcriptMaxGraceMs: 700, stillWorkingMs: 6000,
@@ -190,6 +193,8 @@ export class VoiceBridge {
       maxCommentaryChars: 1400, outboxCap: 5, replyStaleMs: 300_000,
       speakConfirmTimeoutMs: 5000, maxSpeakRetries: 2,
       try2GraceMs: 2500,
+      localCommandQuietMs: 1500, localCommandPttSettleMs: 300, localCommandPttMinQuietMs: 800,
+      localCommandMaxDeferMs: 5000, localCommandDedupWindowMs: 5000,
       ...config,
     };
     const initialSettings = this.snapshotSettings();
@@ -242,6 +247,9 @@ export class VoiceBridge {
     /** @type {{ seq: number, text: string, expiresAtMs: number } | null} */
     this.echoCaption = null;
     this.echoCaptionSeq = 0; this.reportedEchoSeqs = new Set();
+    this.localCommandTimer = null; this.localFinalSeq = -1; this.localTurn = null;
+    this.handledCanvasCommands = []; this.lastUserAudioWallMs = -Infinity;
+    this.lastFinalizedWallMs = -Infinity;
   }
 
   get canvasTainted() { return this.transcript.canvasTainted; }
@@ -506,7 +514,13 @@ export class VoiceBridge {
     }
     const result = this.floor.onAudioActivity(sample);
     this.questions.onAudio(sample);
-    if (result.active && result.role === 'user') this.requeueDraining('user_speech');
+    if (result.active && result.role === 'user') {
+      this.requeueDraining('user_speech');
+      if (result.changed) {
+        this.lastUserAudioWallMs = this.now();
+        if (this.localTurn && !this.floor.inputMuted) this.scheduleLocalCommandTimer();
+      }
+    }
     if (result.changed) this.scheduleDrain();
   }
 
@@ -525,6 +539,7 @@ export class VoiceBridge {
     }
     if (event.type === 'session.input_audio.muted' || event.type === 'session.input_audio.unmuted') {
       this.floor.onMuteChange(event.type === 'session.input_audio.muted');
+      if (this.localTurn) this.scheduleLocalCommandTimer();
       this.scheduleDrain();
       return;
     }
@@ -534,6 +549,8 @@ export class VoiceBridge {
       this.noticeEmittedAtMs = -Infinity;
       this.questions.cancel('closed');
       this.closed = true;
+      this.clearTimer(this.localCommandTimer); this.localCommandTimer = null;
+      this.localTurn = null; this.handledCanvasCommands = [];
       for (const timer of this.escalationWatches.values()) this.clearTimer(timer);
       this.escalationWatches.clear();
       if (this.pending) this.clearTimer(this.pending.timer);
@@ -580,6 +597,7 @@ export class VoiceBridge {
       if (result.accepted && event.type === 'session.input_transcript.delta') {
         if (this.questions.onTranscript(event)) {
           this.consumedThroughMs = Math.max(this.consumedThroughMs, event.end_ms);
+          this.clearLocalCommandState(true);
           this.floor.onTranscript({ role: 'user', text: event.delta });
           this.scheduleDrain();
           return;
@@ -595,6 +613,7 @@ export class VoiceBridge {
           }
           this.floor.onTranscript({ role: 'user', text: event.delta });
           this.requeueDraining('user_speech');
+          this.onLocalUserTranscriptDelta();
           this.scheduleDrain();
         }
       }
@@ -605,7 +624,7 @@ export class VoiceBridge {
         this.scheduleDrain();
       }
       if (result.accepted && event.type === 'session.input_transcript.delta' && this.pending
-          && event.start_ms <= this.pending.offsetMs + 500) {
+          && !this.pending.deferredForLocalCanvas && event.start_ms <= this.pending.offsetMs + 500) {
         this.supersedeForSpeech(this.pending); this.debounce(this.pending);
       }
       return;
@@ -618,11 +637,16 @@ export class VoiceBridge {
     const supersedesId = this.pending?.supersedesId;
     const protectedId = this.protected() ? this.inFlight.requestId : this.pending?.protectedId || this.followUps[0]?.followUpTo;
     const followUpTo = this.inFlight?.followUpTo || this.pending?.followUpTo;
-    const answerContext = this.inFlight?.answerContext || this.pending?.answerContext || this.followUps[0]?.answerContext;
+    const answerContext = this.inFlight?.answerContext || this.pending?.answerContext || this.followUps[0]?.answerContext
+      || (this.lastAnswerContext && this.now() - this.lastAnswerContext.atMs <= 10_000 ? this.lastAnswerContext : undefined);
+    const priorDelegationIds = this.pending?.deferredForLocalCanvas
+      ? [...(this.pending.deferredDelegationIds ?? [this.pending.delegationId]), event.delegation.id]
+      : [event.delegation.id];
     if (this.pending) this.clearTimer(this.pending.timer);
     const settings = this.snapshotSettings();
     this.pending = { settings, delegationId: event.delegation.id, offsetMs: event.offset_ms,
-      createdAt: this.now(), supersedesId, protectedId, followUpTo, answerContext, afterMs: this.consumedThroughMs };
+      createdAt: this.now(), supersedesId, protectedId, followUpTo, answerContext, afterMs: this.consumedThroughMs,
+      deferredForLocalCanvas: false, deferredDelegationIds: priorDelegationIds };
     this.clearTimer(this.drainTimer); this.drainTimer = null;
     this.supersedeForSpeech(this.pending); this.debounce(this.pending);
   }
@@ -651,6 +675,10 @@ export class VoiceBridge {
   }
 
   supersedeForSpeech(pending) {
+    if (this.activeManifestCanvas() && !this.questions.active) {
+      const turn = this.transcript.unhandledUserTurn({ afterSeq: this.localFinalSeq, afterMs: this.consumedThroughMs });
+      if (!turn || isCanvasCommandPrefix(turn.text)) return;
+    }
     if (!this.speech(pending).empty && this.inFlight && !this.protected()) {
       pending.supersedesId = this.inFlight.requestId; this.retire();
     }
@@ -661,12 +689,215 @@ export class VoiceBridge {
     const due = Math.min(this.now() + this.config.transcriptGraceMs, pending.createdAt + this.config.transcriptMaxGraceMs);
     pending.timer = this.setTimer(() => {
       if (this.closed || this.pending !== pending) return;
+      if (this.shouldDeferPendingForLocalCanvas()) {
+        pending.deferredForLocalCanvas = true;
+        return;
+      }
       this.pending = null; this.dispatch(pending);
       this.scheduleDrain();
     }, Math.max(0, due - this.now()));
   }
 
   nextId() { return `v-${randomUUID()}`; }
+
+  activeManifestCanvas() {
+    const state = this.canvasStore?.getUiState();
+    if (!state?.activeCanvasId || !this.canvasStore.isCanvasOpen(state.activeCanvasId, state.htmlRevision)) return null;
+    const result = this.canvasStore.getManifest(state.activeCanvasId, { htmlRevision: state.htmlRevision });
+    return result ? { ...result, page: state.page ?? 1 } : null;
+  }
+
+  localAnswerContext(turnEndWallMs) {
+    const context = this.inFlight?.answerContext || this.followUps[0]?.answerContext || this.lastAnswerContext;
+    if (!context?.spoken) return undefined;
+    if (Number.isFinite(context.atMs) && turnEndWallMs - context.atMs > 10_000) return undefined;
+    return context;
+  }
+
+  clearLocalCommandState(advanceSeq = false) {
+    this.clearTimer(this.localCommandTimer);
+    this.localCommandTimer = null;
+    if (advanceSeq) {
+      const turn = this.transcript.unhandledUserTurn({ afterSeq: this.localFinalSeq, afterMs: this.consumedThroughMs });
+      if (turn) this.localFinalSeq = Math.max(this.localFinalSeq, turn.maxSeq);
+    }
+    this.localTurn = null;
+  }
+
+  isLocalCanvasCandidate(turn) {
+    if (this.questions.active || !turn || !this.localTurn) return false;
+    const canvas = this.activeManifestCanvas();
+    if (!canvas || canvas.id !== this.localTurn.canvasId || canvas.htmlRevision !== this.localTurn.canvasRevision) return false;
+    return isCanvasCommandPrefix(turn.text);
+  }
+
+  shouldDeferPendingForLocalCanvas() {
+    if (!this.localTurn || this.localCommandTimer === null || this.questions.active) return false;
+    const turn = this.transcript.unhandledUserTurn({ afterSeq: this.localFinalSeq, afterMs: this.consumedThroughMs });
+    return this.isLocalCanvasCandidate(turn);
+  }
+
+  onLocalUserTranscriptDelta() {
+    const turn = this.transcript.unhandledUserTurn({ afterSeq: this.localFinalSeq, afterMs: this.consumedThroughMs });
+    if (!turn) {
+      this.clearLocalCommandState(false);
+      return;
+    }
+    const now = this.now();
+    if (!this.localTurn || this.localTurn.firstSeq !== turn.seqs[0]) {
+      const openCanvas = this.activeManifestCanvas();
+      const audioEnd = this.lastUserAudioWallMs > this.lastFinalizedWallMs && this.lastUserAudioWallMs <= now
+        ? this.lastUserAudioWallMs : now;
+      this.localTurn = {
+        firstSeq: turn.seqs[0],
+        firstDeltaWallMs: now,
+        lastDeltaWallMs: now,
+        turnEndWallMs: audioEnd,
+        canvasId: openCanvas?.id ?? null,
+        canvasRevision: openCanvas?.htmlRevision ?? null,
+      };
+    } else {
+      this.localTurn.lastDeltaWallMs = now;
+      this.localTurn.turnEndWallMs = this.lastUserAudioWallMs > this.localTurn.turnEndWallMs && this.lastUserAudioWallMs <= now
+        ? this.lastUserAudioWallMs : now;
+    }
+    if (this.pending?.deferredForLocalCanvas && !this.isLocalCanvasCandidate(turn)) {
+      this.pending.deferredForLocalCanvas = false;
+      this.debounce(this.pending);
+    }
+    this.scheduleLocalCommandTimer();
+  }
+
+  scheduleLocalCommandTimer() {
+    this.clearTimer(this.localCommandTimer);
+    this.localCommandTimer = null;
+    if (this.closed || !this.localTurn) return;
+    const now = this.now();
+    const quietMs = this.config.localCommandQuietMs;
+    const pttSettleMs = Math.min(this.config.localCommandPttSettleMs, quietMs);
+    const pttMinQuietMs = Math.min(this.config.localCommandPttMinQuietMs, quietMs);
+    const maxDue = quietMs > 0 ? this.localTurn.firstDeltaWallMs + this.config.localCommandMaxDeferMs : now;
+    let due;
+    if (this.floor.inputMuted) {
+      due = Math.max(this.floor.mutedAtMs + pttSettleMs, this.localTurn.lastDeltaWallMs + pttMinQuietMs);
+    } else {
+      const lastActivity = Math.max(this.localTurn.lastDeltaWallMs,
+        this.lastUserAudioWallMs > this.localTurn.firstDeltaWallMs ? this.lastUserAudioWallMs : -Infinity);
+      due = lastActivity + quietMs;
+    }
+    due = Math.min(due, maxDue);
+    this.localCommandTimer = this.setTimer(() => this.finalizeLocalTurn(), Math.max(0, due - now));
+  }
+
+  applyCanvasCommand(command, canvas, { latencyMs = 0 } = {}) {
+    let page = canvas.page;
+    try {
+      if (command.kind === 'dismiss') this.canvasStore.dismiss({ id: canvas.id });
+      else {
+        const queued = this.canvasStore.getPendingNavigations().findLast(item => item.id === canvas.id && item.htmlRevision === canvas.htmlRevision);
+        const currentPage = queued?.page ?? canvas.page;
+        page = command.kind === 'page' ? command.page : command.kind === 'first' ? 1
+          : command.kind === 'last' ? canvas.manifest.pages.length : currentPage + (command.kind === 'next' ? 1 : -1);
+        page = Math.max(1, Math.min(canvas.manifest.pages.length, page));
+        if (page !== currentPage) this.canvasStore.navigate({ id: canvas.id, page });
+      }
+    } catch (error) {
+      if (!(error instanceof CanvasError)) throw error;
+      this.record('canvas_command', null, {
+        kind: command.kind, status: error.status, reason: 'canvas_rejected',
+        decision: 'rejected', source: 'local_transcript', duplicate: false, latencyMs, duration_ms: latencyMs,
+      });
+      return { ok: false, page, resultMessage: 'Canvas command could not be applied.' };
+    }
+    this.canvasStore.chirp();
+    const resultMessage = command.kind === 'dismiss' ? 'Canvas dismissed.' : `Canvas moved to page ${page}.`;
+    this.record('canvas_command', null, {
+      kind: command.kind, page, canvasId: canvas.id,
+      decision: 'applied', source: 'local_transcript', duplicate: false, latencyMs, duration_ms: latencyMs,
+    });
+    return { ok: true, page, resultMessage };
+  }
+
+  finalizeLocalTurn() {
+    this.localCommandTimer = null;
+    if (this.closed || !this.localTurn) return;
+    const now = this.now();
+    const maxDue = this.config.localCommandQuietMs > 0
+      ? this.localTurn.firstDeltaWallMs + this.config.localCommandMaxDeferMs : now;
+    if (!this.floor.inputMuted && this.floor.isUserSpeaking() && now < maxDue) {
+      const waitMs = Number.isFinite(this.floor.userHangUntilMs)
+        ? Math.max(1, Math.min(this.floor.userHangUntilMs, maxDue) - now)
+        : Math.max(1, Math.min(this.config.localCommandQuietMs, maxDue - now));
+      this.localCommandTimer = this.setTimer(() => this.finalizeLocalTurn(), waitMs);
+      return;
+    }
+    const localTurn = this.localTurn;
+    const turn = this.transcript.unhandledUserTurn({ afterSeq: this.localFinalSeq, afterMs: this.consumedThroughMs });
+    this.localTurn = null;
+    this.lastFinalizedWallMs = now;
+    const releaseDeferredPending = () => {
+      if (this.pending?.deferredForLocalCanvas) {
+        const pending = this.pending;
+        this.pending = null;
+        pending.deferredForLocalCanvas = false;
+        this.dispatch(pending);
+        this.scheduleDrain();
+      }
+    };
+    if (!turn) { releaseDeferredPending(); return; }
+    const answering = Boolean(this.localAnswerContext(localTurn.turnEndWallMs)?.spoken);
+    const command = this.questions.active ? null : parseCanvasCommand(turn.text, { answering });
+    const canvas = command ? this.activeManifestCanvas() : null;
+    const freshCanvas = Boolean(canvas && localTurn.canvasId === canvas.id && localTurn.canvasRevision === canvas.htmlRevision);
+    this.localFinalSeq = Math.max(this.localFinalSeq, turn.maxSeq);
+    if (!command || !freshCanvas) {
+      releaseDeferredPending();
+      return;
+    }
+    this.transcript.removeSegments(turn.seqs);
+    for (const seq of turn.seqs) this.reportedEchoSeqs.delete(seq);
+    let completionDelegationIds = [];
+    if (this.pending?.deferredForLocalCanvas) {
+      completionDelegationIds = this.pending.deferredDelegationIds ?? [this.pending.delegationId];
+      this.clearTimer(this.pending.timer);
+      this.pending = null;
+    } else if (this.pending && this.speech(this.pending).empty) {
+      completionDelegationIds = [this.pending.delegationId];
+      this.clearTimer(this.pending.timer);
+      this.pending = null;
+    }
+    const latencyMs = Math.max(0, now - localTurn.lastDeltaWallMs);
+    const outcome = this.applyCanvasCommand(command, canvas, { latencyMs });
+    this.handledCanvasCommands.push({
+      startMs: turn.startMs,
+      endMs: turn.endMs,
+      handledAtMs: now,
+      resultMessage: outcome.resultMessage,
+      kind: command.kind,
+      page: outcome.page,
+      canvasId: canvas.id,
+      ok: outcome.ok,
+    });
+    if (this.handledCanvasCommands.length > 16) this.handledCanvasCommands.shift();
+    for (const delegationId of new Set(completionDelegationIds)) {
+      this.emit('session.commentary.append', delegationId, outcome.resultMessage, `canvas_${randomUUID()}`);
+    }
+    this.scheduleFollowUp();
+    this.scheduleDrain();
+  }
+
+  matchHandledCanvasCommand(pending) {
+    const now = this.now();
+    this.handledCanvasCommands = this.handledCanvasCommands.filter(entry => now - entry.handledAtMs <= this.config.localCommandDedupWindowMs);
+    for (let i = this.handledCanvasCommands.length - 1; i >= 0; i--) {
+      const entry = this.handledCanvasCommands[i];
+      if (pending.offsetMs >= entry.startMs - 500) {
+        this.handledCanvasCommands.splice(i, 1);
+        return entry;
+      }
+    }
+    return null;
+  }
 
   dispatch(pending) {
     const { delegationId, offsetMs, protectedId, settings } = pending;
@@ -676,11 +907,23 @@ export class VoiceBridge {
       if (Number.isFinite(current.echoEndMs)) {
         this.consumedThroughMs = Math.max(this.consumedThroughMs, current.echoEndMs);
       }
+      this.clearLocalCommandState(true);
       this.emit('session.thinking.append', delegationId, 'Ignored narration echo; no reply needed.');
       this.scheduleFollowUp();
       return;
     }
     if (current.empty) {
+      const handled = this.matchHandledCanvasCommand(pending);
+      if (handled) {
+        this.emptyDelegations = 0;
+        this.sawNonZeroInputAudio = false;
+        this.emit('session.commentary.append', delegationId, handled.resultMessage, `canvas_${randomUUID()}`);
+        this.record('canvas_command', null, {
+          kind: handled.kind, page: handled.page, canvasId: handled.canvasId,
+          decision: 'deduped', source: 'delegation', duplicate: true,
+        });
+        this.scheduleFollowUp(); return;
+      }
       this.emptyDelegations++;
       const emptyReason = this.sawNonZeroInputAudio ? 'untranscribed_audio' : 'zero_input_audio';
       this.sawNonZeroInputAudio = false;
@@ -709,6 +952,7 @@ export class VoiceBridge {
     }
     this.emptyDelegations = 0;
     this.sawNonZeroInputAudio = false;
+    this.clearLocalCommandState(true);
     const transcript = current;
     let followUpTo = this.protected(active) ? active.requestId : protectedId || pending.followUpTo;
     let supersedesId = pending.supersedesId;
@@ -986,13 +1230,15 @@ export class VoiceBridge {
     if (this.pending) this.pending.protectedId = active.requestId;
     const isFailed = failed === true || hookEvent === 'StopFailure';
     this.deliveredIds.add(id); this.record('hook_accepted', id);
+    active.answerContext.spoken = true;
+    active.answerContext.atMs = this.now();
+    this.lastAnswerContext = active.answerContext;
     this.retire(false, isFailed ? 'failed' : 'answered');
     const content = isFailed
       ? 'I hit an error — check chat for details.' : spokenReply(message, this.config.maxCommentaryChars);
     const priority = isFailed ? 'urgent' : 'normal';
     const queuedAtMs = this.now();
     this.answerRequest?.({ id, message, spokenText: content, failed: isFailed, priority, queuedAtMs });
-    active.answerContext.spoken = true;
     this.dropNoticesForRequest(id, { keepEscalationWatch: true });
     this.enqueueReply({
       id,

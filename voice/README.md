@@ -842,3 +842,49 @@ The dashboard includes a typed chat box (`#askForm` and `#typedThread` in the Co
 
 - **Interrupted turns:** when a typed turn is interrupted (for example, with Escape) and a subsequent untagged prompt starts a new turn (new `prompt_id`), the server withdraws the stale `acked` typed entry as `interrupted` so the queue unblocks and no later `Stop` can bind to it. If you type "continue" in the terminal after an Escape, the dashboard shows `interrupted, resend` and the orchestrator's eventual answer appears only in the terminal. Terminal input queued while a typed turn is still running carries the active turn's `prompt_id` and does not withdraw the live entry.
 - **Blocking Stop hooks:** if another `Stop` hook blocks a turn's stop, the first final message is recorded as the typed answer and any later stop message is dropped as a duplicate (matching the existing voice path behavior).
+
+## Canvas voice commands
+
+When a manifest canvas is open, fixed page and dismiss commands are matched
+locally on accepted user input transcript turns in `VoiceBridge`, without
+requiring a model delegation. The matcher builds on `canonicalCanvasCommand`
+(`voice/src/canvas-context.ts`) and plays a short 880 Hz confirmation chirp on
+success. If GPT-Live also delegates the same turn (before or up to five seconds
+after local finalization), the bridge deduplicates the delegation once and
+completes it through `session.commentary.append` without navigating or chirping
+again; model spoken receipts such as `"On it."` are accepted rather than muted.
+Commands work in PTT, latched open-mic, and hands-free sessions. Supported
+phrases include `next`, `next page`, `next slide`, `back`, `prev`, `prev page`,
+`previous`, `previous page`, `go back`, `back a page`, `page N` and
+`go to page N` (digits 1–200 or spoken one–twenty), `first`, `first page`,
+`beginning`, `last`, `last page`, `end`, `close canvas`, `close the canvas`,
+and `close walkthrough`, with optional leading fillers and trailing politeness
+stripped by `canonicalCanvasCommand`.
+
+`close canvas`, `close the canvas`, and `close walkthrough` dismiss the local
+presentation while keeping its server record. Bare `close` goes to orch.
+Explicit page commands remain available while orch is busy. For ten seconds
+after an orch reply is accepted (measured against turn end time rather than
+finalization time), bare `back`, `first`, and `last` go to orch as potential
+answers; use `previous page`, `first page`, or `last page` to navigate. An
+active orch question gets first refusal.
+
+All unhandled user segments since the last finalized boundary (excluding
+assistant/narration segments, grouped across sentence punctuation, and split
+only on a `> 1.5 s` silence gap) must match a single fixed command. Combined or
+multi-sentence utterances such as `next task`, `next page and explain this`,
+`What's on this page? Next.`, `Next. Actually no, stay.`, and merged commands
+never navigate. Open-mic modes (`latched` and `hands_free`) finalize after
+`1.5 s` of transcript and user-RMS quiet (capped at `5 s` from first delta);
+PTT shortens finalization on `session.input_audio.muted` to
+`max(mutedAt + 300 ms, lastDeltaAt + 800 ms)`.
+
+Run the isolated headless check with
+`node scripts/e2e-canvas-commands.mjs --output=/tmp/canvas-commands.json`.
+Add `--live` for the B4 live gate (115 total utterances, capped at 120):
+54 fresh-session positives across PTT (24), latched (24), and browser
+hands-free (6), 30 fresh-session negative trials with an open manifest (10 per
+mode), and one 30-command continuous latched session followed by a real
+question answered audibly through `/internal/hook/stop`. Both checks bind only
+to 4799, use temporary state, and replace orch delivery with a recording
+transport.

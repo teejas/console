@@ -654,6 +654,8 @@ if (!app.requestSingleInstanceLock()) {
           void canvasClient.reportOpenCanvases(canvasManager.getOpenCanvases(), { force: true });
         }
       },
+      onDismiss: payload => canvasManager.applyDismiss(payload),
+      onChirp: () => send('chirp'),
       onClose: id => canvasManager.applyClose(id),
       onMissing: () => canvasManager.applyMissing(),
       onError: () => { void telemetryClient?.report('canvas_sse_error'); },

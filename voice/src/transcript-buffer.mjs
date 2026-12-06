@@ -39,6 +39,39 @@ export class TranscriptBuffer {
   get canvasTainted() { return this.#canvasTainted; }
   markCanvasTainted() { this.#canvasTainted = true; }
 
+  removeSegments(seqs) {
+    const removed = new Set(seqs);
+    this.#segments = this.#segments.filter(segment => !removed.has(segment.seq));
+  }
+
+  unhandledUserTurn({ afterSeq = -1, afterMs = -Infinity, gapMs = 1500 } = {}) {
+    const segments = this.#segments
+      .filter(segment => segment.role === 'user' && segment.source !== 'narration'
+        && segment.seq > afterSeq && segment.startMs > afterMs)
+      .sort((a, b) => a.startMs - b.startMs || a.seq - b.seq);
+    if (!segments.length) return null;
+    const groups = [];
+    for (const segment of segments) {
+      const current = groups.at(-1);
+      if (current && segment.startMs - current.endMs <= gapMs) {
+        current.segments.push(segment);
+        current.endMs = Math.max(current.endMs, segment.endMs);
+        current.maxSeq = Math.max(current.maxSeq, segment.seq);
+      } else {
+        groups.push({ startMs: segment.startMs, endMs: segment.endMs, maxSeq: segment.seq, segments: [segment] });
+      }
+    }
+    for (let i = groups.length - 1; i >= 0; i--) {
+      const group = groups[i];
+      const text = segmentText(group.segments);
+      if (text.trim()) {
+        return { text, startMs: group.startMs, endMs: group.endMs, maxSeq: group.maxSeq,
+          seqs: group.segments.map(segment => segment.seq) };
+      }
+    }
+    return null;
+  }
+
   /**
    * @param {{ type?: string, event_id?: string, delta?: string, start_ms?: number, end_ms?: number }} event
    * @param {{ source?: 'narration' | null }} [options]

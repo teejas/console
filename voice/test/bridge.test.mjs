@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { CanvasError, CanvasStore } from '../src/canvas.mjs';
 import { matchSpokenAnswer, VoiceBridge } from '../src/bridge.mjs';
 import { createTelemetry, parseTraceparent } from '../src/telemetry.ts';
 import { DEFAULT_SETTINGS, validateSettings } from '../src/settings-schema.ts';
@@ -25,10 +29,10 @@ function clock() {
   };
 }
 
-function fixture({ transport, config, getSettings, writePendingRequest, markAnswerSpoken, markReplyState, telemetry, requestAttributes } = {}) {
+function fixture({ transport, config, getSettings, writePendingRequest, markAnswerSpoken, markReplyState, telemetry, requestAttributes, canvasStore } = {}) {
   const time = clock(), events = [], requests = [], storedRequests = [], logs = [], writes = [], spokenIds = [], replyStates = [];
   let pending = null, clears = 0;
-  const bridge = new VoiceBridge({ sessionId: 'live_test', ...time, config, getSettings, telemetry, requestAttributes,
+  const bridge = new VoiceBridge({ sessionId: 'live_test', ...time, config, getSettings, telemetry, requestAttributes, canvasStore,
     sendSideband: event => events.push(event),
     sendToOrchestrator: request => { requests.push(request); return transport ? transport(request) : { status: 'sent' }; },
     writePendingRequest: value => { writePendingRequest?.(value); pending = value; writes.push(value); },
@@ -1869,3 +1873,331 @@ test('reply.spoken and update replies preserve parent voice.request_id, voice.re
   assert.equal(f.bridge.enqueueNotice({ key: 'worker:t4', content: 'Worker blocked.', priority: 'urgent' }), false);
   assert.equal(telemetry.logs.filter(([name, attrs]) => name === 'voice.alert.decision' && attrs['voice.alert_decision'] === 'dropped').length, beforeClosedDrops);
 });
+
+function canvasFixture(t, { mode = 'hands_free', transport, page = 2 } = {}) {
+  const f = fixture({ transport, config: { inputMode: mode === 'hands_free' ? 'hands_free' : 'ptt' } });
+  f.bridge.onSidebandEvent({ type: mode === 'ptt' ? 'session.input_audio.muted' : 'session.input_audio.unmuted' });
+  const stateDir = mkdtempSync(path.join(tmpdir(), 'canvas-command-'));
+  t.after(() => { f.bridge.onSidebandEvent({ type: 'session.closed' }); rmSync(stateDir, { recursive: true, force: true }); });
+  const store = new CanvasStore({ stateDir, now: f.time.now, rateLimit: { burst: 1000 } });
+  store.render({ id: 'deck', html: '<input class="pg-r" type="radio">'.repeat(4),
+    manifest: { version: 1, kind: 'walkthrough', pages: Array.from({ length: 4 }, (_, i) => ({
+      index: i + 1, slug: `page-${i + 1}`, title: `Page ${i + 1}`, narration: '', facts: [],
+    })) } });
+  const viewId = store.registerView();
+  store.updateOpenCanvases({ viewId, canvases: [{ id: 'deck', htmlRevision: 1 }] });
+  store.updateState({ id: 'deck', htmlRevision: 1, page });
+  const canvasEvents = [];
+  store.subscribe(event => canvasEvents.push(event));
+  f.bridge.canvasStore = store;
+  return { ...f, store, viewId, canvasEvents };
+}
+
+function settleMsFor(mode) {
+  return mode === 'ptt' ? 800 : 1500;
+}
+
+function askCanvas(f, text, id = 'delegation-1', offsetMs = 1000, mode = 'hands_free') {
+  transcript(f, 'user', text, offsetMs);
+  delegate(f, id, offsetMs);
+  f.time.advance(settleMsFor(mode));
+  return f.requests.at(-1);
+}
+
+for (const mode of ['ptt', 'latched', 'hands_free']) {
+  for (const [phrase, page] of [['next', 3], ['okay, next please', 3], ['back', 1], ['prev', 1], ['previous', 1], ['go to page 3', 3], ['first', 1], ['last', 4], ['page twenty', 4]]) {
+    test(`canvas commands: ${mode} routes "${phrase}" locally without delegation`, t => {
+      const f = canvasFixture(t, { mode });
+      transcript(f, 'user', phrase, 1000);
+      f.time.advance(settleMsFor(mode) - 1);
+      assert.equal(f.store.getPendingNavigations().length, 0);
+      f.time.advance(1);
+      assert.equal(f.requests.length, 0);
+      assert.equal(f.store.getPendingNavigations()[0].page, page);
+      assert.equal(f.canvasEvents.filter(e => e.event === 'chirp').length, 1);
+      assert.equal(f.events.length, 0);
+      assert.equal(f.bridge.consumedThroughMs, -Infinity);
+      assert.equal(f.bridge.transcript.assembleForDelegation(1000).empty, true);
+      const entry = f.logs.find(e => e.event === 'canvas_command');
+      assert.equal(entry.decision, 'applied');
+      assert.equal(entry.source, 'local_transcript');
+      assert.equal(entry.duplicate, false);
+      assert.equal(entry.latencyMs, settleMsFor(mode));
+    });
+    test(`canvas commands: ${mode} routes "${phrase}" locally and completes delegation once`, t => {
+      const f = canvasFixture(t, { mode });
+      askCanvas(f, phrase, 'delegation-1', 1000, mode);
+      assert.equal(f.requests.length, 0);
+      assert.equal(f.store.getPendingNavigations()[0].page, page);
+      assert.equal(f.canvasEvents.filter(e => e.event === 'chirp').length, 1);
+      assert.equal(f.events.length, 1);
+      assert.equal(f.events[0].type, 'session.commentary.append');
+      assert.equal(f.events[0].delegation_id, 'delegation-1');
+      assert.match(f.events[0].event_id, /^canvas_/);
+      assert.equal(f.events[0].content, `Canvas moved to page ${page}.`);
+      assert.equal(f.bridge.consumedThroughMs, -Infinity);
+      assert.equal(f.bridge.transcript.assembleForDelegation(1000).empty, true);
+    });
+  }
+  test(`canvas commands: ${mode} dismisses locally without deleting the canvas`, t => {
+    const f = canvasFixture(t, { mode });
+    f.store.navigate({ id: 'deck', page: 3 });
+    transcript(f, 'user', 'close canvas', 1000);
+    f.time.advance(settleMsFor(mode));
+    assert.equal(f.requests.length, 0);
+    assert.equal(f.store.getPendingNavigations().length, 0);
+    assert.equal(f.store.list().length, 1);
+    assert.equal(f.canvasEvents.find(e => e.event === 'dismiss').data.htmlRevision, 1);
+    assert.equal(f.canvasEvents.some(e => e.event === 'close'), false);
+  });
+  test(`canvas commands: ${mode} delegation before transcript keeps an unsent request intact`, t => {
+    const f = canvasFixture(t, { mode, transport: () => ({ status: 'busy', reason: 'working' }) });
+    const first = ask(f, 'Look up the queue.');
+    const active = f.bridge.inFlight;
+    delegate(f, 'canvas-next', 6000);
+    assert.equal(first.signal.aborted, false);
+    f.time.advance(100);
+    transcript(f, 'user', 'next page', 6000);
+    f.time.advance(settleMsFor(mode));
+    assert.equal(f.bridge.inFlight, active);
+    assert.equal(f.requests.length, 1);
+    assert.equal(first.signal.aborted, false);
+    assert.equal(f.bridge.followUps.length, 0);
+    assert.equal(f.store.getPendingNavigations()[0].page, 3);
+    assert.equal(f.events.some(e => e.type === 'session.commentary.append' && e.delegation_id === 'canvas-next'), true);
+    assert.doesNotMatch(f.bridge.transcript.assembleForDelegation(6000).promptText, /next page/);
+  });
+  test(`canvas commands: ${mode} deduplicates late delegation once and consumes the handled entry`, t => {
+    const f = canvasFixture(t, { mode });
+    transcript(f, 'user', 'next', 1000, 1200);
+    f.time.advance(settleMsFor(mode));
+    assert.equal(f.store.getPendingNavigations()[0].page, 3);
+    assert.equal(f.canvasEvents.filter(e => e.event === 'chirp').length, 1);
+    assert.equal(f.events.length, 0);
+    f.time.advance(2500);
+    delegate(f, 'late-del-1', 1400);
+    f.time.advance(350);
+    assert.equal(f.requests.length, 0);
+    assert.equal(f.canvasEvents.filter(e => e.event === 'navigate').length, 1);
+    assert.equal(f.canvasEvents.filter(e => e.event === 'chirp').length, 1);
+    assert.equal(f.bridge.emptyDelegations, 0);
+    assert.equal(f.events.length, 1);
+    assert.equal(f.events[0].delegation_id, 'late-del-1');
+    assert.equal(f.events[0].content, 'Canvas moved to page 3.');
+    assert.ok(f.logs.some(e => e.event === 'canvas_command' && e.decision === 'deduped' && e.duplicate === true));
+    f.time.advance(500);
+    delegate(f, 'late-del-2', 1500);
+    f.time.advance(350);
+    assert.equal(f.events.filter(e => e.content === 'Canvas moved to page 3.').length, 1);
+    assert.equal(f.bridge.emptyDelegations, 1);
+  });
+  test(`canvas commands: ${mode} starts Q2 when Q1 replies during the command settle window`, t => {
+    const f = canvasFixture(t, { mode });
+    const first = ask(f, 'Look up the queue.');
+    ask(f, 'Also check the build.', 'q2', 5000);
+    assert.equal(f.bridge.followUps.length, 1);
+    transcript(f, 'user', 'next page', 9000);
+    delegate(f, 'canvas-next', 9000);
+    f.time.advance(100);
+    f.bridge.onHookReply({ id: first.requestId, message: 'The queue is clear.' });
+    assert.equal(f.bridge.inFlight, null);
+    assert.equal(f.requests.length, 1);
+    f.time.advance(settleMsFor(mode) - 100);
+    assert.equal(f.requests.length, 2);
+    assert.match(f.requests[1].text, /Also check the build/);
+    assert.doesNotMatch(f.requests[1].text, /next page/);
+    assert.equal(f.bridge.followUps.length, 0);
+    assert.equal(f.store.getPendingNavigations()[0].page, 3);
+  });
+  for (const sent of [false, true]) {
+    for (const phrase of ['back', 'first', 'last']) {
+      test(`canvas commands: ${mode} bare ${phrase} works with inFlight.sent=${sent}`, t => {
+        const f = canvasFixture(t, { mode, transport: () => ({ status: sent ? 'sent' : 'busy', reason: 'working' }) });
+        const first = ask(f, 'Check the build.');
+        askCanvas(f, phrase, 'canvas-bare', 5000, mode);
+        assert.equal(f.requests.length, 1);
+        assert.equal(first.signal.aborted, false);
+        assert.equal(f.bridge.followUps.length, 0);
+        assert.equal(f.store.getPendingNavigations()[0].page, phrase === 'last' ? 4 : 1);
+      });
+    }
+  }
+  for (const phrase of ['back', 'first', 'last']) {
+    test(`canvas commands: ${mode} bare ${phrase} answers orch after its request retires`, t => {
+      const f = canvasFixture(t, { mode });
+      const first = ask(f, 'Which option should I pick?');
+      f.bridge.onHookReply({ id: first.requestId, message: 'Should I use the first or last option?' });
+      assert.equal(f.bridge.inFlight, null);
+      askCanvas(f, phrase, 'answer', 5000, mode);
+      assert.equal(f.store.getPendingNavigations().length, 0);
+      assert.equal(f.requests.length, 2);
+      assert.match(f.requests[1].text, new RegExp(`User: ${phrase}`));
+    });
+  }
+}
+
+test('canvas commands gate supersedeForSpeech on command candidates, not merely canvas presence', t => {
+  const f = canvasFixture(t, { mode: 'latched', transport: () => ({ status: 'busy', reason: 'working' }) });
+  const first = ask(f, 'Look up the queue.');
+  transcript(f, 'user', 'What is on this page?', 5000);
+  delegate(f, 'real-question', 5000);
+  assert.equal(first.signal.aborted, true);
+  assert.equal(f.bridge.inFlight, null);
+});
+
+test('canvas commands cap RMS deferral at 5 seconds so steady noise cannot stall a deferred delegation', t => {
+  const f = canvasFixture(t, { mode: 'hands_free' });
+  transcript(f, 'user', 'close', 1000, 1200);
+  delegate(f, 'steady-noise', 1200);
+  for (let elapsed = 0; elapsed < 5000; elapsed += 100) {
+    f.bridge.onAudioActivity({ role: 'user', rms: 0.25 });
+    f.time.advance(100);
+  }
+  assert.equal(f.requests.length, 1);
+  assert.match(f.requests[0].text, /close/);
+  assert.equal(f.canvasEvents.length, 0);
+});
+
+test('canvas commands use the newest fresh turn and preserve older unconsumed speech', t => {
+  const f = canvasFixture(t);
+  transcript(f, 'user', 'hey there', 1000);
+  askCanvas(f, 'next page', 'next', 5000);
+  assert.equal(f.requests.length, 0);
+  assert.equal(f.bridge.transcript.assembleForDelegation(5000).promptText, 'User: hey there');
+  ask(f, 'What is queued?', 'q', 9000);
+  assert.match(f.requests[0].text, /hey there/);
+  assert.doesNotMatch(f.requests[0].text, /next page/);
+});
+
+test('canvas commands use pending page targets for repeated nexts and skip boundary no-ops', t => {
+  const f = canvasFixture(t, { page: 1 });
+  for (const [i, expected] of [2, 3, 4, 4].entries()) {
+    transcript(f, 'user', 'next', 1000 + i * 4000);
+    f.time.advance(1500);
+    assert.equal(f.store.getPendingNavigations()[0].page, expected);
+  }
+  assert.equal(f.requests.length, 0);
+  assert.equal(f.canvasEvents.filter(e => e.event === 'navigate').length, 3);
+  assert.equal(f.canvasEvents.filter(e => e.event === 'chirp').length, 4);
+});
+
+for (const phrase of ['close', 'yes', 'ok', 'go ahead', 'next task', 'next page and check the build', "What's on this page? Next.", 'Next. Actually no, stay.']) {
+  test(`canvas commands forward non-command "${phrase}" without navigating`, t => {
+    const f = canvasFixture(t);
+    askCanvas(f, phrase);
+    assert.equal(f.requests.length, 1);
+    assert.equal(f.canvasEvents.length, 0);
+  });
+}
+
+test('canvas commands reject punctuation-split multi-delta non-commands and release continuations immediately', t => {
+  const f = canvasFixture(t);
+  transcript(f, 'user', "What's on this page?", 1000, 1400);
+  f.time.advance(500);
+  transcript(f, 'user', ' Next.', 1800, 2100);
+  f.time.advance(1500);
+  assert.equal(f.canvasEvents.length, 0);
+  transcript(f, 'user', 'Next', 6000, 6200);
+  delegate(f, 'cont-1', 6200);
+  f.time.advance(400);
+  assert.equal(f.requests.length, 0);
+  assert.equal(f.canvasEvents.length, 0);
+  transcript(f, 'user', ' task on the queue', 6500, 7000);
+  f.time.advance(350);
+  assert.equal(f.requests.length, 1);
+  assert.match(f.requests[0].text, /Next task on the queue/);
+  assert.equal(f.canvasEvents.length, 0);
+});
+
+test('canvas commands accelerate PTT finalization on mute and respect active user RMS while unmuted', t => {
+  const f = canvasFixture(t, { mode: 'latched' });
+  transcript(f, 'user', 'next', 1000, 1200);
+  f.time.advance(600);
+  f.bridge.onSidebandEvent({ type: 'session.input_audio.muted' });
+  f.time.advance(299);
+  assert.equal(f.store.getPendingNavigations().length, 0);
+  f.time.advance(1);
+  assert.equal(f.store.getPendingNavigations()[0].page, 3);
+  f.bridge.onSidebandEvent({ type: 'session.input_audio.unmuted' });
+  transcript(f, 'user', 'next', 5000, 5200);
+  f.time.advance(1400);
+  f.bridge.onAudioActivity({ role: 'user', rms: 0.2 });
+  f.time.advance(200);
+  assert.equal(f.store.getPendingNavigations()[0].page, 3);
+  f.time.advance(1400);
+  assert.equal(f.store.getPendingNavigations()[0].page, 4);
+});
+
+test('canvas commands ignore replaced, closed, missing and non-manifest canvases', t => {
+  for (const scenario of ['replaced', 'closed', 'plain', 'missing']) {
+    const f = canvasFixture(t);
+    if (scenario === 'closed') f.store.updateOpenCanvases({ viewId: f.viewId, canvases: [] });
+    if (scenario === 'plain') f.store.render({ id: 'deck', html: '<p>plain</p>' });
+    if (scenario === 'missing') f.store.close({ id: 'deck' });
+    transcript(f, 'user', 'next page', 1000);
+    if (scenario === 'replaced') {
+      f.store.render({ id: 'deck', html: '<input class="pg-r" type="radio">'.repeat(4),
+        manifest: { version: 1, kind: 'walkthrough', pages: Array.from({ length: 4 }, (_, i) => ({
+          index: i + 1, slug: `p-${i + 1}`, title: `Page ${i + 1}`, narration: '', facts: [],
+        })) } });
+      f.store.updateOpenCanvases({ viewId: f.viewId, canvases: [{ id: 'deck', htmlRevision: 2 }] });
+      f.store.updateState({ id: 'deck', htmlRevision: 2, page: 1 });
+    }
+    delegate(f, 'cmd', 1000);
+    f.time.advance(1500);
+    assert.equal(f.requests.length, 1, scenario);
+    assert.equal(f.canvasEvents.some(e => e.event === 'navigate'), false, scenario);
+  }
+});
+
+test('canvas commands preserve an active question that begins during settle', t => {
+  const f = canvasFixture(t);
+  transcript(f, 'user', 'next page', 1000);
+  delegate(f, 'cmd', 1000);
+  f.bridge.questions.start({ sessionId: 's', terminalId: 't', interactivePid: 1, toolUseId: 'tu-1', questionsHash: 'a'.repeat(64), voiceRequestId: 'v-q-1' },
+    [{ header: 'Page', question: 'Which option?', options: [{ label: 'First', description: 'A' }, { label: 'Last', description: 'B' }] }], 10_000);
+  f.time.advance(1500);
+  assert.equal(f.store.getPendingNavigations().length, 0);
+  assert.equal(f.requests.length, 1);
+});
+
+test('canvas commands measure the 10 s answer window against turn end time rather than finalization time', t => {
+  const f = canvasFixture(t);
+  const first = ask(f, 'Pick an option.');
+  f.bridge.onHookReply({ id: first.requestId, message: 'First or last?' });
+  askCanvas(f, 'previous page', 'explicit', 5000);
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.store.getPendingNavigations()[0].page, 1);
+  f.store.updateState({ id: 'deck', htmlRevision: 1, page: 1 });
+  f.time.advance(7500);
+  transcript(f, 'user', 'first', 9000, 9200);
+  delegate(f, 'ans-at-9s', 9200);
+  f.time.advance(1500);
+  assert.equal(f.canvasEvents.filter(e => e.event === 'navigate').length, 1);
+  assert.equal(f.requests.length, 2);
+  assert.match(f.requests[1].text, /User: first/);
+  f.time.advance(2000);
+  transcript(f, 'user', 'last', 15_000, 15_200);
+  f.time.advance(1500);
+  assert.equal(f.store.getPendingNavigations()[0].page, 4);
+});
+
+for (const status of [404, 409, 429]) {
+  test(`canvas commands consume a rejected command safely (${status}) and complete late delegation with error`, t => {
+    const f = canvasFixture(t);
+    f.store.navigate = () => { throw new CanvasError(status, 'Rejected'); };
+    transcript(f, 'user', 'next', 1000, 1200);
+    f.time.advance(1500);
+    assert.equal(f.requests.length, 0);
+    assert.equal(f.bridge.transcript.assembleForDelegation(1000).empty, true);
+    assert.equal(f.canvasEvents.some(e => e.event === 'chirp'), false);
+    assert.ok(f.logs.some(e => e.event === 'canvas_command' && e.status === status && e.reason === 'canvas_rejected'));
+    assert.equal(f.events.length, 0);
+    delegate(f, 'err-del', 1200);
+    f.time.advance(350);
+    assert.equal(f.events.length, 1);
+    assert.equal(f.events[0].type, 'session.commentary.append');
+    assert.equal(f.events[0].delegation_id, 'err-del');
+    assert.equal(f.events[0].content, 'Canvas command could not be applied.');
+  });
+}

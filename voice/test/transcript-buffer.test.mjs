@@ -355,3 +355,37 @@ test('timing bounds include overlapping segments whose end times are out of star
   assert.equal(result.firstSegmentStartMs, 1000);
   assert.equal(result.lastSegmentEndMs, 5000);
 });
+
+test('unhandledUserTurn preserves punctuation-separated speech within 1500 ms, ignores narration and supports removeSegments', () => {
+  const buffer = bufferAtSessionTime();
+  buffer.markCanvasTainted();
+  push(buffer, { ...delta('assistant', 'Next', 500, 700), event_id: 'narr-1' });
+  buffer.push({ type: 'session.output_transcript.delta', delta: 'Next', start_ms: 800, end_ms: 900 }, { source: 'narration' });
+  assert.equal(buffer.unhandledUserTurn(), null);
+  push(buffer, delta('user', "What's on this page?", 1000, 1400));
+  push(buffer, delta('user', ' Next.', 1900, 2200));
+  assert.deepEqual(buffer.unhandledUserTurn(), {
+    text: "What's on this page? Next.",
+    startMs: 1000,
+    endMs: 2200,
+    seqs: [2, 3],
+    maxSeq: 3,
+  });
+  push(buffer, delta('user', 'Next.', 5000, 5200));
+  push(buffer, delta('assistant', 'On it.', 5300, 5400));
+  push(buffer, delta('user', ' Actually no, stay.', 5600, 6200));
+  assert.deepEqual(buffer.unhandledUserTurn({ afterSeq: 3 }), {
+    text: 'Next. Actually no, stay.',
+    startMs: 5000,
+    endMs: 6200,
+    seqs: [4, 6],
+    maxSeq: 6,
+  });
+  push(buffer, { ...delta('user', 'next ', 9000, 9100), event_id: 'cmd-a' });
+  push(buffer, { ...delta('user', 'page', 9000, 9300), event_id: 'cmd-b' });
+  const cmdTurn = buffer.unhandledUserTurn({ afterSeq: 3 });
+  assert.deepEqual(cmdTurn, { text: 'next page', startMs: 9000, endMs: 9300, seqs: [7, 8], maxSeq: 8 });
+  buffer.removeSegments(cmdTurn.seqs);
+  assert.equal(buffer.unhandledUserTurn({ afterSeq: 6 }), null);
+  assert.equal(push(buffer, { ...delta('user', 'next ', 9000, 9100), event_id: 'cmd-a' }), false);
+});

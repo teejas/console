@@ -3850,3 +3850,46 @@ test('canvas controller, detached windows, and SSE client report canvas telemetr
   sseClient.stop();
   assert.deepEqual(sseErrors, ['canvas_sse_error']);
 });
+
+test('SSE dismiss checks canvas identity/revision, re-arbitrates detached narration and SSE chirp invokes callback', async t => {
+  const fx = await windowedFixture();
+  t.after(() => fx.cleanup());
+  fx.manager.applyRender(identifiedRecord({ id: 'alpha', instanceId: INSTANCE_A, title: 'Alpha', revision: 1, htmlRevision: 1 }));
+  fx.manager.applyRender(identifiedRecord({ id: 'beta', instanceId: INSTANCE_B, title: 'Beta', revision: 1, htmlRevision: 1 }));
+  const dBeta = fx.windows.detach('beta');
+  fx.completeDetach('beta');
+  await dBeta;
+  assert.equal(fx.manager.applyDismiss({ id: 'beta', instanceId: INSTANCE_A, htmlRevision: 1 }), false);
+  assert.equal(fx.manager.applyDismiss({ id: 'beta', instanceId: INSTANCE_B, htmlRevision: 2 }), false);
+  assert.equal(fx.manager.getOpenCanvases().some(c => c.id === 'beta'), true);
+  assert.equal(fx.manager.applyDismiss({ id: 'beta', instanceId: INSTANCE_B, htmlRevision: 1 }), true);
+  assert.equal(fx.manager.getOpenCanvases().some(c => c.id === 'beta'), false);
+  assert.equal(fx.manager.getRecord('beta'), undefined);
+  assert.equal(fx.manager.getOpenCanvases().some(c => c.id === 'alpha'), true);
+  fx.manager.applySnapshot([
+    identifiedRecord({ id: 'alpha', instanceId: INSTANCE_A, title: 'Alpha', revision: 1, htmlRevision: 1 }),
+    identifiedRecord({ id: 'beta', instanceId: INSTANCE_B, title: 'Beta', revision: 1, htmlRevision: 1 }),
+  ]);
+  assert.equal(fx.manager.getOpenCanvases().some(c => c.id === 'beta'), false);
+
+  const dismissed = [];
+  let chirps = 0;
+  const sseBody = [
+    'event: dismiss\ndata: {"id":"alpha","instanceId":"' + INSTANCE_A + '","htmlRevision":1}\n\n',
+    'event: chirp\ndata: {"kind":"canvas"}\n\n',
+  ].join('');
+  const sseClient = createCanvasClient({
+    origin: 'http://127.0.0.1:4799',
+    fetchImpl: async () => ({ ok: true, status: 200, body: (async function* () { yield sseBody; })() }),
+    onDismiss: payload => dismissed.push(payload),
+    onChirp: () => { chirps++; },
+    setTimer: () => 0,
+    clearTimer: () => {},
+  });
+  sseClient.start();
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  sseClient.stop();
+  assert.deepEqual(dismissed, [{ id: 'alpha', instanceId: INSTANCE_A, htmlRevision: 1 }]);
+  assert.equal(chirps, 1);
+});

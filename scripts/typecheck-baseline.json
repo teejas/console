@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "total": 64,
+  "total": 63,
   "diagnostics": [
     {
       "file": "executors/cloud_invoke.py",
@@ -114,12 +114,6 @@
       "file": "voice/src/bridge.mjs",
       "rule": "TS2550",
       "message": "Property 'toWellFormed' does not exist on type 'string'. Do you need to change your target library? Try changing the 'lib' compiler option to 'es2024' or later.",
-      "count": 1
-    },
-    {
-      "file": "voice/src/canvas.mjs",
-      "rule": "TS2339",
-      "message": "Property 'data' does not exist on type '{}'.",
       "count": 1
     },
     {

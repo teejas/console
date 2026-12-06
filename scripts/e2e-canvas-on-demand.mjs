@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { CANVAS_HOST_ORIGIN, CANVAS_HOST_URL } from '../desktop/src/canvas-security.mjs';
+import { CANVAS_HOST_ORIGIN, CANVAS_HOST_URL } from '../desktop/src/canvas-security.ts';
 import { createCanvasClient, createCanvasViewController, loadCanvasHostAssets } from '../desktop/src/canvas-view.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -44,7 +44,7 @@ function parseArgs(argv) {
   return { port, chrome };
 }
 
-async function waitFor(fn, { timeoutMs = 10_000, intervalMs = 50, label = 'condition' } = {}) {
+export async function waitFor(fn, { timeoutMs = 10_000, intervalMs = 50, label = 'condition' } = {}) {
   const deadline = Date.now() + timeoutMs;
   let lastErr;
   while (Date.now() < deadline) {
@@ -59,7 +59,7 @@ async function waitFor(fn, { timeoutMs = 10_000, intervalMs = 50, label = 'condi
   throw new Error(`Timed out waiting for ${label}${lastErr ? `: ${lastErr.message}` : ''}`);
 }
 
-async function connectCdp(wsUrl) {
+export async function connectCdp(wsUrl) {
   const ws = new WebSocket(wsUrl);
   await new Promise((resolve, reject) => {
     ws.addEventListener('open', resolve, { once: true });
@@ -93,7 +93,7 @@ async function connectCdp(wsUrl) {
   };
 }
 
-function makeHarnessController(onUpdate) {
+export function makeHarnessController(onUpdate, options = {}) {
   const ipcMain = Object.assign(new EventEmitter(), {
     handlers: new Map(),
     handle(ch, fn) { this.handlers.set(ch, fn); },
@@ -158,6 +158,7 @@ function makeHarnessController(onUpdate) {
     preloadPath: '/fake/preload-canvas.cjs',
     ipcMain,
     subframePollMs: 0,
+    ...options,
   });
   return { controller, ipcMain, getView: () => canvasView };
 }
@@ -393,4 +394,6 @@ async function main() {
   }
 }
 
-await main();
+if (path.resolve(process.argv[1] || '') === fileURLToPath(import.meta.url)) {
+  await main();
+}

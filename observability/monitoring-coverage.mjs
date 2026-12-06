@@ -1241,6 +1241,16 @@ async function settingsCanvasHooksScenario(env) {
       });
       req.once('error', reject);
     });
+    const commandBridge = new VoiceBridge({ sessionId: 'canvas-monitoring', canvasStore, telemetry,
+      config: { transcriptGraceMs: 0, transcriptMaxGraceMs: 0, localCommandQuietMs: 0 },
+      sendSideband: () => {}, sendToOrchestrator: () => { throw new Error('Canvas command reached orch'); } });
+    for (const [i, phrase] of ['next', 'close canvas'].entries()) {
+      const offset = 1000 + i * 4000;
+      commandBridge.onSidebandEvent({ type: 'session.input_transcript.delta', delta: phrase, start_ms: offset, end_ms: offset });
+      commandBridge.onSidebandEvent({ type: 'session.delegation.created', offset_ms: offset, delegation: { id: `canvas-${i}`, target: 'client' } });
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    commandBridge.onSidebandEvent({ type: 'session.closed' });
     assert.equal((await fetch(`${origin}/internal/canvas/close`, { method: 'POST', headers: hAuth,
       body: JSON.stringify({ id: 'mon-c1' }) })).status, 200);
     const qInput = { session_id: identity.sessionId, hook_event_name: 'PreToolUse', tool_name: 'AskUserQuestion', tool_use_id: 'tu-mon',

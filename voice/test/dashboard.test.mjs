@@ -798,3 +798,31 @@ test('a stalled mic state report times out so later PTT reports can proceed', as
   assert.equal(controllers.length, 1); controllers[0].abort();
   await new Promise(setImmediate); assert.equal(reports.length, 2);
 });
+
+test('canvas chirp is audible in every listening mode even with earcons disabled', async () => {
+  const tones = [];
+  const makeContext = () => ({
+    state: 'running',
+    currentTime: 0,
+    destination: {},
+    createOscillator() {
+      const node = { type: '', frequency: { value: 0 }, connect() {}, disconnect() {}, start() { tones.push(node.frequency.value); }, stop() {} };
+      return node;
+    },
+    createGain() {
+      return { gain: { setValueAtTime() {}, linearRampToValueAtTime() {}, cancelScheduledValues() {}, value: 0 }, connect() {}, disconnect() {} };
+    },
+  });
+  let onCmd;
+  const b = await browserFixture({
+    desktop: { onCommand(fn) { onCmd = fn; }, reportState() {}, getCapabilities: async () => ({}) },
+  });
+  b.get('earcons').checked = false;
+  b.context.__makeCtx = makeContext;
+  vm.runInContext('phase = "connected"; call = { context: __makeCtx(), muted: true };', b.context);
+  for (const muted of [true, false]) {
+    vm.runInContext(`call.muted = ${muted}`, b.context);
+    onCmd('chirp');
+  }
+  assert.deepEqual(tones, [880, 880]);
+});

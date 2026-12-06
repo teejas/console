@@ -196,13 +196,20 @@ function stopEarcons(current) {
 function playEarcon(current, kind) {
   if (!current || call !== current || phase !== 'connected' || !current.muted || $('earcons').checked !== true
       || current.context?.state !== 'running') return;
+  playTone(current, kind === 'result' ? 660 : 440, true);
+}
+function playCanvasChirp(current) {
+  if (!current || call !== current || phase !== 'connected' || current.context?.state !== 'running') return;
+  playTone(current, 880, false);
+}
+function playTone(current, frequency, stopPrevious) {
   try {
-    stopEarcons(current);
+    if (stopPrevious) stopEarcons(current);
     const context = current.context, at = context.currentTime;
     const oscillator = context.createOscillator(), gain = context.createGain();
     gain.gain.setValueAtTime(0, at); gain.gain.linearRampToValueAtTime(0.05, at + 0.008);
     gain.gain.linearRampToValueAtTime(0, at + 0.05);
-    oscillator.type = 'sine'; oscillator.frequency.value = kind === 'result' ? 660 : 440;
+    oscillator.type = 'sine'; oscillator.frequency.value = frequency;
     oscillator.connect(gain); gain.connect(context.destination);
     const cue = { oscillator, gain }; current.earconNodes ??= new Set(); current.earconNodes.add(cue);
     oscillator.onended = () => { try { oscillator.disconnect(); gain.disconnect(); } catch {} current.earconNodes.delete(cue); };
@@ -1684,6 +1691,7 @@ if (desktop) {
     $('desktopNotice').hidden = !capabilities.warning;
   };
   desktop.onCommand((command, detail) => {
+    if (command === 'chirp') playCanvasChirp(call);
     if (command === 'set-mic') setMicMuted(detail.muted, detail.pttActive, detail.latched);
     if (command === 'capabilities') showDesktopCapabilities(detail);
     if (command === 'microphone') { microphoneSettingsVersion++; return microphoneCapture.select(detail.deviceId); }

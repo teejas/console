@@ -185,3 +185,16 @@ test('preload reportClientEvent forwards only allowlisted renderer error classes
     [...RENDERER_CLIENT_ERROR_CLASSES].sort(),
   );
 });
+
+test('preload allowlists chirp command without exposing inputTailMs on set-mic', async () => {
+  const { bridge, ipc } = fixture();
+  const seen = [];
+  bridge.onCommand((command, detail) => seen.push([command, detail]));
+  ipc.emit('voice:command', {}, { command: 'chirp' });
+  ipc.emit('voice:command', {}, { command: 'set-mic', muted: true, pttActive: false, latched: false, inputTailMs: 1000 });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(plain(seen), [
+    ['chirp', null],
+    ['set-mic', { muted: true, pttActive: false, latched: false }],
+  ]);
+});
