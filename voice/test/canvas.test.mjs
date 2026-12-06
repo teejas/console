@@ -1231,7 +1231,9 @@ test('canvas CLI supports wait with delivery-path checks, CAS set-data flags, an
   assert.equal(casStale.code, 1);
   assert.match(casStale.err, /409/);
 
-  const noDelivery = await run(['wait', 'chess', '--timeout', '1'], { env: { ORCH_WATCH_HEARTBEAT_PATH: '' } });
+  const noDelivery = await run(['wait', 'chess', '--timeout', '1'], {
+    env: { PORT: String(port), VOICE_STATE_DIR: stateDir, ORCH_WATCH_HEARTBEAT_PATH: '' },
+  });
   assert.equal(noDelivery.code, 1);
   assert.match(noDelivery.err, /delivery_unavailable/);
 
