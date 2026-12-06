@@ -7,7 +7,7 @@ import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import { loadHookToken } from '../src/config.mjs';
 import { VoiceInbox } from '../src/inbox.mjs';
-import { InboxDelivery } from '../src/inbox-delivery.mjs';
+import { InboxDelivery } from '../src/inbox-delivery.ts';
 import { spokenReply } from '../src/bridge.mjs';
 import { stopVoiceReply } from '../hooks/stop-voice-reply.mjs';
 import { injectVoiceInbox } from '../hooks/inject-voice-inbox.mjs';

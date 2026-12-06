@@ -1,6 +1,6 @@
 import { constants, closeSync, fstatSync, lstatSync, openSync, readFileSync } from 'node:fs';
 import os from 'node:os';
-import { DEFAULT_FUTURE_MARGIN_MS } from './transcript-buffer.mjs';
+import { DEFAULT_FUTURE_MARGIN_MS } from './transcript-buffer.ts';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { parseEnv } from 'node:util';

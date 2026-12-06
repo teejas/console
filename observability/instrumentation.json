@@ -1112,7 +1112,7 @@
       "id": "voice.inbox.delivery.inbox.requeued",
       "component": "voice.inbox.delivery",
       "kind": "delivery_transition",
-      "source": "voice/src/inbox-delivery.mjs",
+      "source": "voice/src/inbox-delivery.ts",
       "status": "covered",
       "scenario": "voice-inbox-transport",
       "signal": {
@@ -1124,7 +1124,7 @@
       "id": "voice.inbox.delivery.inbox.unconfirmed",
       "component": "voice.inbox.delivery",
       "kind": "delivery_transition",
-      "source": "voice/src/inbox-delivery.mjs",
+      "source": "voice/src/inbox-delivery.ts",
       "status": "covered",
       "scenario": "voice-inbox-transport",
       "signal": {
@@ -1136,7 +1136,7 @@
       "id": "voice.inbox.delivery.inbox.withdrawn",
       "component": "voice.inbox.delivery",
       "kind": "delivery_transition",
-      "source": "voice/src/inbox-delivery.mjs",
+      "source": "voice/src/inbox-delivery.ts",
       "status": "covered",
       "scenario": "voice-inbox-transport",
       "signal": {
@@ -1196,7 +1196,7 @@
       "id": "voice.transport.blocked",
       "component": "voice.transport",
       "kind": "delivery_phase",
-      "source": "voice/src/orchestrator-transport.mjs",
+      "source": "voice/src/orchestrator-transport.ts",
       "status": "covered",
       "scenario": "voice-inbox-transport",
       "signal": {
@@ -1211,7 +1211,7 @@
       "id": "voice.transport.busy",
       "component": "voice.transport",
       "kind": "delivery_phase",
-      "source": "voice/src/orchestrator-transport.mjs",
+      "source": "voice/src/orchestrator-transport.ts",
       "status": "covered",
       "scenario": "voice-inbox-transport",
       "signal": {
@@ -1223,7 +1223,7 @@
       "id": "voice.transport.sending",
       "component": "voice.transport",
       "kind": "delivery_phase",
-      "source": "voice/src/orchestrator-transport.mjs",
+      "source": "voice/src/orchestrator-transport.ts",
       "status": "covered",
       "scenario": "voice-inbox-transport",
       "signal": {
@@ -1235,7 +1235,7 @@
       "id": "voice.transport.sent",
       "component": "voice.transport",
       "kind": "delivery_phase",
-      "source": "voice/src/orchestrator-transport.mjs",
+      "source": "voice/src/orchestrator-transport.ts",
       "status": "covered",
       "scenario": "voice-inbox-transport",
       "signal": {
@@ -1641,7 +1641,7 @@
       "id": "voice.inbox.delivery.inbox.socket_circuit_closed",
       "component": "voice.inbox.delivery",
       "kind": "delivery_transition",
-      "source": "voice/src/inbox-delivery.mjs",
+      "source": "voice/src/inbox-delivery.ts",
       "status": "covered",
       "scenario": "voice-socket-recovery",
       "signal": {
@@ -1653,7 +1653,7 @@
       "id": "voice.inbox.delivery.inbox.socket_circuit_open",
       "component": "voice.inbox.delivery",
       "kind": "delivery_transition",
-      "source": "voice/src/inbox-delivery.mjs",
+      "source": "voice/src/inbox-delivery.ts",
       "status": "covered",
       "scenario": "voice-socket-unacked",
       "signal": {
@@ -1665,7 +1665,7 @@
       "id": "voice.inbox.delivery.inbox.socket_fallback",
       "component": "voice.inbox.delivery",
       "kind": "delivery_transition",
-      "source": "voice/src/inbox-delivery.mjs",
+      "source": "voice/src/inbox-delivery.ts",
       "status": "covered",
       "scenario": "voice-socket-fallback",
       "signal": {
@@ -1680,7 +1680,7 @@
       "id": "voice.inbox.delivery.inbox.socket_revived",
       "component": "voice.inbox.delivery",
       "kind": "delivery_transition",
-      "source": "voice/src/inbox-delivery.mjs",
+      "source": "voice/src/inbox-delivery.ts",
       "status": "covered",
       "scenario": "voice-socket-recovery",
       "signal": {
@@ -1692,7 +1692,7 @@
       "id": "voice.inbox.delivery.inbox.socket_unacked",
       "component": "voice.inbox.delivery",
       "kind": "delivery_transition",
-      "source": "voice/src/inbox-delivery.mjs",
+      "source": "voice/src/inbox-delivery.ts",
       "status": "covered",
       "scenario": "voice-socket-unacked",
       "signal": {
@@ -1704,7 +1704,7 @@
       "id": "voice.inbox.delivery.inbox.socket_wait_capped",
       "component": "voice.inbox.delivery",
       "kind": "delivery_transition",
-      "source": "voice/src/inbox-delivery.mjs",
+      "source": "voice/src/inbox-delivery.ts",
       "status": "covered",
       "scenario": "voice-socket-recovery",
       "signal": {
@@ -1755,7 +1755,7 @@
       "id": "voice.inbox.delivery.inbox.unanswered_stop",
       "component": "voice.inbox.delivery",
       "kind": "delivery_transition",
-      "source": "voice/src/inbox-delivery.mjs",
+      "source": "voice/src/inbox-delivery.ts",
       "status": "covered",
       "scenario": "voice-socket-recovery",
       "signal": {
@@ -2431,7 +2431,7 @@
       "id": "voice.log.jsonl",
       "component": "voice.logging",
       "kind": "log",
-      "source": "voice/src/log.mjs",
+      "source": "voice/src/log.ts",
       "status": "covered",
       "scenario": "voice-jsonl-log",
       "signal": {

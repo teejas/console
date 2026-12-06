@@ -1,4 +1,4 @@
-import { pcm16Rms } from './floor-gate.mjs';
+import { pcm16Rms } from './floor-gate.ts';
 import { buildM4aBackendInstructions, buildM4aInstructions, buildM4bInstructions } from './prompts.ts';
 
 export class InvalidSessionInput extends Error {}

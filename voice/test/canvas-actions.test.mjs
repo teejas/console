@@ -29,7 +29,7 @@ import { createWatcherServer } from '../../orch-telemetry/src/http-server.mjs';
 import { TaskStore } from '../../orch-telemetry/src/task-store.mjs';
 import { validateCanvasSpoolItem } from '../../orch-telemetry/src/canvas-spool.mjs';
 import { VoiceInbox } from '../src/inbox.mjs';
-import { InboxDelivery } from '../src/inbox-delivery.mjs';
+import { InboxDelivery } from '../src/inbox-delivery.ts';
 import { loadConfig } from '../src/config.mjs';
 import { createAppServer } from '../src/server.mjs';
 

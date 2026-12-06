@@ -1,12 +1,16 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { OrchestratorTransport, parseScreen, sanitizeHcStderr } from '../src/orchestrator-transport.mjs';
+import { OrchestratorTransport, parseScreen, sanitizeHcStderr,
+  type HcExecFile, type HcExecOptions, type TransportProgress, type TransportSettings } from '../src/orchestrator-transport.ts';
+
+type HcCall = { file: string; args: string[]; options: HcExecOptions };
+
 
 const fakeToken = 'obviously-fake-hc-token-not-a-credential';
 const request = { requestId: 'test-1', text: '[voice:test-1] hello\n$(must-not-run); "quoted"' };
-function hcStub(handler) {
-  const calls = [];
-  const execFileImpl = (file, args, options, callback) => {
+function hcStub(handler?: (args: string[], calls: HcCall[]) => Record<string, unknown>) {
+  const calls: HcCall[] = [];
+  const execFileImpl: HcExecFile = (file, args, options, callback) => {
     calls.push({ file, args, options });
     const result = handler?.(args, calls) ?? (args[0] === 'get'
       ? { state: 'live', status: { app: 'claude-code', state: 'idle' } }
@@ -39,8 +43,8 @@ test('a refused send waits through working and only delivers once it is idle', a
   });
   const transport = new OrchestratorTransport({ ...hc, retryMs: 5, requestTimeoutMs: 1000 });
   const result = await transport.send(request); assert.equal(result.status, 'busy');
-  assert.equal((await transport.send(request)).completion, result.completion);
-  assert.deepEqual(await result.completion, { status: 'sent', transport: 'hc-send' });
+  assert.equal((await transport.send(request)).completion, result.completion!);
+  assert.deepEqual(await result.completion!, { status: 'sent', transport: 'hc-send' });
   assert.equal(gets, 3); assert.equal(sends, 2); assert.equal(transport.pending.size, 0);
   assert.ok(hc.calls.every(call => call.args[0] !== 'send' || !call.args.includes('working')));
 });
@@ -50,7 +54,7 @@ test('working Claude Code is never typed into, and cancelling its wait submits n
   const transport = new OrchestratorTransport({ ...hc, retryMs: 5 });
   const result = await transport.send(request); assert.equal(result.status, 'busy');
   transport.close();
-  const final = await result.completion;
+  const final = await result.completion!;
   assert.equal(final.status, 'error');
   assert.equal(final.reason, 'cancelled_or_timed_out');
   assert.equal(transport.pending.size, 0);
@@ -77,7 +81,7 @@ test('busy retries abort on supersede and are limited by the request timeout', a
     const transport = new OrchestratorTransport({ ...hc, retryMs: 5, requestTimeoutMs: 25 });
     const result = await transport.send({ ...request, signal: controller.signal });
     if (abort) controller.abort();
-    assert.equal((await result.completion).status, 'error');
+    assert.equal((await result.completion!).status, 'error');
     assert.equal(transport.pending.size, 0);
     if (abort) assert.equal(hc.calls.length, 2);
     assert.ok(hc.calls.every(call => !call.args.includes('--force')));
@@ -91,7 +95,7 @@ test('blocked/wrong/finished hc targets never receive text', async () => {
     const transport = new OrchestratorTransport({ ...hc });
     const result = await transport.send(request);
     assert.equal(result.status, info.status?.state === 'blocked' ? 'blocked' : 'error');
-    transport.close(); if (result.completion) await result.completion;
+    transport.close(); if (result.completion) await result.completion!;
     assert.equal(hc.calls.length, 1);
   }
 });
@@ -117,12 +121,12 @@ test('busy exit 10 on stderr is retried even when stdout contains only whitespac
     } });
   const result = await transport.send(request);
   assert.equal(result.status, 'busy');
-  assert.equal((await result.completion).status, 'sent');
+  assert.equal((await result.completion!).status, 'sent');
   assert.equal(gets, 3); assert.equal(sends, 3);
 });
 
 test('busy process errors retain the last exit code and stderr through the shared deadline', async () => {
-  let clock = 10_000, sends = 0; const progress = [];
+  let clock = 10_000, sends = 0; const progress: TransportProgress[] = [];
   const stderr = JSON.stringify({ error: { kind: 'status_mismatch', message: 'expected idle, found working' } });
   const transport = new OrchestratorTransport({ terminal: 'mock-only-target', retryMs: 2000, requestTimeoutMs: 10_000, now: () => clock,
     execFileImpl(file, args, options, callback) {
@@ -132,10 +136,10 @@ test('busy process errors retain the last exit code and stderr through the share
   transport.sleep = async ms => { clock += ms; };
   const result = await transport.send({ ...request, deadlineMs: clock + 5000, onProgress: event => progress.push(event) });
   assert.equal(result.status, 'busy');
-  const final = await result.completion;
+  const final = await result.completion!;
   assert.equal(final.reason, 'busy_timeout');
   assert.equal(sends, 3);
-  assert.equal(final.hc.command, 'send'); assert.equal(final.hc.exitCode, 10); assert.equal(final.hc.stderr, stderr);
+  assert.equal(final.hc!.command, 'send'); assert.equal(final.hc!.exitCode, 10); assert.equal(final.hc!.stderr, stderr);
   assert.equal(final.terminalState, 'status_mismatch');
   assert.ok(progress.some(event => event.phase === 'busy'));
   assert.ok(!JSON.stringify(final).includes(fakeToken));
@@ -150,9 +154,9 @@ test('fatal hc send errors retain numeric exit and redacted stderr without retri
     } });
   const result = await transport.send(request);
   assert.equal(result.status, 'error'); assert.equal(result.reason, 'hc_delivery_unconfirmed');
-  assert.equal(result.hc.command, 'send'); assert.equal(result.hc.exitCode, 23);
-  assert.match(result.hc.stderr, /fixture send refused/);
-  assert.ok(!JSON.stringify(result).includes(fakeToken)); assert.ok(!result.hc.stderr.includes(request.text));
+  assert.equal(result.hc!.command, 'send'); assert.equal(result.hc!.exitCode, 23);
+  assert.match(result.hc!.stderr, /fixture send refused/);
+  assert.ok(!JSON.stringify(result).includes(fakeToken)); assert.ok(!result.hc!.stderr.includes(request.text));
   assert.equal(sends, 1); assert.equal(transport.pending.size, 0);
 });
 
@@ -168,7 +172,7 @@ test('hc diagnostics redact credentials, echoed JSON prompt text, paths and cont
 
 test('each hc subprocess timeout uses the remaining shared request budget', async () => {
   let clock = 10_000;
-  const timeouts = [];
+  const timeouts: number[] = [];
   const transport = new OrchestratorTransport({ terminal: 'mock-only-target', requestTimeoutMs: 1000, now: () => clock,
     execFileImpl(file, args, options, callback) {
       timeouts.push(options.timeout);
@@ -185,7 +189,7 @@ test('each hc subprocess timeout uses the remaining shared request budget', asyn
 });
 
 test('pre-send checks keep their short deadline and never become an unconfirmed send', async () => {
-  const calls = [];
+  const calls: string[] = [];
   const transport = new OrchestratorTransport({ execFileImpl(file, args, options, callback) {
     calls.push(args[0]);
     assert.ok(options.timeout > 0 && options.timeout <= 15);
@@ -193,8 +197,8 @@ test('pre-send checks keep their short deadline and never become an unconfirmed 
   } });
   const result = await transport.send({ ...request, preSendTimeoutMs: 15, retry: false });
   assert.equal(result.status, 'error'); assert.equal(result.reason, 'presend_timeout');
-  assert.deepEqual(calls, ['get']); assert.equal(result.hc.command, 'get');
-  assert.ok(result.hc.elapsedMs >= 15); assert.equal(result.hc.stderrFirstLine, 'get timed out');
+  assert.deepEqual(calls, ['get']); assert.equal(result.hc!.command, 'get');
+  assert.ok(result.hc!.elapsedMs! >= 15); assert.equal(result.hc!.stderrFirstLine, 'get timed out');
 });
 
 test('expiry of the send phase is unconfirmed and is never retried', async () => {
@@ -214,13 +218,13 @@ test('expiry of the send phase is unconfirmed and is never retried', async () =>
     } });
   const result = await transport.send(request);
   assert.equal(result.status, 'unconfirmed'); assert.equal(result.reason, 'send_timeout');
-  assert.equal(result.hc.command, 'send'); assert.equal(result.hc.exitCode, null);
-  assert.ok(result.hc.elapsedMs >= 10); assert.equal(result.hc.stderrFirstLine, 'send deadline elapsed');
-  assert.equal(result.completion, undefined); assert.equal(sends, 1); assert.equal(transport.pending.size, 0);
+  assert.equal(result.hc!.command, 'send'); assert.equal(result.hc!.exitCode, null);
+  assert.ok(result.hc!.elapsedMs! >= 10); assert.equal(result.hc!.stderrFirstLine, 'send deadline elapsed');
+  assert.equal(result.completion!, undefined); assert.equal(sends, 1); assert.equal(transport.pending.size, 0);
 });
 
 test('superseding a request aborts an in-flight hc subprocess before any send', async () => {
-  const controller = new AbortController(); const calls = [];
+  const controller = new AbortController(); const calls: string[][] = [];
   const transport = new OrchestratorTransport({ terminal: 'mock-only-target',
     execFileImpl(file, args, options, callback) {
       calls.push(args);
@@ -247,15 +251,15 @@ test('a blocked request reports its kind and retries only after the dialog clear
   const transport = new OrchestratorTransport({ ...hc, retryMs: 5 });
   const result = await transport.send(request); assert.equal(result.status, 'blocked'); assert.equal(result.kind, 'question');
   assert.equal(hc.calls.length, 1); blocked = false;
-  assert.equal((await result.completion).status, 'sent');
+  assert.equal((await result.completion!).status, 'sent');
   assert.equal(hc.calls.filter(call => call.args[0] === 'send').length, 1);
   assert.ok(hc.calls.every(call => !call.args.includes('--force')));
 });
 
 test('hook-confirmed idle requires a stable screen and guards send with --if working, failing closed on change, read error, mismatch, or blocked', async () => {
   const stableScreen = Array.from({ length: 20 }, (_, i) => `line ${i}`).join('\n');
-  const hcStableCalls = [];
-  const hcStable = {
+  const hcStableCalls: string[][] = [];
+  const hcStable: { execFileImpl: HcExecFile } = {
     execFileImpl: (_file, args, _options, callback) => {
       hcStableCalls.push(args);
       if (args[0] === 'get') callback(null, JSON.stringify({ address: 't1k', state: 'live', status: { app: 'claude-code', state: 'working' } }), '');
@@ -271,7 +275,7 @@ test('hook-confirmed idle requires a stable screen and guards send with --if wor
   assert.ok(hcStableCalls.every(args => !args.includes('--force')));
 
   let reads = 0;
-  const hcChangingCalls = [];
+  const hcChangingCalls: string[][] = [];
   const changingTransport = new OrchestratorTransport({
     screenStabilityMs: 10, isHookIdle: () => true,
     execFileImpl: (_file, args, _options, callback) => {
@@ -284,7 +288,7 @@ test('hook-confirmed idle requires a stable screen and guards send with --if wor
   assert.deepEqual(await changingTransport.send({ ...request, retry: false }), { status: 'busy' });
   assert.equal(hcChangingCalls.filter(args => args[0] === 'send').length, 0);
 
-  const hcReadErrCalls = [];
+  const hcReadErrCalls: string[][] = [];
   const errTransport = new OrchestratorTransport({
     screenStabilityMs: 10, isHookIdle: () => true,
     execFileImpl: (_file, args, _options, callback) => {
@@ -297,7 +301,7 @@ test('hook-confirmed idle requires a stable screen and guards send with --if wor
   assert.deepEqual(await errTransport.send({ ...request, retry: false }), { status: 'busy' });
   assert.equal(hcReadErrCalls.filter(args => args[0] === 'send').length, 0);
 
-  const hcMismatchCalls = [];
+  const hcMismatchCalls: string[][] = [];
   const mismatchTransport = new OrchestratorTransport({
     screenStabilityMs: 10, isHookIdle: () => true,
     execFileImpl: (_file, args, _options, callback) => {
@@ -319,7 +323,7 @@ test('hook-confirmed idle requires a stable screen and guards send with --if wor
 
 test('real Claude Code idle screen with ticking background-agent timers delivers, while active spinner or visible dialog refuses', async () => {
   const rule = '─'.repeat(120);
-  const idleWithBgAgent = (secs, tokens) => [
+  const idleWithBgAgent = (secs: number, tokens: string) => [
     '✻ Waiting for 1 background agent to finish',
     '',
     '⏺ Agent "Review changes" finished · 1m 26s',
@@ -344,7 +348,7 @@ test('real Claude Code idle screen with ticking background-agent timers delivers
   ].join('\n');
 
   let idleReads = 0;
-  const idleCalls = [];
+  const idleCalls: string[][] = [];
   const idleTransport = new OrchestratorTransport({
     screenStabilityMs: 10, isHookIdle: () => true,
     execFileImpl: (_file, args, _options, callback) => {
@@ -360,7 +364,7 @@ test('real Claude Code idle screen with ticking background-agent timers delivers
   ]);
 
   let activeReads = 0;
-  const activeScreen = secs => [
+  const activeScreen = (secs: number) => [
     '❯ run the tests',
     '',
     `✻ Working… (${secs}s · ↓ 1.2k tokens)`,
@@ -370,7 +374,7 @@ test('real Claude Code idle screen with ticking background-agent timers delivers
     rule,
     '  ⏵⏵ auto mode on · 1 monitor · ↓ to manage',
   ].join('\n');
-  const activeCalls = [];
+  const activeCalls: string[][] = [];
   const activeTransport = new OrchestratorTransport({
     screenStabilityMs: 10, isHookIdle: () => true,
     execFileImpl: (_file, args, _options, callback) => {
@@ -407,7 +411,7 @@ test('real Claude Code idle screen with ticking background-agent timers delivers
   ];
   for (const dialogScreen of dialogs) {
     assert.equal(parseScreen(dialogScreen).dialog, true);
-    const dialogCalls = [];
+    const dialogCalls: string[][] = [];
     const dialogTransport = new OrchestratorTransport({
       screenStabilityMs: 10, isHookIdle: () => true,
       execFileImpl: (_file, args, _options, callback) => {
@@ -442,8 +446,8 @@ test('real Claude Code idle screen with ticking background-agent timers delivers
   ];
   for (const draftScreen of draftScreens) {
     assert.equal(parseScreen(draftScreen).draft, true);
-    const draftCalls = [];
-    const progress = [];
+    const draftCalls: string[][] = [];
+    const progress: TransportProgress[] = [];
     const draftTransport = new OrchestratorTransport({
       screenStabilityMs: 10, isHookIdle: () => true,
       execFileImpl: (_file, args, _options, callback) => {
@@ -455,14 +459,14 @@ test('real Claude Code idle screen with ticking background-agent timers delivers
     });
     assert.deepEqual(await draftTransport.send({ ...request, retry: false, onProgress: event => progress.push(event) }), { status: 'busy' });
     assert.equal(draftCalls.filter(args => args[0] === 'send').length, 0);
-    assert.equal(progress.at(-1).terminalState, 'screen_draft');
+    assert.equal(progress.at(-1)!.terminalState, 'screen_draft');
   }
 });
 
 test('request snapshots control all hc phase budgets and hook stability checks', async () => {
   const settings = Object.freeze({ presendMs: 8000, sendMs: 20000, ackWaitMs: 10000,
     requestTimeoutMs: 60000, settleMs: 3000, stabilityGapMs: 2000 });
-  const calls = [], gaps = [], idleSettings = [];
+  const calls: { command: string; budget: number }[] = [], gaps: number[] = [], idleSettings: (TransportSettings | undefined)[] = [];
   const transport = new OrchestratorTransport({
     isHookIdle: (_terminal, request) => { idleSettings.push(request.settings); return true; },
     execFileImpl(bin, args, options, callback) {
@@ -487,7 +491,13 @@ test('mid-stability hook-idle revocation, second-read dialog/draft/error, and pr
   const draftScreen = ['⏺ Ready', '', rule, '❯ half typed draft', rule].join('\n');
   const workingRow = JSON.stringify({ address: 't1k', state: 'live', status: { app: 'claude-code', state: 'working' } });
 
-  const scenarios = [
+  const scenarios: {
+    name: string;
+    expectedState: string;
+    expectedCommands: string[];
+    onSleep?: (state: { hookIdle: boolean; reads: number }) => void;
+    secondRead?: (state: { hookIdle: boolean; reads: number }) => { error: Error | null; stdout: string; stderr: string };
+  }[] = [
     {
       name: 'hook-idle revoked during stability sleep',
       expectedState: 'working',
@@ -522,8 +532,8 @@ test('mid-stability hook-idle revocation, second-read dialog/draft/error, and pr
 
   for (const scenario of scenarios) {
     const state = { hookIdle: true, reads: 0 };
-    const calls = [];
-    const progress = [];
+    const calls: string[] = [];
+    const progress: TransportProgress[] = [];
     const transport = new OrchestratorTransport({
       isHookIdle: () => state.hookIdle,
       execFileImpl: (_file, args, _options, callback) => {
@@ -538,7 +548,7 @@ test('mid-stability hook-idle revocation, second-read dialog/draft/error, and pr
             callback(null, cleanScreen, '');
             return;
           }
-          const second = scenario.secondRead(state);
+          const second = scenario.secondRead!(state);
           callback(second.error, second.stdout, second.stderr);
           return;
         }
@@ -549,10 +559,10 @@ test('mid-stability hook-idle revocation, second-read dialog/draft/error, and pr
     const result = await transport.send({ ...request, retry: false, onProgress: event => progress.push(event) });
     assert.deepEqual(result, { status: 'busy' }, scenario.name);
     assert.deepEqual(calls, scenario.expectedCommands, scenario.name);
-    assert.equal(progress.at(-1).terminalState, scenario.expectedState, scenario.name);
+    assert.equal(progress.at(-1)!.terminalState, scenario.expectedState, scenario.name);
   }
 
-  const abortCalls = [];
+  const abortCalls: string[] = [];
   const controller = new AbortController();
   const abortTransport = new OrchestratorTransport({
     isHookIdle: () => true,
@@ -583,7 +593,7 @@ test('mid-stability hook-idle revocation, second-read dialog/draft/error, and pr
 test('named session top rule and background-agent timer lines stay stable for hook-idle hc delivery', async () => {
   const namedTopRule = `${'─'.repeat(100)} orch ─`;
   const bottomRule = '─'.repeat(108);
-  const namedScreen = (m, s, tokens, prompt = '❯\u00a0') => [
+  const namedScreen = (m: number, s: number, tokens: string, prompt = '❯\u00a0') => [
     '✻ Crunched for 9m 33s · done 1:44 PM',
     '',
     '⏺ Telemetry PR 4 passed round 2 review with nothing blocking.',
@@ -620,7 +630,7 @@ test('named session top rule and background-agent timer lines stay stable for ho
   assert.equal(fallback1.transcript, fallback2.transcript);
 
   let reads = 0;
-  const calls = [];
+  const calls: string[][] = [];
   const transport = new OrchestratorTransport({
     screenStabilityMs: 10,
     isHookIdle: () => true,

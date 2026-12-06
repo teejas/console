@@ -1,7 +1,7 @@
 import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createInterface } from 'node:readline';
-import { parseScreen } from '../../voice/src/orchestrator-transport.mjs';
+import { parseScreen } from '../../voice/src/orchestrator-transport.ts';
 
 export const exec = promisify(execFile);
 export function rpcOnce(method, params = {}, { hcBin = 'hc', spawnImpl = spawn } = {}) {

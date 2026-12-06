@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { VoiceBridge } from '../src/bridge.mjs';
-import { TranscriptBuffer } from '../src/transcript-buffer.mjs';
+import { TranscriptBuffer } from '../src/transcript-buffer.ts';
 import { VoiceInbox, readInbox } from '../src/inbox.mjs';
 import { reminder } from '../hooks/hook-client.mjs';
 import { answerTokens, normalizedWords } from '../src/answer-tokens.ts';

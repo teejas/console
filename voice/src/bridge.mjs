@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { blockedNotice } from './blocked-alerts.ts';
-import { FloorGate } from './floor-gate.mjs';
-import { TranscriptBuffer } from './transcript-buffer.mjs';
+import { FloorGate } from './floor-gate.ts';
+import { TranscriptBuffer } from './transcript-buffer.ts';
 import { answerTokens, normalizedWords } from './answer-tokens.ts';
 import { canvasContextMetadata, isCanvasCommandPrefix, parseCanvasCommand } from './canvas-context.ts';
 import { CanvasError } from './canvas.mjs';

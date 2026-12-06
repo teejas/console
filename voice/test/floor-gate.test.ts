@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { FloorGate, pcm16Rms } from '../src/floor-gate.mjs';
+import { FloorGate, pcm16Rms } from '../src/floor-gate.ts';
 
-function pcm16SineBase64(amplitude, samples = 240) {
+function pcm16SineBase64(amplitude: number, samples = 240) {
   const buf = Buffer.alloc(samples * 2);
   for (let i = 0; i < samples; i++) {
     const value = Math.round(Math.sin((2 * Math.PI * i) / 24) * amplitude * 32767);

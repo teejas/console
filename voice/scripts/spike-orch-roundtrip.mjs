@@ -4,7 +4,7 @@ import { pathToFileURL } from 'node:url';
 import { ensureHookToken, voiceStateDir } from '../src/config.mjs';
 import { PrivateStateError } from '../src/private-state.ts';
 import { VoiceInbox } from '../src/inbox.mjs';
-import { OrchestratorTransport, sanitizeHcStderr } from '../src/orchestrator-transport.mjs';
+import { OrchestratorTransport, sanitizeHcStderr } from '../src/orchestrator-transport.ts';
 
 export class SpikeError extends Error {
   constructor(code, hc, terminalState) { super(code); this.code = code; this.hc = hc; this.terminalState = terminalState; }

@@ -1,14 +1,14 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { TranscriptBuffer } from '../src/transcript-buffer.mjs';
+import { TranscriptBuffer, type TranscriptBufferOptions, type TranscriptEvent } from '../src/transcript-buffer.ts';
 
-function bufferAtSessionTime(options = {}) {
+function bufferAtSessionTime(options: TranscriptBufferOptions = {}) {
   return new TranscriptBuffer({ now: () => 300_000, sessionStartMs: 0, ...options });
 }
 
-function push(buffer, event) { return buffer.push(event).accepted; }
+function push(buffer: TranscriptBuffer, event: TranscriptEvent | null) { return buffer.push(event).accepted; }
 
-function delta(role, text, startMs, endMs = startMs, id) {
+function delta(role: string, text: unknown, startMs: number, endMs = startMs, id?: string): TranscriptEvent {
   return { type: `session.${role === 'user' ? 'input' : 'output'}_transcript.delta`,
     delta: text, start_ms: startMs, end_ms: endMs, event_id: id };
 }
@@ -363,7 +363,7 @@ test('unhandledUserTurn preserves punctuation-separated speech within 1500 ms, i
   push(buffer, { ...delta('user', 'page', 9000, 9300), event_id: 'cmd-b' });
   const cmdTurn = buffer.unhandledUserTurn({ afterSeq: 3 });
   assert.deepEqual(cmdTurn, { text: 'next page', startMs: 9000, endMs: 9300, seqs: [7, 8], maxSeq: 8 });
-  buffer.removeSegments(cmdTurn.seqs);
+  buffer.removeSegments(cmdTurn!.seqs);
   assert.equal(buffer.unhandledUserTurn({ afterSeq: 6 }), null);
   assert.equal(push(buffer, { ...delta('user', 'next ', 9000, 9100), event_id: 'cmd-a' }), false);
 });

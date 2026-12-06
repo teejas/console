@@ -6,8 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { VoiceInbox, readInbox, RETENTION_MS } from '../src/inbox.mjs';
 import { VoiceBridge } from '../src/bridge.mjs';
-import { OrchestratorTransport } from '../src/orchestrator-transport.mjs';
-import { InboxDelivery } from '../src/inbox-delivery.mjs';
+import { OrchestratorTransport } from '../src/orchestrator-transport.ts';
+import { InboxDelivery } from '../src/inbox-delivery.ts';
 import { checkInbox } from '../bin/inbox-check.mjs';
 import { DEFAULT_SETTINGS, validateSettings } from '../src/settings-schema.ts';
 

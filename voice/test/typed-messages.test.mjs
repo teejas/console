@@ -10,7 +10,7 @@ import { test } from 'node:test';
 import vm from 'node:vm';
 import { loadConfig } from '../src/config.mjs';
 import { VoiceInbox, readInbox } from '../src/inbox.mjs';
-import { InboxDelivery } from '../src/inbox-delivery.mjs';
+import { InboxDelivery } from '../src/inbox-delivery.ts';
 import { createAppServer } from '../src/server.mjs';
 import {
   createTypedMessageHandler, MAX_TYPED_NONCES, truncateTypedReply, TYPED_NONCE_TTL_MS, TYPED_REPLY_MAX_BYTES, validateTypedBody,

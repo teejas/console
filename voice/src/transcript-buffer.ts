@@ -2,31 +2,81 @@ import { DEFAULT_SETTINGS } from './settings-schema.ts';
 import { answerTokens } from './answer-tokens.ts';
 import { canonicalCanvasCommand } from './canvas-context.ts';
 
+export interface TranscriptBufferOptions {
+  maxWindowMs?: number;
+  maxTimestampMs?: number;
+  now?: () => number;
+  sessionStartMs?: number;
+  futureMarginMs?: number;
+}
+
+export interface TranscriptPushResult {
+  accepted: boolean;
+  reason?: string;
+  endMs?: number | null;
+  elapsedMs?: number;
+  ceilingMs?: number;
+}
+
+export interface TranscriptEvent {
+  type?: string;
+  event_id?: string;
+  delta?: unknown;
+  start_ms?: number;
+  end_ms?: number;
+}
+
+interface TranscriptSegment {
+  role: 'user' | 'assistant';
+  text: string;
+  startMs: number;
+  endMs: number;
+  seq: number;
+  source: 'narration' | null;
+}
+
+interface TranscriptTurn extends TranscriptSegment {
+  lastStartMs: number | null;
+  segments: TranscriptSegment[];
+}
+
+interface UserTurnGroup {
+  startMs: number;
+  endMs: number;
+  maxSeq: number;
+  segments: TranscriptSegment[];
+}
+
 export const DEFAULT_FUTURE_MARGIN_MS = 120_000;
 
-function appendText(turn, segment) {
+function appendText(turn: { text: string; lastStartMs: number | null }, segment: Pick<TranscriptSegment, 'text' | 'startMs'>) {
   if (turn.lastStartMs !== segment.startMs && turn.text && segment.text
       && !/\s$/.test(turn.text) && !/^\s/.test(segment.text)) turn.text += ' ';
   turn.text += segment.text;
   turn.lastStartMs = segment.startMs;
 }
 
-function segmentText(segments) {
-  const turn = { text: '', lastStartMs: null };
+function segmentText(segments: readonly TranscriptSegment[]) {
+  const turn: { text: string; lastStartMs: number | null } = { text: '', lastStartMs: null };
   for (const segment of segments) appendText(turn, segment);
   return turn.text;
 }
 
 export class TranscriptBuffer {
-  #segments = [];
-  #seenIds = new Set();
+  declare maxWindowMs: number;
+  declare maxTimestampMs: number;
+  declare now: () => number;
+  declare sessionStartMs: number;
+  declare futureMarginMs: number;
+  #segments: TranscriptSegment[] = [];
+  #seenIds = new Set<string>();
   #seq = 0;
-  #latestMs = null;
-  #newestUser = { startMs: null, endMs: null };
+  #latestMs: number | null = null;
+  #newestUser: { startMs: number | null; endMs: number | null } = { startMs: null, endMs: null };
   #canvasTainted = false;
 
   constructor({ maxWindowMs = DEFAULT_SETTINGS.transcriptWindowMs, maxTimestampMs = 3_600_000, now = Date.now,
-    sessionStartMs = now(), futureMarginMs = DEFAULT_FUTURE_MARGIN_MS } = {}) {
+    sessionStartMs = now(), futureMarginMs = DEFAULT_FUTURE_MARGIN_MS }: TranscriptBufferOptions = {}) {
     if (!Number.isFinite(maxWindowMs) || maxWindowMs < 0) throw new RangeError('Invalid transcript window');
     if (!Number.isFinite(maxTimestampMs) || maxTimestampMs < 0) throw new RangeError('Invalid transcript timestamp limit');
     if (!Number.isFinite(futureMarginMs) || futureMarginMs < 0) throw new RangeError('Invalid transcript future margin');
@@ -39,7 +89,7 @@ export class TranscriptBuffer {
   get canvasTainted() { return this.#canvasTainted; }
   markCanvasTainted() { this.#canvasTainted = true; }
 
-  removeSegments(seqs) {
+  removeSegments(seqs: Iterable<number>) {
     const removed = new Set(seqs);
     this.#segments = this.#segments.filter(segment => !removed.has(segment.seq));
   }
@@ -50,7 +100,7 @@ export class TranscriptBuffer {
         && segment.seq > afterSeq && segment.startMs > afterMs)
       .sort((a, b) => a.startMs - b.startMs || a.seq - b.seq);
     if (!segments.length) return null;
-    const groups = [];
+    const groups: UserTurnGroup[] = [];
     for (const segment of segments) {
       const current = groups.at(-1);
       if (current && segment.startMs - current.endMs <= gapMs) {
@@ -72,40 +122,36 @@ export class TranscriptBuffer {
     return null;
   }
 
-  /**
-   * @param {{ type?: string, event_id?: string, delta?: string, start_ms?: number, end_ms?: number }} event
-   * @param {{ source?: 'narration' | null }} [options]
-   */
-  push(event, { source = null } = {}) {
+  push(event: TranscriptEvent | null | undefined, { source = null }: { source?: 'narration' | null } = {}): TranscriptPushResult {
     const elapsedMs = Math.max(0, this.now() - this.sessionStartMs);
     const ceilingMs = Math.min(this.maxTimestampMs, elapsedMs + this.futureMarginMs);
-    const reject = reason => ({ accepted: false, reason,
-      endMs: Number.isFinite(event?.end_ms) ? event.end_ms : null, elapsedMs, ceilingMs });
+    const reject = (reason: string) => ({ accepted: false, reason,
+      endMs: Number.isFinite(event?.end_ms) ? event!.end_ms : null, elapsedMs, ceilingMs });
     const role = event?.type === 'session.input_transcript.delta' ? 'user'
       : event?.type === 'session.output_transcript.delta' ? 'assistant' : null;
-    if (!role || typeof event.delta !== 'string' || !Number.isFinite(event.start_ms)
-        || !Number.isFinite(event.end_ms) || event.start_ms < 0 || event.end_ms < event.start_ms) return reject('invalid');
-    if (event.end_ms > ceilingMs) return reject('ceiling');
-    const id = event.event_id;
+    if (!role || typeof event!.delta !== 'string' || !Number.isFinite(event!.start_ms)
+        || !Number.isFinite(event!.end_ms) || event!.start_ms! < 0 || event!.end_ms! < event!.start_ms!) return reject('invalid');
+    if (event!.end_ms! > ceilingMs) return reject('ceiling');
+    const id = event!.event_id;
     if (typeof id === 'string' && id) {
       if (this.#seenIds.has(id)) return reject('duplicate');
       this.#seenIds.add(id);
-      if (this.#seenIds.size > 2000) this.#seenIds.delete(this.#seenIds.values().next().value);
+      if (this.#seenIds.size > 2000) this.#seenIds.delete(this.#seenIds.values().next().value!);
     }
-    this.#latestMs = Math.max(this.#latestMs ?? event.end_ms, event.end_ms);
+    this.#latestMs = Math.max(this.#latestMs ?? event!.end_ms!, event!.end_ms!);
     const cutoff = this.#latestMs - this.maxWindowMs;
     this.#segments = this.#segments.filter(segment => segment.endMs >= cutoff);
-    if (event.end_ms < cutoff) return reject('expired');
-    this.#segments.push({ role, text: event.delta, startMs: event.start_ms, endMs: event.end_ms, seq: this.#seq++,
+    if (event!.end_ms! < cutoff) return reject('expired');
+    this.#segments.push({ role, text: event!.delta, startMs: event!.start_ms!, endMs: event!.end_ms!, seq: this.#seq++,
       source: role === 'assistant' && source === 'narration' ? 'narration' : null });
-    if (role === 'user' && (this.#newestUser.endMs === null || event.end_ms >= this.#newestUser.endMs)) {
-      this.#newestUser = { startMs: event.start_ms, endMs: event.end_ms };
+    if (role === 'user' && (this.#newestUser.endMs === null || event!.end_ms! >= this.#newestUser.endMs)) {
+      this.#newestUser = { startMs: event!.start_ms!, endMs: event!.end_ms! };
     }
     return { accepted: true };
   }
 
-  assembleForDelegation(offsetMs, { lookbackMs = Infinity, afterMs = -Infinity, includeUserTurns = false,
-    maxWindowMs = this.maxWindowMs } = {}) {
+  assembleForDelegation(offsetMs: number, { lookbackMs = Infinity, afterMs = -Infinity, includeUserTurns = false,
+    maxWindowMs = this.maxWindowMs }: { lookbackMs?: number; afterMs?: number | null; includeUserTurns?: boolean; maxWindowMs?: number } = {}) {
     if (!Number.isFinite(offsetMs) || (lookbackMs !== Infinity && !Number.isFinite(lookbackMs)) || lookbackMs < 0
         || (afterMs !== -Infinity && !Number.isFinite(afterMs))) {
       throw new RangeError('Invalid transcript assembly window');
@@ -114,8 +160,8 @@ export class TranscriptBuffer {
       .filter(segment => segment.startMs <= offsetMs + 2000
         && segment.endMs >= (this.#latestMs ?? offsetMs) - maxWindowMs)
       .sort((a, b) => a.startMs - b.startMs || a.seq - b.seq);
-    const turns = [];
-    const lastByRole = new Map();
+    const turns: TranscriptTurn[] = [];
+    const lastByRole = new Map<TranscriptSegment['role'], TranscriptTurn>();
     for (const segment of segments) {
       const previous = lastByRole.get(segment.role);
       const sameTimestamp = previous?.lastStartMs === segment.startMs;
@@ -129,11 +175,11 @@ export class TranscriptBuffer {
         turns.push(turn); lastByRole.set(segment.role, turn);
       }
     }
-    const isNew = segment => segment.startMs > afterMs
+    const isNew = (segment: TranscriptSegment) => segment.startMs > afterMs!
       && (Number.isFinite(afterMs) || segment.startMs >= offsetMs - lookbackMs);
     const candidates = turns.filter(turn => turn.role === 'user' && turn.segments.some(isNew));
-    const echoed = new Set();
-    const canonicalCommands = new Map();
+    const echoed = new Set<TranscriptTurn>();
+    const canonicalCommands = new Map<TranscriptTurn, string>();
     if (this.canvasTainted) {
       for (const turn of candidates) {
         const command = canonicalCanvasCommand(turn.text);

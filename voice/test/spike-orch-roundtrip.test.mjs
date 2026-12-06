@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { formatSpikeFailure, runSpike, SpikeError } from '../scripts/spike-orch-roundtrip.mjs';
 import { ensureStateDirectory, PrivateStateError, writePrivateJson } from '../src/private-state.ts';
 import { VoiceInbox, readInbox } from '../src/inbox.mjs';
-import { OrchestratorTransport } from '../src/orchestrator-transport.mjs';
+import { OrchestratorTransport } from '../src/orchestrator-transport.ts';
 
 const fakeToken = 'obviously-fake-spike-token-not-a-credential';
 const hookPath = new URL('../hooks/stop-voice-reply.mjs', import.meta.url).pathname;

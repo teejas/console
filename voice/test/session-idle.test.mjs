@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { FloorGate } from '../src/floor-gate.mjs';
+import { FloorGate } from '../src/floor-gate.ts';
 import { SessionIdleTimer, SessionUsage } from '../src/session-idle.ts';
 import { DEFAULT_SETTINGS, SettingsValidationError, validateSettings } from '../src/settings-schema.ts';
 

@@ -1,12 +1,25 @@
 import { DEFAULT_SETTINGS } from './settings-schema.ts';
 
+export interface FloorGateOptions {
+  now?: () => number;
+  hasPendingDelegation?: () => boolean;
+  userHoldOffMs?: number;
+  pttUserHoldOffMs?: number;
+  assistantHoldOffMs?: number;
+  userRmsThreshold?: number;
+  assistantRmsThreshold?: number;
+  audioHangMs?: number;
+}
+
+export interface AudioActivitySample {
+  role?: string;
+  active?: boolean;
+  rms?: number;
+}
+
 const base64Pattern = /^[A-Za-z0-9+/]+={0,2}$/;
 
-/**
- * @param {unknown} base64
- * @returns {number}
- */
-export function pcm16Rms(base64) {
+export function pcm16Rms(base64: unknown): number {
   if (typeof base64 !== 'string' || base64.length < 4 || base64.length % 4 !== 0 || !base64Pattern.test(base64)) {
     return 0;
   }
@@ -22,18 +35,25 @@ export function pcm16Rms(base64) {
 }
 
 export class FloorGate {
-  /**
-   * @param {{
-   *   now?: () => number,
-   *   hasPendingDelegation?: () => boolean,
-   *   userHoldOffMs?: number,
-   *   pttUserHoldOffMs?: number,
-   *   assistantHoldOffMs?: number,
-   *   userRmsThreshold?: number,
-   *   assistantRmsThreshold?: number,
-   *   audioHangMs?: number,
-   * }} [options]
-   */
+  declare now: () => number;
+  declare hasPendingDelegation: () => boolean;
+  declare inputMuted: boolean;
+  declare userAudioActive: boolean;
+  declare assistantAudioActive: boolean;
+  declare lastUserActivitySource: 'user_audio' | 'user_transcript';
+  declare lastAssistantActivitySource: 'assistant_audio' | 'assistant_transcript';
+  declare userHoldOffMs: number;
+  declare pttUserHoldOffMs: number;
+  declare assistantHoldOffMs: number;
+  declare userRmsThreshold: number;
+  declare assistantRmsThreshold: number;
+  declare audioHangMs: number;
+  declare mutedAtMs: number;
+  declare lastUserActivityMs: number;
+  declare lastAssistantActivityMs: number;
+  declare userHangUntilMs: number;
+  declare assistantHangUntilMs: number;
+
   constructor({
     now = Date.now,
     hasPendingDelegation = () => false,
@@ -43,7 +63,7 @@ export class FloorGate {
     userRmsThreshold = DEFAULT_SETTINGS.userRmsThreshold,
     assistantRmsThreshold = DEFAULT_SETTINGS.assistantRmsThreshold,
     audioHangMs = 200,
-  } = {}) {
+  }: FloorGateOptions = {}) {
     this.now = now;
     this.hasPendingDelegation = hasPendingDelegation;
     this.userHoldOffMs = userHoldOffMs;
@@ -64,20 +84,15 @@ export class FloorGate {
     this.assistantHangUntilMs = -Infinity;
   }
 
-  /** @param {Record<string, unknown>} [settings] */
-  updateConfig(settings = {}) {
-    for (const key of ['userHoldOffMs', 'pttUserHoldOffMs', 'assistantHoldOffMs', 'userRmsThreshold', 'assistantRmsThreshold']) {
+  updateConfig(settings: Record<string, unknown> = {}) {
+    for (const key of ['userHoldOffMs', 'pttUserHoldOffMs', 'assistantHoldOffMs', 'userRmsThreshold', 'assistantRmsThreshold'] as const) {
       if (typeof settings[key] === 'number' && Number.isFinite(settings[key])) {
         this[key] = settings[key];
       }
     }
   }
 
-  /**
-   * @param {{ role?: 'user' | 'assistant', active?: boolean, rms?: number }} [sample]
-   * @returns {{ role: 'user' | 'assistant' | null, active: boolean, changed: boolean }}
-   */
-  onAudioActivity({ role, active, rms } = {}) {
+  onAudioActivity({ role, active, rms }: AudioActivitySample = {}): { role: 'user' | 'assistant' | null; active: boolean; changed: boolean } {
     if (role !== 'user' && role !== 'assistant') return { role: null, active: false, changed: false };
     if (role === 'user' && this.inputMuted) return { role, active: false, changed: false };
     const t = this.now();
@@ -119,11 +134,7 @@ export class FloorGate {
     return { role, active: false, changed: false };
   }
 
-  /**
-   * @param {{ role?: 'user' | 'assistant', text?: string }} [delta]
-   * @returns {boolean}
-   */
-  onTranscript({ role, text } = {}) {
+  onTranscript({ role, text }: { role?: string; text?: string } = {}) {
     if (typeof text !== 'string' || !text.trim()) return false;
     const t = this.now();
     if (role === 'user') { this.lastUserActivityMs = t; this.lastUserActivitySource = 'user_transcript'; return true; }
@@ -131,14 +142,12 @@ export class FloorGate {
     return false;
   }
 
-  /** @param {number} [t] */
   noteAssistantActivity(t = this.now()) {
     this.lastAssistantActivityMs = Math.max(this.lastAssistantActivityMs, t);
     this.lastAssistantActivitySource = 'assistant_transcript';
   }
 
-  /** @param {boolean} muted */
-  onMuteChange(muted) {
+  onMuteChange(muted: boolean) {
     const next = Boolean(muted);
     const prev = this.inputMuted;
     this.inputMuted = next;
@@ -153,17 +162,14 @@ export class FloorGate {
     }
   }
 
-  /** @param {number} [t] */
   isUserSpeaking(t = this.now()) {
     return !this.inputMuted && (this.userAudioActive || t < this.userHangUntilMs);
   }
 
-  /** @param {number} [t] */
   isAssistantSpeaking(t = this.now()) {
     return this.assistantAudioActive || t < this.assistantHangUntilMs;
   }
 
-  /** @param {number} [t] */
   blockReason(t = this.now()) {
     if (this.hasPendingDelegation()) return 'pending_delegation';
     const userHoldOff = this.inputMuted ? this.pttUserHoldOffMs : this.userHoldOffMs;
@@ -178,7 +184,6 @@ export class FloorGate {
       ? 'assistant_audio' : this.lastAssistantActivitySource;
   }
 
-  /** @param {number} [t] */
   msUntilIdle(t = this.now()) {
     if (this.hasPendingDelegation()) return Infinity;
     const userHoldOff = this.inputMuted ? this.pttUserHoldOffMs : this.userHoldOffMs;
@@ -191,7 +196,6 @@ export class FloorGate {
     return Math.max(userWait, assistantWait);
   }
 
-  /** @param {number} [t] */
   isIdle(t = this.now()) {
     return this.msUntilIdle(t) === 0;
   }
