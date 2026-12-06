@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "total": 29,
+  "total": 27,
   "diagnostics": [
     {
       "file": "executors/cloud_invoke.py",
@@ -102,18 +102,6 @@
       "file": "voice/scripts/spike-orch-roundtrip.mjs",
       "rule": "TS2769",
       "message": "No overload matches this call.\n  The last overload gave the following error.\n    Argument of type 'string' is not assignable to parameter of type 'number'.",
-      "count": 1
-    },
-    {
-      "file": "voice/src/bridge.mjs",
-      "rule": "TS2345",
-      "message": "Argument of type 'boolean' is not assignable to parameter of type 'string'.",
-      "count": 1
-    },
-    {
-      "file": "voice/src/bridge.mjs",
-      "rule": "TS2550",
-      "message": "Property 'toWellFormed' does not exist on type 'string'. Do you need to change your target library? Try changing the 'lib' compiler option to 'es2024' or later.",
       "count": 1
     },
     {

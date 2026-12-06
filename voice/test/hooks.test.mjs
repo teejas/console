@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { loadHookToken } from '../src/config.ts';
 import { VoiceInbox } from '../src/inbox.mjs';
 import { InboxDelivery } from '../src/inbox-delivery.ts';
-import { spokenReply } from '../src/bridge.mjs';
+import { spokenReply } from '../src/bridge.ts';
 import { stopVoiceReply } from '../hooks/stop-voice-reply.mjs';
 import { injectVoiceInbox } from '../hooks/inject-voice-inbox.mjs';
 import { hookIdentity, interactiveClaude, readHookInput, HOOK_DEADLINE_MS } from '../hooks/hook-client.mjs';

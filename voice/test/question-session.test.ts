@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { VoiceBridge } from '../src/bridge.mjs';
+import { VoiceBridge } from '../src/bridge.ts';
 import {
   QuestionSession,
   matchOption,

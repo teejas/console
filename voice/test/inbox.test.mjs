@@ -5,7 +5,7 @@ import { appendFileSync, chmodSync, existsSync, mkdtempSync, readFileSync, rmSyn
 import os from 'node:os';
 import path from 'node:path';
 import { VoiceInbox, readInbox, RETENTION_MS } from '../src/inbox.mjs';
-import { VoiceBridge } from '../src/bridge.mjs';
+import { VoiceBridge } from '../src/bridge.ts';
 import { OrchestratorTransport } from '../src/orchestrator-transport.ts';
 import { InboxDelivery } from '../src/inbox-delivery.ts';
 import { checkInbox } from '../bin/inbox-check.mjs';

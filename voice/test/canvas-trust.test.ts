@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { VoiceBridge } from '../src/bridge.mjs';
+import { VoiceBridge } from '../src/bridge.ts';
 import { TranscriptBuffer } from '../src/transcript-buffer.ts';
 import { VoiceInbox, readInbox } from '../src/inbox.mjs';
 import { reminder } from '../hooks/hook-client.mjs';

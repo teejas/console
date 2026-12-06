@@ -4,9 +4,232 @@ import { FloorGate } from './floor-gate.ts';
 import { TranscriptBuffer } from './transcript-buffer.ts';
 import { answerTokens, normalizedWords } from './answer-tokens.ts';
 import { canvasContextMetadata, isCanvasCommandPrefix, parseCanvasCommand } from './canvas-context.ts';
-import { CanvasError } from './canvas.mjs';
+import { CanvasError, type CanvasStore } from './canvas.mjs';
 import { QuestionSession } from './question-session.ts';
-import { DEFAULT_SETTINGS } from './settings-schema.ts';
+import { DEFAULT_SETTINGS, type VoiceSettingsValues } from './settings-schema.ts';
+import type { QuestionAudioSample, QuestionTimerHandle, QuestionSessionOptions } from './question-session.ts';
+import type { CanvasCommand, CanvasContextMetadata } from './canvas-context.ts';
+import type { TransportProgress, TransportResult } from './orchestrator-transport.ts';
+import type { TelemetryLogContext, TelemetrySpan, TelemetrySpanOptions } from './telemetry.ts';
+
+type Role = 'user' | 'assistant';
+type Timer = QuestionTimerHandle | (() => void);
+type ReplyKind = 'answer' | 'receipt' | 'update' | 'notice';
+type Priority = 'urgent' | 'normal';
+type Settings = Readonly<VoiceSettingsValues>;
+type WellFormedString = string & { toWellFormed(): string };
+
+export interface BridgeSidebandEvent {
+  type: string;
+  event_id?: string;
+  delta?: string;
+  start_ms?: number;
+  end_ms?: number;
+  offset_ms?: number;
+  source?: string;
+  delegation?: { target?: string; id?: string; type?: string } | null;
+}
+type TranscriptDelta = BridgeSidebandEvent & { delta: string; start_ms: number; end_ms: number };
+export interface BridgeAppendEvent { type: string; delegation_id: string | null; content: string; event_id?: string }
+export type BridgeTransportRequest = {
+  requestId: string;
+  text: string;
+  supersedesId?: string | null;
+  signal: AbortSignal;
+  deadlineMs: number;
+  settings: Settings;
+  onProgress: (event: TransportProgress) => void;
+};
+export interface BridgePendingRequest { id: string; sentAtMs: number; traceparent?: string; correlation_id?: string }
+export interface BridgeStoredRequest {
+  id: string;
+  sessionId: string;
+  transcript: string;
+  supersedesId?: string | null;
+  followUpTo?: string;
+  settings: Settings;
+  canvasContext: CanvasContextMetadata | null;
+  traceparent?: string;
+  correlation_id?: string;
+}
+export interface BridgeHookReply { id: string; message?: unknown; hookEvent?: string; failed?: boolean; replyKind?: ReplyKind; error?: unknown }
+export interface BridgeAnswerRequest { id: string; message: unknown; spokenText: string; failed: boolean; priority: Priority; queuedAtMs: number }
+export interface BridgeConfig extends Partial<VoiceSettingsValues> {
+  transcriptGraceMs?: number;
+  transcriptMaxGraceMs?: number;
+  stillWorkingMs?: number;
+  maxCommentaryChars?: number;
+  outboxCap?: number;
+  replyStaleMs?: number;
+  speakConfirmTimeoutMs?: number;
+  maxSpeakRetries?: number;
+  try2GraceMs?: number;
+  localCommandQuietMs?: number;
+  localCommandPttSettleMs?: number;
+  localCommandPttMinQuietMs?: number;
+  localCommandMaxDeferMs?: number;
+  localCommandDedupWindowMs?: number;
+  sessionStartMs?: number;
+  maxSessionMs?: number;
+  transcriptFutureMarginMs?: number;
+  inputMode?: string;
+}
+type ResolvedBridgeConfig = Required<Omit<BridgeConfig, 'sessionStartMs' | 'maxSessionMs' | 'transcriptFutureMarginMs' | 'inputMode'>> & BridgeConfig;
+export interface BridgeTelemetry {
+  log: (name: string, attrs?: Record<string, unknown> | null, context?: TelemetryLogContext) => unknown;
+  counter: (name: string, value?: number, attrs?: Record<string, unknown>) => unknown;
+  startSpan: (name: string, options?: TelemetrySpanOptions) => TelemetrySpan | null;
+}
+export interface VoiceBridgeOptions {
+  sessionId: string;
+  sendSideband: (event: BridgeAppendEvent) => unknown;
+  sendToOrchestrator: (request: BridgeTransportRequest) => unknown;
+  writePendingRequest?: (request: BridgePendingRequest) => void;
+  clearPendingRequest?: () => void;
+  now?: () => number;
+  setTimer?: (fn: () => void, ms: number) => Timer;
+  clearTimer?(timer: Timer | null | undefined): void;
+  config?: BridgeConfig;
+  getSettings?: () => Settings;
+  log?: (entry: Record<string, unknown>) => void;
+  notifyBlocked?: (kind: string) => void;
+  createRequest?: (request: BridgeStoredRequest) => void;
+  retireRequest?: (id: string, reason: any) => void;
+  answerRequest?: (request: BridgeAnswerRequest) => void;
+  markAnswerSpoken?: (id: string) => void;
+  markReplyState?: (id: string, state: string, fields?: Record<string, unknown>) => void;
+  isOrchestratorBlocked?: () => boolean;
+  telemetry?: BridgeTelemetry;
+  canvasStore?: CanvasStore;
+  requestAttributes?: (id: string) => Record<string, unknown>;
+}
+interface AnswerContext { spoken: boolean; atMs?: number }
+interface PendingDelegation {
+  settings: Settings;
+  delegationId: string;
+  offsetMs: number;
+  createdAt?: number;
+  supersedesId?: string | null;
+  protectedId?: string;
+  followUpTo?: string;
+  answerContext?: AnswerContext;
+  afterMs: number;
+  deferredForLocalCanvas?: boolean;
+  deferredDelegationIds?: string[];
+  timer?: Timer;
+}
+interface RequestJob {
+  settings: Settings;
+  requestId: string;
+  delegationId: string;
+  promptText: string;
+  supersedesId?: string | null;
+  followUpTo?: string;
+  answerContext?: AnswerContext;
+  offsetMs?: number;
+  afterMs?: number;
+  transcriptEndMs: number | null;
+  originTurnSeq?: number;
+  transcriptTiming?: { segmentCount: number; firstSegmentStartMs: number | null; lastSegmentEndMs: number | null };
+  withdrawal?: boolean;
+  waitingOnOwnRequest?: boolean;
+}
+interface ActiveRequest extends RequestJob {
+  originTurnSeq: number;
+  answerContext: AnswerContext;
+  sessionId: string;
+  startedAtMs: number;
+  span?: TelemetrySpan | null;
+  spanEnded?: boolean;
+  context: { traceparent?: string; correlation_id?: string };
+  answerTimeoutMs: number;
+  queueTimeoutMs: number;
+  sentAtMs: number;
+  sent: boolean;
+  sending: boolean;
+  stillWorkingSent: boolean;
+  controller: AbortController;
+  stillTimer?: Timer;
+  timeoutTimer?: Timer;
+  busyReason?: string;
+  workingReceiptSent?: boolean;
+  blockedKind?: string;
+  deferredReply?: BridgeHookReply;
+}
+export interface BridgeReplyOptions {
+  id?: string;
+  requestId?: string;
+  delegationId?: string | null;
+  spokenText?: string;
+  priority?: Priority;
+  originTurnSeq?: number;
+  queuedAtMs?: number;
+  late?: boolean;
+  traceparent?: string;
+  replyKind?: ReplyKind;
+}
+export interface BridgeNoticeOptions {
+  key?: string;
+  requestId?: string | null;
+  delegationId?: string | null;
+  content?: string;
+  priority?: Priority;
+  eventId?: string;
+  staleMs?: number;
+  onEmit?: () => void;
+  progress?: boolean;
+  genericWorking?: boolean;
+}
+interface OutboxEntry {
+  seq: number;
+  priority: Priority;
+  staleAtMs: number;
+  requestId?: string | null;
+  delegationId: string | null;
+  retryNotBeforeMs?: number | null;
+  floorBlockedReason?: string | null;
+  genericWorking?: boolean;
+}
+interface SpokenOutput { spokenText: string; output: string; lastStartMs: number | null; emittedAtMs: number; minOutputEndMs: number }
+interface ReplyEntry extends OutboxEntry, Partial<SpokenOutput> {
+  key?: never;
+  kind: 'reply';
+  id: string;
+  requestId: string;
+  replyKind: ReplyKind;
+  spokenText: string;
+  outputBytes: number;
+  originTurnSeq: number;
+  queuedAtMs: number;
+  late: boolean;
+  attempts: number;
+  traceparent?: string;
+  deliverySpan: TelemetrySpan | null;
+  deliverySpanEnded: boolean;
+  confirmTimer?: Timer | null;
+  anchorMissCounted?: boolean;
+}
+interface NoticeEntry extends OutboxEntry {
+  id?: never;
+  kind: 'notice';
+  key: string | null;
+  requestId: string | null;
+  content: string;
+  eventId?: string;
+  onEmit?: () => void;
+  progress: boolean;
+  genericWorking: boolean;
+}
+type OutboxItem = ReplyEntry | NoticeEntry;
+interface ProgressUtterance extends SpokenOutput { kind: 'progress'; requestId: string | null }
+interface TurnBuffer { text: string; lastStartMs: number | null; requestId: string | null; traceparent: string | null; timer: Timer | null }
+interface LocalTurn { firstSeq: number; firstDeltaWallMs: number; lastDeltaWallMs: number; turnEndWallMs: number; canvasId: string | null; canvasRevision: number | null }
+interface HandledCanvasCommand { startMs: number; endMs: number; handledAtMs: number; resultMessage: string; kind: CanvasCommand['kind']; page: number; canvasId: string; ok: boolean }
+type UserTurn = NonNullable<ReturnType<TranscriptBuffer['unhandledUserTurn']>>;
+type ActiveManifestCanvas = NonNullable<ReturnType<CanvasStore['getManifest']>> & { page: number };
+type AssembledSpeech = ReturnType<TranscriptBuffer['assembleForDelegation']> & { newUserTexts: string[]; promptTurns: { role: Role; text: string }[] };
+type SpeechContext = Pick<PendingDelegation, 'offsetMs' | 'afterMs' | 'settings'>;
+type DeliveryResult = (Partial<TransportResult> & { then?: (resolve: (value: TransportResult) => void, reject: () => void) => unknown }) | null | undefined;
 
 const withdrawal = /^(?:(?:actually|okay|ok|oh)[,\s]+)*(?:never\s*mind(?:\s+that)?|cancel\s+that|forget\s+it|scratch\s+that)\b(.*)$/is;
 const clippedSuffix = ' Check chat for the full details.';
@@ -33,21 +256,21 @@ const SCRIPTED_REASSURANCE_PATTERNS = [
   /^(?:on it|one moment|hold on|just a moment|checking on that|let me check|working on it|sent|checking)\b/,
 ];
 
-function emptyTurnBuffer() {
+function emptyTurnBuffer(): TurnBuffer {
   return { text: '', lastStartMs: null, requestId: null, traceparent: null, timer: null };
 }
 
-function isScriptedReassurance(text) {
+function isScriptedReassurance(text: unknown) {
   const norm = normalizedWords(String(text ?? ''));
   return !norm || SCRIPTED_REASSURANCE_PATTERNS.some(pattern => pattern.test(norm));
 }
 
-function isAlertNoticeKey(key) {
+function isAlertNoticeKey(key: string | null | undefined) {
   return key === 'blocked_status' || key === 'blocked_reminder'
     || (typeof key === 'string' && key.startsWith('worker:'));
 }
 
-function plainWithdrawal(text) {
+function plainWithdrawal(text: string) {
   let remaining = text;
   while (remaining) {
     const match = remaining.match(withdrawal);
@@ -61,17 +284,17 @@ function plainWithdrawal(text) {
   return true;
 }
 
-function replyWeight(text) {
+function replyWeight(text: string) {
   let weight = 0;
-  for (const char of text) weight += char.codePointAt(0) <= 0x7f ? 0.5 : Buffer.byteLength(char);
+  for (const char of text) weight += char.codePointAt(0)! <= 0x7f ? 0.5 : Buffer.byteLength(char);
   return weight;
 }
 
-function safeTranscript(turns, maxChars = DEFAULT_SETTINGS.transcriptCapChars) {
+function safeTranscript(turns: { role: Role; text: string }[], maxChars = DEFAULT_SETTINGS.transcriptCapChars) {
   let prompt = '', hasUser = false;
   for (let i = turns.length - 1; i >= 0; i--) {
     const prefix = `${turns[i].role === 'user' ? 'User' : 'Assistant'}: `;
-    const text = turns[i].text.toWellFormed().replace(/[\x00-\x1f\x7f-\x9f]/g, ' ').replace(/\s+/g, ' ')
+    const text = (turns[i].text as WellFormedString).toWellFormed().replace(/[\x00-\x1f\x7f-\x9f]/g, ' ').replace(/\s+/g, ' ')
       .replace(/\[(?=voice)/gi, '(').trim();
     const turn = prefix + text;
     if (turn.length + (prompt ? prompt.length + 1 : 0) > maxChars) {
@@ -90,9 +313,9 @@ function safeTranscript(turns, maxChars = DEFAULT_SETTINGS.transcriptCapChars) {
   return prompt;
 }
 
-export function spokenReply(message, maxChars = 1400) {
+export function spokenReply(message: unknown, maxChars = 1400) {
   message = typeof message === 'string' ? message.split(/\r?\n\s*\r?\n|(?:^|\r?\n)\s*---(?:\s|$)/)[0] : message;
-  const text = (typeof message === 'string' ? message : '').toWellFormed()
+  const text = ((typeof message === 'string' ? message : '') as WellFormedString).toWellFormed()
     .replace(/```[^\n]*\n?([\s\S]*?)```/g, '$1')
     .replace(/!?\[([^\]]+)\]\([^)]*\)/g, '$1')
     .replace(/(^|\n)\s*(?:#{1,6}\s+|>\s*|[-*+]\s+|\d+[.)]\s+)/g, ' ')
@@ -111,21 +334,21 @@ export function spokenReply(message, maxChars = 1400) {
   return prefix.trimEnd() + suffix;
 }
 
-function formatOutboxReply(spokenText, anchored, maxChars) {
+function formatOutboxReply(spokenText: string, anchored: boolean, maxChars: number) {
   if (!anchored || spokenText.startsWith(topicAnchorPrefix)) return spokenText;
   return spokenReply(`${topicAnchorPrefix}${spokenText}`, maxChars);
 }
 
-function confirmation(text) {
+function confirmation(text: string) {
   return /(?:^|\s)(?:yes|yep|okay|ok|go ahead)(?:\s|$)/.test(normalizedWords(text));
 }
 
-function filler(text) {
+function filler(text: string) {
   const words = normalizedWords(text);
   return !words || /^(?:(?:hello|hi|hey|go ahead|okay|ok|yes|yep|alright|all right|thanks|thank you|you there|are you there|still there)\s*)+$/.test(words);
 }
 
-function hasOpeningAnchor(opening, outputWordList) {
+function hasOpeningAnchor(opening: string[], outputWordList: string[]) {
   const needed = Math.min(2, opening.length);
   if (needed === 1) return outputWordList.includes(opening[0]);
   for (let i = 0; i < opening.length - 1; i++) {
@@ -142,8 +365,7 @@ function hasOpeningAnchor(opening, outputWordList) {
   return false;
 }
 
-/** @param {string} answerText @param {string} outputText @param {{ onAnchorMiss?: () => void }} [options] */
-export function matchSpokenAnswer(answerText, outputText, { onAnchorMiss } = {}) {
+export function matchSpokenAnswer(answerText: string, outputText: string, { onAnchorMiss }: { onAnchorMiss?: () => void } = {}) {
   const tokens = answerTokens(answerText);
   if (!tokens.length) return null;
   const outputWordList = normalizedWords(outputText).split(' ').filter(Boolean);
@@ -160,11 +382,80 @@ export function matchSpokenAnswer(answerText, outputText, { onAnchorMiss } = {})
 }
 
 export class VoiceBridge {
-  /** @param {Record<string, any>} options */
+  declare sessionId: string;
+  declare config: ResolvedBridgeConfig;
+  declare lastAnswerContext: AnswerContext | null;
+  declare now: () => number;
+  declare setTimer: NonNullable<VoiceBridgeOptions['setTimer']>;
+  declare clearTimer: NonNullable<VoiceBridgeOptions['clearTimer']>;
+  declare log: NonNullable<VoiceBridgeOptions['log']>;
+  declare writePendingRequest: NonNullable<VoiceBridgeOptions['writePendingRequest']>;
+  declare clearPendingRequest: NonNullable<VoiceBridgeOptions['clearPendingRequest']>;
+  declare requestAttributes: NonNullable<VoiceBridgeOptions['requestAttributes']>;
+  declare floor: FloorGate;
+  declare questions: QuestionSession;
+  declare inputMode: 'ptt' | 'hands_free';
+  declare seenIds: Set<string>;
+  declare supersededIds: Set<string>;
+  declare deliveredIds: Set<string>;
+  declare retiredReasons: Map<string, string>;
+  declare followUps: RequestJob[];
+  declare followUpTimer: Timer | null;
+  declare replyOutbox: OutboxItem[];
+  declare progressUtterances: ProgressUtterance[];
+  declare lastProgressSpokenAtMs: number;
+  declare escalationWatches: Map<string, Timer>;
+  declare drainingReply: ReplyEntry | null;
+  declare drainTimer: Timer | null;
+  declare turnBuffers: Record<Role, TurnBuffer>;
+  declare lastDispatchAtMs: number;
+  declare lastDispatchRequestId: string | null;
+  declare lastDispatchedTranscriptEndMs: number;
+  declare sawUserSpeechSinceDispatch: boolean;
+  declare noticeEmittedAtMs: number;
+  declare replySeq: number;
+  declare userTurnSeq: number;
+  declare lastDispatchedTurnSeq: number;
+  declare requestTurnSeq: Map<string, number>;
+  declare requestTraceparent: Map<string, string>;
+  declare seq: number;
+  declare pending: PendingDelegation | null;
+  declare inFlight: ActiveRequest | null;
+  declare closed: boolean;
+  declare consumedThroughMs: number;
+  declare maxOutputEndMs: number;
+  declare emptyDelegations: number;
+  declare sawNonZeroInputAudio: boolean;
+  declare transcriptRejectReasons: Set<string | undefined>;
+  declare canvasContext: CanvasContextMetadata | null;
+  declare echoCaption: { seq: number; text: string; expiresAtMs: number } | null;
+  declare echoCaptionSeq: number;
+  declare reportedEchoSeqs: Set<number>;
+  declare localCommandTimer: Timer | null;
+  declare localFinalSeq: number;
+  declare localTurn: LocalTurn | null;
+  declare handledCanvasCommands: HandledCanvasCommand[];
+  declare lastUserAudioWallMs: number;
+  declare lastFinalizedWallMs: number;
+  declare transcript: TranscriptBuffer;
+  declare transcriptWindowMs: number;
+  declare sendSideband: VoiceBridgeOptions['sendSideband'];
+  declare sendToOrchestrator: VoiceBridgeOptions['sendToOrchestrator'];
+  declare notifyBlocked: VoiceBridgeOptions['notifyBlocked'];
+  declare createRequest: VoiceBridgeOptions['createRequest'];
+  declare retireRequest: VoiceBridgeOptions['retireRequest'];
+  declare answerRequest: VoiceBridgeOptions['answerRequest'];
+  declare markAnswerSpoken: VoiceBridgeOptions['markAnswerSpoken'];
+  declare markReplyState: VoiceBridgeOptions['markReplyState'];
+  declare isOrchestratorBlocked: VoiceBridgeOptions['isOrchestratorBlocked'];
+  declare getSettings: VoiceBridgeOptions['getSettings'];
+  declare telemetry: VoiceBridgeOptions['telemetry'];
+  declare canvasStore: VoiceBridgeOptions['canvasStore'];
+
   constructor({ sessionId, sendSideband, sendToOrchestrator, writePendingRequest = () => {},
-    clearPendingRequest = () => {}, now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout,
+    clearPendingRequest = () => {}, now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout as NonNullable<VoiceBridgeOptions['clearTimer']>,
     config = {}, getSettings, log = () => {}, notifyBlocked, createRequest, retireRequest, answerRequest,
-    markAnswerSpoken, markReplyState, isOrchestratorBlocked, telemetry, canvasStore, requestAttributes = (_id) => ({}) }) {
+    markAnswerSpoken, markReplyState, isOrchestratorBlocked, telemetry, canvasStore, requestAttributes = (_id) => ({}) }: VoiceBridgeOptions) {
     this.sessionId = sessionId;
     this.sendSideband = sendSideband;
     this.sendToOrchestrator = sendToOrchestrator;
@@ -186,7 +477,6 @@ export class VoiceBridge {
     this.requestAttributes = requestAttributes;
     this.canvasStore = canvasStore;
     this.lastAnswerContext = null;
-    /** @type {Record<string, any>} */
     this.config = {
       transcriptGraceMs: 350, transcriptMaxGraceMs: 700, stillWorkingMs: 6000,
       ...DEFAULT_SETTINGS,
@@ -217,15 +507,13 @@ export class VoiceBridge {
     this.inputMode = config.inputMode === 'ptt' ? 'ptt' : 'hands_free';
     this.questions = new QuestionSession({ now, setTimer, clearTimer, floor: this.floor,
       sessionStartMs: this.config.sessionStartMs ?? now(),
-      enqueueNotice: notice => this.enqueueNotice(notice), dropNotice: key => this.dropNotice(key),
-      log: entry => this.record(entry.event, entry.requestId ?? null, entry) });
+      enqueueNotice: (notice: Parameters<QuestionSessionOptions['enqueueNotice']>[0]) => this.enqueueNotice(notice), dropNotice: (key: string) => this.dropNotice(key),
+      log: (entry: Record<string, unknown>) => this.record(entry.event as string, (entry.requestId as string | null | undefined) ?? null, entry) } as unknown as QuestionSessionOptions);
     this.seenIds = new Set(); this.supersededIds = new Set(); this.deliveredIds = new Set();
     this.retiredReasons = new Map(); this.followUps = []; this.followUpTimer = null;
-    /** @type {any[]} */
     this.replyOutbox = [];
     this.progressUtterances = []; this.lastProgressSpokenAtMs = -Infinity;
     this.escalationWatches = new Map();
-    /** @type {any} */
     this.drainingReply = null;
     this.drainTimer = null;
     this.turnBuffers = { user: emptyTurnBuffer(), assistant: emptyTurnBuffer() };
@@ -242,9 +530,7 @@ export class VoiceBridge {
     this.seq = 0; this.pending = null; this.inFlight = null; this.closed = false;
     this.consumedThroughMs = -Infinity; this.maxOutputEndMs = -Infinity;
     this.emptyDelegations = 0; this.sawNonZeroInputAudio = false; this.transcriptRejectReasons = new Set();
-    /** @type {import('./canvas-context.ts').CanvasContextMetadata | null} */
     this.canvasContext = null;
-    /** @type {{ seq: number, text: string, expiresAtMs: number } | null} */
     this.echoCaption = null;
     this.echoCaptionSeq = 0; this.reportedEchoSeqs = new Set();
     this.localCommandTimer = null; this.localFinalSeq = -1; this.localTurn = null;
@@ -254,16 +540,12 @@ export class VoiceBridge {
 
   get canvasTainted() { return this.transcript.canvasTainted; }
 
-  /**
-   * @param {{ activeCanvasId?: string | null, page?: number | null, autoNarrate?: boolean, title?: string } | null} state
-   * @param {{ pages?: ReadonlyArray<{ title: string }> } | null} [manifest]
-   */
-  onCanvasState(state, manifest = null) {
+  onCanvasState(state: { activeCanvasId?: string | null; page?: number | null; autoNarrate?: boolean; title?: string } | null, manifest: { pages?: ReadonlyArray<{ title: string }> } | null = null) {
     this.canvasContext = canvasContextMetadata({ id: state?.activeCanvasId, page: state?.page,
       total: manifest?.pages?.length, tainted: this.canvasTainted });
   }
 
-  appendCanvas(type, content, eventId) {
+  appendCanvas(type: string, content: string, eventId?: string) {
     if (this.closed) return;
     if (!['session.thinking.append', 'session.commentary.append'].includes(type)) throw new TypeError('Invalid canvas append');
     this.transcript.markCanvasTainted();
@@ -274,7 +556,7 @@ export class VoiceBridge {
     return canvasContextMetadata({ ...this.canvasContext, tainted: this.canvasTainted });
   }
 
-  onSettingsReload(settings) {
+  onSettingsReload(settings: Settings) {
     if (!settings.voiceAnswersEnabled) this.questions.cancel('disabled');
     this.transcriptWindowMs = settings.transcriptWindowMs;
     this.updateTranscriptRetention();
@@ -288,22 +570,22 @@ export class VoiceBridge {
     if (windowMs !== this.transcript.maxWindowMs) this.transcript.maxWindowMs = windowMs;
   }
 
-  snapshotSettings() {
+  snapshotSettings(): Settings {
     const values = this.getSettings?.() ?? this.config;
-    return Object.freeze(Object.fromEntries(Object.keys(DEFAULT_SETTINGS).map(key => [key, values[key]])));
+    return Object.freeze(Object.fromEntries(Object.keys(DEFAULT_SETTINGS).map(key => [key, values[key as keyof VoiceSettingsValues]]))) as Settings;
   }
 
-  record(event, requestId, details = {}) {
+  record(event: string, requestId?: string | null, details: Record<string, unknown> = {}) {
     const span = this.inFlight && this.inFlight.requestId === requestId ? this.inFlight.span
       : this.drainingReply && this.drainingReply.id === requestId ? this.drainingReply.deliverySpan
-      : this.replyOutbox.find(item => item.kind === 'reply' && item.id === requestId)?.deliverySpan ?? null;
+      : this.replyOutbox.find((item): item is ReplyEntry => item.kind === 'reply' && item.id === requestId)?.deliverySpan ?? null;
     try { this.log({ event, sessionId: this.sessionId, requestId: requestId ?? null,
       ...(span ? { trace_id: span.traceId, span_id: span.spanId, correlation_id: requestId } : {}), ...details }); } catch {}
     if (this.telemetry && !['reply_draining', 'reply_requeued', 'reply_dropped'].includes(event)) {
       const errorClass = typeof details.reason === 'string' ? details.reason
         : (event === 'blocked' && typeof details.kind === 'string' ? details.kind : undefined);
       const durationMs = Number.isFinite(details.duration_ms) ? details.duration_ms
-        : (Number.isFinite(details.ms) ? Math.max(0, details.ms) : undefined);
+        : (Number.isFinite(details.ms) ? Math.max(0, details.ms as number) : undefined);
       const queueDepth = Number.isFinite(details.queueDepth) ? details.queueDepth
         : (Number.isFinite(details['queue.depth']) ? details['queue.depth'] : undefined);
       const attrs = {
@@ -322,12 +604,12 @@ export class VoiceBridge {
     }
   }
 
-  emit(type, delegationId, content, eventId) {
+  emit(type: string, delegationId: string | null, content: string, eventId?: string) {
     if (this.closed) return;
-    const event = { type, delegation_id: delegationId, content };
+    const event: BridgeAppendEvent = { type, delegation_id: delegationId, content };
     if (eventId) event.event_id = eventId;
     try {
-      const result = this.sendSideband(event);
+      const result = this.sendSideband(event) as { catch?: (onRejected: () => void) => unknown } | null | undefined;
       if (result?.catch) result.catch(() => this.record('sideband_send_failed'));
     } catch { this.record('sideband_send_failed'); }
   }
@@ -336,9 +618,9 @@ export class VoiceBridge {
     try { this.clearPendingRequest(); } catch { this.record('pending_clear_failed'); }
   }
 
-  protected(active = this.inFlight) { return Boolean(active && (active.sent || active.sending)); }
+  protected(active: ActiveRequest | null = this.inFlight): active is ActiveRequest & ({ sent: true } | { sending: true }) { return Boolean(active && (active.sent || active.sending)); }
 
-  endRequestSpan(active, outcome) {
+  endRequestSpan(active: ActiveRequest | null, outcome: string) {
     if (!active?.span || active.spanEnded) return;
     active.spanEnded = true;
     const duration_ms = Math.max(0, this.now() - active.startedAtMs);
@@ -346,7 +628,7 @@ export class VoiceBridge {
     this.record('request.finished', active.requestId, { outcome, duration_ms });
   }
 
-  endDeliverySpan(item, outcome, { countDrop = false } = {}) {
+  endDeliverySpan(item: OutboxItem | null | undefined, outcome: string, { countDrop = false } = {}) {
     if (!item || item.kind !== 'reply') return;
     const reqId = item.requestId ?? item.id;
     const baseAttrs = {
@@ -367,23 +649,23 @@ export class VoiceBridge {
     }
   }
 
-  deliveryTraceDetails(item) {
+  deliveryTraceDetails(item: ReplyEntry | null | undefined) {
     const reqId = item?.requestId ?? item?.id;
     return item?.deliverySpan
       ? { trace_id: item.deliverySpan.traceId, span_id: item.deliverySpan.spanId, correlation_id: reqId }
       : {};
   }
 
-  replyWaitDetails(item, { lastBlock = false } = {}) {
+  replyWaitDetails(item: ReplyEntry, { lastBlock = false } = {}) {
     return {
       floor_blocked_reason: lastBlock ? item.floorBlockedReason ?? this.floor.blockReason() : this.floor.blockReason(),
       input_mode: this.inputMode,
       outbox_depth: this.replyOutbox.length,
-      ms_since_draining: Number.isFinite(item.emittedAtMs) ? Math.max(0, this.now() - item.emittedAtMs) : 0,
+      ms_since_draining: Number.isFinite(item.emittedAtMs) ? Math.max(0, this.now() - item.emittedAtMs!) : 0,
     };
   }
 
-  recordReplyEvent(event, item, details = {}) {
+  recordReplyEvent(event: string, item: ReplyEntry, details: Record<string, unknown> = {}) {
     const reqId = item.requestId ?? item.id;
     const attribution = this.replyWaitDetails(item, { lastBlock: event === 'reply_draining' });
     this.telemetry?.log(event.replace('reply_', 'reply.'), {
@@ -404,7 +686,7 @@ export class VoiceBridge {
     return this.now() - this.noticeEmittedAtMs <= NOTICE_SPEAKING_WINDOW_MS;
   }
 
-  appendTurnTranscript(role, event) {
+  appendTurnTranscript(role: Role, event: TranscriptDelta) {
     if (!this.telemetry) return;
     const buf = this.turnBuffers[role];
     const reqId = role === 'assistant'
@@ -430,10 +712,10 @@ export class VoiceBridge {
       buf.timer = null;
       this.flushTurnBuffer(role);
     }, TRANSCRIPT_SILENCE_MS);
-    buf.timer?.unref?.();
+    (buf.timer as NodeJS.Timeout | null)?.unref?.();
   }
 
-  flushTurnBuffer(role, { requestId = null, traceparent = null, checkUnprompted = true } = {}) {
+  flushTurnBuffer(role: Role, { requestId = null, traceparent = null, checkUnprompted = true }: { requestId?: string | null; traceparent?: string | null; checkUnprompted?: boolean } = {}) {
     const buf = this.turnBuffers[role];
     this.clearTimer(buf.timer);
     const text = buf.text;
@@ -480,7 +762,7 @@ export class VoiceBridge {
     }
   }
 
-  retire(reason = 'superseded', outcome) {
+  retire(reason: string | false = 'superseded', outcome?: string) {
     const active = this.inFlight;
     if (!active) return null;
     this.endRequestSpan(active, outcome ?? (reason === 'timeout' ? 'timed_out'
@@ -505,15 +787,14 @@ export class VoiceBridge {
     return active;
   }
 
-  /** @param {{ role?: 'user' | 'assistant', active?: boolean, rms?: number }} [sample] */
-  onAudioActivity(sample) {
+  onAudioActivity(sample?: QuestionAudioSample) {
     if (this.closed) return;
     if (sample?.role === 'user' && !this.floor.inputMuted
         && (sample.active === true || (typeof sample.rms === 'number' && Number.isFinite(sample.rms) && sample.rms > 0))) {
       this.sawNonZeroInputAudio = true;
     }
     const result = this.floor.onAudioActivity(sample);
-    this.questions.onAudio(sample);
+    this.questions.onAudio(sample!);
     if (result.active && result.role === 'user') {
       this.requeueDraining('user_speech');
       if (result.changed) {
@@ -524,18 +805,14 @@ export class VoiceBridge {
     if (result.changed) this.scheduleDrain();
   }
 
-  /**
-   * @param {{ type: string, event_id?: string, delta?: string, start_ms?: number, end_ms?: number, offset_ms?: number, source?: string, delegation?: { target?: string, id?: string } | null }} event
-   * @param {{ source?: 'narration' | null }} [options]
-   */
-  onSidebandEvent(event, { source = null } = {}) {
+  onSidebandEvent(event: BridgeSidebandEvent, { source = null }: { source?: 'narration' | null } = {}) {
     if (this.closed || !event || typeof event.type !== 'string'
         || ['session.input_audio.append', 'session.output_audio.delta'].includes(event.type)) return;
     if (!['session.input_transcript.delta', 'session.output_transcript.delta'].includes(event.type)
         && typeof event.event_id === 'string' && event.event_id) {
       if (this.seenIds.has(event.event_id)) return;
       this.seenIds.add(event.event_id);
-      if (this.seenIds.size > 2000) this.seenIds.delete(this.seenIds.values().next().value);
+      if (this.seenIds.size > 2000) this.seenIds.delete(this.seenIds.values().next().value!);
     }
     if (event.type === 'session.input_audio.muted' || event.type === 'session.input_audio.unmuted') {
       this.floor.onMuteChange(event.type === 'session.input_audio.muted');
@@ -586,8 +863,8 @@ export class VoiceBridge {
     if (['session.input_transcript.delta', 'session.output_transcript.delta'].includes(event.type)) {
       this.updateTranscriptRetention();
       const result = this.transcript.push(event, { source });
-      if (result.accepted && event.delta.trim()) {
-        this.appendTurnTranscript(event.type === 'session.input_transcript.delta' ? 'user' : 'assistant', event);
+      if (result.accepted && event.delta!.trim()) {
+        this.appendTurnTranscript(event.type === 'session.input_transcript.delta' ? 'user' : 'assistant', event as TranscriptDelta);
       }
       if (!result.accepted && !this.transcriptRejectReasons.has(result.reason)) {
         this.transcriptRejectReasons.add(result.reason);
@@ -596,19 +873,19 @@ export class VoiceBridge {
       }
       if (result.accepted && event.type === 'session.input_transcript.delta') {
         if (this.questions.onTranscript(event)) {
-          this.consumedThroughMs = Math.max(this.consumedThroughMs, event.end_ms);
+          this.consumedThroughMs = Math.max(this.consumedThroughMs, event.end_ms!);
           this.clearLocalCommandState(true);
           this.floor.onTranscript({ role: 'user', text: event.delta });
           this.scheduleDrain();
           return;
         }
         this.emptyDelegations = 0;
-        if (event.delta.trim()) {
+        if (event.delta!.trim()) {
           const userHoldOff = this.floor.inputMuted ? this.floor.pttUserHoldOffMs : this.floor.userHoldOffMs;
           if (this.now() - this.floor.lastUserActivityMs >= userHoldOff) this.userTurnSeq++;
           const dispatchedEndMs = Number.isFinite(this.inFlight?.transcriptEndMs)
-            ? this.inFlight.transcriptEndMs : this.lastDispatchedTranscriptEndMs;
-          if (Number.isFinite(event.start_ms) && Number.isFinite(dispatchedEndMs) && event.start_ms > dispatchedEndMs) {
+            ? this.inFlight!.transcriptEndMs : this.lastDispatchedTranscriptEndMs;
+          if (Number.isFinite(event.start_ms) && Number.isFinite(dispatchedEndMs) && event.start_ms! > dispatchedEndMs!) {
             this.sawUserSpeechSinceDispatch = true;
           }
           this.floor.onTranscript({ role: 'user', text: event.delta });
@@ -619,51 +896,51 @@ export class VoiceBridge {
       }
       if (result.accepted && event.type === 'session.output_transcript.delta') {
         this.questions.onTranscript(event);
-        if (event.delta.trim()) this.floor.onTranscript({ role: 'assistant', text: event.delta });
-        this.observeOutputTranscript(event);
+        if (event.delta!.trim()) this.floor.onTranscript({ role: 'assistant', text: event.delta });
+        this.observeOutputTranscript(event as TranscriptDelta);
         this.scheduleDrain();
       }
       if (result.accepted && event.type === 'session.input_transcript.delta' && this.pending
-          && !this.pending.deferredForLocalCanvas && event.start_ms <= this.pending.offsetMs + 500) {
+          && !this.pending.deferredForLocalCanvas && event.start_ms! <= this.pending.offsetMs + 500) {
         this.supersedeForSpeech(this.pending); this.debounce(this.pending);
       }
       return;
     }
     if (event.type !== 'session.delegation.created' || event.delegation?.target !== 'client'
         || typeof event.delegation.id !== 'string' || !event.delegation.id || !Number.isFinite(event.offset_ms)) return;
-    if (this.questions.active || event.offset_ms <= this.consumedThroughMs && this.questions.current) return;
-    this.record('delegation_received', this.inFlight?.requestId, { offsetMs: event.offset_ms,
+    if (this.questions.active || event.offset_ms! <= this.consumedThroughMs && this.questions.current) return;
+    this.record('delegation_received', this.inFlight?.requestId, { offsetMs: event.offset_ms!,
       delegationId: /^[A-Za-z0-9_-]{1,128}$/.test(event.delegation.id) ? event.delegation.id : null });
     const supersedesId = this.pending?.supersedesId;
-    const protectedId = this.protected() ? this.inFlight.requestId : this.pending?.protectedId || this.followUps[0]?.followUpTo;
+    const protectedId = this.protected() ? this.inFlight!.requestId : this.pending?.protectedId || this.followUps[0]?.followUpTo;
     const followUpTo = this.inFlight?.followUpTo || this.pending?.followUpTo;
     const answerContext = this.inFlight?.answerContext || this.pending?.answerContext || this.followUps[0]?.answerContext
-      || (this.lastAnswerContext && this.now() - this.lastAnswerContext.atMs <= 10_000 ? this.lastAnswerContext : undefined);
+      || (this.lastAnswerContext && this.now() - this.lastAnswerContext.atMs! <= 10_000 ? this.lastAnswerContext : undefined);
     const priorDelegationIds = this.pending?.deferredForLocalCanvas
       ? [...(this.pending.deferredDelegationIds ?? [this.pending.delegationId]), event.delegation.id]
       : [event.delegation.id];
     if (this.pending) this.clearTimer(this.pending.timer);
     const settings = this.snapshotSettings();
-    this.pending = { settings, delegationId: event.delegation.id, offsetMs: event.offset_ms,
+    this.pending = { settings, delegationId: event.delegation.id, offsetMs: event.offset_ms!,
       createdAt: this.now(), supersedesId, protectedId, followUpTo, answerContext, afterMs: this.consumedThroughMs,
       deferredForLocalCanvas: false, deferredDelegationIds: priorDelegationIds };
     this.clearTimer(this.drainTimer); this.drainTimer = null;
     this.supersedeForSpeech(this.pending); this.debounce(this.pending);
   }
 
-  speech(pending) {
+  speech(pending: SpeechContext): AssembledSpeech {
     const speech = this.transcript.assembleForDelegation(pending.offsetMs,
       { afterMs: Math.max(pending.afterMs, this.consumedThroughMs), includeUserTurns: true,
         maxWindowMs: pending.settings?.transcriptWindowMs });
     if (speech.echoDroppedSeqs?.some(seq => !this.reportedEchoSeqs.has(seq))) {
       for (const seq of speech.echoDroppedSeqs) this.reportedEchoSeqs.add(seq);
-      while (this.reportedEchoSeqs.size > 2000) this.reportedEchoSeqs.delete(this.reportedEchoSeqs.values().next().value);
+      while (this.reportedEchoSeqs.size > 2000) this.reportedEchoSeqs.delete(this.reportedEchoSeqs.values().next().value!);
       this.echoCaption = { seq: ++this.echoCaptionSeq, text: 'Ignored as possible narration echo', expiresAtMs: this.now() + 6000 };
     }
-    return speech;
+    return speech as AssembledSpeech;
   }
 
-  withdrawalFrom(speech) {
+  withdrawalFrom(speech: AssembledSpeech) {
     for (const text of [speech.newUserTexts.join(' ').trim(), (speech.newUserTexts.at(-1) ?? '').trim()]) {
       const match = text.match(withdrawal);
       if (!match) continue;
@@ -674,7 +951,7 @@ export class VoiceBridge {
     return null;
   }
 
-  supersedeForSpeech(pending) {
+  supersedeForSpeech(pending: PendingDelegation) {
     if (this.activeManifestCanvas() && !this.questions.active) {
       const turn = this.transcript.unhandledUserTurn({ afterSeq: this.localFinalSeq, afterMs: this.consumedThroughMs });
       if (!turn || isCanvasCommandPrefix(turn.text)) return;
@@ -684,9 +961,9 @@ export class VoiceBridge {
     }
   }
 
-  debounce(pending) {
+  debounce(pending: PendingDelegation) {
     this.clearTimer(pending.timer);
-    const due = Math.min(this.now() + this.config.transcriptGraceMs, pending.createdAt + this.config.transcriptMaxGraceMs);
+    const due = Math.min(this.now() + this.config.transcriptGraceMs, pending.createdAt! + this.config.transcriptMaxGraceMs);
     pending.timer = this.setTimer(() => {
       if (this.closed || this.pending !== pending) return;
       if (this.shouldDeferPendingForLocalCanvas()) {
@@ -703,15 +980,15 @@ export class VoiceBridge {
 
   activeManifestCanvas() {
     const state = this.canvasStore?.getUiState();
-    if (!state?.activeCanvasId || !this.canvasStore.isCanvasOpen(state.activeCanvasId, state.htmlRevision)) return null;
-    const result = this.canvasStore.getManifest(state.activeCanvasId, { htmlRevision: state.htmlRevision });
+    if (!state?.activeCanvasId || !this.canvasStore!.isCanvasOpen(state.activeCanvasId, state.htmlRevision)) return null;
+    const result = this.canvasStore!.getManifest(state.activeCanvasId, { htmlRevision: state.htmlRevision! });
     return result ? { ...result, page: state.page ?? 1 } : null;
   }
 
-  localAnswerContext(turnEndWallMs) {
+  localAnswerContext(turnEndWallMs: number) {
     const context = this.inFlight?.answerContext || this.followUps[0]?.answerContext || this.lastAnswerContext;
     if (!context?.spoken) return undefined;
-    if (Number.isFinite(context.atMs) && turnEndWallMs - context.atMs > 10_000) return undefined;
+    if (Number.isFinite(context.atMs) && turnEndWallMs - context.atMs! > 10_000) return undefined;
     return context;
   }
 
@@ -734,7 +1011,7 @@ export class VoiceBridge {
       source: 'local_transcript', duplicate: false });
   }
 
-  isLocalCanvasCandidate(turn) {
+  isLocalCanvasCandidate(turn: UserTurn | null) {
     if (this.questions.active || !turn || !this.localTurn) return false;
     const canvas = this.activeManifestCanvas();
     if (!canvas || canvas.id !== this.localTurn.canvasId || canvas.htmlRevision !== this.localTurn.canvasRevision) return false;
@@ -799,17 +1076,17 @@ export class VoiceBridge {
     this.localCommandTimer = this.setTimer(() => this.finalizeLocalTurn(), Math.max(0, due - now));
   }
 
-  applyCanvasCommand(command, canvas, { latencyMs = 0 } = {}) {
+  applyCanvasCommand(command: CanvasCommand, canvas: ActiveManifestCanvas, { latencyMs = 0 } = {}) {
     let page = canvas.page;
     try {
-      if (command.kind === 'dismiss') this.canvasStore.dismiss({ id: canvas.id });
+      if (command.kind === 'dismiss') this.canvasStore!.dismiss({ id: canvas.id });
       else {
-        const queued = this.canvasStore.getPendingNavigations().findLast(item => item.id === canvas.id && item.htmlRevision === canvas.htmlRevision);
+        const queued = this.canvasStore!.getPendingNavigations().findLast(item => item.id === canvas.id && item.htmlRevision === canvas.htmlRevision);
         const currentPage = queued?.page ?? canvas.page;
         page = command.kind === 'page' ? command.page : command.kind === 'first' ? 1
           : command.kind === 'last' ? canvas.manifest.pages.length : currentPage + (command.kind === 'next' ? 1 : -1);
         page = Math.max(1, Math.min(canvas.manifest.pages.length, page));
-        if (page !== currentPage) this.canvasStore.navigate({ id: canvas.id, page });
+        if (page !== currentPage) this.canvasStore!.navigate({ id: canvas.id, page });
       }
     } catch (error) {
       if (!(error instanceof CanvasError)) throw error;
@@ -819,7 +1096,7 @@ export class VoiceBridge {
       });
       return { ok: false, page, resultMessage: 'Canvas command could not be applied.' };
     }
-    this.canvasStore.chirp();
+    this.canvasStore!.chirp();
     const resultMessage = command.kind === 'dismiss' ? 'Canvas dismissed.' : `Canvas moved to page ${page}.`;
     this.record('canvas_command', null, {
       kind: command.kind, page, canvasId: canvas.id,
@@ -866,7 +1143,7 @@ export class VoiceBridge {
     }
     this.transcript.removeSegments(turn.seqs);
     for (const seq of turn.seqs) this.reportedEchoSeqs.delete(seq);
-    let completionDelegationIds = [];
+    let completionDelegationIds: string[] = [];
     if (this.pending?.deferredForLocalCanvas) {
       completionDelegationIds = this.pending.deferredDelegationIds ?? [this.pending.delegationId];
       this.clearTimer(this.pending.timer);
@@ -877,7 +1154,7 @@ export class VoiceBridge {
       this.pending = null;
     }
     const latencyMs = Math.max(0, now - localTurn.lastDeltaWallMs);
-    const outcome = this.applyCanvasCommand(command, canvas, { latencyMs });
+    const outcome = this.applyCanvasCommand(command, canvas!, { latencyMs });
     this.handledCanvasCommands.push({
       startMs: turn.startMs,
       endMs: turn.endMs,
@@ -885,7 +1162,7 @@ export class VoiceBridge {
       resultMessage: outcome.resultMessage,
       kind: command.kind,
       page: outcome.page,
-      canvasId: canvas.id,
+      canvasId: canvas!.id,
       ok: outcome.ok,
     });
     if (this.handledCanvasCommands.length > 16) this.handledCanvasCommands.shift();
@@ -896,7 +1173,7 @@ export class VoiceBridge {
     this.scheduleDrain();
   }
 
-  matchHandledCanvasCommand(pending) {
+  matchHandledCanvasCommand(pending: PendingDelegation) {
     const now = this.now();
     this.handledCanvasCommands = this.handledCanvasCommands.filter(entry => now - entry.handledAtMs <= this.config.localCommandDedupWindowMs);
     for (let i = this.handledCanvasCommands.length - 1; i >= 0; i--) {
@@ -909,13 +1186,13 @@ export class VoiceBridge {
     return null;
   }
 
-  dispatch(pending) {
+  dispatch(pending: PendingDelegation) {
     const { delegationId, offsetMs, protectedId, settings } = pending;
     const current = this.speech(pending);
     const active = this.inFlight;
     if (current.empty && current.echoOnly) {
       if (Number.isFinite(current.echoEndMs)) {
-        this.consumedThroughMs = Math.max(this.consumedThroughMs, current.echoEndMs);
+        this.consumedThroughMs = Math.max(this.consumedThroughMs, current.echoEndMs!);
       }
       this.clearLocalCommandState(true);
       this.emit('session.thinking.append', delegationId, 'Ignored narration echo; no reply needed.');
@@ -970,7 +1247,7 @@ export class VoiceBridge {
     let answerContext = active?.answerContext || pending.answerContext;
     const withdrawn = this.withdrawalFrom(current);
     if (withdrawn) {
-      const targetIds = new Set([active?.requestId, ...this.followUps.map(job => job.requestId), protectedId].filter(Boolean));
+      const targetIds = new Set([active?.requestId, ...this.followUps.map(job => job.requestId), protectedId].filter(Boolean) as string[]);
       const droppedOutboxId = this.dropOutboxRepliesForWithdrawal(targetIds, !active && !this.followUps.length);
       const id = active?.requestId || this.followUps[0]?.requestId || protectedId || droppedOutboxId;
       this.retire('withdrawn');
@@ -981,14 +1258,14 @@ export class VoiceBridge {
       this.emit('session.thinking.append', delegationId, 'User withdrew the previous request; ignore earlier lookup.');
       const remainder = withdrawn.remainder.trim();
       if (!remainder) {
-        this.consumedThroughMs = Math.max(this.consumedThroughMs, current.maxEndMs);
+        this.consumedThroughMs = Math.max(this.consumedThroughMs, current.maxEndMs!);
         return;
       }
       const context = remainder === withdrawn.original ? '' : ` (full utterance: ${JSON.stringify(withdrawn.original)})`;
       promptText = safeTranscript([{ role: 'user', text: `${remainder}${context}` }], settings.transcriptCapChars);
       supersedesId = id; followUpTo = undefined; answerContext = undefined;
     }
-    const ignorable = text => filler(text) && !(answerContext?.spoken && confirmation(text));
+    const ignorable = (text: string) => filler(text) && !(answerContext?.spoken && confirmation(text));
     if (!withdrawn && (this.protected(active) || protectedId) && current.newUserTexts.every(ignorable)) {
       if (active) this.reassure(active, delegationId, true);
       this.scheduleFollowUp(); return;
@@ -1020,11 +1297,11 @@ export class VoiceBridge {
     if (this.closed || this.inFlight || this.pending || !this.followUps.length || this.followUpTimer !== null) return;
     this.followUpTimer = this.setTimer(() => {
       this.followUpTimer = null;
-      if (!this.closed && !this.inFlight && !this.pending && this.followUps.length) this.start(this.followUps.shift());
+      if (!this.closed && !this.inFlight && !this.pending && this.followUps.length) this.start(this.followUps.shift()!);
     }, 0);
   }
 
-  reassure(active, delegationId = active.delegationId, force = false, reason = 'own_request') {
+  reassure(active: ActiveRequest, delegationId = active.delegationId, force = false, reason = 'own_request') {
     if (this.isOrchestratorBlocked?.()) return;
     const quietMs = PROGRESS_RECENT_MS - (this.now() - this.lastProgressSpokenAtMs);
     if (!force && reason === 'own_request' && quietMs > 0) {
@@ -1050,7 +1327,7 @@ export class VoiceBridge {
     }
   }
 
-  armTimers(active) {
+  armTimers(active: ActiveRequest) {
     this.clearTimer(active.stillTimer); this.clearTimer(active.timeoutTimer);
     active.stillTimer = this.setTimer(() => {
       if (this.inFlight === active && !active.stillWorkingSent) this.reassure(active);
@@ -1068,13 +1345,13 @@ export class VoiceBridge {
     }, active.sent ? active.answerTimeoutMs : active.queueTimeoutMs);
   }
 
-  start(job) {
+  start(job: RequestJob) {
     job = { ...job, settings: job.settings ?? this.snapshotSettings() };
-    if (!job.withdrawal && (this.canvasTainted || job.afterMs < this.consumedThroughMs)) {
-      const transcript = this.speech(job);
+    if (!job.withdrawal && (this.canvasTainted || job.afterMs! < this.consumedThroughMs)) {
+      const transcript = this.speech(job as SpeechContext);
       if (transcript.empty) {
         if (transcript.echoOnly && Number.isFinite(transcript.echoEndMs)) {
-          this.consumedThroughMs = Math.max(this.consumedThroughMs, transcript.echoEndMs);
+          this.consumedThroughMs = Math.max(this.consumedThroughMs, transcript.echoEndMs!);
           if (job.delegationId) {
             this.emit('session.thinking.append', job.delegationId, 'Ignored narration echo; no reply needed.');
           }
@@ -1092,22 +1369,22 @@ export class VoiceBridge {
     });
     const context = span ? { traceparent: span.traceparent, correlation_id: job.requestId } : {};
     const originTurnSeq = job.originTurnSeq ?? this.userTurnSeq;
-    const active = { ...job, originTurnSeq, answerContext: job.answerContext || { spoken: false },
+    const active: ActiveRequest = { ...job, originTurnSeq, answerContext: job.answerContext || { spoken: false },
       sessionId: this.sessionId, startedAtMs, span, context,
       answerTimeoutMs: job.settings.answerTimeoutMs,
       queueTimeoutMs: job.settings.pendingTtlMs,
       sentAtMs: startedAtMs, sent: false, sending: false,
       stillWorkingSent: false, controller: new AbortController() };
     this.requestTurnSeq.set(active.requestId, originTurnSeq);
-    if (this.requestTurnSeq.size > 200) this.requestTurnSeq.delete(this.requestTurnSeq.keys().next().value);
+    if (this.requestTurnSeq.size > 200) this.requestTurnSeq.delete(this.requestTurnSeq.keys().next().value!);
     if (span?.traceparent) {
       this.requestTraceparent.set(active.requestId, span.traceparent);
-      if (this.requestTraceparent.size > 200) this.requestTraceparent.delete(this.requestTraceparent.keys().next().value);
+      if (this.requestTraceparent.size > 200) this.requestTraceparent.delete(this.requestTraceparent.keys().next().value!);
     }
     this.inFlight = active;
     this.lastDispatchAtMs = startedAtMs;
     this.lastDispatchRequestId = active.requestId;
-    this.lastDispatchedTranscriptEndMs = Number.isFinite(active.transcriptEndMs) ? active.transcriptEndMs : this.consumedThroughMs;
+    this.lastDispatchedTranscriptEndMs = Number.isFinite(active.transcriptEndMs) ? active.transcriptEndMs! : this.consumedThroughMs;
     this.sawUserSpeechSinceDispatch = false;
     this.flushTurnBuffer('user', { requestId: active.requestId, traceparent: span?.traceparent });
     this.record('dispatch', active.requestId,
@@ -1136,11 +1413,12 @@ export class VoiceBridge {
           if (event.phase === 'busy') active.sending = false;
           if (event.phase === 'blocked') this.markBlocked(active, event.kind);
           if (event.phase === 'sent') this.markSent(active, event.terminalState);
-        } }));
+        } }) as DeliveryResult);
     } catch { this.deliveryFailed(active); }
   }
 
-  markSent(active, terminalState) {
+  markSent(active: ActiveRequest | null, terminalState?: string): void;
+  markSent(active: ActiveRequest, terminalState?: string) {
     if (this.closed || this.inFlight !== active) return;
     if (!active.sent) {
       active.sent = true; active.sending = false; active.stillWorkingSent = false;
@@ -1162,7 +1440,7 @@ export class VoiceBridge {
     }
   }
 
-  markBlocked(active, kind) {
+  markBlocked(active: ActiveRequest, kind?: string) {
     if (this.inFlight !== active || this.closed) return;
     kind = kind === 'question' ? 'question' : 'permission';
     active.sending = false; active.stillWorkingSent = true; this.clearTimer(active.stillTimer);
@@ -1179,7 +1457,7 @@ export class VoiceBridge {
     }
   }
 
-  observeDelivery(active, result) {
+  observeDelivery(active: ActiveRequest, result: DeliveryResult): void {
     if (result?.then) { result.then(value => this.observeDelivery(active, value), () => this.deliveryFailed(active)); return; }
     if (this.closed || this.inFlight !== active) return;
     if (result?.status === 'blocked') {
@@ -1204,7 +1482,7 @@ export class VoiceBridge {
     else this.deliveryFailed(active, result?.reason);
   }
 
-  deliveryFailed(active, reason = 'delivery_failed') {
+  deliveryFailed(active: ActiveRequest, reason = 'delivery_failed') {
     if (this.closed || this.inFlight !== active) return;
     this.record('delivery_failed', active.requestId, { reason }); this.retire('delivery_failed');
     if (active.blockedKind && this.notifyBlocked) this.notifyBlocked(active.blockedKind);
@@ -1223,8 +1501,8 @@ export class VoiceBridge {
     this.scheduleFollowUp();
   }
 
-  onHookReply({ id, message, hookEvent, failed, replyKind = 'answer' } = /** @type {any} */ ({})) {
-    const active = this.inFlight;
+  onHookReply({ id, message, hookEvent, failed, replyKind = 'answer' }: BridgeHookReply = {} as BridgeHookReply) {
+    const active = this.inFlight!;
     const reason = this.closed ? 'closed' : this.retiredReasons.get(id) || (this.deliveredIds.has(id) ? 'duplicate'
       : !active ? 'no_in_flight' : active.requestId !== id ? 'id_mismatch' : null);
     if (reason) {
@@ -1266,15 +1544,14 @@ export class VoiceBridge {
     return { accepted: true };
   }
 
-  /** @param {Record<string, any>} item */
-  insertOutboxItem(item) {
+  insertOutboxItem(item: OutboxItem) {
     if (item.kind === 'reply') {
       const cap = this.config.outboxCap;
-      while (this.replyOutbox.filter(entry => entry.kind === 'reply').length >= cap) {
+      while (this.replyOutbox.filter((entry): entry is ReplyEntry => entry.kind === 'reply').length >= cap) {
         const dropIndex = this.replyOutbox.findIndex(entry => entry.kind === 'reply' && entry.priority !== 'urgent');
         const index = dropIndex >= 0 ? dropIndex : this.replyOutbox.findIndex(entry => entry.kind === 'reply');
         if (index < 0) break;
-        const [dropped] = this.replyOutbox.splice(index, 1);
+        const [dropped] = this.replyOutbox.splice(index, 1) as ReplyEntry[];
         this.markReplyState?.(dropped.id, 'stale');
         this.endDeliverySpan(dropped, 'stale', { countDrop: true });
         this.recordReplyEvent('reply_dropped', dropped, { reason: 'outbox_cap' });
@@ -1284,22 +1561,19 @@ export class VoiceBridge {
     this.replyOutbox.sort((a, b) => (a.priority === 'urgent' ? 0 : 1) - (b.priority === 'urgent' ? 0 : 1) || a.seq - b.seq);
   }
 
-  /**
-   * @param {{ id?: string, requestId?: string, delegationId?: string | null, spokenText?: string, priority?: 'urgent' | 'normal', originTurnSeq?: number, queuedAtMs?: number, late?: boolean, traceparent?: string, replyKind?: 'answer' | 'receipt' | 'update' | 'notice' }} [options]
-   */
-  enqueueReply({ id, requestId = undefined, delegationId = null, spokenText, priority = 'normal', originTurnSeq, queuedAtMs, late = false, traceparent, replyKind = 'answer' } = {}) {
+  enqueueReply({ id, requestId = undefined, delegationId = null, spokenText, priority = 'normal', originTurnSeq, queuedAtMs, late = false, traceparent, replyKind = 'answer' }: BridgeReplyOptions = {}) {
     if (this.closed || !id || typeof spokenText !== 'string' || !spokenText.trim()) return false;
     if (this.drainingReply?.id === id || this.replyOutbox.some(item => item.kind === 'reply' && item.id === id)) return false;
     const reqId = requestId || id;
     const resolvedKind = ['answer', 'receipt', 'update', 'notice'].includes(replyKind) ? replyKind : 'answer';
     this.dropNoticesForRequest(reqId, { keepEscalationWatch: true });
     const now = this.now();
-    const queuedAt = Number.isFinite(queuedAtMs) ? queuedAtMs : now;
+    const queuedAt = Number.isFinite(queuedAtMs) ? queuedAtMs! : now;
     const resolvedPriority = priority === 'urgent' ? 'urgent' : 'normal';
     const resolvedOrigin = originTurnSeq ?? this.requestTurnSeq.get(reqId) ?? this.requestTurnSeq.get(id) ?? 0;
     const parent = traceparent ?? this.requestTraceparent.get(reqId) ?? this.requestTraceparent.get(id);
     const outputBytes = Buffer.byteLength(spokenText, 'utf8');
-    const item = {
+    const item: ReplyEntry = {
       kind: 'reply',
       id,
       requestId: reqId,
@@ -1319,7 +1593,7 @@ export class VoiceBridge {
       deliverySpanEnded: false,
     };
     this.insertOutboxItem(item);
-    const queueDepth = this.replyOutbox.filter(entry => entry.kind === 'reply').length;
+    const queueDepth = this.replyOutbox.filter((entry): entry is ReplyEntry => entry.kind === 'reply').length;
     const baseAttrs = {
       ...this.requestAttributes(reqId),
       'voice.request_id': reqId,
@@ -1339,10 +1613,7 @@ export class VoiceBridge {
     return true;
   }
 
-  /**
-   * @param {{ key?: string, requestId?: string | null, delegationId?: string | null, content?: string, priority?: 'urgent' | 'normal', eventId?: string, staleMs?: number, onEmit?: () => void, progress?: boolean, genericWorking?: boolean }} [options]
-   */
-  enqueueNotice({ key, requestId = null, delegationId = null, content, priority = 'normal', eventId, staleMs, onEmit, progress = false, genericWorking = false } = {}) {
+  enqueueNotice({ key, requestId = null, delegationId = null, content, priority = 'normal', eventId, staleMs, onEmit, progress = false, genericWorking = false }: BridgeNoticeOptions = {}) {
     if (this.closed || typeof content !== 'string' || !content.trim()) return false;
     if (key) {
       let replaced = false;
@@ -1371,18 +1642,18 @@ export class VoiceBridge {
       priority: priority === 'urgent' ? 'urgent' : 'normal',
       eventId,
       onEmit, progress, genericWorking,
-      staleAtMs: Number.isFinite(staleMs) ? now + staleMs : Infinity,
+      staleAtMs: Number.isFinite(staleMs) ? now + staleMs! : Infinity,
       seq: ++this.replySeq,
     });
     this.scheduleDrain();
     return true;
   }
 
-  dropNotice(key) {
+  dropNotice(key: string) {
     this.replyOutbox = this.replyOutbox.filter(item => item.kind !== 'notice' || item.key !== key);
   }
 
-  watchEscalation(requestId, wasSent) {
+  watchEscalation(requestId: string, wasSent: () => unknown) {
     if (this.closed || this.escalationWatches.has(requestId)) return false;
     const timer = this.setTimer(() => {
       this.escalationWatches.delete(requestId);
@@ -1397,12 +1668,12 @@ export class VoiceBridge {
       this.enqueueNotice({ key: `escalation_unrecorded:${requestId}`, requestId, priority: 'urgent',
         content: "Heads up — I couldn't confirm that hand-off was recorded. Check the terminal." });
     }, 10_000);
-    timer?.unref?.();
+    (timer as NodeJS.Timeout | null)?.unref?.();
     this.escalationWatches.set(requestId, timer);
     return true;
   }
 
-  dropNoticesForRequest(requestId, { keepEscalationWatch = false } = {}) {
+  dropNoticesForRequest(requestId: string | null | undefined, { keepEscalationWatch = false } = {}) {
     if (!requestId) return;
     if (!keepEscalationWatch) {
       this.clearTimer(this.escalationWatches.get(requestId)); this.escalationWatches.delete(requestId);
@@ -1415,7 +1686,7 @@ export class VoiceBridge {
     }
   }
 
-  dropOutboxReplyById(id, reason) {
+  dropOutboxReplyById(id: string, reason: string) {
     if (this.drainingReply?.id === id) {
       const item = this.drainingReply;
       this.clearTimer(item.confirmTimer);
@@ -1427,26 +1698,26 @@ export class VoiceBridge {
     }
     const idx = this.replyOutbox.findIndex(entry => entry.kind === 'reply' && entry.id === id);
     if (idx < 0) return null;
-    const [item] = this.replyOutbox.splice(idx, 1);
+    const [item] = this.replyOutbox.splice(idx, 1) as ReplyEntry[];
     this.markReplyState?.(item.id, reason);
     this.endDeliverySpan(item, reason, { countDrop: true });
     this.recordReplyEvent('reply_dropped', item, { reason });
     return item.id;
   }
 
-  dropOutboxRepliesForWithdrawal(targetIds, fallbackLatest) {
-    let droppedId = null;
+  dropOutboxRepliesForWithdrawal(targetIds: Set<string>, fallbackLatest: boolean) {
+    let droppedId: string | null = null;
     for (const id of targetIds) droppedId ||= this.dropOutboxReplyById(id, 'withdrawn');
     if (!droppedId && fallbackLatest) {
       const latest = this.drainingReply ?? this.replyOutbox
-        .filter(entry => entry.kind === 'reply')
+        .filter((entry): entry is ReplyEntry => entry.kind === 'reply')
         .sort((a, b) => b.seq - a.seq)[0];
       if (latest) droppedId = this.dropOutboxReplyById(latest.id, 'withdrawn');
     }
     return droppedId;
   }
 
-  pruneStaleOutbox(now) {
+  pruneStaleOutbox(now: number) {
     for (let i = this.replyOutbox.length - 1; i >= 0; i--) {
       const item = this.replyOutbox[i];
       if (item.staleAtMs <= now) {
@@ -1483,9 +1754,9 @@ export class VoiceBridge {
     }
   }
 
-  drainNext(now) {
+  drainNext(now: number) {
     this.flushTurnBuffer('assistant');
-    const item = this.replyOutbox.shift();
+    const item = this.replyOutbox.shift()!;
     if (item.kind === 'notice') {
       this.markNoticeSpeaking();
       this.emit('session.commentary.append', item.delegationId ?? null, item.content, item.eventId);
@@ -1523,7 +1794,7 @@ export class VoiceBridge {
     item.confirmTimer = this.setTimer(() => this.handleReplyStall(item), this.config.speakConfirmTimeoutMs);
   }
 
-  requeueDraining(reason) {
+  requeueDraining(reason: string) {
     const item = this.drainingReply;
     if (this.closed || !item) return;
     this.flushTurnBuffer('assistant', {
@@ -1554,12 +1825,12 @@ export class VoiceBridge {
     this.scheduleDrain();
   }
 
-  handleReplyStall(item) {
+  handleReplyStall(item: ReplyEntry) {
     if (this.closed || this.drainingReply !== item) return;
     this.requeueDraining('speak_timeout');
   }
 
-  observeOutputTranscript(event) {
+  observeOutputTranscript(event: TranscriptDelta) {
     if (this.closed) return;
     if (Number.isFinite(event.end_ms)) this.maxOutputEndMs = Math.max(this.maxOutputEndMs, event.end_ms);
     this.progressUtterances = this.progressUtterances.filter(item => this.now() - item.emittedAtMs < PROGRESS_CONFIRM_MS);
@@ -1567,7 +1838,7 @@ export class VoiceBridge {
       ...this.progressUtterances,
       ...(this.drainingReply ? [this.drainingReply] : []),
       ...this.replyOutbox.filter(entry => entry.kind === 'reply' && entry.attempts > 0),
-    ];
+    ] as (ProgressUtterance | (ReplyEntry & SpokenOutput))[];
     if (!candidates.length) return;
     for (const item of candidates) {
       if (Number.isFinite(event.end_ms) && event.end_ms <= item.minOutputEndMs) continue;
@@ -1594,7 +1865,7 @@ export class VoiceBridge {
         const active = this.inFlight;
         const removed = active && this.replyOutbox.some(entry => entry.genericWorking && entry.requestId === active.requestId);
         this.replyOutbox = this.replyOutbox.filter(entry => !entry.genericWorking);
-        if (removed) { active.stillWorkingSent = false; this.reassure(active); }
+        if (removed) { active!.stillWorkingSent = false; this.reassure(active!); }
         continue;
       }
       const reqId = item.requestId ?? item.id;
@@ -1609,7 +1880,7 @@ export class VoiceBridge {
       }
       const spokenAtMs = this.now();
       const durationMs = Math.max(0, spokenAtMs - item.queuedAtMs);
-      const speechToFirstAudioMs = Number.isFinite(item.emittedAtMs) ? Math.max(0, item.emittedAtMs - item.queuedAtMs) : undefined;
+      const speechToFirstAudioMs = Number.isFinite(item.emittedAtMs) ? Math.max(0, item.emittedAtMs! - item.queuedAtMs) : undefined;
       this.telemetry?.log?.('reply.spoken', {
         ...this.requestAttributes(reqId),
         'voice.session_id': this.sessionId,

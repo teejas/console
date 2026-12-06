@@ -22,7 +22,7 @@ import { COLLECTOR_ALLOWED_KEYS, METRIC_IDENTIFIER_KEYS } from './safe-attribute
 import { createTelemetry, parseTraceparent } from '../voice/src/telemetry.ts';
 import { createAppServer } from '../voice/src/server.mjs';
 import { loadConfig } from '../voice/src/config.ts';
-import { VoiceBridge } from '../voice/src/bridge.mjs';
+import { VoiceBridge } from '../voice/src/bridge.ts';
 import { BlockedAlerts } from '../voice/src/blocked-alerts.ts';
 import { readInbox } from '../voice/src/inbox.mjs';
 import { gateSecretarySendMessage, recordSecretarySendMessage } from '../voice/hooks/gate-secretary-send-message.mjs';

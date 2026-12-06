@@ -30,14 +30,14 @@ test('a new voice route without a manifest entry fails completeness', () => {
 });
 
 test('new delivery transitions, executor states and stale entries fail completeness', () => {
-  const bridge = readFileSync(path.join(repoRoot, 'voice/src/bridge.mjs'), 'utf8')
+  const bridge = readFileSync(path.join(repoRoot, 'voice/src/bridge.ts'), 'utf8')
     .replace("this.record('sent', active.requestId);", "this.record('sent', active.requestId); this.record('acknowledged', active.requestId);");
   const points = enumerateAll({ executor: { ...executor, states: [...executor.states, 'paused'] },
-    sources: { 'voice/src/bridge.mjs': bridge } });
+    sources: { 'voice/src/bridge.ts': bridge } });
   const extra = { ...manifest, entries: [...manifest.entries, { ...manifest.entries[0], id: 'voice.http.GET /gone' }] };
   assert.deepEqual(checkCompleteness(points, extra).sort(), [
     'missing manifest entry: executor.state.paused (executors/contract.py)',
-    'missing manifest entry: voice.delivery.acknowledged (voice/src/bridge.mjs)',
+    'missing manifest entry: voice.delivery.acknowledged (voice/src/bridge.ts)',
     'stale manifest entry (not found in code): voice.http.GET /gone',
   ]);
 });

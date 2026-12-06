@@ -21,7 +21,7 @@ import { readInbox, VoiceInbox } from '../src/inbox.mjs';
 import { createTelemetry, parseTraceparent, SAFE_ATTRIBUTE_KEYS } from '../src/telemetry.ts';
 import { emitHookError } from '../src/hook-telemetry.ts';
 import { gateSecretarySendMessage, recordSecretarySendMessage } from '../hooks/gate-secretary-send-message.mjs';
-import { VoiceBridge } from '../src/bridge.mjs';
+import { VoiceBridge } from '../src/bridge.ts';
 
 const apiKey = 'obviously-fake-openai-key-not-a-credential';
 const hookToken = 'obviously-fake-server-hook-token';

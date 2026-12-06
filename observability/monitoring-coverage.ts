@@ -25,7 +25,7 @@ import { initCa } from '../voice/scripts/tailnet-tls.mjs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createTelemetry } from '../voice/src/telemetry.ts';
-import { VoiceBridge } from '../voice/src/bridge.mjs';
+import { VoiceBridge } from '../voice/src/bridge.ts';
 import { BlockedAlerts } from '../voice/src/blocked-alerts.ts';
 import { createAppServer } from '../voice/src/server.mjs';
 import { loadConfig } from '../voice/src/config.ts';

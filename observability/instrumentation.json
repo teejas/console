@@ -413,7 +413,7 @@
       "id": "voice.delivery.answer_spoken",
       "component": "voice.delivery",
       "kind": "delivery_transition",
-      "source": "voice/src/bridge.mjs",
+      "source": "voice/src/bridge.ts",
       "status": "covered",
       "scenario": "voice-reply-spoken",
       "signal": {
@@ -428,7 +428,7 @@
       "id": "voice.delivery.blocked",
       "component": "voice.delivery",
       "kind": "delivery_transition",
-      "source": "voice/src/bridge.mjs",
+      "source": "voice/src/bridge.ts",
       "status": "covered",
       "scenario": "voice-bridge-events",
       "signal": {
@@ -443,7 +443,7 @@
       "id": "voice.delivery.busy",
       "component": "voice.delivery",
       "kind": "delivery_transition",
-      "source": "voice/src/bridge.mjs",
+      "source": "voice/src/bridge.ts",
       "status": "covered",
       "scenario": "voice-bridge-events",
       "signal": {
@@ -458,7 +458,7 @@
       "id": "voice.delivery.delegation_received",
       "component": "voice.delivery",
       "kind": "delivery_transition",
-      "source": "voice/src/bridge.mjs",
+      "source": "voice/src/bridge.ts",
       "status": "covered",
       "scenario": "voice-bridge-events",
       "signal": {
@@ -470,7 +470,7 @@
       "id": "voice.delivery.delivery_failed",
       "component": "voice.delivery",
       "kind": "delivery_transition",
-      "source": "voice/src/bridge.mjs",
+      "source": "voice/src/bridge.ts",
       "status": "covered",
       "scenario": "voice-request-failed",
       "signal": {
@@ -485,7 +485,7 @@
       "id": "voice.delivery.dispatch",
       "component": "voice.delivery",
       "kind": "delivery_transition",
-      "source": "voice/src/bridge.mjs",
+      "source": "voice/src/bridge.ts",
       "status": "covered",
       "scenario": "voice-request-answered",
       "signal": {
@@ -500,7 +500,7 @@
       "id": "voice.delivery.empty_transcript",
       "component": "voice.delivery",
       "kind": "delivery_transition",
-      "source": "voice/src/bridge.mjs",
+      "source": "voice/src/bridge.ts",
       "status": "covered",
       "scenario": "voice-empty-transcript",
       "signal": {
@@ -512,7 +512,7 @@
       "id": "voice.delivery.follow_up_queued",
       "component": "voice.delivery",
       "kind": "delivery_transition",
-      "source": "voice/src/bridge.mjs",
+      "source": "voice/src/bridge.ts",
       "status": "covered",
       "scenario": "voice-bridge-events",
       "signal": {
@@ -524,7 +524,7 @@
       "id": "voice.delivery.hook_accepted",
       "component": "voice.delivery",
       "kind": "delivery_transition",
-      "source": "voice/src/bridge.mjs",
+      "source": "voice/src/bridge.ts",
       "status": "covered",
       "scenario": "voice-hook-join",
       "signal": {
@@ -540,7 +540,7 @@
       "id": "voice.delivery.hook_rejected",
       "component": "voice.delivery",
       "kind": "delivery_transition",
-      "source": "voice/src/bridge.mjs",
+      "source": "voice/src/bridge.ts",
       "status": "covered",
       "scenario": "voice-bridge-events",
       "signal": {
@@ -552,7 +552,7 @@
       "id": "voice.delivery.pending_clear_failed",
       "component": "voice.delivery",
       "kind": "delivery_transition",
-      "source": "voice/src/bridge.mjs",
+      "source": "voice/src/bridge.ts",
       "status": "covered",
       "scenario": "voice-bridge-events",
       "signal": {
@@ -564,7 +564,7 @@
       "id": "voice.delivery.pending_write_failed",
       "component": "voice.delivery",
       "kind": "delivery_transition",
-      "source": "voice/src/bridge.mjs",
+      "source": "voice/src/bridge.ts",
       "status": "covered",
       "scenario": "voice-bridge-events",
       "signal": {
@@ -576,7 +576,7 @@
       "id": "voice.delivery.reply_draining",
       "component": "voice.delivery",
       "kind": "delivery_transition",
-      "source": "voice/src/bridge.mjs",
+      "source": "voice/src/bridge.ts",
       "status": "covered",
       "scenario": "voice-reply-draining",
       "signal": {
@@ -588,7 +588,7 @@
       "id": "voice.delivery.reply_dropped",
       "component": "voice.delivery",
       "kind": "delivery_transition",
-      "source": "voice/src/bridge.mjs",
+      "source": "voice/src/bridge.ts",
       "status": "covered",
       "scenario": "voice-reply-dropped",
       "signal": {
@@ -603,7 +603,7 @@
       "id": "voice.delivery.reply_queued",
       "component": "voice.delivery",
       "kind": "delivery_transition",
-      "source": "voice/src/bridge.mjs",
+      "source": "voice/src/bridge.ts",
       "status": "covered",
       "scenario": "voice-reply-queued",
       "signal": {
@@ -615,7 +615,7 @@
       "id": "voice.delivery.reply_requeued",
       "component": "voice.delivery",
       "kind": "delivery_transition",
-      "source": "voice/src/bridge.mjs",
+      "source": "voice/src/bridge.ts",
       "status": "covered",
       "scenario": "voice-reply-requeued",
       "signal": {
@@ -627,7 +627,7 @@
       "id": "voice.delivery.request.finished",
       "component": "voice.delivery",
       "kind": "delivery_transition",
-      "source": "voice/src/bridge.mjs",
+      "source": "voice/src/bridge.ts",
       "status": "covered",
       "scenario": "voice-request-answered",
       "signal": {
@@ -642,7 +642,7 @@
       "id": "voice.delivery.sent",
       "component": "voice.delivery",
       "kind": "delivery_transition",
-      "source": "voice/src/bridge.mjs",
+      "source": "voice/src/bridge.ts",
       "status": "covered",
       "scenario": "voice-bridge-events",
       "signal": {
@@ -654,7 +654,7 @@
       "id": "voice.delivery.sideband_send_failed",
       "component": "voice.delivery",
       "kind": "delivery_transition",
-      "source": "voice/src/bridge.mjs",
+      "source": "voice/src/bridge.ts",
       "status": "covered",
       "scenario": "voice-bridge-events",
       "signal": {
@@ -666,7 +666,7 @@
       "id": "voice.delivery.timeout",
       "component": "voice.delivery",
       "kind": "delivery_transition",
-      "source": "voice/src/bridge.mjs",
+      "source": "voice/src/bridge.ts",
       "status": "covered",
       "scenario": "voice-request-timed-out",
       "signal": {
@@ -681,7 +681,7 @@
       "id": "voice.delivery.transcript_rejected",
       "component": "voice.delivery",
       "kind": "delivery_transition",
-      "source": "voice/src/bridge.mjs",
+      "source": "voice/src/bridge.ts",
       "status": "covered",
       "scenario": "voice-bridge-events",
       "signal": {
@@ -693,7 +693,7 @@
       "id": "voice.delivery.transcript_stalled",
       "component": "voice.delivery",
       "kind": "delivery_transition",
-      "source": "voice/src/bridge.mjs",
+      "source": "voice/src/bridge.ts",
       "status": "covered",
       "scenario": "voice-bridge-events",
       "signal": {
@@ -708,7 +708,7 @@
       "id": "voice.delivery.withdrawn",
       "component": "voice.delivery",
       "kind": "delivery_transition",
-      "source": "voice/src/bridge.mjs",
+      "source": "voice/src/bridge.ts",
       "status": "covered",
       "scenario": "voice-bridge-events",
       "signal": {
@@ -1887,7 +1887,7 @@
       "id": "voice.transcript",
       "component": "voice.transcript",
       "kind": "transcript_log",
-      "source": "voice/src/bridge.mjs",
+      "source": "voice/src/bridge.ts",
       "status": "covered",
       "scenario": "voice-transcript",
       "signal": {
@@ -2023,7 +2023,7 @@
       "id": "voice.delivery.escalation_unrecorded",
       "component": "voice.delivery",
       "kind": "delivery_transition",
-      "source": "voice/src/bridge.mjs",
+      "source": "voice/src/bridge.ts",
       "status": "covered",
       "scenario": "voice-escalation-watchdog",
       "signal": {
@@ -2500,7 +2500,7 @@
       "id": "voice.delivery.canvas_command",
       "component": "voice.delivery",
       "kind": "delivery_transition",
-      "source": "voice/src/bridge.mjs",
+      "source": "voice/src/bridge.ts",
       "status": "covered",
       "scenario": "voice-settings-canvas-hooks",
       "signal": {

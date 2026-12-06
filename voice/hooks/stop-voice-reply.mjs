@@ -6,7 +6,7 @@ import { AckedHookEntrySchema, StopHookInputSchema, hookValidationReason } from 
 import { pathToFileURL } from 'node:url';
 import { voiceEnv, voiceStateDir } from '../src/config.ts';
 import { effectiveState, readInbox, sameSession } from '../src/inbox.mjs';
-import { spokenReply } from '../src/bridge.mjs';
+import { spokenReply } from '../src/bridge.ts';
 import { hookIdentity, hookPost, pendingFlag, readHookInput, reminder, hookSignal, withinDeadline, reportHookValidationFailure } from './hook-client.mjs';
 import { typedReminder } from './typed-reminder.mjs';
 

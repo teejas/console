@@ -1,21 +1,43 @@
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { CanvasError, CanvasStore } from '../src/canvas.mjs';
-import { matchSpokenAnswer, VoiceBridge } from '../src/bridge.mjs';
-import { createTelemetry, parseTraceparent } from '../src/telemetry.ts';
+import { matchSpokenAnswer, VoiceBridge, type VoiceBridgeOptions, type BridgeAppendEvent, type BridgeTransportRequest, type BridgePendingRequest, type BridgeStoredRequest, type BridgeTelemetry } from '../src/bridge.ts';
+import { createTelemetry, parseTraceparent, type TelemetrySpanOptions, type TelemetrySpan } from '../src/telemetry.ts';
 import { DEFAULT_SETTINGS, validateSettings } from '../src/settings-schema.ts';
+import type { TransportResult } from '../src/orchestrator-transport.ts';
+
+type CapturedFields = Record<string, any>;
+type FixtureOptions = Pick<VoiceBridgeOptions, 'config' | 'getSettings' | 'writePendingRequest' | 'markAnswerSpoken' | 'markReplyState' | 'telemetry' | 'requestAttributes' | 'canvasStore'> & { transport?: VoiceBridgeOptions['sendToOrchestrator'] };
+interface Fixture {
+  bridge: VoiceBridge;
+  time: ReturnType<typeof clock>;
+  events: BridgeAppendEvent[];
+  requests: BridgeTransportRequest[];
+  storedRequests: BridgeStoredRequest[];
+  logs: CapturedFields[];
+  writes: BridgePendingRequest[];
+  spokenIds: string[];
+  replyStates: { id: string; state: string; fields?: Record<string, unknown> }[];
+  readonly pending: BridgePendingRequest | null;
+  readonly clears: number;
+  firstRequestId?: string;
+}
+type WellFormedString = string & { isWellFormed(): boolean };
+type SpanCapture = { name: string; options: TelemetrySpanOptions & { attributes: CapturedFields }; span: TelemetrySpan; ends: CapturedFields[] };
+type CounterCapture = [name: string, value: number, attrs: CapturedFields];
+type LogCapture = [name: string, attrs: CapturedFields, context: CapturedFields];
 
 function clock() {
   let time = 0, seq = 0;
-  const timers = new Map();
+  const timers = new Map<number, { at: number; fn: () => void }>();
   return {
     now: () => time,
-    setTimer(fn, ms) { timers.set(++seq, { at: time + ms, fn }); return seq; },
-    clearTimer(id) { timers.delete(id); },
-    advance(ms) {
+    setTimer(fn: () => void, ms: number) { timers.set(++seq, { at: time + ms, fn }); return seq; },
+    clearTimer(id: Parameters<NonNullable<VoiceBridgeOptions['clearTimer']>>[0]) { timers.delete(id as number); },
+    advance(ms: number) {
       const target = time + ms;
       while (true) {
         const next = [...timers.entries()].filter(([, timer]) => timer.at <= target)
@@ -29,9 +51,9 @@ function clock() {
   };
 }
 
-function fixture({ transport, config, getSettings, writePendingRequest, markAnswerSpoken, markReplyState, telemetry, requestAttributes, canvasStore } = {}) {
-  const time = clock(), events = [], requests = [], storedRequests = [], logs = [], writes = [], spokenIds = [], replyStates = [];
-  let pending = null, clears = 0;
+function fixture({ transport, config, getSettings, writePendingRequest, markAnswerSpoken, markReplyState, telemetry, requestAttributes, canvasStore }: FixtureOptions = {}): Fixture {
+  const time = clock(), events: BridgeAppendEvent[] = [], requests: BridgeTransportRequest[] = [], storedRequests: BridgeStoredRequest[] = [], logs: CapturedFields[] = [], writes: BridgePendingRequest[] = [], spokenIds: string[] = [], replyStates: { id: string; state: string; fields?: Record<string, unknown> }[] = [];
+  let pending: BridgePendingRequest | null = null, clears = 0;
   const bridge = new VoiceBridge({ sessionId: 'live_test', ...time, config, getSettings, telemetry, requestAttributes, canvasStore,
     sendSideband: event => events.push(event),
     sendToOrchestrator: request => { requests.push(request); return transport ? transport(request) : { status: 'sent' }; },
@@ -44,22 +66,22 @@ function fixture({ transport, config, getSettings, writePendingRequest, markAnsw
   return { bridge, time, events, requests, storedRequests, logs, writes, spokenIds, replyStates, get pending() { return pending; }, get clears() { return clears; } };
 }
 
-function transcript(f, role, text, startMs, endMs = startMs, eventId) {
+function transcript(f: Pick<Fixture, 'bridge'>, role: 'user' | 'assistant', text: string, startMs: number, endMs = startMs, eventId?: string) {
   f.bridge.onSidebandEvent({ type: `session.${role === 'user' ? 'input' : 'output'}_transcript.delta`,
     delta: text, start_ms: startMs, end_ms: endMs, event_id: eventId });
 }
-function delegate(f, id, offsetMs, eventId) {
+function delegate(f: Pick<Fixture, 'bridge'>, id: string, offsetMs: number, eventId?: string) {
   f.bridge.onSidebandEvent({ type: 'session.delegation.created', event_id: eventId, offset_ms: offsetMs,
     delegation: { id, type: 'delegation', target: 'client' } });
 }
-function ask(f, text = 'What is next?', id = 'delegation-1', offsetMs = 1000) {
+function ask(f: Fixture, text = 'What is next?', id = 'delegation-1', offsetMs = 1000) {
   transcript(f, 'user', text, offsetMs); delegate(f, id, offsetMs); f.time.advance(350);
-  return f.requests.at(-1);
+  return f.requests.at(-1)!;
 }
-function receipt(f) { transcript(f, 'assistant', 'Checking.', 2000); }
+function receipt(f: Fixture) { transcript(f, 'assistant', 'Checking.', 2000); }
 function deferred() {
-  let resolve, reject;
-  const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
+  let resolve!: (value: TransportResult) => void, reject!: (reason?: unknown) => void;
+  const promise = new Promise<TransportResult>((yes, no) => { resolve = yes; reject = no; });
   return { promise, resolve, reject };
 }
 async function flush() { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); }
@@ -110,7 +132,7 @@ test('correction supersedes immediately, drops stale replies during grace and us
   assert.deepEqual(f.bridge.onHookReply({ id: second.requestId, message: 'The codeword is blue.' }), { accepted: true });
   f.time.advance(1500);
   assert.equal(f.events[0].delegation_id, 'delegation-2'); assert.equal(f.events[0].content, 'The codeword is blue.');
-  assert.equal(f.logs.find(event => event.event === 'hook_rejected').reason, 'superseded');
+  assert.equal(f.logs.find(event => event.event === 'hook_rejected')!.reason, 'superseded');
 });
 
 for (const phrase of ['never mind', 'Actually cancel that!', 'forget it.', 'scratch that?',
@@ -146,13 +168,13 @@ test('leading withdrawal drops the sent reply and dispatches its remainder with 
   const f = fixture(); const first = ask(f); receipt(f);
   ask(f, 'Actually never mind that, just tell me the codeword.', 'delegation-2', 6000);
   assert.equal(f.requests.length, 2); assert.equal(first.signal.aborted, true);
-  assert.equal(f.bridge.followUps.length, 0); assert.equal(f.pending.id, f.requests[1].requestId);
+  assert.equal(f.bridge.followUps.length, 0); assert.equal(f.pending!.id, f.requests[1].requestId);
   assert.equal(f.requests[1].text, `[voice:${f.requests[1].requestId}] (Supersedes ${first.requestId}) User: just tell me the codeword. (full utterance: "Actually never mind that, just tell me the codeword.")`);
   assert.equal(f.bridge.onHookReply({ id: first.requestId, message: 'Withdrawn answer.' }).accepted, false);
   assert.equal(f.bridge.onHookReply({ id: f.requests[1].requestId, message: 'Blue.' }).accepted, true);
   f.time.advance(1500);
   assert.ok(!f.events.some(event => event.content === 'Withdrawn answer.'));
-  assert.equal(f.events.at(-1).content, 'Blue.');
+  assert.equal(f.events.at(-1)!.content, 'Blue.');
 });
 
 test('a leading withdrawal with remainder also suppresses a reply during transcript grace', () => {
@@ -170,7 +192,7 @@ test('duplicate hook replies append commentary only once', () => {
   assert.equal(f.bridge.onHookReply({ id: request.requestId, message: 'Answer.' }).accepted, true);
   assert.equal(f.bridge.onHookReply({ id: request.requestId, message: 'Duplicate.' }).accepted, false);
   f.time.advance(1500);
-  assert.equal(f.events.length, 1); assert.equal(f.logs.at(-1).event, 'reply_draining');
+  assert.equal(f.events.length, 1); assert.equal(f.logs.at(-1)!.event, 'reply_draining');
   assert.ok(f.logs.some(event => event.event === 'hook_rejected' && event.reason === 'duplicate'));
 });
 
@@ -196,10 +218,10 @@ test('unconfirmed delivery reassures once without reachability failure while awa
   request.onProgress({ phase: 'unconfirmed', reason: 'send_timeout' });
   f.time.advance(15_000);
   assert.equal(f.events.length, 1); assert.match(f.events[0].content, /Still trying/);
-  assert.equal(f.bridge.inFlight.sending, true);
+  assert.equal(f.bridge.inFlight!.sending, true);
   assert.ok(!f.logs.some(event => event.event === 'delivery_failed'));
   delivery.resolve({ status: 'sent', terminalState: 'idle' }); await flush();
-  assert.equal(f.bridge.inFlight.sent, true);
+  assert.equal(f.bridge.inFlight!.sent, true);
   assert.ok(!f.events.some(event => /couldn't send/.test(event.content)));
   f.bridge.onSidebandEvent({ type: 'session.closed' });
 });
@@ -217,7 +239,7 @@ test('120-second reply timeout clears pending state and rejects a later reply', 
   const f = fixture(); const request = ask(f);
   f.time.advance(120_000);
   assert.equal(f.pending, null); assert.equal(request.signal.aborted, true);
-  assert.match(f.events.at(-1).content, /leave the full answer in chat/);
+  assert.match(f.events.at(-1)!.content, /leave the full answer in chat/);
   const count = f.events.length;
   f.time.advance(5000);
   assert.equal(f.bridge.onHookReply({ id: request.requestId, message: 'Too late.' }).accepted, false);
@@ -229,11 +251,11 @@ test('long and Unicode replies stay under the requested weighted estimate and ch
     const f = fixture(); const request = ask(f);
     f.bridge.onHookReply({ id: request.requestId, message }); f.time.advance(1500);
     const content = f.events[0].content;
-    const ascii = [...content].filter(char => char.codePointAt(0) <= 0x7f).join('');
-    const nonAscii = [...content].filter(char => char.codePointAt(0) > 0x7f).join('');
+    const ascii = [...content].filter(char => char.codePointAt(0)! <= 0x7f).join('');
+    const nonAscii = [...content].filter(char => char.codePointAt(0)! > 0x7f).join('');
     assert.ok(content.length <= 1400); assert.ok(ascii.length / 2 + Buffer.byteLength(nonAscii) <= 480);
     assert.ok(content.endsWith(' Check chat for the full details.'));
-    assert.ok(content.isWellFormed());
+    assert.ok((content as WellFormedString).isWellFormed());
   }
   const f = fixture({ config: { maxCommentaryChars: 80 } }); const request = ask(f);
   f.bridge.onHookReply({ id: request.requestId, message: 'A long reply. '.repeat(100) }); f.time.advance(1500);
@@ -278,7 +300,8 @@ test('empty or whitespace-only speech asks for clarification without dispatching
 test('event replay is deduplicated and audio payloads are ignored before inspecting data', () => {
   const f = fixture();
   f.bridge.onSidebandEvent({ type: 'session.output_audio.delta', event_id: 'input-id',
-    get delta() { assert.fail('must never inspect reflected audio'); } });
+    // @ts-expect-error
+    get delta(): never { assert.fail('must never inspect reflected audio'); } });
   transcript(f, 'user', 'Hello.', 1000, 1000, 'input-id');
   transcript(f, 'user', 'Duplicated.', 1000, 1000, 'input-id');
   delegate(f, 'delegation-1', 1000, 'delegation-id'); f.time.advance(350);
@@ -316,7 +339,7 @@ test('late async transport results cannot affect a superseding request', async (
   ask(f); receipt(f); ask(f, 'Corrected request.', 'delegation-2', 6000);
   delivery.resolve({ status: 'error' }); await flush();
   assert.equal(f.requests.length, 2); assert.equal(f.events.length, 0);
-  assert.equal(f.pending.id, f.requests[1].requestId);
+  assert.equal(f.pending!.id, f.requests[1].requestId);
 });
 
 test('async busy completion failures are handled once and a delayed busy result does not repeat feedback', async () => {
@@ -352,11 +375,11 @@ test('an empty noise delegation preserves the active request, its pending state 
   const f = fixture(); const request = ask(f);
   delegate(f, 'noise', 6000); f.time.advance(350);
   assert.equal(f.requests.length, 1); assert.equal(request.signal.aborted, false);
-  assert.equal(f.pending.id, request.requestId);
+  assert.equal(f.pending!.id, request.requestId);
   assert.equal(f.bridge.onHookReply({ id: request.requestId, message: 'The original answer.' }).accepted, true);
   f.time.advance(1500);
-  assert.equal(f.events.at(-1).content, 'The original answer.');
-  assert.equal(f.events.at(-1).delegation_id, 'delegation-1');
+  assert.equal(f.events.at(-1)!.content, 'The original answer.');
+  assert.equal(f.events.at(-1)!.delegation_id, 'delegation-1');
   transcript(f, 'assistant', 'The original answer.', 7000, 7200, 'out-noise');
   assert.equal(f.time.timers.size, 0);
 });
@@ -381,7 +404,7 @@ test('a sent reply arriving during grace is spoken before the later follow-up di
   transcript(f, 'assistant', 'Original answer.', 7000, 7200, 'out-orig');
   f.bridge.onHookReply({ id: f.requests[1].requestId, message: 'The corrected answer.' });
   f.time.advance(800);
-  assert.equal(f.events.at(-1).content, 'The corrected answer.');
+  assert.equal(f.events.at(-1)!.content, 'The corrected answer.');
 });
 
 test('speech tails included by dispatch are not redispatched by a later noise delegation', () => {
@@ -394,10 +417,10 @@ test('speech tails included by dispatch are not redispatched by a later noise de
   assert.match(request.text, /What is the top item in my queue\?/);
   delegate(f, 'noise', 9000); f.time.advance(350);
   assert.equal(f.requests.length, 1); assert.equal(request.signal.aborted, false);
-  assert.equal(f.pending.id, request.requestId);
+  assert.equal(f.pending!.id, request.requestId);
   assert.equal(f.bridge.onHookReply({ id: request.requestId, message: 'The original answer.' }).accepted, true);
   f.time.advance(1500);
-  assert.equal(f.events.at(-1).content, 'The original answer.');
+  assert.equal(f.events.at(-1)!.content, 'The original answer.');
 });
 
 test('assistant receipt end times cannot hide a barge-in correction', () => {
@@ -445,13 +468,13 @@ for (const text of ['hello', 'go ahead', 'okay', 'you there?', 'Go ahead… Hell
   test(`filler preserves a sent request: ${text}`, () => {
     const f = fixture(); const request = ask(f);
     ask(f, text, 'filler', 6000);
-    assert.equal(f.requests.length, 1); assert.equal(f.pending.id, request.requestId);
+    assert.equal(f.requests.length, 1); assert.equal(f.pending!.id, request.requestId);
     assert.equal(request.signal.aborted, false); assert.equal(f.bridge.followUps.length, 0);
     f.time.advance(1500);
-    assert.equal(f.events.at(-1).content, 'Still working on your last request.');
+    assert.equal(f.events.at(-1)!.content, 'Still working on your last request.');
     assert.equal(f.bridge.onHookReply({ id: request.requestId, message: 'The real answer.' }).accepted, true);
     f.time.advance(800);
-    assert.equal(f.events.at(-1).content, 'The real answer.');
+    assert.equal(f.events.at(-1)!.content, 'The real answer.');
   });
 }
 
@@ -460,12 +483,12 @@ test('live -7/-8/-9 sequence preserves the original 44-second answer and queues 
   const original = ask(f, 'Write the brief and dispatch a planner.', 'delegation-7');
   f.time.advance(40_000);
   transcript(f, 'user', 'Go ahead… Hello', 41_000, 41_400); delegate(f, 'delegation-8', 41_400); f.time.advance(350);
-  assert.equal(f.requests.length, 1); assert.equal(f.pending.id, original.requestId);
+  assert.equal(f.requests.length, 1); assert.equal(f.pending!.id, original.requestId);
   transcript(f, 'user', 'What did the planner find?', 42_000, 42_300); delegate(f, 'delegation-9', 42_300); f.time.advance(350);
   assert.equal(f.requests.length, 1); assert.equal(f.bridge.followUps.length, 1);
   f.time.advance(3475);
   assert.deepEqual(f.bridge.onHookReply({ id: original.requestId, message: 'The brief is written and the planner is running.' }), { accepted: true });
-  assert.equal(f.events.at(-1).content, 'Back on that: The brief is written and the planner is running.');
+  assert.equal(f.events.at(-1)!.content, 'Back on that: The brief is written and the planner is running.');
   assert.equal(f.requests.length, 1); f.time.advance(0);
   assert.equal(f.requests.length, 2); assert.match(f.requests[1].text, new RegExp(`Follow-up to ${original.requestId}`));
   assert.ok(!f.requests[1].text.includes('Supersedes'));
@@ -475,13 +498,13 @@ test('live -7/-8/-9 sequence preserves the original 44-second answer and queues 
 test('a new question during sent work is queued and only dispatched after the first answer', () => {
   const f = fixture(); const first = ask(f);
   ask(f, 'What about tomorrow?', 'd2', 6000);
-  assert.equal(f.requests.length, 1); assert.equal(f.pending.id, first.requestId);
+  assert.equal(f.requests.length, 1); assert.equal(f.pending!.id, first.requestId);
   f.bridge.onHookReply({ id: first.requestId, message: 'First answer.' });
   assert.equal(f.requests.length, 1);
   f.time.advance(0); assert.equal(f.requests.length, 2);
   assert.match(f.requests[1].text, new RegExp(`Follow-up to ${first.requestId}`));
   f.time.advance(1500);
-  assert.match(f.events.at(-1).content, /First answer\./);
+  assert.match(f.events.at(-1)!.content, /First answer\./);
 });
 
 test('a correction during initial grace replaces unsent work', () => {
@@ -490,7 +513,7 @@ test('a correction during initial grace replaces unsent work', () => {
   f.time.advance(350); assert.equal(f.requests.length, 1);
   f.bridge.onHookReply({ id: f.requests[0].requestId, message: 'Second task answer.' });
   f.time.advance(1500);
-  assert.equal(f.events.at(-1).delegation_id, 'd2');
+  assert.equal(f.events.at(-1)!.delegation_id, 'd2');
 });
 
 test('an in-progress hc send is protected until delivery confirmation arrives', async () => {
@@ -542,10 +565,10 @@ test('reply deadline and pending timestamp start at actual delivery after an unr
   const f = fixture({ transport: () => ({ status: 'busy', completion: completion.promise }) });
   const request = ask(f); f.time.advance(20_000);
   completion.resolve({ status: 'sent' }); await flush();
-  assert.equal(f.pending.sentAtMs, 20_350);
+  assert.equal(f.pending!.sentAtMs, 20_350);
   f.time.advance(44_000);
   assert.equal(f.bridge.onHookReply({ id: request.requestId, message: 'The completed answer.' }).accepted, true);
-  assert.equal(f.events.at(-1).content, 'The completed answer.');
+  assert.equal(f.events.at(-1)!.content, 'The completed answer.');
 });
 
 test('filler between an accepted answer and its queued follow-up does not become another job', () => {
@@ -579,7 +602,7 @@ test('a follow-up send gets the full deadline starting when it leaves the queue'
   f.bridge.onHookReply({ id: first.requestId, message: 'First answer.' }); f.time.advance(0);
   assert.equal(f.requests.length, 2);
   assert.equal(f.requests[1].deadlineMs, sendingAt + 900_000);
-  assert.equal(f.pending.sentAtMs, sendingAt);
+  assert.equal(f.pending!.sentAtMs, sendingAt);
   f.time.advance(44_000);
   assert.equal(f.bridge.onHookReply({ id: f.requests[1].requestId, message: 'Follow-up answer.' }).accepted, true);
 });
@@ -590,7 +613,7 @@ for (const text of ['Cancel that deploy for Alex', 'cancel that merge',
     test(`withdrawal without a separating comma or period preserves the full instruction (${sent ? 'sent' : 'cold'}): ${text}`, () => {
       const f = fixture(); const first = sent ? ask(f) : null;
       ask(f, text, 'cancellation', 6000);
-      const next = f.requests.at(-1);
+      const next = f.requests.at(-1)!;
       assert.equal(f.requests.length, sent ? 2 : 1);
       assert.ok(next.text.endsWith(`User: ${text}`)); assert.match(next.text, /\(Supersedes /);
       if (first) assert.equal(f.bridge.onHookReply({ id: first.requestId, message: 'Withdrawn.' }).accepted, false);
@@ -601,7 +624,7 @@ for (const text of ['Cancel that deploy for Alex', 'cancel that merge',
 test('a period after the withdrawal phrase separates a new request', () => {
   const f = fixture(); const first = ask(f);
   ask(f, 'Cancel that. What is on my calendar?', 'calendar', 6000);
-  assert.equal(f.requests.at(-1).text, `[voice:${f.requests.at(-1).requestId}] (Supersedes ${first.requestId}) User: What is on my calendar? (full utterance: "Cancel that. What is on my calendar?")`);
+  assert.equal(f.requests.at(-1)!.text, `[voice:${f.requests.at(-1)!.requestId}] (Supersedes ${first.requestId}) User: What is on my calendar? (full utterance: "Cancel that. What is on my calendar?")`);
 });
 
 for (const phrase of ['cancel that, deploy for Alex', "never mind, what's on my calendar?"]) {
@@ -620,7 +643,7 @@ for (const phrase of ['never mind…', 'never mind -', 'never mind, never mind.'
       ask(f, phrase, 'withdrawal', 6000);
       assert.equal(f.requests.length, sent ? 1 : 0);
       assert.equal(f.pending, null); assert.equal(f.bridge.followUps.length, 0);
-      assert.equal(f.events.at(-1).type, 'session.thinking.append');
+      assert.equal(f.events.at(-1)!.type, 'session.thinking.append');
       if (first) assert.equal(f.bridge.onHookReply({ id: first.requestId, message: 'Withdrawn.' }).accepted, false);
     });
   }
@@ -628,26 +651,26 @@ for (const phrase of ['never mind…', 'never mind -', 'never mind, never mind.'
 
 
 test('delivery while working speaks one receipt and waits the configured reply window from delivery', async () => {
-  const completion = deferred(); let sent;
+  const completion = deferred(); let sent: BridgeTransportRequest;
   const f = fixture({ config: { answerTimeoutMs: 120_000 }, transport: request => {
     sent = request; return completion.promise;
   } });
   const request = ask(f); f.time.advance(20_000);
-  sent.onProgress({ phase: 'sent', terminalState: 'working' });
+  sent!.onProgress({ phase: 'sent', terminalState: 'working' });
   completion.resolve({ status: 'sent', terminalState: 'working' }); await flush();
   const receipt = "Got it, I'll answer when I finish what I'm doing.";
   assert.equal(f.events.filter(event => event.content === receipt).length, 1);
-  assert.equal(f.pending.sentAtMs, 20_350);
+  assert.equal(f.pending!.sentAtMs, 20_350);
   f.time.advance(119_000);
   assert.equal(f.events.filter(event => event.content === receipt).length, 1);
   assert.equal(f.bridge.onHookReply({ id: request.requestId, message: 'The delayed answer.' }).accepted, true);
-  assert.equal(f.events.at(-1).content, 'The delayed answer.');
+  assert.equal(f.events.at(-1)!.content, 'The delayed answer.');
 });
 
 test('a custom short reply timeout starts at delivery and does not extend the send deadline', () => {
   const f = fixture({ config: { answerTimeoutMs: 2000 }, transport: () => ({ status: 'sent', terminalState: 'working' }) });
   const request = ask(f); assert.equal(request.deadlineMs, 900_350);
-  f.time.advance(1999); assert.equal(f.pending.id, request.requestId);
+  f.time.advance(1999); assert.equal(f.pending!.id, request.requestId);
   f.time.advance(1); assert.equal(f.pending, null);
 });
 
@@ -681,7 +704,7 @@ test('three empty delegations log diagnostics and replace the third clarificatio
   transcript(f, 'assistant', 'Recovered.', 7000, 7200, 'out-recovered');
   f.time.advance(800);
   delegate(f, 'empty-again', 8000); f.time.advance(350);
-  assert.match(f.events.at(-1).content, /didn't catch/);
+  assert.match(f.events.at(-1)!.content, /didn't catch/);
 });
 
 test('ceiling rejections are logged once per reason and do not consume a corrected transcript ID', () => {
@@ -698,10 +721,10 @@ test('ceiling rejections are logged once per reason and do not consume a correct
 });
 
 test('voice IDs are random UUIDs, including across bridges with the same session ID', () => {
-  const first = fixture(), second = fixture(), ids = new Set();
+  const first = fixture(), second = fixture(), ids = new Set<string>();
   for (let i = 0; i < 64; i++) { ids.add(first.bridge.nextId()); ids.add(second.bridge.nextId()); }
   assert.equal(ids.size, 128);
-  for (const id of ids) assert.match(id, /^v-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  for (const id of ids) assert.match(id as string, /^v-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
 });
 
 test('idle claim gets the normal six-second still-working receipt instead of the working receipt', () => {
@@ -775,7 +798,7 @@ test('barge-in while draining re-parks reply in outbox without instructions.appe
   assert.equal(f.spokenIds.length, 0);
   transcript(f, 'assistant', 'succeeded on branch alpha.', 5100, 5400, 'out-2');
   assert.deepEqual(f.spokenIds, [request.requestId]);
-  assert.equal(f.replyStates.at(-1).state, 'spoken');
+  assert.equal(f.replyStates.at(-1)!.state, 'spoken');
 
   transcript(f, 'user', 'Thanks!', 6000, 6200, 'u3');
   f.time.advance(2000);
@@ -896,8 +919,8 @@ test('stale TTL, outbox cap, silence-stall retry limit, and session close deferr
   assert.equal(g.time.timers.size, 0);
   assert.equal(g.bridge.drainingReply, null);
   assert.equal(g.bridge.replyOutbox.length, 0);
-  assert.equal(g.replyStates.at(-1).id, 'close-1');
-  assert.equal(g.replyStates.at(-1).state, 'queued');
+  assert.equal(g.replyStates.at(-1)!.id, 'close-1');
+  assert.equal(g.replyStates.at(-1)!.state, 'queued');
 });
 
 test('muted PTT uses shorter 500 ms hold-off and ignores pre-mute user audio; stillWorkingMs is floor-gated', () => {
@@ -988,11 +1011,11 @@ test('a first delegation stores all 60 seconds of an utterance, starting at its 
   assert.equal(f.storedRequests.length, 1);
   assert.equal(f.storedRequests[0].transcript, expected);
   assert.equal(f.requests[0].text, `[voice:${f.requests[0].requestId}] ${expected}`);
-  const log = f.logs.find(event => event.event === 'dispatch');
-  assert.equal(log.requestId, f.storedRequests[0].id);
-  assert.equal(log.segmentCount, 60);
-  assert.equal(log.firstSegmentStartMs, 0);
-  assert.equal(log.lastSegmentEndMs, 60_000);
+  const log = f.logs.find(event => event.event === 'dispatch')!;
+  assert.equal(log!.requestId, f.storedRequests[0].id);
+  assert.equal(log!.segmentCount, 60);
+  assert.equal(log!.firstSegmentStartMs, 0);
+  assert.equal(log!.lastSegmentEndMs, 60_000);
   assert.ok(!JSON.stringify(f.logs).includes('Beginning'));
 });
 
@@ -1020,10 +1043,10 @@ test('a stored follow-up contains the whole user turn when its tail crosses the 
   delegate(f, 'd2', 2300); f.time.advance(350);
   f.bridge.onHookReply({ id: first.requestId, message: 'First answer.' }); f.time.advance(0);
   assert.equal(f.storedRequests[1].transcript, 'User: Beginning of the request and its final words.');
-  const log = f.logs.find(event => event.event === 'dispatch' && event.requestId === f.storedRequests[1].id);
-  assert.equal(log.segmentCount, 2);
-  assert.equal(log.firstSegmentStartMs, 1000);
-  assert.equal(log.lastSegmentEndMs, 2300);
+  const log = f.logs.find(event => event.event === 'dispatch' && event.requestId === f.storedRequests[1].id)!;
+  assert.equal(log!.segmentCount, 2);
+  assert.equal(log!.firstSegmentStartMs, 1000);
+  assert.equal(log!.lastSegmentEndMs, 2300);
 });
 
 test('superseding a queued follow-up retains every undelivered request', () => {
@@ -1140,7 +1163,7 @@ test('one oversized user turn keeps its tail and is marked truncated without spl
   assert.match(prompt, /^User: \(truncated\) /);
   assert.ok(prompt.endsWith(' final instruction.'));
   assert.ok(!prompt.includes('Beginning'));
-  assert.ok(prompt.isWellFormed());
+  assert.ok((prompt as WellFormedString).isWellFormed());
   assert.ok(f.requests[0].text.endsWith(prompt));
 });
 
@@ -1166,7 +1189,7 @@ test('assistant context cannot crowd an oversized user turn out of the prompt ca
 test('settings reload preserves the active queue and answer timers, then applies to the next request', () => {
   let settings = DEFAULT_SETTINGS;
   const f = fixture({ getSettings: () => settings, transport: () => ({ status: 'busy' }) });
-  const first = ask(f); const active = f.bridge.inFlight;
+  const first = ask(f); const active = f.bridge.inFlight!;
   assert.equal(first.deadlineMs, 900350); assert.equal(active.queueTimeoutMs, 900000);
   settings = validateSettings({ requestTimeoutMs: 60000, answerTimeoutMs: 60000, pendingTtlMs: 120000, transcriptCapChars: 1000 });
   f.bridge.markSent(active);
@@ -1176,7 +1199,7 @@ test('settings reload preserves the active queue and answer timers, then applies
   f.time.advance(1); assert.equal(f.bridge.inFlight, null);
   const second = ask(f, 'Next request. ' + 'detail '.repeat(400), 'second', 50000);
   assert.equal(second.settings.requestTimeoutMs, 60000); assert.equal(second.settings.pendingTtlMs, 120000);
-  assert.ok(second.text.length < 1100); assert.equal(f.bridge.inFlight.queueTimeoutMs, 120000);
+  assert.ok(second.text.length < 1100); assert.equal((f.bridge.inFlight as NonNullable<VoiceBridge['inFlight']>).queueTimeoutMs, 120000);
   f.bridge.markSent(f.bridge.inFlight);
   f.time.advance(59999); assert.ok(f.bridge.inFlight);
   f.time.advance(1); assert.equal(f.bridge.inFlight, null);
@@ -1200,9 +1223,9 @@ test('an answer at 60 seconds is spoken with the separate default answer timeout
   assert.equal(request.settings.answerTimeoutMs, 120000);
   f.time.advance(60000);
   assert.equal(f.bridge.onHookReply({ id: request.requestId, message: 'The answer after a minute.' }).accepted, true);
-  assert.equal(f.events.at(-1).type, 'session.commentary.append');
-  assert.equal(f.events.at(-1).content, 'The answer after a minute.');
-  assert.ok(!f.logs.some(entry => entry.event === 'timeout'));
+  assert.equal(f.events.at(-1)!.type, 'session.commentary.append');
+  assert.equal(f.events.at(-1)!.content, 'The answer after a minute.');
+  assert.ok(!f.logs.some(entry => entry!.event === 'timeout'));
 });
 
 test('retention grows on reload and defers shrinking until idle without losing a queued follow-up', () => {
@@ -1250,15 +1273,15 @@ test('delegations capture window settings without overwriting shared retention',
 });
 
 function telemetryProbe() {
-  const disabled = createTelemetry({ env: {} }), spans = [], counters = [], logs = [];
+  const disabled = createTelemetry({ env: {} }), spans: SpanCapture[] = [], counters: CounterCapture[] = [], logs: LogCapture[] = [];
   return { spans, counters, logs,
-    startSpan(name, options) {
+    startSpan(name: string, options?: TelemetrySpanOptions) {
       const span = disabled.startSpan(name, options);
-      const record = { name, options, span, ends: [] }; spans.push(record);
-      return { ...span, end: attrs => { record.ends.push(attrs); return span.end(attrs); } };
+      const record = { name, options, span, ends: [] } as SpanCapture; spans.push(record);
+      return { ...span, end: (attrs?: Record<string, unknown>) => { record.ends.push(attrs as CapturedFields); return span.end(attrs); } };
     },
-    counter: (...args) => counters.push(args),
-    log: (...args) => logs.push(args),
+    counter: (...args: Parameters<BridgeTelemetry['counter']>) => counters.push(args as CounterCapture),
+    log: (...args: Parameters<BridgeTelemetry['log']>) => logs.push(args as LogCapture),
   };
 }
 
@@ -1289,9 +1312,9 @@ for (const outcome of ['answered', 'delivered', 'superseded', 'failed', 'timed_o
     f.bridge.onHookReply({ id: request.requestId, message: 'Duplicate or stale answer.' });
     f.bridge.onSidebandEvent({ type: 'session.closed' });
     assert.equal(trace.ends.length, 1);
-    assert.equal(f.logs.find(entry => entry.event === 'request.finished').outcome, outcome);
-    const dispatch = f.logs.find(entry => entry.event === 'dispatch');
-    assert.equal(dispatch.trace_id, trace.span.traceId); assert.equal(dispatch.span_id, trace.span.spanId);
+    assert.equal(f.logs.find(entry => entry!.event === 'request.finished')!.outcome, outcome);
+    const dispatch = f.logs.find(entry => entry!.event === 'dispatch')!;
+    assert.equal(dispatch!.trace_id, trace.span.traceId); assert.equal(dispatch!.span_id, trace.span.spanId);
   });
 }
 
@@ -1318,7 +1341,7 @@ test('pending writes and inbox creation retain the same context before and after
   assert.equal(initial.correlation_id, request.requestId);
   assert.equal(f.storedRequests[0].traceparent, initial.traceparent);
   assert.equal(f.storedRequests[0].correlation_id, initial.correlation_id);
-  assert.equal(context.traceId, telemetry.spans[0].span.traceId);
+  assert.equal(context!.traceId, telemetry.spans[0].span.traceId);
   f.time.advance(100); f.bridge.markSent(f.bridge.inFlight);
   assert.equal(f.writes[1].traceparent, initial.traceparent);
   assert.equal(f.writes[1].correlation_id, initial.correlation_id);
@@ -1341,28 +1364,28 @@ test('empty_transcript distinguishes zero_input_audio from untranscribed_audio a
   f.bridge.onSidebandEvent({ type: 'session.input_audio.unmuted' });
   delegate(f, 'empty-zero', 1000);
   f.time.advance(350);
-  assert.deepEqual(telemetry.counters.at(-1), ['empty_transcript', 1, { error_class: 'zero_input_audio' }]);
-  assert.equal(telemetry.logs.filter(([name]) => name === 'empty_transcript').at(-1)[1].error_class, 'zero_input_audio');
+  assert.deepEqual(telemetry.counters.at(-1)!, ['empty_transcript', 1, { error_class: 'zero_input_audio' }]);
+  assert.equal(telemetry.logs.filter(([name]) => name === 'empty_transcript').at(-1)![1].error_class, 'zero_input_audio');
 
   f.bridge.onAudioActivity({ role: 'user', rms: 0.08 });
   delegate(f, 'empty-untranscribed', 2000);
   f.time.advance(350);
-  assert.deepEqual(telemetry.counters.at(-1), ['empty_transcript', 1, { error_class: 'untranscribed_audio' }]);
-  assert.equal(telemetry.logs.filter(([name]) => name === 'empty_transcript').at(-1)[1].error_class, 'untranscribed_audio');
+  assert.deepEqual(telemetry.counters.at(-1)!, ['empty_transcript', 1, { error_class: 'untranscribed_audio' }]);
+  assert.equal(telemetry.logs.filter(([name]) => name === 'empty_transcript').at(-1)![1].error_class, 'untranscribed_audio');
 
   delegate(f, 'empty-reset', 3000);
   f.time.advance(350);
-  assert.deepEqual(telemetry.counters.at(-1), ['empty_transcript', 1, { error_class: 'zero_input_audio' }]);
+  assert.deepEqual(telemetry.counters.at(-1)!, ['empty_transcript', 1, { error_class: 'zero_input_audio' }]);
 });
 
 test('an unset telemetry endpoint preserves dispatch, correlation and replies as a silent no-op', () => {
   const telemetry = createTelemetry({ env: {} }), f = fixture({ telemetry });
   const request = ask(f);
-  assert.ok(parseTraceparent(f.pending.traceparent));
-  assert.equal(f.pending.correlation_id, request.requestId);
+  assert.ok(parseTraceparent(f.pending!.traceparent));
+  assert.equal(f.pending!.correlation_id, request.requestId);
   assert.equal(f.bridge.onHookReply({ id: request.requestId, message: 'Fake answer.' }).accepted, true);
   f.time.advance(1500);
-  assert.equal(f.events.at(-1).content, 'Fake answer.');
+  assert.equal(f.events.at(-1)!.content, 'Fake answer.');
   telemetry.close();
 });
 
@@ -1372,37 +1395,37 @@ test('reply outbox telemetry links voice.reply.delivery to voice.request and rec
   const req = ask(f, 'Check deploy?', 'd1', 1000);
   const reqSpan = telemetry.spans[0];
   f.bridge.onHookReply({ id: req.requestId, message: 'Deploy succeeded on staging.' });
-  const deliverySpan = telemetry.spans.find(s => s.name === 'voice.reply.delivery');
+  const deliverySpan = telemetry.spans.find(s => s.name === 'voice.reply.delivery')!;
   assert.ok(deliverySpan);
-  assert.equal(deliverySpan.options.parent, reqSpan.span.traceparent);
-  assert.equal(deliverySpan.options.attributes['voice.request_id'], req.requestId);
-  assert.equal(deliverySpan.options.attributes['orch.session_id'], 'fake-orch-session');
-  assert.equal(deliverySpan.options.attributes['queue.depth'], 1);
-  assert.equal(deliverySpan.ends.length, 0);
+  assert.equal(deliverySpan!.options.parent, reqSpan!.span.traceparent);
+  assert.equal(deliverySpan!.options.attributes['voice.request_id'], req.requestId);
+  assert.equal(deliverySpan!.options.attributes['orch.session_id'], 'fake-orch-session');
+  assert.equal(deliverySpan!.options.attributes['queue.depth'], 1);
+  assert.equal(deliverySpan!.ends.length, 0);
   assert.ok(telemetry.counters.some(([name]) => name === 'reply_outbox_enqueued'));
 
   f.time.advance(1150);
   assert.ok(telemetry.logs.some(([name, attrs, ctx]) => name === 'reply.draining'
     && attrs['voice.request_id'] === req.requestId && attrs.duration_ms === 1150
-    && ctx.traceparent === deliverySpan.span.traceparent));
+    && ctx.traceparent === deliverySpan!.span.traceparent));
 
   transcript(f, 'user', 'Hold on', 3000, 3100, 'u-barge-tel');
   assert.ok(telemetry.counters.some(([name, value, attrs]) => name === 'reply_outbox_requeued'
     && value === 1 && attrs['failure.count'] === 1));
 
   transcript(f, 'assistant', 'Deploy succeeded on staging.', 3500, 3900, 'out-spoken-tel');
-  assert.equal(deliverySpan.ends.length, 1);
-  assert.equal(deliverySpan.ends[0]['event.name'], 'spoken');
-  assert.equal(deliverySpan.ends[0]['orch.session_id'], 'fake-orch-session');
-  assert.ok(deliverySpan.ends[0].duration_ms >= 1150);
+  assert.equal(deliverySpan!.ends.length, 1);
+  assert.equal(deliverySpan!.ends[0]['event.name'], 'spoken');
+  assert.equal(deliverySpan!.ends[0]['orch.session_id'], 'fake-orch-session');
+  assert.ok(deliverySpan!.ends[0].duration_ms >= 1150);
 
   const req2 = ask(f, 'Second check?', 'd2', 5000);
   f.bridge.onHookReply({ id: req2.requestId, message: 'Never speak this secret text.' });
-  const deliverySpan2 = telemetry.spans.at(-1);
-  assert.equal(deliverySpan2.name, 'voice.reply.delivery');
+  const deliverySpan2 = telemetry.spans.at(-1)!;
+  assert.equal(deliverySpan2!.name, 'voice.reply.delivery');
   assert.equal(f.bridge.dropOutboxReplyById(req2.requestId, 'withdrawn'), req2.requestId);
-  assert.equal(deliverySpan2.ends.length, 1);
-  assert.equal(deliverySpan2.ends[0]['event.name'], 'withdrawn');
+  assert.equal(deliverySpan2!.ends.length, 1);
+  assert.equal(deliverySpan2!.ends[0]['event.name'], 'withdrawn');
   assert.ok(telemetry.counters.some(([name]) => name === 'reply_outbox_dropped'));
   assert.ok(!JSON.stringify([telemetry.spans, telemetry.counters, telemetry.logs]).includes('secret text'));
 });
@@ -1415,7 +1438,7 @@ test('pre-send output watermark (including while idle) ignores stale deltas and 
   f.time.advance(2000);
   f.bridge.enqueueReply({ id: 'wm-1', spokenText: 'Staging deploy succeeded on branch alpha.', originTurnSeq: 0 });
   assert.equal(f.events.length, 1);
-  assert.equal(f.bridge.drainingReply.minOutputEndMs, 1500);
+  assert.equal(f.bridge.drainingReply!.minOutputEndMs, 1500);
 
   transcript(f, 'assistant', 'Staging deploy succeeded on branch alpha.', 1200, 1500, 'out-stale');
   assert.deepEqual(f.spokenIds, []);
@@ -1426,8 +1449,8 @@ test('pre-send output watermark (including while idle) ignores stale deltas and 
   f.time.advance(2500);
   assert.equal(f.events.length, 2);
   assert.equal(f.events[1].event_id, 'ans_wm-1_try2');
-  assert.equal(f.bridge.drainingReply.minOutputEndMs, 2400);
-  assert.equal(f.bridge.drainingReply.output, '');
+  assert.equal(f.bridge.drainingReply!.minOutputEndMs, 2400);
+  assert.equal(f.bridge.drainingReply!.output, '');
 
   transcript(f, 'assistant', 'Staging deploy succeeded on branch alpha.', 2200, 2400, 'out-pre-try2');
   assert.deepEqual(f.spokenIds, []);
@@ -1483,11 +1506,11 @@ test('try2 barge-in records interrupted instead of speak_failed while try2 timeo
   transcript(f, 'user', 'Wait again', 4000, 4100, 'u-2');
   assert.equal(f.bridge.drainingReply, null);
   assert.equal(f.bridge.replyOutbox.length, 0);
-  assert.equal(f.replyStates.at(-1).state, 'interrupted');
-  const dropLog = f.logs.find(entry => entry.event === 'reply_dropped' && entry.requestId === 'int-1');
-  assert.equal(dropLog.reason, 'interrupted');
-  const deliverySpan = telemetry.spans.find(s => s.name === 'voice.reply.delivery');
-  assert.equal(deliverySpan.ends[0]['event.name'], 'interrupted');
+  assert.equal(f.replyStates.at(-1)!.state, 'interrupted');
+  const dropLog = f.logs.find(entry => entry!.event === 'reply_dropped' && entry!.requestId === 'int-1')!;
+  assert.equal(dropLog!.reason, 'interrupted');
+  const deliverySpan = telemetry.spans.find(s => s.name === 'voice.reply.delivery')!;
+  assert.equal(deliverySpan!.ends[0]['event.name'], 'interrupted');
 });
 
 test('slow try1 speech arriving at t + 2000 ms suppresses try2 while silence past 2500 ms sends try2', () => {
@@ -1525,25 +1548,25 @@ test('external notices wait for the floor, urgent goes first and cancelled worke
 });
 
 test('reply telemetry preserves the floor blocker after the hold-off expires and attributes reparks and drops', () => {
-  const telemetryLogs = [];
+  const telemetryLogs: { name: string; attrs: CapturedFields }[] = [];
   const f = fixture({ config: { inputMode: 'ptt' }, telemetry: {
-    log: (name, attrs) => telemetryLogs.push({ name, attrs }), counter() {}, startSpan() { return null; },
+    log: (name, attrs) => telemetryLogs.push({ name, attrs } as { name: string; attrs: CapturedFields }), counter() {}, startSpan() { return null; },
   } });
   f.bridge.onSidebandEvent({ type: 'session.input_audio.muted' });
   transcript(f, 'user', 'Synthetic trailing input.', 0);
   f.bridge.enqueueReply({ id: 'v-attribution', spokenText: 'The synthetic answer is ready.' });
   f.time.advance(500);
-  const drain = f.logs.find(row => row.event === 'reply_draining');
-  assert.equal(drain.floor_blocked_reason, 'user_transcript');
-  assert.equal(drain.input_mode, 'ptt'); assert.equal(drain.waitMs, 500);
+  const drain = f.logs.find(row => row.event === 'reply_draining')!;
+  assert.equal(drain!.floor_blocked_reason, 'user_transcript');
+  assert.equal(drain!.input_mode, 'ptt'); assert.equal(drain!.waitMs, 500);
   f.time.advance(40);
   transcript(f, 'user', 'Another synthetic fragment.', 10);
-  const requeue = f.logs.find(row => row.event === 'reply_requeued');
-  assert.equal(requeue.floor_blocked_reason, 'user_transcript');
-  assert.equal(requeue.ms_since_draining, 40); assert.equal(requeue.outbox_depth, 1);
+  const requeue = f.logs.find(row => row.event === 'reply_requeued')!;
+  assert.equal(requeue!.floor_blocked_reason, 'user_transcript');
+  assert.equal(requeue!.ms_since_draining, 40); assert.equal(requeue!.outbox_depth, 1);
   f.time.advance(2500);
   f.bridge.onSidebandEvent({ type: 'session.closed' });
-  assert.equal(f.logs.find(row => row.event === 'reply_dropped').input_mode, 'ptt');
+  assert.equal(f.logs.find(row => row.event === 'reply_dropped')!.input_mode, 'ptt');
   const replyLogs = telemetryLogs.filter(row => row.name.startsWith('reply.'));
   assert.deepEqual(replyLogs.map(row => row.name), ['reply.draining', 'reply.requeued', 'reply.draining', 'reply.dropped']);
   for (const { attrs } of replyLogs) {
@@ -1558,7 +1581,7 @@ test('a timeout retry clears the previous drain blocker when the floor is now id
   transcript(f, 'user', 'Synthetic input.', 0);
   f.bridge.enqueueReply({ id: 'v-retry-attribution', spokenText: 'Synthetic answer.' });
   f.time.advance(1500);
-  assert.equal(f.logs.find(row => row.event === 'reply_draining').floor_blocked_reason, 'user_transcript');
+  assert.equal(f.logs.find(row => row.event === 'reply_draining')!.floor_blocked_reason, 'user_transcript');
   f.time.advance(5000);
   const drains = f.logs.filter(row => row.event === 'reply_draining');
   assert.equal(drains.length, 2);
@@ -1592,7 +1615,7 @@ test('progress confirmation cancels a queued generic cue but preserves delivery 
   assert.ok(f.bridge.replyOutbox.some(item => item.genericWorking));
   transcript(f, 'assistant', content, 2000, 2300);
   assert.ok(!f.bridge.replyOutbox.some(item => item.genericWorking));
-  f.bridge.reassure(f.bridge.inFlight, request.delegationId, true, 'delivery_unconfirmed');
+  f.bridge.reassure(f.bridge.inFlight!, (request as BridgeTransportRequest & { delegationId?: string }).delegationId, true, 'delivery_unconfirmed');
   f.bridge.onAudioActivity({ role: 'user', active: false }); f.time.advance(1500);
   assert.ok(f.events.some(event => event.content === 'Still trying to confirm your request.'));
   assert.ok(!f.events.some(event => event.content === 'Still working on your last request.'));
@@ -1613,7 +1636,7 @@ test('forced working replies are not deferred during the quiet window after an e
   const progress = 'Codex started reviewing the synthetic branch.';
   f.bridge.enqueueNotice({ key: 'progress', requestId: request.requestId, content: progress, progress: true });
   f.time.advance(800); transcript(f, 'assistant', progress, 2000, 2300);
-  f.bridge.reassure(f.bridge.inFlight, request.delegationId, true);
+  f.bridge.reassure(f.bridge.inFlight!, (request as BridgeTransportRequest & { delegationId?: string }).delegationId, true);
   f.time.advance(800);
   assert.equal(f.events.filter(event => event.content === 'Still working on your last request.').length, 2);
 });
@@ -1623,7 +1646,7 @@ test('progress speech confirmation does not cancel an already queued forced work
   const progress = 'Codex started reviewing the synthetic branch.';
   f.bridge.enqueueNotice({ key: 'progress', requestId: request.requestId, content: progress, progress: true });
   f.bridge.onAudioActivity({ role: 'user', active: true });
-  f.bridge.reassure(f.bridge.inFlight, request.delegationId, true);
+  f.bridge.reassure(f.bridge.inFlight!, (request as BridgeTransportRequest & { delegationId?: string }).delegationId, true);
   transcript(f, 'assistant', progress, 2000, 2300);
   f.bridge.onAudioActivity({ role: 'user', active: false }); f.time.advance(1500);
   assert.equal(f.events.filter(event => event.content === 'Still working on your last request.').length, 1);
@@ -1680,11 +1703,11 @@ test('bridge.record mirrors lifecycle events to OTLP with N5 error_class rules, 
   });
   const req = ask(f, 'Check deploy status?', 'd-n5', 1000);
   f.bridge.onHookReply({ id: req.requestId, message: 'Deploy is healthy.' });
-  const finished = telemetry.logs.find(([name]) => name === 'request.finished');
+  const finished = telemetry.logs.find(([name]) => name === 'request.finished')!;
   assert.ok(finished);
   assert.equal(finished[1].error_class, undefined);
   assert.equal(finished[1]['voice.request_id'], req.requestId);
-  const blocked = telemetry.logs.find(([name]) => name === 'blocked');
+  const blocked = telemetry.logs.find(([name]) => name === 'blocked')!;
   assert.ok(blocked);
   assert.equal(blocked[1].error_class, 'permission');
   f.time.advance(2500);
@@ -1703,7 +1726,7 @@ test('bridge.record mirrors lifecycle events to OTLP with N5 error_class rules, 
   f.bridge.questions.start({ sessionId: 's', terminalId: 't', interactivePid: 1, toolUseId: 'tu-1', questionsHash: 'a'.repeat(64), voiceRequestId: 'v-q-1' },
     [{ header: 'Go', question: 'Proceed?', options: [{ label: 'Yes', description: 'Run' }, { label: 'No', description: 'Stop' }] }], 10_000);
   f.bridge.questions.cancel('timeout');
-  const qLog = telemetry.logs.find(([name]) => name === 'question.completed');
+  const qLog = telemetry.logs.find(([name]) => name === 'question.completed')!;
   assert.ok(qLog);
   assert.equal(qLog[1].error_class, 'timeout');
   assert.equal(qLog[1]['voice.request_id'], 'v-q-1');
@@ -1718,13 +1741,13 @@ test('voice.transcript coalesces deltas per turn, correlates request/traceparent
   f.bridge.onSidebandEvent({ type: 'session.delegation.created', event_id: 'd-c1', offset_ms: 220, delegation: { id: 'd-c1', target: 'client' } });
   f.time.advance(1200);
   const reqId = f.requests[0].requestId;
-  const reqSpan = telemetry.spans.find(s => s.name === 'voice.request');
+  const reqSpan = telemetry.spans.find(s => s.name === 'voice.request')!;
   const userTranscripts = telemetry.logs.filter(([name, attrs]) => name === 'voice.transcript' && attrs['voice.turn.role'] === 'user');
   assert.equal(userTranscripts.length, 1);
   assert.equal(userTranscripts[0][2].body, 'Check whether the staging build passed.');
   assert.equal(userTranscripts[0][1]['voice.request_id'], reqId);
   assert.equal(userTranscripts[0][1].input_bytes, Buffer.byteLength('Check whether the staging build passed.', 'utf8'));
-  assert.equal(userTranscripts[0][2].traceparent, reqSpan.span.traceparent);
+  assert.equal(userTranscripts[0][2].traceparent, reqSpan!.span.traceparent);
 
   transcript(f, 'assistant', 'Still working on your last request,', 1500, 1600, 'a-reassure-1');
   transcript(f, 'assistant', 'one moment please.', 1610, 1700, 'a-reassure-2');
@@ -1740,7 +1763,7 @@ test('voice.transcript coalesces deltas per turn, correlates request/traceparent
   transcript(f, 'assistant', 'The staging build actually already succeeded earlier', 4200, 4400, 'a-self-1');
   transcript(f, 'assistant', 'with all checks green on main.', 4410, 4600, 'a-self-2');
   f.bridge.onSidebandEvent({ type: 'session.output_transcript.done' });
-  const unprompted = telemetry.logs.find(([name]) => name === 'voice.speaker_unprompted');
+  const unprompted = telemetry.logs.find(([name]) => name === 'voice.speaker_unprompted')!;
   assert.ok(unprompted);
   assert.equal(unprompted[1]['voice.request_id'], reqId);
   assert.equal(unprompted[1].error_class, 'self_answer_while_delegated');
@@ -1780,7 +1803,7 @@ test('reply.spoken and update replies preserve parent voice.request_id, voice.re
   f.bridge.onHookReply({ id: req.requestId, message: 'Sent to orch.', replyKind: 'receipt' });
   f.time.advance(1600);
   transcript(f, 'assistant', 'Sent to orch.', 2700, 2900, 'out-rcpt');
-  const receiptSpoken = telemetry.logs.find(([name, attrs]) => name === 'reply.spoken' && attrs['voice.reply_kind'] === 'receipt');
+  const receiptSpoken = telemetry.logs.find(([name, attrs]) => name === 'reply.spoken' && attrs['voice.reply_kind'] === 'receipt')!;
   assert.ok(receiptSpoken);
   assert.equal(receiptSpoken[1]['voice.request_id'], req.requestId);
   assert.equal(receiptSpoken[1]['reply.attempt'], 1);
@@ -1795,7 +1818,7 @@ test('reply.spoken and update replies preserve parent voice.request_id, voice.re
   });
   f.time.advance(2000);
   transcript(f, 'assistant', 'Staging deploy finished cleanly.', 5000, 5300, 'out-upd');
-  const updateSpoken = telemetry.logs.find(([name, attrs]) => name === 'reply.spoken' && attrs['voice.reply_kind'] === 'update');
+  const updateSpoken = telemetry.logs.find(([name, attrs]) => name === 'reply.spoken' && attrs['voice.reply_kind'] === 'update')!;
   assert.ok(updateSpoken);
   assert.equal(updateSpoken[1]['voice.request_id'], req.requestId);
   assert.equal(updateSpoken[1].correlation_id, req.requestId);
@@ -1821,7 +1844,7 @@ test('reply.spoken and update replies preserve parent voice.request_id, voice.re
   assert.equal(telemetry.logs.filter(([name, attrs]) => name === 'voice.alert.decision' && attrs['voice.alert_decision'] === 'dropped').length, beforeClosedDrops);
 });
 
-function canvasFixture(t, { mode = 'hands_free', transport, page = 2 } = {}) {
+function canvasFixture(t: TestContext, { mode = 'hands_free', transport, page = 2 }: { mode?: string; transport?: FixtureOptions['transport']; page?: number } = {}) {
   const f = fixture({ transport, config: { inputMode: mode === 'hands_free' ? 'hands_free' : 'ptt' } });
   f.bridge.onSidebandEvent({ type: mode === 'ptt' ? 'session.input_audio.muted' : 'session.input_audio.unmuted' });
   const stateDir = mkdtempSync(path.join(tmpdir(), 'canvas-command-'));
@@ -1834,25 +1857,25 @@ function canvasFixture(t, { mode = 'hands_free', transport, page = 2 } = {}) {
   const viewId = store.registerView();
   store.updateOpenCanvases({ viewId, canvases: [{ id: 'deck', htmlRevision: 1 }] });
   store.updateState({ id: 'deck', htmlRevision: 1, page });
-  const canvasEvents = [];
-  store.subscribe(event => canvasEvents.push(event));
+  const canvasEvents: { event: string; data: CapturedFields }[] = [];
+  store.subscribe((event: { event: string; data: CapturedFields }) => canvasEvents.push(event));
   f.bridge.canvasStore = store;
   return { ...f, store, viewId, canvasEvents };
 }
 
-function settleMsFor(mode) {
+function settleMsFor(mode: string) {
   return mode === 'ptt' ? 800 : 1500;
 }
 
-function askCanvas(f, text, id = 'delegation-1', offsetMs = 1000, mode = 'hands_free') {
+function askCanvas(f: Fixture, text: string, id = 'delegation-1', offsetMs = 1000, mode = 'hands_free') {
   transcript(f, 'user', text, offsetMs);
   delegate(f, id, offsetMs);
   f.time.advance(settleMsFor(mode));
-  return f.requests.at(-1);
+  return f.requests.at(-1)!;
 }
 
 for (const mode of ['ptt', 'latched', 'hands_free']) {
-  for (const [phrase, page] of [['next', 3], ['okay, next please', 3], ['back', 1], ['prev', 1], ['previous', 1], ['go to page 3', 3], ['first', 1], ['last', 4], ['page twenty', 4]]) {
+  for (const [phrase, page] of [['next', 3], ['okay, next please', 3], ['back', 1], ['prev', 1], ['previous', 1], ['go to page 3', 3], ['first', 1], ['last', 4], ['page twenty', 4]] as [string, number][]) {
     test(`canvas commands: ${mode} routes "${phrase}" locally without delegation`, t => {
       const f = canvasFixture(t, { mode });
       transcript(f, 'user', phrase, 1000);
@@ -1865,11 +1888,11 @@ for (const mode of ['ptt', 'latched', 'hands_free']) {
       assert.equal(f.events.length, 0);
       assert.equal(f.bridge.consumedThroughMs, -Infinity);
       assert.equal(f.bridge.transcript.assembleForDelegation(1000).empty, true);
-      const entry = f.logs.find(e => e.event === 'canvas_command');
-      assert.equal(entry.decision, 'applied');
-      assert.equal(entry.source, 'local_transcript');
-      assert.equal(entry.duplicate, false);
-      assert.equal(entry.latencyMs, settleMsFor(mode));
+      const entry = f.logs.find(e => e.event === 'canvas_command')!;
+      assert.equal(entry!.decision, 'applied');
+      assert.equal(entry!.source, 'local_transcript');
+      assert.equal(entry!.duplicate, false);
+      assert.equal(entry!.latencyMs, settleMsFor(mode));
     });
     test(`canvas commands: ${mode} routes "${phrase}" locally and completes delegation once`, t => {
       const f = canvasFixture(t, { mode });
@@ -1880,14 +1903,14 @@ for (const mode of ['ptt', 'latched', 'hands_free']) {
       assert.equal(f.events.length, 1);
       assert.equal(f.events[0].type, 'session.commentary.append');
       assert.equal(f.events[0].delegation_id, 'delegation-1');
-      assert.match(f.events[0].event_id, /^canvas_/);
+      assert.match(f.events[0].event_id!, /^canvas_/);
       assert.equal(f.events[0].content, `Canvas moved to page ${page}.`);
       assert.equal(f.bridge.consumedThroughMs, -Infinity);
       assert.equal(f.bridge.transcript.assembleForDelegation(1000).empty, true);
     });
   }
   for (const phrase of ['next', 'okay, next', 'Okay , next']) {
-    for (const [timing, narrationStart, narrationEnd] of [['during', 600, 1800], ['right after', 200, 900]]) {
+    for (const [timing, narrationStart, narrationEnd] of [['during', 600, 1800], ['right after', 200, 900]] as [string, number, number][]) {
       test(`canvas commands: ${mode} routes "${phrase}" locally ${timing} spoken narration`, t => {
         const f = canvasFixture(t, { mode });
         f.bridge.onSidebandEvent({ type: 'session.output_transcript.delta', delta: 'Page two covers the quota gates.',
@@ -1896,20 +1919,20 @@ for (const mode of ['ptt', 'latched', 'hands_free']) {
         f.time.advance(settleMsFor(mode));
         assert.equal(f.requests.length, 0);
         assert.equal(f.store.getPendingNavigations()[0].page, 3);
-        assert.equal(f.logs.find(e => e.event === 'canvas_command').decision, 'applied');
+        assert.equal(f.logs.find(e => e.event === 'canvas_command')!.decision, 'applied');
       });
     }
   }
   test(`canvas commands: ${mode} records a matched command the re-rendered canvas cannot take yet, then applies once reopened`, t => {
     const f = canvasFixture(t, { mode });
-    f.store.render({ id: 'deck', html: '<input class="pg-r" type="radio">'.repeat(4), manifest: f.store.getManifest('deck').manifest });
+    f.store.render({ id: 'deck', html: '<input class="pg-r" type="radio">'.repeat(4), manifest: f.store.getManifest('deck')!.manifest });
     askCanvas(f, 'Okay , next', 'delegation-1', 1000, mode);
     assert.equal(f.requests.length, 1);
     assert.equal(f.store.getPendingNavigations().length, 0);
-    const unavailable = f.logs.find(e => e.event === 'canvas_command');
-    assert.equal(unavailable.decision, 'unavailable');
-    assert.equal(unavailable.reason, 'canvas_not_open');
-    assert.equal(unavailable.kind, 'next');
+    const unavailable = f.logs.find(e => e.event === 'canvas_command')!;
+    assert.equal(unavailable!.decision, 'unavailable');
+    assert.equal(unavailable!.reason, 'canvas_not_open');
+    assert.equal(unavailable!.kind, 'next');
     f.store.updateOpenCanvases({ viewId: f.viewId, canvases: [{ id: 'deck', htmlRevision: 2 }] });
     const { navigation } = f.store.navigate({ id: 'deck', page: 2 });
     f.store.updateState({ id: 'deck', htmlRevision: 2, page: 2, navSeq: navigation.navSeq });
@@ -1917,7 +1940,7 @@ for (const mode of ['ptt', 'latched', 'hands_free']) {
     transcript(f, 'user', 'Next', 9000);
     f.time.advance(settleMsFor(mode));
     assert.equal(f.store.getPendingNavigations()[0].page, 3);
-    assert.equal(f.logs.filter(e => e.event === 'canvas_command').at(-1).decision, 'applied');
+    assert.equal(f.logs.filter(e => e.event === 'canvas_command').at(-1)!.decision, 'applied');
   });
   test(`canvas commands: ${mode} dismisses locally without deleting the canvas`, t => {
     const f = canvasFixture(t, { mode });
@@ -1927,13 +1950,13 @@ for (const mode of ['ptt', 'latched', 'hands_free']) {
     assert.equal(f.requests.length, 0);
     assert.equal(f.store.getPendingNavigations().length, 0);
     assert.equal(f.store.list().length, 1);
-    assert.equal(f.canvasEvents.find(e => e.event === 'dismiss').data.htmlRevision, 1);
+    assert.equal(f.canvasEvents.find(e => e.event === 'dismiss')!.data.htmlRevision, 1);
     assert.equal(f.canvasEvents.some(e => e.event === 'close'), false);
   });
   test(`canvas commands: ${mode} delegation before transcript keeps an unsent request intact`, t => {
     const f = canvasFixture(t, { mode, transport: () => ({ status: 'busy', reason: 'working' }) });
     const first = ask(f, 'Look up the queue.');
-    const active = f.bridge.inFlight;
+    const active = f.bridge.inFlight!;
     delegate(f, 'canvas-next', 6000);
     assert.equal(first.signal.aborted, false);
     f.time.advance(100);

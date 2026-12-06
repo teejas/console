@@ -26,7 +26,7 @@ import { createJsonlLogger } from './log.ts';
 import { createTelemetry, parseTraceparent, safeAttributes } from './telemetry.ts';
 import { VoiceInbox, sameSession } from './inbox.mjs';
 import { InboxDelivery } from './inbox-delivery.ts';
-import { VoiceBridge, spokenReply } from './bridge.mjs';
+import { VoiceBridge, spokenReply } from './bridge.ts';
 import { sessionActivity } from './activity.mjs';
 import { SessionIdleTimer, SessionUsage } from './session-idle.ts';
 import { DashboardAssets } from './dashboard-assets.ts';

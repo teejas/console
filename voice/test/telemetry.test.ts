@@ -8,7 +8,7 @@ import {
   createTelemetry, formatTraceparent, parseTraceparent, safeAttributes, SAFE_ATTRIBUTE_KEYS, TRANSCRIPT_BODY_MAX_BYTES,
   type TelemetryDrop,
 } from '../src/telemetry.ts';
-import { VoiceBridge } from '../src/bridge.mjs';
+import { VoiceBridge } from '../src/bridge.ts';
 
 interface OtlpAttr {
   key: string;
