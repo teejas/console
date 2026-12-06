@@ -7,7 +7,7 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import { test } from 'node:test';
 import { authorizeClientRequest } from '../src/auth.ts';
-import { loadConfig } from '../src/config.mjs';
+import { loadConfig } from '../src/config.ts';
 import { createAppServer } from '../src/server.mjs';
 import {
   authorizeInternalCanvas,

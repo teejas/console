@@ -10,7 +10,7 @@ import http from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { loadApiKey, loadConfig } from '../voice/src/config.mjs';
+import { loadApiKey, loadConfig } from '../voice/src/config.ts';
 import { createAppServer } from '../voice/src/server.mjs';
 import { CanvasStore } from '../voice/src/canvas.mjs';
 import { createPttController } from '../desktop/src/ptt-controller.mjs';

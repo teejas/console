@@ -1,5 +1,5 @@
 import { pathToFileURL } from 'node:url';
-import { voiceEnv, voiceStateDir } from '../src/config.mjs';
+import { voiceEnv, voiceStateDir } from '../src/config.ts';
 import { recordEscalationHandback } from '../src/secretary-escalations.mjs';
 import { isTopLevelHook, readHookInput } from './hook-client.mjs';
 

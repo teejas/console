@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import vm from 'node:vm';
-import { loadConfig } from '../src/config.mjs';
+import { loadConfig } from '../src/config.ts';
 import { VoiceInbox, readInbox } from '../src/inbox.mjs';
 import { InboxDelivery } from '../src/inbox-delivery.ts';
 import { createAppServer } from '../src/server.mjs';

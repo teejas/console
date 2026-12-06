@@ -4,7 +4,7 @@ import { pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
-import { ensureHookToken } from '../../voice/src/config.mjs';
+import { ensureHookToken } from '../../voice/src/config.ts';
 import { TaskStore, stateDirectory, readPrivateJson } from '../src/task-store.ts';
 import { acquireProcessLock } from '../src/process-lock.ts';
 import { createWatcherTelemetry } from '../src/telemetry.ts';

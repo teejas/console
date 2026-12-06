@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { VoiceInbox, readInbox } from '../src/inbox.mjs';
-import { loadConfig } from '../src/config.mjs';
+import { loadConfig } from '../src/config.ts';
 import { acquireEscalationLock, readEscalations, reserveEscalation, finishEscalation, wasEscalationSent } from '../src/secretary-escalations.mjs';
 import { DEFAULT_SETTINGS, OrchTransportSchema, SettingsValidationError, VoiceSettingsPatchSchema, VoiceSettingsSchema, validateSettings } from '../src/settings-schema.ts';
 import { AckedHookEntrySchema, HcTargetSchema, InjectHookInputSchema, StopHookInputSchema, TopLevelHookInputSchema, hookValidationReason } from '../src/hook-schemas.ts';

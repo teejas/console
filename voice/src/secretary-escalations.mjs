@@ -4,7 +4,7 @@ import { createTelemetry } from './telemetry.ts';
 import path from 'node:path';
 import { z } from 'zod';
 import { RETENTION_MS } from './inbox.mjs';
-import { loadPrivateFile } from './config.mjs';
+import { loadPrivateFile } from './config.ts';
 import { ensureStateDirectory, writePrivateJson } from './private-state.ts';
 
 export const RESERVATION_TTL_MS = 60_000;

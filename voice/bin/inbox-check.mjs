@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { pathToFileURL } from 'node:url';
-import { voiceEnv, voiceSettingsPath, voiceStateDir } from '../src/config.mjs';
+import { voiceEnv, voiceSettingsPath, voiceStateDir } from '../src/config.ts';
 import { effectiveState, readInbox, RETENTION_MS } from '../src/inbox.mjs';
 import { readSettingsFile } from '../src/settings.mjs';
 

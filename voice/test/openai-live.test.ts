@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { loadConfig } from '../src/config.mjs';
-import { attachSideband, buildSessionPayload, createLiveWebRTCSession, InvalidSessionInput, UpstreamError } from '../src/openai-live.mjs';
+import { loadConfig } from '../src/config.ts';
+import { attachSideband, buildSessionPayload, createLiveWebRTCSession, InvalidSessionInput, UpstreamError, type SidebandEvent, type AudioActivity } from '../src/openai-live.ts';
 
 const apiKey = 'obviously-fake-test-key-not-a-credential';
 const config = loadConfig({});
@@ -14,10 +14,10 @@ test('responses payload uses GPT-Live, WebRTC and hosted web search', () => {
   assert.deepEqual(payload.session.audio, { output: { voice: 'meridian' } });
   assert.deepEqual(payload.transport, { type: 'webrtc', sdp: offer });
   assert.equal(payload.session.delegation.type, 'responses');
-  assert.equal(payload.session.delegation.responses.model, 'gpt-6-luna');
-  assert.deepEqual(payload.session.delegation.responses.tools, [{ type: 'web_search' }]);
-  assert.equal(payload.session.delegation.responses.tool_choice, 'auto');
-  assert.ok(payload.session.delegation.responses.instructions.length);
+  assert.equal(payload.session.delegation.responses!.model, 'gpt-6-luna');
+  assert.deepEqual(payload.session.delegation.responses!.tools, [{ type: 'web_search' }]);
+  assert.equal(payload.session.delegation.responses!.tool_choice, 'auto');
+  assert.ok(payload.session.delegation.responses!.instructions.length);
   assert.equal(payload.session.client, undefined);
   assert.ok(!JSON.stringify(payload).includes('audio.format'));
 });
@@ -36,10 +36,10 @@ test('session broker sends exact authenticated endpoint and strips private respo
     fetchImpl: async (url, options) => {
       calls++;
       assert.equal(url, 'https://api.openai.com/v1/live/sessions');
-      assert.equal(options.method, 'POST');
-      assert.deepEqual(options.headers, { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' });
-      assert.ok(options.signal instanceof AbortSignal);
-      assert.deepEqual(JSON.parse(options.body), buildSessionPayload({ mode: 'responses', sdp: offer, config }));
+      assert.equal(options!.method, 'POST');
+      assert.deepEqual(options!.headers, { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' });
+      assert.ok(options!.signal instanceof AbortSignal);
+      assert.deepEqual(JSON.parse(options!.body as string), buildSessionPayload({ mode: 'responses', sdp: offer, config }));
       return new Response(JSON.stringify({ session: { id: 'live_fake', private_field: apiKey },
         transport: { type: 'webrtc', sdp: answer }, headers: { authorization: apiKey } }), { status: 201 });
     } });
@@ -65,7 +65,7 @@ for (const status of [401, 500]) {
     }), error => {
       assert.ok(error instanceof UpstreamError);
       assert.equal(error.status, status);
-      assert.ok(!error.message.includes(apiKey));
+      assert.ok(!(error as UpstreamError).message.includes(apiKey));
       assert.ok(!JSON.stringify(error).includes(apiKey));
       return true;
     });
@@ -79,7 +79,7 @@ for (const name of ['TimeoutError', 'AbortError', 'TypeError', 'SyntaxError']) {
     }), error => {
       assert.ok(error instanceof UpstreamError);
       assert.equal(error.status, ['TimeoutError', 'AbortError'].includes(name) ? 504 : 502);
-      assert.ok(!error.message.includes(apiKey));
+      assert.ok(!(error as UpstreamError).message.includes(apiKey));
       assert.ok(!JSON.stringify(error).includes(apiKey));
       return true;
     });
@@ -100,12 +100,12 @@ test('upstream errors retain only safe diagnosis fields and discard error.messag
     fetchImpl: async () => new Response(JSON.stringify({ error: { code: 'invalid_api_key', type: 'authentication_error', message: apiKey } }),
       { status: 401, headers: { 'x-request-id': 'req_fake_123' } }),
   }), error => {
-    assert.equal(error.upstreamStatus, 401);
-    assert.equal(error.upstreamCode, 'invalid_api_key');
-    assert.equal(error.type, 'authentication_error');
-    assert.equal(error.requestId, 'req_fake_123');
+    assert.equal((error as UpstreamError).upstreamStatus, 401);
+    assert.equal((error as UpstreamError).upstreamCode, 'invalid_api_key');
+    assert.equal((error as UpstreamError).type, 'authentication_error');
+    assert.equal((error as UpstreamError).requestId, 'req_fake_123');
     assert.ok(!JSON.stringify(error).includes(apiKey));
-    assert.ok(!error.message.includes(apiKey));
+    assert.ok(!(error as UpstreamError).message.includes(apiKey));
     return true;
   });
 });
@@ -116,10 +116,10 @@ test('unsafe or reflected-secret error metadata is omitted', async () => {
       fetchImpl: async () => new Response(JSON.stringify({ error: { code: field, type: field, message: apiKey } }),
         { status: 401, headers: { 'x-request-id': apiKey } }),
     }), error => {
-      assert.equal(error.upstreamStatus, 401);
-      assert.equal(error.upstreamCode, undefined);
-      assert.equal(error.type, undefined);
-      assert.equal(error.requestId, undefined);
+      assert.equal((error as UpstreamError).upstreamStatus, 401);
+      assert.equal((error as UpstreamError).upstreamCode, undefined);
+      assert.equal((error as UpstreamError).type, undefined);
+      assert.equal((error as UpstreamError).requestId, undefined);
       assert.ok(!JSON.stringify(error).includes(apiKey));
       return true;
     });
@@ -127,17 +127,17 @@ test('unsafe or reflected-secret error metadata is omitted', async () => {
 });
 
 test('sideband filters reflected audio, deduplicates events and gates close on session.started', async () => {
-  let socket; const events = [], sent = [];
+  let socket!: MockWebSocket; const events: SidebandEvent[] = [], sent: SidebandEvent[] = [];
   class MockWebSocket extends EventTarget {
     readyState = 0;
-    constructor(url, options) {
+    constructor(url: string, options: { headers: { Authorization: string } }) {
       super(); socket = this;
       assert.equal(url, 'wss://api.openai.com/v1/live/sessions/live_test/attach');
-      assert.equal(options.headers.Authorization, `Bearer ${apiKey}`);
+      assert.equal(options!.headers.Authorization, `Bearer ${apiKey}`);
     }
-    send(value) { sent.push(JSON.parse(value)); }
+    send(value: string) { sent.push(JSON.parse(value)); }
     close() { this.readyState = 3; this.dispatchEvent(Object.assign(new Event('close'), { code: 1000 })); }
-    message(event) { this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(event) })); }
+    message(event: SidebandEvent) { this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(event) })); }
   }
   const sideband = attachSideband({ sessionId: 'live_test', apiKey, WebSocketImpl: MockWebSocket,
     onEvent: event => events.push(event) });
@@ -155,7 +155,7 @@ test('sideband filters reflected audio, deduplicates events and gates close on s
 });
 
 test('sideband connection errors expose only a fixed safe error', async () => {
-  let socket; const errors = [];
+  let socket!: MockWebSocket; const errors: UpstreamError[] = [];
   class MockWebSocket extends EventTarget {
     constructor() { super(); socket = this; }
     close() {}
@@ -169,13 +169,13 @@ test('sideband connection errors expose only a fixed safe error', async () => {
 });
 
 test('sideband computes RMS audio activity without leaking frames into onEvent or dedup', async () => {
-  let socket; const events = [], activities = [];
+  let socket!: MockWebSocket; const events: SidebandEvent[] = [], activities: AudioActivity[] = [];
   class MockWebSocket extends EventTarget {
     readyState = 1;
     constructor() { super(); socket = this; }
     send() {}
     close() {}
-    message(event) { this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(event) })); }
+    message(event: SidebandEvent) { this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(event) })); }
   }
   const loudBuf = Buffer.alloc(480);
   for (let i = 0; i < 240; i++) loudBuf.writeInt16LE(Math.round(Math.sin(i / 4) * 16000), i * 2);

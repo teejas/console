@@ -28,7 +28,7 @@ import { createTelemetry } from '../voice/src/telemetry.ts';
 import { VoiceBridge } from '../voice/src/bridge.mjs';
 import { BlockedAlerts } from '../voice/src/blocked-alerts.ts';
 import { createAppServer } from '../voice/src/server.mjs';
-import { loadConfig } from '../voice/src/config.mjs';
+import { loadConfig } from '../voice/src/config.ts';
 import { DEFAULT_SETTINGS } from '../voice/src/settings-schema.ts';
 import { VoiceInbox, readInbox } from '../voice/src/inbox.mjs';
 import { OrchestratorTransport } from '../voice/src/orchestrator-transport.ts';

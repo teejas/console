@@ -2,7 +2,7 @@
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
-import { loadHookToken, voiceEnv, voiceStateDir } from '../src/config.mjs';
+import { loadHookToken, voiceEnv, voiceStateDir } from '../src/config.ts';
 import { escalationResultSchema } from '../src/escalation-result.ts';
 
 export async function escalationReply(args, { env = process.env, fetchImpl = fetch, loadToken = loadHookToken } = {}) {

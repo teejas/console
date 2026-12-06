@@ -6,7 +6,7 @@ import path from 'node:path';
 import { setImmediate as tick } from 'node:timers/promises';
 import { test } from 'node:test';
 import { createAppServer } from '../src/server.mjs';
-import { loadConfig } from '../src/config.mjs';
+import { loadConfig } from '../src/config.ts';
 import { questionsHash } from '../src/question-session.ts';
 import { voiceAsk } from '../hooks/voice-ask.mjs';
 

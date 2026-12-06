@@ -1,12 +1,51 @@
 import assert from 'node:assert/strict';
+import type { IncomingHttpHeaders } from 'node:http';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { test } from 'node:test';
-import { loadApiKey, loadConfig } from '../src/config.mjs';
+import { loadApiKey, loadConfig, parsePort } from '../src/config.ts';
 import { authorizeClientRequest, authorizeInternalHook } from '../src/auth.ts';
+import { DEFAULT_FUTURE_MARGIN_MS } from '../src/transcript-buffer.ts';
 
 const fakeKey = 'obviously-fake-test-key-not-a-credential';
+
+test('empty numeric environment values use the configured defaults', () => {
+  const config = loadConfig({ VOICE_USD_PER_MINUTE: '', VOICE_TRANSCRIPT_FUTURE_MARGIN_MS: '', PORT: '' });
+  assert.equal(config.liveUsdPerMinute, 0.05);
+  assert.equal(config.transcriptFutureMarginMs, DEFAULT_FUTURE_MARGIN_MS);
+  assert.equal(config.port, 4791);
+  const zero = loadConfig({ VOICE_USD_PER_MINUTE: '0', VOICE_TRANSCRIPT_FUTURE_MARGIN_MS: '0', PORT: '0' });
+  assert.equal(zero.liveUsdPerMinute, 0);
+  assert.equal(zero.transcriptFutureMarginMs, 0);
+  assert.equal(zero.port, 0);
+});
+
+test('ports require decimal digits and stay within the listener range', () => {
+  for (const PORT of ['0x10', '1e3', '1.5', ' 4791', '4791 ', '+4791', '-1', '65536']) {
+    assert.throws(() => loadConfig({ PORT }), /PORT must be an integer from 0 to 65535/);
+  }
+});
+
+test('shared port parsing distinguishes listeners from client destinations', () => {
+  for (const allowZero of [true, false]) {
+    assert.equal(parsePort(undefined, { allowZero }), 4791);
+    assert.equal(parsePort('', { allowZero }), 4791);
+    assert.equal(parsePort('00080', { allowZero }), 80);
+    assert.equal(parsePort('65535', { allowZero }), 65535);
+    for (const raw of ['0x10', '1e3', '1.5', ' 80', '+80', '65536']) {
+      assert.throws(() => parsePort(raw, { allowZero }), /PORT must be an integer/);
+    }
+  }
+  assert.equal(parsePort('0', { allowZero: true }), 0);
+  assert.throws(() => parsePort('0', { allowZero: false }), /PORT must be an integer from 1 to 65535/);
+});
+
+test('invalid todoit timeouts name their environment variable', () => {
+  for (const VOICE_TODOIT_TIMEOUT_MS of ['', '0', '-1', '1.5', '2147483648', 'NaN']) {
+    assert.throws(() => loadConfig({ VOICE_TODOIT_TIMEOUT_MS }), /VOICE_TODOIT_TIMEOUT_MS/);
+  }
+});
 
 test('configuration defaults and explicit overrides', () => {
   const config = loadConfig({});
@@ -46,9 +85,9 @@ test('key loader rejects missing, empty, insecure, directory and symlink files w
   const dir = mkdtempSync(path.join(os.tmpdir(), 'console-voice-key-fixture-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = path.join(dir, 'fake-key');
-  const rejects = candidate => assert.throws(() => loadApiKey(candidate), error => {
-    assert.ok(error.message.includes(candidate));
-    assert.ok(!error.message.includes(fakeKey));
+  const rejects = (candidate: string) => assert.throws(() => loadApiKey(candidate), error => {
+    assert.ok((error as Error).message.includes(candidate));
+    assert.ok(!(error as Error).message.includes(fakeKey));
     return true;
   });
   rejects(file);
@@ -79,8 +118,8 @@ test('key loader rejects inner whitespace, control characters and non-ASCII with
   for (const value of [`${fakeKey}\nfake-second-line`, `${fakeKey} extra`, `${fakeKey}\tfake`, `${fakeKey}\0`, `${fakeKey}é`]) {
     writeFileSync(file, value, { mode: 0o600 });
     assert.throws(() => loadApiKey(file), error => {
-      assert.equal(error.message, `Cannot load API key: ${file} (mode 0600)`);
-      assert.ok(!error.message.includes(fakeKey));
+      assert.equal((error as Error).message, `Cannot load API key: ${file} (mode 0600)`);
+      assert.ok(!(error as Error).message.includes(fakeKey));
       assert.ok(!JSON.stringify(error).includes(value));
       return true;
     });
@@ -89,7 +128,7 @@ test('key loader rejects inner whitespace, control characters and non-ASCII with
 
 const config = loadConfig({ PORT: '4791', ALLOW_TAILSCALE: '1', TAILSCALE_HOST: 'voice.example.test', ALLOWED_TAILSCALE_LOGIN: 'user@example.com' });
 const tailHost = config.tailscaleHost;
-const cases = [
+const cases: Array<[string, string, IncomingHttpHeaders, boolean, string?]> = [
   ['local GET', 'GET', { host: 'localhost:4791' }, true, 'localhost'],
   ['local POST', 'POST', { host: 'localhost:4791', origin: 'http://localhost:4791' }, true, 'localhost'],
   ['numeric localhost', 'POST', { host: '127.0.0.1:4791', origin: 'http://127.0.0.1:4791' }, true, 'localhost'],
@@ -193,7 +232,7 @@ test('forwarded header is rejected by both internal hook and client authorizatio
 test('voice package dependencies use exact semver pins', () => {
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
   assert.ok(pkg.dependencies && typeof pkg.dependencies === 'object');
-  for (const [name, version] of Object.entries(pkg.dependencies)) {
+  for (const [name, version] of Object.entries(pkg.dependencies as Record<string, string>)) {
     assert.match(version, /^\d+\.\d+\.\d+$/, `${name} must use an exact semver pin`);
   }
 });

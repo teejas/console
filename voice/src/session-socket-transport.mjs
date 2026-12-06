@@ -4,7 +4,7 @@ import { lstatSync } from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { z } from 'zod';
-import { loadPrivateFile } from './config.mjs';
+import { loadPrivateFile } from './config.ts';
 import { writePrivateJson } from './private-state.ts';
 
 const bounded = z.string().min(1).max(256).refine(value => !/[\x00-\x1f]/.test(value));

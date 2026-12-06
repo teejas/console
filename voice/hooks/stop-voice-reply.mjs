@@ -4,7 +4,7 @@ import { watcherHookContext, mergeHookContext } from '../src/orch-watch.mjs';
 import { emitHookError } from '../src/hook-telemetry.ts';
 import { AckedHookEntrySchema, StopHookInputSchema, hookValidationReason } from '../src/hook-schemas.ts';
 import { pathToFileURL } from 'node:url';
-import { voiceEnv, voiceStateDir } from '../src/config.mjs';
+import { voiceEnv, voiceStateDir } from '../src/config.ts';
 import { effectiveState, readInbox, sameSession } from '../src/inbox.mjs';
 import { spokenReply } from '../src/bridge.mjs';
 import { hookIdentity, hookPost, pendingFlag, readHookInput, reminder, hookSignal, withinDeadline, reportHookValidationFailure } from './hook-client.mjs';

@@ -30,7 +30,7 @@ import { TaskStore } from '../../orch-telemetry/src/task-store.ts';
 import { validateCanvasSpoolItem } from '../../orch-telemetry/src/canvas-spool.ts';
 import { VoiceInbox } from '../src/inbox.mjs';
 import { InboxDelivery } from '../src/inbox-delivery.ts';
-import { loadConfig } from '../src/config.mjs';
+import { loadConfig } from '../src/config.ts';
 import { createAppServer } from '../src/server.mjs';
 
 const token = 'canvas-test-token';

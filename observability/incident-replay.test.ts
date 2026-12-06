@@ -21,7 +21,7 @@ import { test } from 'node:test';
 import { COLLECTOR_ALLOWED_KEYS, METRIC_IDENTIFIER_KEYS } from './safe-attributes.ts';
 import { createTelemetry, parseTraceparent } from '../voice/src/telemetry.ts';
 import { createAppServer } from '../voice/src/server.mjs';
-import { loadConfig } from '../voice/src/config.mjs';
+import { loadConfig } from '../voice/src/config.ts';
 import { VoiceBridge } from '../voice/src/bridge.mjs';
 import { BlockedAlerts } from '../voice/src/blocked-alerts.ts';
 import { readInbox } from '../voice/src/inbox.mjs';

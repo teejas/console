@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
-import { loadHookToken } from '../src/config.mjs';
+import { loadHookToken } from '../src/config.ts';
 import { VoiceInbox } from '../src/inbox.mjs';
 import { InboxDelivery } from '../src/inbox-delivery.ts';
 import { spokenReply } from '../src/bridge.mjs';

@@ -1,6 +1,6 @@
 export interface WatcherPostOptions { env?: NodeJS.ProcessEnv; fetchImpl?: typeof fetch; timeoutMs?: number; signal?: AbortSignal }
 import path from 'node:path';
-import { loadHookToken } from '../../voice/src/config.mjs';
+import { loadHookToken } from '../../voice/src/config.ts';
 import { stateDirectory } from './task-store.ts';
 
 export async function watcherPost(endpoint: string, body: unknown, { env = process.env, fetchImpl = fetch, timeoutMs = 500, signal = AbortSignal.timeout(timeoutMs) }: WatcherPostOptions = {}) {

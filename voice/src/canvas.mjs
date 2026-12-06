@@ -3,7 +3,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { authorizeInternalHook } from './auth.ts';
 import { createCanvasActions } from './canvas-actions.mjs';
-import { loadPrivateFile } from './config.mjs';
+import { loadPrivateFile } from './config.ts';
 import { ensureStateDirectory, PrivateStateError, writePrivateJson, writePrivateText } from './private-state.ts';
 
 export const CANVAS_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;

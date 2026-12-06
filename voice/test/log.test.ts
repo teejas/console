@@ -2,13 +2,23 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
+import type { AddressInfo } from 'node:net';
 import http from 'node:http';
 import { once } from 'node:events';
 import { createTelemetry } from '../src/telemetry.ts';
 import { createAppServer, main } from '../src/server.mjs';
-import { loadConfig } from '../src/config.mjs';
+import { loadConfig } from '../src/config.ts';
 import { createJsonlLogger } from '../src/log.ts';
+
+interface OtlpLogRecord {
+  body: { stringValue: string };
+  attributes: Array<{ key: string; value: { stringValue?: string; intValue?: number } }>;
+}
+
+interface OtlpLogPayload {
+  resourceLogs?: Array<{ scopeLogs?: Array<{ logRecords: OtlpLogRecord[] }> }>;
+}
 
 test('log config has the active-minute rate and a configurable file inside the state dir', () => {
   const config = loadConfig({ VOICE_STATE_DIR: '/fake/state' });
@@ -28,7 +38,7 @@ test('JSONL log appends across logger restarts, preserves stdout and repairs fil
   first({ event: 'session.usage', usageSeconds: 60, estUsd: 0.05 });
   const second = createJsonlLogger(config, { output: { write: line => lines.push(line) } });
   second({ event: 'restarted' });
-  const stored = readFileSync(config.logPath, 'utf8').trim().split('\n').map(JSON.parse);
+  const stored = readFileSync(config.logPath, 'utf8').trim().split('\n').map(JSON.parse as (text: string) => { event: string });
   assert.deepEqual(stored, [{ event: 'previous' }, { event: 'session.usage', usageSeconds: 60, estUsd: 0.05 }, { event: 'restarted' }]);
   assert.equal(statSync(config.logPath).mode & 0o777, 0o600); assert.equal(lines.length, 2);
 });
@@ -47,7 +57,7 @@ test('hc diagnostics redact every collector token shape before writing server.js
   const { redactSecrets, containsSecret } = await import('../src/secret-redaction.ts');
   const stateDir = mkdtempSync(path.join(os.tmpdir(), 'hc-secret-log-'));
   t.after(() => rmSync(stateDir, { recursive: true, force: true }));
-  const output = [], config = loadConfig({ VOICE_STATE_DIR: stateDir });
+  const output: string[] = [], config = loadConfig({ VOICE_STATE_DIR: stateDir });
   const logger = createJsonlLogger(config, { output: { write: line => output.push(line) } });
   const tokens = [
     ...['ghp_', 'gho_', 'ghu_', 'ghs_', 'ghr_', 'github_pat_'].map(prefix => prefix + 'FAKE123456789'),
@@ -72,23 +82,23 @@ test('hc diagnostics redact every collector token shape before writing server.js
   assert.equal(redactSecrets('A'.repeat(40) + ' ' + 'B'.repeat(40)), '[redacted] [redacted]');
 });
 
-async function logReceiver(t) {
-  const records = [], server = http.createServer((req, res) => {
+async function logReceiver(t: TestContext) {
+  const records: OtlpLogRecord[] = [], server = http.createServer((req, res) => {
     let text = ''; req.on('data', chunk => { text += chunk; }); req.on('end', () => {
-      const payload = JSON.parse(text);
+      const payload = JSON.parse(text) as OtlpLogPayload;
       for (const resource of payload.resourceLogs ?? []) for (const scope of resource.scopeLogs ?? []) records.push(...scope.logRecords);
       res.end('{}');
     });
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   t.after(() => { server.closeAllConnections(); server.close(); });
-  return { records, endpoint: `http://127.0.0.1:${server.address().port}` };
+  return { records, endpoint: `http://127.0.0.1:${(server.address() as AddressInfo).port}` };
 }
 
 test('JSONL logger reuses the SDK for plain message and serialized-record bodies with the same attribute filter', async t => {
   const receiver = await logReceiver(t), stateDir = mkdtempSync(path.join(os.tmpdir(), 'jsonl-otlp-'));
   t.after(() => rmSync(stateDir, { recursive: true, force: true }));
-  const config = loadConfig({ VOICE_STATE_DIR: stateDir }), output = [];
+  const config = loadConfig({ VOICE_STATE_DIR: stateDir }), output: string[] = [];
   const telemetry = createTelemetry({ env: { OTEL_EXPORTER_OTLP_ENDPOINT: receiver.endpoint } }); t.after(() => telemetry.close());
   const logger = createJsonlLogger(config, { telemetry, output: { write: line => output.push(line) } });
   const entries = [{ event: 'server.ready', message: 'Plain server message.', model: 'example-model', 'http.status_code': 200, unlisted: 'local detail' },
@@ -96,22 +106,22 @@ test('JSONL logger reuses the SDK for plain message and serialized-record bodies
   for (const entry of entries) logger(entry);
   await telemetry.flush();
   assert.deepEqual(receiver.records.map(record => record.body.stringValue), [entries[0].message, JSON.stringify(entries[1])]);
-  const attrs = record => Object.fromEntries(record.attributes.map(({ key, value }) => [key, value.stringValue ?? value.intValue]));
+  const attrs = (record: OtlpLogRecord) => Object.fromEntries(record.attributes.map(({ key, value }) => [key, value.stringValue ?? value.intValue]));
   assert.deepEqual(attrs(receiver.records[0]), { 'event.name': 'server.log', model: 'example-model', 'http.status_code': 200 });
   assert.equal(attrs(receiver.records[1]).duration_ms, 25);
   assert.deepEqual(output.map(line => JSON.parse(line)), entries);
-  assert.deepEqual(readFileSync(config.logPath, 'utf8').trim().split('\n').map(JSON.parse), entries);
+  assert.deepEqual(readFileSync(config.logPath, 'utf8').trim().split('\n').map(JSON.parse as (text: string) => { event: string }), entries);
 });
 
 test('OTLP failure preserves local log output and drop diagnostics do not recursively re-export', t => {
   const stateDir = mkdtempSync(path.join(os.tmpdir(), 'jsonl-fail-open-')); t.after(() => rmSync(stateDir, { recursive: true, force: true }));
-  const config = loadConfig({ VOICE_STATE_DIR: stateDir }), output = []; let calls = 0, logger;
+  const config = loadConfig({ VOICE_STATE_DIR: stateDir }), output: string[] = []; let calls = 0, logger!: ReturnType<typeof createJsonlLogger>;
   logger = createJsonlLogger(config, { output: { write: line => output.push(line) }, telemetry: { log() {
     calls++; logger({ event: 'telemetry.dropped', error_class: 'log_queue_full' }); throw new Error('synthetic exporter failure');
   } } });
   assert.doesNotThrow(() => logger({ event: 'server.ready', message: 'Still recorded locally.' }));
   assert.equal(calls, 1); assert.equal(output.length, 2);
-  assert.deepEqual(readFileSync(config.logPath, 'utf8').trim().split('\n').map(JSON.parse).map(row => row.event), ['server.ready', 'telemetry.dropped']);
+  assert.deepEqual(readFileSync(config.logPath, 'utf8').trim().split('\n').map(JSON.parse as (text: string) => { event: string }).map(row => row.event), ['server.ready', 'telemetry.dropped']);
 });
 
 test('main wires its existing SDK to the default JSONL logger', async t => {
@@ -119,8 +129,8 @@ test('main wires its existing SDK to the default JSONL logger', async t => {
   t.after(() => rmSync(stateDir, { recursive: true, force: true }));
   const previous = process.env.OTEL_EXPORTER_OTLP_ENDPOINT; process.env.OTEL_EXPORTER_OTLP_ENDPOINT = receiver.endpoint;
   t.after(() => { if (previous === undefined) delete process.env.OTEL_EXPORTER_OTLP_ENDPOINT; else process.env.OTEL_EXPORTER_OTLP_ENDPOINT = previous; });
-  const config = { ...loadConfig({ VOICE_STATE_DIR: stateDir, VOICE_MODE: 'responses' }), port: 0 }; let telemetry;
-  const server = main({ config, apiKey: 'synthetic-key', createServer: options => { telemetry = options.telemetry; return createAppServer(options); } });
+  const config = { ...loadConfig({ VOICE_STATE_DIR: stateDir, VOICE_MODE: 'responses' }), port: 0 }; let telemetry!: ReturnType<typeof createTelemetry>;
+  const server = main({ config, apiKey: 'synthetic-key', createServer: options => { telemetry = options.telemetry!; return createAppServer(options); } });
   t.after(async () => { await server.shutdown(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
   await once(server, 'listening'); await telemetry.flush();
   const copies = receiver.records.filter(record => record.attributes.some(attr => attr.key === 'event.name' && attr.value.stringValue === 'server.log'));

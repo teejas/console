@@ -1,7 +1,7 @@
 import type { CanvasInput } from './types.ts';
 export type CallbackFetch = (url: string, init: RequestInit & { signal: AbortSignal }) => Promise<{ ok: boolean; body?: { cancel?: () => Promise<unknown> } | null }>;
 import path from 'node:path';
-import { loadPrivateFile } from '../../voice/src/config.mjs';
+import { loadPrivateFile } from '../../voice/src/config.ts';
 import { pinnedCallbackUrl, validCallbackPort } from './canvas-spool.ts';
 
 export function createCanvasStatusNotifier({ tokenFile, callbackPort = undefined, fetchImpl = fetch,

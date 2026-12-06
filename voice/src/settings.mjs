@@ -1,6 +1,6 @@
 import { lstatSync, watch } from 'node:fs';
 import path from 'node:path';
-import { loadPrivateFile } from './config.mjs';
+import { loadPrivateFile } from './config.ts';
 import { ensureStateDirectory, writePrivateJson } from './private-state.ts';
 import { DEFAULT_SETTINGS, SETTINGS_RANGES, SettingsValidationError, validateSettings } from './settings-schema.ts';
 

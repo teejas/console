@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync, utimesSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { heartbeatStale, watcherHookContext, mergeHookContext, WatcherLiveness } from '../src/orch-watch.mjs';
-import { ensureHookToken } from '../src/config.mjs';
+import { ensureHookToken } from '../src/config.ts';
 import { injectVoiceInbox } from '../hooks/inject-voice-inbox.mjs';
 import { stopVoiceReply } from '../hooks/stop-voice-reply.mjs';
 

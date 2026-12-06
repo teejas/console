@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { loadPrivateFile, voiceStateDir } from './config.mjs';
+import { loadPrivateFile, voiceStateDir } from './config.ts';
 import { ensureStateDirectory, writePrivateText } from './private-state.ts';
 import { createTelemetry } from './telemetry.ts';
 

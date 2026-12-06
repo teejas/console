@@ -5,7 +5,7 @@ import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { loadPrivateFile } from '../src/config.mjs';
+import { loadPrivateFile } from '../src/config.ts';
 import { ensureStateDirectory, writePrivateText } from '../src/private-state.ts';
 import { isTailscaleIpv4 } from '../src/tailnet-whois.ts';
 

@@ -31,7 +31,7 @@ async function loadDeps() {
         { isTopLevelHook, readHookInput },
       ] = await Promise.all([
         import('zod'),
-        import('../src/config.mjs'),
+        import('../src/config.ts'),
         import('../src/inbox.mjs'),
         import('../src/secretary-escalations.mjs'),
         import('../src/hook-telemetry.ts'),

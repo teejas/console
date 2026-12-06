@@ -10,7 +10,7 @@ import { AlertRouter } from '../orch-telemetry/src/alert-router.ts';
 import { createWatcherTelemetry, taskParent } from '../orch-telemetry/src/telemetry.ts';
 import { createWatcherServer } from '../orch-telemetry/src/http-server.ts';
 import { emitHook } from '../orch-telemetry/src/hook-emit.ts';
-import { ensureHookToken } from '../voice/src/config.mjs';
+import { ensureHookToken } from '../voice/src/config.ts';
 import { createTelemetry as createVoiceTelemetry } from '../voice/src/telemetry.ts';
 import { WatcherLiveness } from '../voice/src/orch-watch.mjs';
 

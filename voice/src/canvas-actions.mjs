@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync } from 'node:fs';
 import path from 'node:path';
-import { loadHookToken, loadPrivateFile } from './config.mjs';
+import { loadHookToken, loadPrivateFile } from './config.ts';
 import { ensureStateDirectory, writePrivateJson } from './private-state.ts';
 import { CanvasError, measureJsonDepth, TokenBucket, validateCanvasId } from './canvas.mjs';
 

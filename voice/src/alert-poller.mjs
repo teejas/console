@@ -3,7 +3,7 @@ import { lstatSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { ENABLED_ALERT_NAMES } from '../../observability/alert-policy.ts';
-import { loadPrivateFile } from './config.mjs';
+import { loadPrivateFile } from './config.ts';
 import { ensureStateDirectory, writePrivateJson } from './private-state.ts';
 
 const allowedNames = new Set(ENABLED_ALERT_NAMES);

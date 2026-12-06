@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
 import { test } from 'node:test';
-import { loadConfig } from '../src/config.mjs';
+import { loadConfig } from '../src/config.ts';
 import { DashboardAssets } from '../src/dashboard-assets.ts';
 import { createAppServer } from '../src/server.mjs';
 import { DEFAULT_SETTINGS, SETTINGS_RANGES } from '../src/settings-schema.ts';

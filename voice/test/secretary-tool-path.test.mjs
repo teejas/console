@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { secretaryTool } from '../bin/secretary-tool.mjs';
 import { injectVoiceInbox } from '../hooks/inject-voice-inbox.mjs';
 import { gateSecretarySendMessage, recordSecretarySendMessage } from '../hooks/gate-secretary-send-message.mjs';
-import { loadConfig } from '../src/config.mjs';
+import { loadConfig } from '../src/config.ts';
 import { VoiceInbox, readInbox } from '../src/inbox.mjs';
 import { createAppServer } from '../src/server.mjs';
 import { createTelemetry } from '../src/telemetry.ts';

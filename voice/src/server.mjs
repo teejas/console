@@ -17,7 +17,7 @@ import { X509Certificate } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { authorizeClientRequest, authorizeInternalHook, authorizeTailnetRequest } from './auth.ts';
-import { ensureHookToken, loadApiKey, loadConfig, loadPrivateFile } from './config.mjs';
+import { ensureHookToken, loadApiKey, loadConfig, loadPrivateFile } from './config.ts';
 import { BlockedAlerts, readManagedTerminals } from './blocked-alerts.ts';
 import { noticeSchema, VoiceNotices } from './notices.ts';
 import { AlertPoller } from './alert-poller.mjs';
@@ -38,7 +38,7 @@ import { VoiceSettings } from './settings.mjs';
 import { SettingsValidationError } from './settings-schema.ts';
 import { readTodoitQueue, TodoitError } from './todoit.ts';
 import { OrchestratorTransport } from './orchestrator-transport.ts';
-import { attachSideband, buildSessionPayload, createLiveWebRTCSession, InvalidSessionInput, UpstreamError } from './openai-live.mjs';
+import { attachSideband, buildSessionPayload, createLiveWebRTCSession, InvalidSessionInput, UpstreamError } from './openai-live.ts';
 import { createTypedMessageHandler, truncateTypedReply } from './typed-messages.mjs';
 import { createClientEventRateLimiter, parseClientEventPayload } from './client-events.ts';
 

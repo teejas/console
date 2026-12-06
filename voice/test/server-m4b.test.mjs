@@ -11,7 +11,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { loadConfig } from '../src/config.mjs';
+import { loadConfig } from '../src/config.ts';
 import { createAppServer, main } from '../src/server.mjs';
 import { writePrivateJson } from '../src/private-state.ts';
 import { stopVoiceReply } from '../hooks/stop-voice-reply.mjs';

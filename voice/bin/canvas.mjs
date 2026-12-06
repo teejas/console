@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { loadHookToken, voiceEnv, voiceStateDir } from '../src/config.mjs';
+import { loadHookToken, voiceEnv, voiceStateDir } from '../src/config.ts';
 import {
   CANVAS_ID_RE,
   canvasTokenPath,

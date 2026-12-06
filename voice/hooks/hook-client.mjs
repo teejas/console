@@ -4,7 +4,7 @@ import { existsSync } from 'node:fs';
 import { addAbortSignal } from 'node:stream';
 import path from 'node:path';
 import { ensureStateDirectory } from '../src/private-state.ts';
-import { loadHookToken, voiceEnv, voiceStateDir } from '../src/config.mjs';
+import { loadHookToken, voiceEnv, voiceStateDir } from '../src/config.ts';
 import { canvasContextMetadata, CANVAS_CONFIRMATION_RULE } from '../src/canvas-context.ts';
 import { emitHookError } from '../src/hook-telemetry.ts';
 import { AckedHookEntrySchema, HcTargetSchema, TopLevelHookInputSchema } from '../src/hook-schemas.ts';

@@ -1,7 +1,7 @@
 import { watcherHookContext, mergeHookContext } from '../src/orch-watch.mjs';
 import { emitHookError } from '../src/hook-telemetry.ts';
 import { AckedHookEntrySchema, InjectHookInputSchema, hookValidationReason } from '../src/hook-schemas.ts';
-import { voiceEnv } from '../src/config.mjs';
+import { voiceEnv } from '../src/config.ts';
 import { pathToFileURL } from 'node:url';
 import { hookIdentity, hookPost, pendingFlag, readHookInput, reminder, hookSignal, withinDeadline, reportHookValidationFailure } from './hook-client.mjs';
 import { typedReminder } from './typed-reminder.mjs';
